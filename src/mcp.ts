@@ -1,0 +1,261 @@
+// MCP server: the connector-facing surface.
+//
+// Implements the Model Context Protocol over stdio (newline-delimited
+// JSON-RPC 2.0: initialize, tools/list, tools/call, ping) directly, with no
+// SDK dependency — the daemon is deliberately dependency-light. Tool calls
+// are thin wrappers over the Daemon; after every mutating call the daemon
+// drains the event pump, so when a tool returns, its events are already
+// persisted in the store.
+
+import { createInterface } from "node:readline";
+import type { Daemon } from "./daemon.js";
+
+interface JsonRpcRequest {
+  jsonrpc: "2.0";
+  id?: number | string;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+const TOOLS = [
+  {
+    name: "session.create",
+    description: "Start a session on a named environment, in a named project. Returns the session_id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        environment: { type: "string", description: "Environment name (default: 'default')" },
+        project: { type: "string", description: "Project name (default: 'default')" },
+        provider: { type: "string", description: "Provider override: 'local' or 'sprites'" },
+      },
+    },
+  },
+  {
+    name: "session.exec",
+    description: "Run a shell command in the session workspace. Set background=true to detach and get a process_id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session_id: { type: "string" },
+        command: { type: "string" },
+        timeout_ms: { type: "number" },
+        background: { type: "boolean" },
+      },
+      required: ["session_id", "command"],
+    },
+  },
+  {
+    name: "session.read",
+    description: "Read a file from the session workspace (path relative to the workspace).",
+    inputSchema: {
+      type: "object",
+      properties: { session_id: { type: "string" }, path: { type: "string" } },
+      required: ["session_id", "path"],
+    },
+  },
+  {
+    name: "session.write",
+    description: "Write a file in the session workspace (path relative to the workspace).",
+    inputSchema: {
+      type: "object",
+      properties: { session_id: { type: "string" }, path: { type: "string" }, content: { type: "string" } },
+      required: ["session_id", "path", "content"],
+    },
+  },
+  {
+    name: "session.edit",
+    description: "Replace the first exact occurrence of old_text with new_text in a workspace file.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session_id: { type: "string" },
+        path: { type: "string" },
+        old_text: { type: "string" },
+        new_text: { type: "string" },
+      },
+      required: ["session_id", "path", "old_text", "new_text"],
+    },
+  },
+  {
+    name: "session.process_list",
+    description: "List background processes started in the session, with running state.",
+    inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"] },
+  },
+  {
+    name: "session.process_log",
+    description: "Read the captured output log of a background process.",
+    inputSchema: {
+      type: "object",
+      properties: { session_id: { type: "string" }, process_id: { type: "string" }, lines: { type: "number" } },
+      required: ["session_id", "process_id"],
+    },
+  },
+  {
+    name: "session.process_kill",
+    description: "Terminate a background process (its whole process group).",
+    inputSchema: {
+      type: "object",
+      properties: { session_id: { type: "string" }, process_id: { type: "string" } },
+      required: ["session_id", "process_id"],
+    },
+  },
+  {
+    name: "session.set_todos",
+    description: "Set/replace the session todo list (rendered by the dashboard; emits todos.updated).",
+    inputSchema: {
+      type: "object",
+      properties: { session_id: { type: "string" }, todos: { type: "array", items: {} } },
+      required: ["session_id", "todos"],
+    },
+  },
+  {
+    name: "session.post_message",
+    description: "Post a narrative update to the session feed (emits message.posted).",
+    inputSchema: {
+      type: "object",
+      properties: { session_id: { type: "string" }, text: { type: "string" } },
+      required: ["session_id", "text"],
+    },
+  },
+  {
+    name: "session.stop",
+    description: "End the session: final state event, then the provider destroys the session environment.",
+    inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"] },
+  },
+] as const;
+
+function textResult(value: unknown, isError = false): Record<string, unknown> {
+  return {
+    content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }],
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+export class McpServer {
+  constructor(private daemon: Daemon) {}
+
+  async callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const d = this.daemon;
+    const sid = () => {
+      const s = args.session_id;
+      if (typeof s !== "string" || !s) throw new Error("session_id is required");
+      return s;
+    };
+    try {
+      switch (name) {
+        case "session.create": {
+          const r = await d.createSession({
+            environment: args.environment as string | undefined,
+            project: args.project as string | undefined,
+            provider: args.provider as string | undefined,
+          });
+          return textResult(r);
+        }
+        case "session.exec": {
+          const agent = d.agentFor(sid());
+          const r = await agent.exec(String(args.command ?? ""), {
+            timeout_ms: args.timeout_ms as number | undefined,
+            background: args.background as boolean | undefined,
+          });
+          await d.flushEvents();
+          return textResult(r);
+        }
+        case "session.read": {
+          const r = await d.agentFor(sid()).read(String(args.path ?? ""));
+          await d.flushEvents();
+          return textResult(r);
+        }
+        case "session.write": {
+          await d.agentFor(sid()).write(String(args.path ?? ""), String(args.content ?? ""));
+          await d.flushEvents();
+          return textResult({ ok: true, path: args.path });
+        }
+        case "session.edit": {
+          await d.agentFor(sid()).edit(String(args.path ?? ""), String(args.old_text ?? ""), String(args.new_text ?? ""));
+          await d.flushEvents();
+          return textResult({ ok: true, path: args.path });
+        }
+        case "session.process_list": {
+          const r = await d.agentFor(sid()).processList();
+          await d.flushEvents();
+          return textResult(r);
+        }
+        case "session.process_log": {
+          const r = await d.agentFor(sid()).processLog(String(args.process_id ?? ""), args.lines as number | undefined);
+          await d.flushEvents();
+          return textResult(r);
+        }
+        case "session.process_kill": {
+          await d.agentFor(sid()).processKill(String(args.process_id ?? ""));
+          await d.flushEvents();
+          return textResult({ ok: true, process_id: args.process_id });
+        }
+        case "session.set_todos": {
+          const todos = Array.isArray(args.todos) ? args.todos : [];
+          d.agentFor(sid()).setTodos(todos);
+          await d.flushEvents();
+          return textResult({ ok: true, count: todos.length });
+        }
+        case "session.post_message": {
+          d.agentFor(sid()).postMessage(String(args.text ?? ""));
+          await d.flushEvents();
+          return textResult({ ok: true });
+        }
+        case "session.stop": {
+          await d.stopSession(sid());
+          return textResult({ ok: true, stopped: args.session_id });
+        }
+        default:
+          return textResult(`unknown tool: ${name}`, true);
+      }
+    } catch (err) {
+      return textResult(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  private async handle(req: JsonRpcRequest): Promise<Record<string, unknown> | null> {
+    const { id, method, params } = req;
+    if (id === undefined) return null; // notification: nothing to answer
+    switch (method) {
+      case "initialize":
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion: (params?.protocolVersion as string) ?? "2024-11-05",
+            capabilities: { tools: {} },
+            serverInfo: { name: "cloud-agent-compute", version: "0.1.0" },
+          },
+        };
+      case "ping":
+        return { jsonrpc: "2.0", id, result: {} };
+      case "tools/list":
+        return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
+      case "tools/call": {
+        const name = String(params?.name ?? "");
+        const args = (params?.arguments as Record<string, unknown>) ?? {};
+        const result = await this.callTool(name, args);
+        return { jsonrpc: "2.0", id, result };
+      }
+      default:
+        return { jsonrpc: "2.0", id, error: { code: -32601, message: `method not found: ${method}` } };
+    }
+  }
+
+  /** Serve MCP over stdio until stdin closes. */
+  async serveStdio(): Promise<void> {
+    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    for await (const line of rl) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let req: JsonRpcRequest;
+      try {
+        req = JSON.parse(trimmed) as JsonRpcRequest;
+      } catch {
+        continue;
+      }
+      const res = await this.handle(req);
+      if (res) process.stdout.write(JSON.stringify(res) + "\n");
+    }
+  }
+}
