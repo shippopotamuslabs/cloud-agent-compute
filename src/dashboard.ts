@@ -1,0 +1,507 @@
+// Dashboard v1 (Phase 2): a read-only web UI over the persisted event log,
+// served by the daemon over HTTP on its own port (MCP stays on stdio).
+//
+// Hard rules (design doc §2 principle 1, §8):
+//  - STRICTLY read-only. There is no dispatch, kill, steer, or any other
+//    mutating control in this surface. The single permitted input is the
+//    intent-note form, whose POST appends exactly one `intent.note_left`
+//    event to the session's log and performs no action itself — Tensor
+//    sees the note later via the log / Phase 4 hook.
+//  - Everything rendered here is folded from the same persisted event log
+//    the hook will read (design §7). The dashboard never touches the
+//    broker or the providers.
+//  - Live updates are server-sent events pushed at the moment an event is
+//    PERSISTED (EventStore.onAppend), not polled from the raw queue.
+//  - Auth: a static bearer token from CAC_DASHBOARD_TOKEN, checked on
+//    every route. No token configured => the dashboard is not started at
+//    all (see index.ts). Browsers get the token once via ?token=... which
+//    sets an HttpOnly cookie (EventSource cannot set headers); API
+//    clients use the Authorization header.
+//
+// Dependency-free: node:http + one inline HTML page (no frameworks).
+
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { timingSafeEqual } from "node:crypto";
+import type { Daemon } from "./daemon.js";
+import type { SessionEvent, SessionState } from "./types.js";
+
+export interface DashboardOptions {
+  token: string;
+  port: number;
+  host?: string;
+}
+
+export interface RunningDashboard {
+  server: Server;
+  port: number;
+  close(): Promise<void>;
+}
+
+const COOKIE_NAME = "cac_token";
+
+function tokenMatches(provided: string | null, expected: string): boolean {
+  if (!provided) return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function requestToken(req: IncomingMessage, url: URL): string | null {
+  const auth = req.headers.authorization;
+  if (auth?.startsWith("Bearer ")) return auth.slice("Bearer ".length);
+  const cookie = req.headers.cookie;
+  if (cookie) {
+    for (const part of cookie.split(";")) {
+      const [k, ...rest] = part.trim().split("=");
+      if (k === COOKIE_NAME) return rest.join("=");
+    }
+  }
+  return url.searchParams.get("token");
+}
+
+function sessionSummary(s: SessionState): Record<string, unknown> {
+  return {
+    session_id: s.session_id,
+    status: s.status,
+    environment: s.environment,
+    project: s.project,
+    provider: s.provider,
+    created_at: s.created_at,
+    last_activity_at: s.last_activity_at,
+    event_count: s.event_count,
+  };
+}
+
+export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Promise<RunningDashboard> {
+  const sseClients = new Set<ServerResponse>();
+  const unsubscribe = daemon.store.onAppend((ev: SessionEvent) => {
+    if (ev.tenant_id !== daemon.tenantId) return;
+    const line = `data: ${JSON.stringify({
+      session_id: ev.session_id,
+      seq: ev.seq,
+      type: ev.type,
+      ts: ev.ts,
+    })}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(line);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  });
+  const heartbeat = setInterval(() => {
+    for (const res of sseClients) {
+      try {
+        res.write(": heartbeat\n\n");
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }, 25_000);
+  heartbeat.unref();
+
+  const sendJson = (res: ServerResponse, status: number, value: unknown): void => {
+    const body = JSON.stringify(value);
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(body);
+  };
+
+  const server = createServer((req, res) => {
+    void (async () => {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      const path = url.pathname;
+
+      // ---- auth: every route, no exceptions ----
+      if (!tokenMatches(requestToken(req, url), opts.token)) {
+        sendJson(res, 401, { error: "unauthorized: dashboard token required" });
+        return;
+      }
+      // Browser convenience: a valid ?token= becomes an HttpOnly cookie and
+      // the URL is cleaned, so the token does not linger in the address bar.
+      if (url.searchParams.has("token") && (path === "/" || path.startsWith("/sessions/"))) {
+        res.writeHead(302, {
+          "set-cookie": `${COOKIE_NAME}=${encodeURIComponent(opts.token)}; HttpOnly; Path=/; SameSite=Strict`,
+          location: path,
+        });
+        res.end();
+        return;
+      }
+
+      try {
+        // ---- HTML shell (list + detail are one page; JS routes by path) ----
+        if (req.method === "GET" && (path === "/" || /^\/sessions\/[^/]+$/.test(path))) {
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+          res.end(PAGE);
+          return;
+        }
+
+        // ---- JSON API (read-only folds of the persisted log) ----
+        if (req.method === "GET" && path === "/api/sessions") {
+          sendJson(res, 200, daemon.listSessionStates().map(sessionSummary));
+          return;
+        }
+        const apiSession = path.match(/^\/api\/sessions\/([^/]+)$/);
+        if (req.method === "GET" && apiSession) {
+          const state = daemon.getState(decodeURIComponent(apiSession[1]));
+          if (!state) {
+            sendJson(res, 404, { error: "unknown session" });
+            return;
+          }
+          sendJson(res, 200, state);
+          return;
+        }
+
+        // ---- live updates: SSE over newly persisted events ----
+        if (req.method === "GET" && path === "/api/events") {
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-store",
+            connection: "keep-alive",
+          });
+          res.write(": connected\n\n");
+          sseClients.add(res);
+          req.on("close", () => sseClients.delete(res));
+          return;
+        }
+
+        // ---- the ONE permitted input: append an intent note ----
+        const notePost = path.match(/^\/api\/sessions\/([^/]+)\/notes$/);
+        if (req.method === "POST" && notePost) {
+          const sessionId = decodeURIComponent(notePost[1]);
+          let body = "";
+          for await (const chunk of req) {
+            body += chunk;
+            if (body.length > 16_384) {
+              sendJson(res, 413, { error: "note body too large" });
+              return;
+            }
+          }
+          let text: unknown;
+          try {
+            text = (JSON.parse(body) as { text?: unknown }).text;
+          } catch {
+            sendJson(res, 400, { error: "body must be JSON: {\"text\": \"...\"}" });
+            return;
+          }
+          if (typeof text !== "string" || !text.trim()) {
+            sendJson(res, 400, { error: "note text is required" });
+            return;
+          }
+          try {
+            const ev = await daemon.addIntentNote(sessionId, text);
+            sendJson(res, 201, { ok: true, seq: ev.seq, type: ev.type });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            sendJson(res, msg.startsWith("unknown session") ? 404 : 400, { error: msg });
+          }
+          return;
+        }
+
+        // ---- nothing else exists in this surface ----
+        if (path.startsWith("/api/") || path === "/" || path.startsWith("/sessions/")) {
+          sendJson(res, 405, { error: "method not allowed: the dashboard is read-only (only POST /api/sessions/:id/notes exists)" });
+          return;
+        }
+        sendJson(res, 404, { error: "not found" });
+      } catch (err) {
+        sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      }
+    })();
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(opts.port, opts.host ?? "127.0.0.1", () => resolve());
+  });
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : opts.port;
+
+  return {
+    server,
+    port,
+    close: async () => {
+      unsubscribe();
+      clearInterval(heartbeat);
+      for (const res of sseClients) {
+        try {
+          res.end();
+        } catch {
+          /* already gone */
+        }
+      }
+      sseClients.clear();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The page. Plain HTML/CSS/JS, no frameworks. All session content is rendered
+// with textContent (never innerHTML) so commands/messages cannot inject
+// markup. Note the deliberate absence of any action buttons other than the
+// intent-note submit.
+// ---------------------------------------------------------------------------
+
+const PAGE = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CAC — session harness</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0b0e13; color: #d6dde7; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  header { padding: 12px 16px; border-bottom: 1px solid #232a35; display: flex; gap: 16px; align-items: baseline; }
+  header .brand { color: #6ea8fe; font-weight: 700; letter-spacing: .08em; }
+  header .sub { color: #8b98a9; font-size: 12px; }
+  header .live { margin-left: auto; color: #8b98a9; font-size: 12px; }
+  header .live.on { color: #3fb950; }
+  main { padding: 16px; max-width: 1100px; margin: 0 auto; }
+  a { color: #6ea8fe; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #1b222d; vertical-align: top; }
+  th { color: #8b98a9; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; }
+  .badge { display: inline-block; padding: 0 8px; border: 1px solid #2c3644; border-radius: 999px; font-size: 12px; }
+  .st-running { color: #3fb950; border-color: #3fb95055; }
+  .st-waiting { color: #d29922; border-color: #d2992255; }
+  .st-failed { color: #f85149; border-color: #f8514955; }
+  .st-done { color: #6ea8fe; }
+  .st-idle, .st-stopped { color: #8b98a9; }
+  .muted { color: #8b98a9; }
+  .small { font-size: 12px; }
+  section { border: 1px solid #232a35; border-radius: 8px; margin: 0 0 16px; background: #10141b; }
+  section > h2 { margin: 0; padding: 10px 14px; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: #8b98a9; border-bottom: 1px solid #1b222d; }
+  section > .body { padding: 10px 14px; }
+  ul { margin: 0; padding-left: 18px; }
+  li { margin: 3px 0; }
+  .todo-done { color: #8b98a9; text-decoration: line-through; }
+  .msg { padding: 6px 0; border-bottom: 1px dashed #1b222d; white-space: pre-wrap; word-break: break-word; }
+  .msg:last-child { border-bottom: none; }
+  .msg .ts, .call .ts { color: #8b98a9; font-size: 12px; margin-right: 8px; }
+  .call { padding: 5px 0; border-bottom: 1px dashed #1b222d; word-break: break-word; }
+  .call:last-child { border-bottom: none; }
+  .call .tool { color: #d6dde7; font-weight: 600; }
+  .call .target { color: #9db4d0; }
+  .call .meta { color: #8b98a9; font-size: 12px; }
+  .call .err { color: #f85149; }
+  .note { padding: 6px 0; border-bottom: 1px dashed #1b222d; white-space: pre-wrap; }
+  textarea { width: 100%; min-height: 64px; background: #0b0e13; color: #d6dde7; border: 1px solid #2c3644; border-radius: 6px; padding: 8px; font: inherit; }
+  button { background: #16202e; color: #d6dde7; border: 1px solid #2c3644; border-radius: 6px; padding: 6px 14px; font: inherit; cursor: pointer; }
+  button:hover { border-color: #6ea8fe; }
+  .err { color: #f85149; }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">CAC</span>
+  <span class="sub">cloud coding compute — session harness (read-only)</span>
+  <span class="live" id="live">connecting…</span>
+</header>
+<main id="main"><p class="muted">loading…</p></main>
+<script>
+"use strict";
+const main = document.getElementById("main");
+const liveEl = document.getElementById("live");
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  if (!r.ok) throw new Error(path + " -> " + r.status);
+  return r.json();
+}
+function badge(status) {
+  const b = el("span", "badge st-" + status, status);
+  return b;
+}
+function sectionEl(title) {
+  const s = el("section");
+  s.appendChild(el("h2", null, title));
+  const body = el("div", "body");
+  s.appendChild(body);
+  return { s, body };
+}
+
+async function renderList() {
+  document.title = "CAC — sessions";
+  const sessions = await api("/api/sessions");
+  main.replaceChildren();
+  const { s, body } = sectionEl("Sessions");
+  if (!sessions.length) {
+    body.appendChild(el("p", "muted", "No sessions yet."));
+  } else {
+    const table = el("table");
+    const head = el("tr");
+    for (const h of ["Status", "Project", "Environment", "Provider", "Last activity", "Events", "Session"]) head.appendChild(el("th", null, h));
+    table.appendChild(head);
+    for (const sess of sessions) {
+      const tr = el("tr");
+      const tdStatus = el("td"); tdStatus.appendChild(badge(sess.status)); tr.appendChild(tdStatus);
+      tr.appendChild(el("td", null, sess.project || "—"));
+      tr.appendChild(el("td", null, sess.environment || "—"));
+      tr.appendChild(el("td", null, sess.provider || "—"));
+      tr.appendChild(el("td", "muted small", sess.last_activity_at || "—"));
+      tr.appendChild(el("td", null, String(sess.event_count)));
+      const tdId = el("td");
+      const a = el("a", null, sess.session_id.slice(0, 8) + "…");
+      a.href = "/sessions/" + encodeURIComponent(sess.session_id);
+      tdId.appendChild(a);
+      tr.appendChild(tdId);
+      table.appendChild(tr);
+    }
+    body.appendChild(table);
+  }
+  main.appendChild(s);
+}
+
+async function renderDetail(id) {
+  const st = await api("/api/sessions/" + encodeURIComponent(id));
+  document.title = "CAC — " + (st.project || id.slice(0, 8));
+  main.replaceChildren();
+
+  const head = el("p");
+  head.appendChild(badge(st.status));
+  head.appendChild(el("span", null, "  " + (st.project || "") + " · " + (st.environment || "") + " · " + (st.provider || "") + " · "));
+  head.appendChild(el("span", "muted small", "last activity " + (st.last_activity_at || "—") + " · " + st.event_count + " events · "));
+  const back = el("a", null, "all sessions"); back.href = "/";
+  head.appendChild(back);
+  main.appendChild(head);
+
+  // Todos
+  {
+    const { s, body } = sectionEl("Todos");
+    if (!st.todos.length) body.appendChild(el("p", "muted", "No todos set."));
+    else {
+      const ul = el("ul");
+      for (const t of st.todos) {
+        const li = el("li", t.status === "done" ? "todo-done" : null);
+        li.appendChild(el("span", "badge st-" + (t.status === "done" ? "done" : t.status === "in_progress" ? "waiting" : "idle"), t.status));
+        li.appendChild(el("span", null, " " + t.text));
+        ul.appendChild(li);
+      }
+      body.appendChild(ul);
+    }
+    main.appendChild(s);
+  }
+
+  // Messages
+  {
+    const { s, body } = sectionEl("Messages");
+    if (!st.messages.length) body.appendChild(el("p", "muted", "No messages posted."));
+    for (const m of st.messages) {
+      const d = el("div", "msg");
+      d.appendChild(el("span", "ts", m.ts));
+      d.appendChild(el("span", null, m.text));
+      body.appendChild(d);
+    }
+    main.appendChild(s);
+  }
+
+  // Tool-call timeline
+  {
+    const { s, body } = sectionEl("Tool calls");
+    if (!st.tool_calls.length) body.appendChild(el("p", "muted", "No tool calls yet."));
+    for (const c of st.tool_calls) {
+      const d = el("div", "call");
+      d.appendChild(el("span", "ts", c.started_at || ""));
+      d.appendChild(el("span", "tool", c.tool));
+      if (c.target) d.appendChild(el("span", "target", "  " + c.target));
+      const meta = [];
+      if (c.finished_at) {
+        if (typeof c.duration_ms === "number") meta.push(c.duration_ms + " ms");
+        if (c.exit_status !== undefined) meta.push("exit " + c.exit_status);
+      } else meta.push("running…");
+      d.appendChild(el("span", "meta", "  · " + meta.join(" · ")));
+      if (c.error) d.appendChild(el("div", "err small", c.error));
+      body.appendChild(d);
+    }
+    main.appendChild(s);
+  }
+
+  // Processes
+  {
+    const { s, body } = sectionEl("Processes");
+    if (!st.processes.length) body.appendChild(el("p", "muted", "No background processes."));
+    for (const p of st.processes) {
+      const d = el("div", "call");
+      d.appendChild(el("span", "tool", p.command || "(no command)"));
+      const state = p.exited_at ? "exited" + (p.exit_code != null ? " (" + p.exit_code + ")" : "") : "running";
+      d.appendChild(el("span", "meta", "  · pid " + (p.pid != null ? p.pid : "?") + " · " + state + " · started " + (p.started_at || "")));
+      body.appendChild(d);
+    }
+    main.appendChild(s);
+  }
+
+  // Intent notes (the only input in this UI: appends an event, does nothing else)
+  {
+    const { s, body } = sectionEl("Intent notes for Tensor");
+    for (const n of st.intent_notes || []) {
+      const d = el("div", "note");
+      d.appendChild(el("span", "ts muted small", n.ts + "  "));
+      d.appendChild(el("span", null, n.text));
+      body.appendChild(d);
+    }
+    const p = el("p", "muted small", "Leave a note for Tensor. It is appended to this session's event log and nothing else happens — Tensor reads it and decides. This dashboard cannot start, stop, or steer work.");
+    body.appendChild(p);
+    const ta = el("textarea");
+    ta.placeholder = "Note for Tensor…";
+    const btn = el("button", null, "Append note");
+    const status = el("span", "muted small", "");
+    btn.addEventListener("click", async () => {
+      const text = ta.value.trim();
+      if (!text) return;
+      btn.disabled = true;
+      try {
+        await api("/api/sessions/" + encodeURIComponent(id) + "/notes", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text }),
+        });
+        ta.value = "";
+        status.textContent = " note appended";
+        refresh();
+      } catch (e) {
+        status.textContent = " failed: " + e.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    body.appendChild(ta);
+    body.appendChild(btn);
+    body.appendChild(status);
+    main.appendChild(s);
+  }
+}
+
+function currentDetailId() {
+  const m = location.pathname.match(/^\\/sessions\\/([^/]+)$/);
+  return m ? decodeURIComponent(m[1]) : null;
+}
+async function refresh() {
+  try {
+    const id = currentDetailId();
+    if (id) await renderDetail(id); else await renderList();
+  } catch (e) {
+    main.replaceChildren(el("p", "err", "load failed: " + e.message));
+  }
+}
+refresh();
+const es = new EventSource("/api/events");
+es.onopen = () => { liveEl.textContent = "● live"; liveEl.className = "live on"; };
+es.onerror = () => { liveEl.textContent = "○ disconnected"; liveEl.className = "live"; };
+let refreshQueued = false;
+es.onmessage = () => {
+  if (refreshQueued) return;
+  refreshQueued = true;
+  setTimeout(() => { refreshQueued = false; refresh(); }, 150);
+};
+</script>
+</body>
+</html>
+`;

@@ -9,7 +9,7 @@ import { LocalBroker, type Broker } from "./broker.js";
 import { Outbox } from "./outbox.js";
 import { EventPump } from "./pump.js";
 import { EventStore } from "./store.js";
-import { DEFAULT_TENANT, type SessionState } from "./types.js";
+import { DEFAULT_TENANT, type SessionEvent, type SessionState } from "./types.js";
 import type { ComputeProvider, ProviderSession } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
 import { SpritesProvider } from "./providers/sprites.js";
@@ -132,6 +132,51 @@ export class Daemon {
 
   listSessions(): string[] {
     return this.store.listSessions(this.tenantId);
+  }
+
+  /** Folded state for every session of the tenant (session.list / dashboard). */
+  listSessionStates(): SessionState[] {
+    return this.store.listSessionStates(this.tenantId);
+  }
+
+  /**
+   * Append an intent note to a session's event log (dashboard note form).
+   * The note is an event and nothing more: it performs no action; Tensor
+   * sees it via the persisted log (Phase 4 hook). For a live session the
+   * note goes through the agent's outbox, which owns the seq counter; for
+   * a stopped session the daemon publishes directly with the next seq.
+   * Either way the event travels the broker and is verified persisted
+   * before this returns.
+   */
+  async addIntentNote(sessionId: string, text: string): Promise<SessionEvent> {
+    const trimmed = typeof text === "string" ? text.trim() : "";
+    if (!trimmed) throw new Error("note text is required");
+    if (trimmed.length > 4000) throw new Error("note text too long (max 4000 chars)");
+    if (!this.store.sessionExists(this.tenantId, sessionId)) {
+      throw new Error(`unknown session ${sessionId}`);
+    }
+    let ev: SessionEvent;
+    const live = this.live.get(sessionId);
+    if (live) {
+      ev = live.agent.emitIntentNote(trimmed);
+      live.agent.flushEvents();
+    } else {
+      ev = {
+        tenant_id: this.tenantId,
+        session_id: sessionId,
+        seq: this.store.lastSeq(this.tenantId, sessionId) + 1,
+        type: "intent.note_left",
+        ts: new Date().toISOString(),
+        payload: { text: trimmed, source: "dashboard" },
+      };
+      this.broker.publish(ev);
+    }
+    await this.pump.drain();
+    const persisted = this.store
+      .getEvents(this.tenantId, sessionId)
+      .some((e) => e.seq === ev.seq && e.type === "intent.note_left");
+    if (!persisted) throw new Error("intent note was not persisted (broker delivery failed)");
+    return ev;
   }
 
   /** Pump until every published event is persisted (tests / graceful paths). */

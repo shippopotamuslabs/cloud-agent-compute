@@ -65,6 +65,19 @@ export interface SessionMessage {
   text: string;
 }
 
+/** One todo item as exposed by the folded state (normalized by the fold). */
+export interface TodoItem {
+  text: string;
+  /** Free-form status string as set by the driver ("pending", "in_progress", "done", ...). */
+  status: string;
+}
+
+/** An intent note left by Sean (dashboard) for Tensor to see. Performs no action itself. */
+export interface IntentNote {
+  ts: string;
+  text: string;
+}
+
 /** Session state derived purely by folding the append-only event log. */
 export interface SessionState {
   tenant_id: string;
@@ -74,10 +87,13 @@ export interface SessionState {
   project: string | null;
   provider: string | null;
   created_at: string | null;
-  todos: unknown[];
+  /** Timestamp of the most recent event in the log (null if no events yet). */
+  last_activity_at: string | null;
+  todos: TodoItem[];
   messages: SessionMessage[];
   tool_calls: ToolCallRecord[];
   processes: ProcessRecord[];
+  intent_notes: IntentNote[];
   last_seq: number;
   event_count: number;
 }

@@ -248,6 +248,16 @@ export class SessionAgent {
 
   // ---- intent-level tools (events only, no tool-call wrapper; design §4) ----
 
+  /**
+   * Emit an intent note through this session's outbox. Used when a note is
+   * left on a LIVE session: the outbox owns the session's seq numbers, so
+   * the note must go through it to avoid a seq collision with the agent's
+   * own events. (For stopped sessions the daemon publishes directly.)
+   */
+  emitIntentNote(text: string) {
+    return this.outbox.emit("intent.note_left", { text, source: "dashboard" });
+  }
+
   setTodos(todos: unknown[]): void {
     this.outbox.emit("todos.updated", { todos });
   }

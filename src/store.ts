@@ -13,17 +13,50 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   isEventType,
+  type IntentNote,
   type ProcessRecord,
   type SessionEvent,
   type SessionState,
   type SessionStatus,
+  type TodoItem,
   type ToolCallRecord,
 } from "./types.js";
+
+/** Normalize one raw todo entry (as passed to session.set_todos) into a TodoItem. */
+export function normalizeTodo(raw: unknown): TodoItem {
+  if (typeof raw === "string") return { text: raw, status: "pending" };
+  if (raw && typeof raw === "object") {
+    const o = raw as Record<string, unknown>;
+    const text =
+      typeof o.text === "string" ? o.text
+      : typeof o.title === "string" ? o.title
+      : typeof o.label === "string" ? o.label
+      : JSON.stringify(raw);
+    const status =
+      typeof o.status === "string" ? o.status
+      : o.done === true ? "done"
+      : "pending";
+    return { text, status };
+  }
+  return { text: String(raw), status: "pending" };
+}
 
 export class EventValidationError extends Error {}
 
 export class EventStore {
   private db: DatabaseSync;
+  private appendListeners = new Set<(ev: SessionEvent) => void>();
+
+  /**
+   * Subscribe to events at the moment they are persisted (not on duplicate
+   * redelivery). This is the feed the dashboard SSE stream and the future
+   * Phase 4 hook read from — both observe the persisted log only, per
+   * design §7. Returns an unsubscribe function.
+   */
+  onAppend(fn: (ev: SessionEvent) => void): () => void {
+    this.appendListeners.add(fn);
+    return () => this.appendListeners.delete(fn);
+  }
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
@@ -161,7 +194,23 @@ export class EventStore {
          ON CONFLICT (tenant_id, session_id, seq) DO NOTHING`,
       )
       .run(ev.tenant_id, ev.session_id, ev.seq, ev.type, ev.ts, JSON.stringify(ev.payload));
-    return Number(res.changes) === 1 ? "appended" : "duplicate";
+    if (Number(res.changes) !== 1) return "duplicate";
+    for (const fn of this.appendListeners) {
+      try {
+        fn(ev);
+      } catch {
+        // A listener (dashboard SSE client bookkeeping) must never break persistence.
+      }
+    }
+    return "appended";
+  }
+
+  /** Highest persisted seq for a session (0 when the log is empty). */
+  lastSeq(tenantId: string, sessionId: string): number {
+    const row = this.db
+      .prepare(`SELECT COALESCE(MAX(seq), 0) AS n FROM events WHERE tenant_id = ? AND session_id = ?`)
+      .get(tenantId, sessionId) as { n: number };
+    return Number(row.n);
   }
 
   getEvents(tenantId: string, sessionId: string): SessionEvent[] {
@@ -202,10 +251,12 @@ export class EventStore {
       project: reg.project,
       provider: reg.provider,
       created_at: reg.created_at,
+      last_activity_at: null,
       todos: [],
       messages: [],
       tool_calls: [],
       processes: [],
+      intent_notes: [] as IntentNote[],
       last_seq: 0,
       event_count: 0,
     };
@@ -216,6 +267,7 @@ export class EventStore {
     for (const ev of this.getEvents(tenantId, sessionId)) {
       state.last_seq = ev.seq;
       state.event_count += 1;
+      state.last_activity_at = ev.ts;
       const p = ev.payload;
       switch (ev.type) {
         case "session.created":
@@ -228,7 +280,7 @@ export class EventStore {
           if (typeof p.status === "string") state.status = p.status as SessionStatus;
           break;
         case "todos.updated":
-          if (Array.isArray(p.todos)) state.todos = p.todos;
+          if (Array.isArray(p.todos)) state.todos = p.todos.map(normalizeTodo);
           break;
         case "message.posted":
           if (typeof p.text === "string") state.messages.push({ ts: ev.ts, text: p.text });
@@ -278,12 +330,25 @@ export class EventStore {
           }
           break;
         }
+        case "intent.note_left":
+          if (typeof p.text === "string") state.intent_notes.push({ ts: ev.ts, text: p.text });
+          break;
         default:
-          break; // checkpoint.created, intent.note_left, session.heartbeat: recorded, no state change
+          break; // checkpoint.created, session.heartbeat: recorded, no state change
       }
     }
     state.tool_calls = [...toolCalls.values()];
     state.processes = [...processes.values()];
     return state;
+  }
+
+  /** Folded state for every registered session of the tenant, in creation order. */
+  listSessionStates(tenantId: string): SessionState[] {
+    const out: SessionState[] = [];
+    for (const id of this.listSessions(tenantId)) {
+      const s = this.foldSessionState(tenantId, id);
+      if (s) out.push(s);
+    }
+    return out;
   }
 }

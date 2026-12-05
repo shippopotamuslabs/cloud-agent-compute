@@ -118,6 +118,17 @@ const TOOLS = [
     },
   },
   {
+    name: "session.get_state",
+    description:
+      "Return the session's folded state, derived purely from its persisted event log: status, environment, project, current todos (with per-item status), message feed, tool-call timeline (durations + exit status), processes, intent notes, and last activity time. Works for live and stopped sessions.",
+    inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"] },
+  },
+  {
+    name: "session.list",
+    description: "List every session for the tenant with its folded status (status, environment, project, last activity).",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
     name: "session.stop",
     description: "End the session: final state event, then the provider destroys the session environment.",
     inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"] },
@@ -200,6 +211,24 @@ export class McpServer {
           d.agentFor(sid()).postMessage(String(args.text ?? ""));
           await d.flushEvents();
           return textResult({ ok: true });
+        }
+        case "session.get_state": {
+          const state = d.getState(sid());
+          if (!state) return textResult(`unknown session ${args.session_id}`, true);
+          return textResult(state);
+        }
+        case "session.list": {
+          const sessions = d.listSessionStates().map((s) => ({
+            session_id: s.session_id,
+            status: s.status,
+            environment: s.environment,
+            project: s.project,
+            provider: s.provider,
+            created_at: s.created_at,
+            last_activity_at: s.last_activity_at,
+            event_count: s.event_count,
+          }));
+          return textResult(sessions);
         }
         case "session.stop": {
           await d.stopSession(sid());

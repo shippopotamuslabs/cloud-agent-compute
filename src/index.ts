@@ -2,10 +2,17 @@
 // stdio. Data lives under CAC_DATA_DIR (default: ./.data in the cwd).
 // Providers: local is always available; sprites activates only when
 // SPRITES_TOKEN is present in the environment.
+//
+// Dashboard (Phase 2): if CAC_DASHBOARD_TOKEN is set, a read-only HTTP
+// dashboard is served on CAC_DASHBOARD_PORT (default 8734, loopback only).
+// No token => no dashboard listener at all. Open it in a browser via
+//   http://127.0.0.1:8734/?token=<CAC_DASHBOARD_TOKEN>
+// (the token is exchanged for an HttpOnly cookie and stripped from the URL).
 
 import { join } from "node:path";
 import { Daemon } from "./daemon.js";
 import { McpServer } from "./mcp.js";
+import { startDashboard, type RunningDashboard } from "./dashboard.js";
 
 const dataDir = process.env.CAC_DATA_DIR ?? join(process.cwd(), ".data");
 const daemon = new Daemon({ dataDir });
@@ -18,6 +25,17 @@ for (const p of daemon.providerStatus()) {
 }
 process.stderr.write(`[cac] data dir: ${dataDir}\n`);
 
+let dashboard: RunningDashboard | null = null;
+const dashboardToken = process.env.CAC_DASHBOARD_TOKEN;
+if (dashboardToken) {
+  const port = Number.parseInt(process.env.CAC_DASHBOARD_PORT ?? "8734", 10);
+  dashboard = await startDashboard(daemon, { token: dashboardToken, port });
+  process.stderr.write(`[cac] dashboard: http://127.0.0.1:${dashboard.port}/ (token auth, read-only)\n`);
+} else {
+  process.stderr.write("[cac] dashboard: disabled (CAC_DASHBOARD_TOKEN not set)\n");
+}
+
 const server = new McpServer(daemon);
 await server.serveStdio();
+if (dashboard) await dashboard.close();
 await daemon.shutdown();
