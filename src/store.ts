@@ -13,6 +13,8 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   isEventType,
+  type EnvironmentState,
+  type EnvScriptVersion,
   type IntentNote,
   type ProcessRecord,
   type SessionEvent,
@@ -80,6 +82,7 @@ export class EventStore {
         provider    TEXT NOT NULL,
         provider_ref TEXT,
         workdir     TEXT,
+        kind        TEXT NOT NULL DEFAULT 'run',
         created_at  TEXT NOT NULL,
         PRIMARY KEY (tenant_id, session_id)
       );
@@ -93,6 +96,12 @@ export class EventStore {
         PRIMARY KEY (tenant_id, session_id, seq)
       );
     `);
+    // Migration for stores created before Phase 3: sessions gain a kind
+    // column ('run' | 'setup'). Fresh databases already have it above.
+    const cols = this.db.prepare(`PRAGMA table_info(sessions)`).all() as unknown as { name: string }[];
+    if (!cols.some((c) => c.name === "kind")) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'run'`);
+    }
   }
 
   close(): void {
@@ -124,6 +133,26 @@ export class EventStore {
     return row ?? null;
   }
 
+  listEnvironments(tenantId: string): { name: string; provider: string; checkpoint_ref: string | null; created_at: string }[] {
+    return this.db
+      .prepare(`SELECT name, provider, checkpoint_ref, created_at FROM environments WHERE tenant_id = ? ORDER BY created_at`)
+      .all(tenantId) as unknown as { name: string; provider: string; checkpoint_ref: string | null; created_at: string }[];
+  }
+
+  /** Registry metadata update on publish (the state machine itself is folded from events). */
+  updateEnvironmentCheckpoint(tenantId: string, name: string, checkpointRef: string | null): void {
+    this.db
+      .prepare(`UPDATE environments SET checkpoint_ref = ? WHERE tenant_id = ? AND name = ?`)
+      .run(checkpointRef, tenantId, name);
+  }
+
+  /** Registry metadata mirror of the latest setup script (the record itself lives in events). */
+  updateEnvironmentScript(tenantId: string, name: string, script: string): void {
+    this.db
+      .prepare(`UPDATE environments SET setup_script = ? WHERE tenant_id = ? AND name = ?`)
+      .run(script, tenantId, name);
+  }
+
   registerSession(row: {
     tenant_id: string;
     session_id: string;
@@ -132,11 +161,12 @@ export class EventStore {
     provider: string;
     provider_ref: string | null;
     workdir: string | null;
+    kind?: "run" | "setup";
   }): void {
     this.db
       .prepare(
-        `INSERT INTO sessions (tenant_id, session_id, environment, project, provider, provider_ref, workdir, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO sessions (tenant_id, session_id, environment, project, provider, provider_ref, workdir, kind, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         row.tenant_id,
@@ -146,6 +176,7 @@ export class EventStore {
         row.provider,
         row.provider_ref,
         row.workdir,
+        row.kind ?? "run",
         new Date().toISOString(),
       );
   }
@@ -240,12 +271,13 @@ export class EventStore {
   foldSessionState(tenantId: string, sessionId: string): SessionState | null {
     if (!this.sessionExists(tenantId, sessionId)) return null;
     const reg = this.db
-      .prepare(`SELECT environment, project, provider, created_at FROM sessions WHERE tenant_id = ? AND session_id = ?`)
-      .get(tenantId, sessionId) as { environment: string | null; project: string | null; provider: string; created_at: string };
+      .prepare(`SELECT environment, project, provider, created_at, kind FROM sessions WHERE tenant_id = ? AND session_id = ?`)
+      .get(tenantId, sessionId) as { environment: string | null; project: string | null; provider: string; created_at: string; kind: string };
 
     const state: SessionState = {
       tenant_id: tenantId,
       session_id: sessionId,
+      kind: reg.kind === "setup" ? "setup" : "run",
       status: "running",
       environment: reg.environment,
       project: reg.project,
@@ -347,6 +379,126 @@ export class EventStore {
     const out: SessionState[] = [];
     for (const id of this.listSessions(tenantId)) {
       const s = this.foldSessionState(tenantId, id);
+      if (s) out.push(s);
+    }
+    return out;
+  }
+
+  // ---- environments (Phase 3) ----
+
+  /**
+   * Every env.* event for the tenant, in persistence (rowid) order. Env
+   * events are carried by setup sessions, so they are spread across
+   * session logs; the environment fold gathers them from the whole log.
+   */
+  getEnvironmentEvents(tenantId: string): SessionEvent[] {
+    const rows = this.db
+      .prepare(
+        `SELECT session_id, seq, type, ts, payload FROM events
+         WHERE tenant_id = ? AND type LIKE 'env.%' ORDER BY rowid ASC`,
+      )
+      .all(tenantId) as unknown as { session_id: string; seq: number; type: string; ts: string; payload: string }[];
+    return rows.map((r) => ({
+      tenant_id: tenantId,
+      session_id: r.session_id,
+      seq: r.seq,
+      type: r.type as SessionEvent["type"],
+      ts: r.ts,
+      payload: JSON.parse(r.payload) as Record<string, unknown>,
+    }));
+  }
+
+  /**
+   * Derive an environment's state by folding its env.* events (design §5).
+   * Status machine: draft --approval_requested--> pending_approval
+   * --approved--> approved --published--> published. A rejection returns the
+   * environment to draft, and so does any script change (what was approved
+   * is a specific script; editing it voids the approval). Starting a new
+   * setup pass on a published environment also returns it to draft, while
+   * its published version/checkpoint stay available to session.create.
+   */
+  foldEnvironmentState(tenantId: string, name: string): EnvironmentState | null {
+    const reg = this.db
+      .prepare(`SELECT provider, checkpoint_ref, created_at FROM environments WHERE tenant_id = ? AND name = ?`)
+      .get(tenantId, name) as { provider: string; checkpoint_ref: string | null; created_at: string } | undefined;
+    if (!reg) return null;
+
+    const state: EnvironmentState = {
+      tenant_id: tenantId,
+      name,
+      provider: reg.provider,
+      status: "draft",
+      version: 0,
+      checkpoint_ref: reg.checkpoint_ref,
+      current_script: null,
+      script_revision: 0,
+      script_history: [],
+      setup_session_id: null,
+      created_at: reg.created_at,
+      updated_at: null,
+    };
+
+    for (const ev of this.getEnvironmentEvents(tenantId)) {
+      const p = ev.payload;
+      if (p.environment !== name) continue;
+      state.updated_at = ev.ts;
+      switch (ev.type) {
+        case "env.setup_started":
+          state.setup_session_id = ev.session_id;
+          state.status = "draft";
+          break;
+        case "env.script_updated": {
+          if (typeof p.script === "string") {
+            const revision =
+              typeof p.script_revision === "number" ? p.script_revision : state.script_history.length + 1;
+            const entry: EnvScriptVersion = {
+              script_revision: revision,
+              script: p.script,
+              ts: ev.ts,
+              published_as_version: null,
+            };
+            state.script_history.push(entry);
+            state.current_script = p.script;
+            state.script_revision = revision;
+          }
+          state.status = "draft";
+          break;
+        }
+        case "env.approval_requested":
+          state.status = "pending_approval";
+          break;
+        case "env.approved":
+          if (state.status === "pending_approval") state.status = "approved";
+          break;
+        case "env.rejected":
+          if (state.status === "pending_approval") state.status = "draft";
+          break;
+        case "env.published": {
+          state.status = "published";
+          if (typeof p.version === "number") state.version = p.version;
+          if (typeof p.checkpoint_ref === "string") state.checkpoint_ref = p.checkpoint_ref;
+          if (typeof p.script_revision === "number") {
+            const entry = state.script_history.find((h) => h.script_revision === p.script_revision);
+            if (entry && typeof p.version === "number") entry.published_as_version = p.version;
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    // The Phase 1 "default" environment is implicitly published: it has no
+    // setup flow and no checkpoint, and sessions start from an empty
+    // workspace on it (see daemon.createSession).
+    if (name === "default") state.status = "published";
+    return state;
+  }
+
+  /** Folded state for every registered environment of the tenant. */
+  listEnvironmentStates(tenantId: string): EnvironmentState[] {
+    const out: EnvironmentState[] = [];
+    for (const row of this.listEnvironments(tenantId)) {
+      const s = this.foldEnvironmentState(tenantId, row.name);
       if (s) out.push(s);
     }
     return out;

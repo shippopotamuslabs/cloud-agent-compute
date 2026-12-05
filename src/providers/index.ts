@@ -24,4 +24,18 @@ export interface ComputeProvider {
   unavailableReason(): string | null;
   createSession(spec: SessionSpec): Promise<ProviderSession>;
   destroySession(session: ProviderSession): Promise<void>;
+  /**
+   * Phase 3: snapshot a session's workspace as an environment checkpoint,
+   * identified by `snapshotId` (a provider-opaque id chosen by the daemon).
+   * Returns the checkpoint_ref to record in the env.published event.
+   * Providers without a checkpoint capability must throw a clear
+   * "unsupported" error — never fake a checkpoint_ref.
+   */
+  snapshotWorkspace(session: ProviderSession, snapshotId: string): Promise<string>;
+  /**
+   * Phase 3: restore a previously snapshotted checkpoint into a fresh
+   * session's workspace (called before the session starts). Same honesty
+   * rule as snapshotWorkspace: unsupported means throw, not silently skip.
+   */
+  restoreWorkspace(session: ProviderSession, checkpointRef: string): Promise<void>;
 }

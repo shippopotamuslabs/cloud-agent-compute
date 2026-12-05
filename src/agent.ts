@@ -19,7 +19,7 @@ import { randomUUID } from "node:crypto";
 import { posix as pathPosix } from "node:path";
 import type { ExecChannel } from "./channel.js";
 import type { Outbox } from "./outbox.js";
-import type { ExecResult } from "./types.js";
+import type { EventType, ExecResult, SessionEvent } from "./types.js";
 
 /** Single-quote a string for safe embedding in a bash command. */
 export function shq(s: string): string {
@@ -46,13 +46,23 @@ export class SessionAgent {
 
   // ---- lifecycle events (called by the daemon) ----
 
-  emitCreated(meta: { environment: string; project: string; provider: string }): void {
+  emitCreated(meta: { environment: string; project: string; provider: string; kind?: string }): void {
     this.outbox.emit("session.created", { ...meta });
     this.outbox.emit("session.state_changed", { status: "running" });
   }
 
   emitState(status: string): void {
     this.outbox.emit("session.state_changed", { status });
+  }
+
+  /**
+   * Emit an environment lifecycle event (Phase 3) through this session's
+   * outbox. Setup sessions carry the env.* events for the environment they
+   * are building; going through the outbox keeps the session's seq numbers
+   * owned by exactly one writer, like intent notes on live sessions.
+   */
+  emitEvent(type: EventType, payload: Record<string, unknown>): SessionEvent {
+    return this.outbox.emit(type, payload);
   }
 
   flushEvents(): void {

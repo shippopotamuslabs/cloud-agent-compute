@@ -1,12 +1,17 @@
 // Dashboard v1 (Phase 2): a read-only web UI over the persisted event log,
 // served by the daemon over HTTP on its own port (MCP stays on stdio).
 //
-// Hard rules (design doc §2 principle 1, §8):
-//  - STRICTLY read-only. There is no dispatch, kill, steer, or any other
-//    mutating control in this surface. The single permitted input is the
-//    intent-note form, whose POST appends exactly one `intent.note_left`
-//    event to the session's log and performs no action itself — Tensor
-//    sees the note later via the log / Phase 4 hook.
+// Hard rules (design doc §2 principle 1, §5, §8):
+//  - Read-only, with exactly TWO permitted inputs, both of which append a
+//    single event and perform no action themselves:
+//    (1) the intent-note form (Phase 2): POST appends one
+//        `intent.note_left` event to a session's log;
+//    (2) environment Approve/Reject (Phase 3): POST appends one
+//        `env.approved` / `env.rejected` event. Approval is the one human
+//        gate in the system (the supply-chain gate, design §5 step 4) —
+//        Tensor proposes a setup script, Sean gates it here, and even an
+//        approval does nothing until Tensor explicitly calls env.publish.
+//    There is no dispatch, kill, steer, or any other mutating control.
 //  - Everything rendered here is folded from the same persisted event log
 //    the hook will read (design §7). The dashboard never touches the
 //    broker or the providers.
@@ -119,7 +124,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       }
       // Browser convenience: a valid ?token= becomes an HttpOnly cookie and
       // the URL is cleaned, so the token does not linger in the address bar.
-      if (url.searchParams.has("token") && (path === "/" || path.startsWith("/sessions/"))) {
+      if (url.searchParams.has("token") && (path === "/" || path.startsWith("/sessions/") || path === "/environments")) {
         res.writeHead(302, {
           "set-cookie": `${COOKIE_NAME}=${encodeURIComponent(opts.token)}; HttpOnly; Path=/; SameSite=Strict`,
           location: path,
@@ -129,8 +134,8 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       }
 
       try {
-        // ---- HTML shell (list + detail are one page; JS routes by path) ----
-        if (req.method === "GET" && (path === "/" || /^\/sessions\/[^/]+$/.test(path))) {
+        // ---- HTML shell (list + detail + environments are one page; JS routes by path) ----
+        if (req.method === "GET" && (path === "/" || path === "/environments" || /^\/sessions\/[^/]+$/.test(path))) {
           res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
           res.end(PAGE);
           return;
@@ -139,6 +144,20 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         // ---- JSON API (read-only folds of the persisted log) ----
         if (req.method === "GET" && path === "/api/sessions") {
           sendJson(res, 200, daemon.listSessionStates().map(sessionSummary));
+          return;
+        }
+        if (req.method === "GET" && path === "/api/environments") {
+          sendJson(res, 200, daemon.listEnvironmentStates());
+          return;
+        }
+        const apiEnv = path.match(/^\/api\/environments\/([^/]+)$/);
+        if (req.method === "GET" && apiEnv) {
+          const state = daemon.getEnvironmentState(decodeURIComponent(apiEnv[1]));
+          if (!state) {
+            sendJson(res, 404, { error: "unknown environment" });
+            return;
+          }
+          sendJson(res, 200, state);
           return;
         }
         const apiSession = path.match(/^\/api\/sessions\/([^/]+)$/);
@@ -198,9 +217,29 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
 
+        // ---- permitted input #2: environment approval decision ----
+        // Appends exactly one env.approved / env.rejected event (via the
+        // daemon, verified persisted) and performs no other action.
+        const envDecision = path.match(/^\/api\/environments\/([^/]+)\/(approve|reject)$/);
+        if (req.method === "POST" && envDecision) {
+          const name = decodeURIComponent(envDecision[1]);
+          const decision = envDecision[2] === "approve" ? "approved" : "rejected";
+          try {
+            const ev = await daemon.appendEnvDecision(name, decision as "approved" | "rejected");
+            sendJson(res, 201, { ok: true, type: ev.type, environment: name });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            sendJson(res, msg.startsWith("unknown environment") ? 404 : 400, { error: msg });
+          }
+          return;
+        }
+
         // ---- nothing else exists in this surface ----
-        if (path.startsWith("/api/") || path === "/" || path.startsWith("/sessions/")) {
-          sendJson(res, 405, { error: "method not allowed: the dashboard is read-only (only POST /api/sessions/:id/notes exists)" });
+        if (path.startsWith("/api/") || path === "/" || path === "/environments" || path.startsWith("/sessions/")) {
+          sendJson(res, 405, {
+            error:
+              "method not allowed: the dashboard is read-only apart from POST /api/sessions/:id/notes and POST /api/environments/:name/(approve|reject)",
+          });
           return;
         }
         sendJson(res, 404, { error: "not found" });
@@ -237,10 +276,11 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
 }
 
 // ---------------------------------------------------------------------------
-// The page. Plain HTML/CSS/JS, no frameworks. All session content is rendered
-// with textContent (never innerHTML) so commands/messages cannot inject
-// markup. Note the deliberate absence of any action buttons other than the
-// intent-note submit.
+// The page. Plain HTML/CSS/JS, no frameworks. All session and environment
+// content is rendered with textContent (never innerHTML) so
+// commands/messages/scripts cannot inject markup. The only buttons in the
+// page are the two permitted inputs: the intent-note submit and, for
+// pending_approval environments, Approve/Reject.
 // ---------------------------------------------------------------------------
 
 const PAGE = `<!DOCTYPE html>
@@ -270,6 +310,15 @@ const PAGE = `<!DOCTYPE html>
   .st-failed { color: #f85149; border-color: #f8514955; }
   .st-done { color: #6ea8fe; }
   .st-idle, .st-stopped { color: #8b98a9; }
+  .st-draft { color: #8b98a9; }
+  .st-pending_approval { color: #d29922; border-color: #d2992255; }
+  .st-approved { color: #3fb950; border-color: #3fb95055; }
+  .st-published { color: #6ea8fe; border-color: #6ea8fe55; }
+  pre.script { margin: 8px 0; padding: 10px; background: #0b0e13; border: 1px solid #1b222d; border-radius: 6px; white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto; font: inherit; font-size: 12px; }
+  .env-actions { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+  .btn-approve { border-color: #3fb95088; }
+  .btn-reject { border-color: #f8514988; }
+  header nav a { font-size: 12px; }
   .muted { color: #8b98a9; }
   .small { font-size: 12px; }
   section { border: 1px solid #232a35; border-radius: 8px; margin: 0 0 16px; background: #10141b; }
@@ -298,6 +347,7 @@ const PAGE = `<!DOCTYPE html>
 <header>
   <span class="brand">CAC</span>
   <span class="sub">cloud coding compute — session harness (read-only)</span>
+  <nav><a href="/">sessions</a> · <a href="/environments">environments</a></nav>
   <span class="live" id="live">connecting…</span>
 </header>
 <main id="main"><p class="muted">loading…</p></main>
@@ -358,6 +408,69 @@ async function renderList() {
     body.appendChild(table);
   }
   main.appendChild(s);
+  main.appendChild(await environmentsSection());
+}
+
+// Environments view (Phase 3): every environment, its folded status, its
+// published version, and its current setup script as text. Approve/Reject
+// buttons appear ONLY for pending_approval environments; each appends
+// exactly one env.approved / env.rejected event and nothing else happens —
+// publishing is still Tensor's explicit env.publish call afterwards.
+async function environmentsSection() {
+  const envs = await api("/api/environments");
+  const { s, body } = sectionEl("Environments");
+  if (!envs.length) {
+    body.appendChild(el("p", "muted", "No environments yet. Tensor creates them with env.setup_start."));
+    return s;
+  }
+  for (const env of envs) {
+    const wrap = el("div", "call");
+    const head = el("div");
+    head.appendChild(el("span", "tool", env.name));
+    head.appendChild(el("span", null, "  "));
+    head.appendChild(badge(env.status));
+    const meta = [];
+    meta.push(env.provider || "");
+    meta.push(env.version > 0 ? "published v" + env.version : "never published");
+    if (env.script_revision) meta.push("script rev " + env.script_revision + " of " + env.script_history.length);
+    if (env.updated_at) meta.push("updated " + env.updated_at);
+    head.appendChild(el("span", "meta", "  · " + meta.filter(Boolean).join(" · ")));
+    wrap.appendChild(head);
+    const pre = el("pre", "script", env.current_script != null ? env.current_script : "(no setup script recorded yet)");
+    wrap.appendChild(pre);
+    if (env.status === "pending_approval") {
+      const actions = el("div", "env-actions");
+      const status = el("span", "muted small", "");
+      const mkBtn = (label, cls, action) => {
+        const b = el("button", cls, label);
+        b.addEventListener("click", async () => {
+          b.disabled = true;
+          try {
+            await api("/api/environments/" + encodeURIComponent(env.name) + "/" + action, { method: "POST" });
+            status.textContent = " " + action + " recorded — one event appended";
+            refresh();
+          } catch (e) {
+            status.textContent = " failed: " + e.message;
+            b.disabled = false;
+          }
+        });
+        return b;
+      };
+      actions.appendChild(mkBtn("Approve", "btn-approve", "approve"));
+      actions.appendChild(mkBtn("Reject", "btn-reject", "reject"));
+      actions.appendChild(status);
+      actions.appendChild(el("span", "muted small", "Approval appends one event; Tensor still has to publish."));
+      wrap.appendChild(actions);
+    }
+    body.appendChild(wrap);
+  }
+  return s;
+}
+
+async function renderEnvironmentsPage() {
+  document.title = "CAC — environments";
+  main.replaceChildren();
+  main.appendChild(await environmentsSection());
 }
 
 async function renderDetail(id) {
@@ -486,7 +599,9 @@ function currentDetailId() {
 async function refresh() {
   try {
     const id = currentDetailId();
-    if (id) await renderDetail(id); else await renderList();
+    if (id) await renderDetail(id);
+    else if (location.pathname === "/environments") await renderEnvironmentsPage();
+    else await renderList();
   } catch (e) {
     main.replaceChildren(el("p", "err", "load failed: " + e.message));
   }

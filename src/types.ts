@@ -18,6 +18,15 @@ export const EVENT_TYPES = [
   "checkpoint.created",
   "intent.note_left",
   "session.heartbeat",
+  // Phase 3: environment setup lifecycle. These events are carried by the
+  // environment's setup session (same broker/store pipeline, same tenant),
+  // and environment state is folded from them — see store.foldEnvironmentState.
+  "env.setup_started",
+  "env.script_updated",
+  "env.approval_requested",
+  "env.approved",
+  "env.rejected",
+  "env.published",
 ] as const;
 
 export type EventType = (typeof EVENT_TYPES)[number];
@@ -78,10 +87,14 @@ export interface IntentNote {
   text: string;
 }
 
+export type SessionKind = "run" | "setup";
+
 /** Session state derived purely by folding the append-only event log. */
 export interface SessionState {
   tenant_id: string;
   session_id: string;
+  /** "run" sessions do the work; "setup" sessions build environments (Phase 3). */
+  kind: SessionKind;
   status: SessionStatus;
   environment: string | null;
   project: string | null;
@@ -102,4 +115,48 @@ export interface ExecResult {
   stdout: string;
   stderr: string;
   exit_code: number;
+}
+
+// ---- Phase 3: environments ----
+
+export type EnvironmentStatus = "draft" | "pending_approval" | "approved" | "published";
+
+/** One recorded version of an environment's setup script. */
+export interface EnvScriptVersion {
+  /** 1-based revision number, incremented on every env.set_script. */
+  script_revision: number;
+  script: string;
+  /** Timestamp of the env.script_updated event that recorded this revision. */
+  ts: string;
+  /** Environment version this script was published as, once published. */
+  published_as_version: number | null;
+}
+
+/**
+ * Environment state, folded from the env.* events (design §5, §7) plus the
+ * registry row's static metadata. Like session state, it is never a mutable
+ * row: the status machine (draft -> pending_approval -> approved ->
+ * published; rejection and any script change return it to draft) is derived
+ * from the event log alone.
+ */
+export interface EnvironmentState {
+  tenant_id: string;
+  name: string;
+  provider: string;
+  status: EnvironmentStatus;
+  /** Latest published version (0 = never published). Publishing increments it. */
+  version: number;
+  /** Checkpoint of the latest published version (null until first publish). */
+  checkpoint_ref: string | null;
+  /** The current (latest recorded) setup script, or null before env.set_script. */
+  current_script: string | null;
+  /** Revision number of the current script (0 = none recorded). */
+  script_revision: number;
+  /** Every recorded script revision, oldest first. */
+  script_history: EnvScriptVersion[];
+  /** Session id of the most recent setup session for this environment. */
+  setup_session_id: string | null;
+  created_at: string;
+  /** Timestamp of the newest env.* event (null if none yet). */
+  updated_at: string | null;
 }

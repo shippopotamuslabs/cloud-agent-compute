@@ -133,6 +133,55 @@ const TOOLS = [
     description: "End the session: final state event, then the provider destroys the session environment.",
     inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"] },
   },
+  {
+    name: "env.setup_start",
+    description:
+      "Phase 3: start a SETUP session for a named environment-to-be (e.g. 'stratum-android') on a naked workspace. The setup session gets the normal session.* tools plus the env.* setup tools; run sessions cannot call the setup tools. Returns the setup session_id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        environment: { type: "string", description: "Name of the environment to build" },
+        provider: { type: "string", description: "Provider override: 'local' or 'sprites'" },
+      },
+      required: ["environment"],
+    },
+  },
+  {
+    name: "env.set_script",
+    description:
+      "Phase 3 (setup sessions only): record/replace the environment's setup script — the readable, re-runnable record of what the environment contains. Each call records a new script revision (history is kept and readable via env.get). Changing the script returns the environment to draft and voids any outstanding approval.",
+    inputSchema: {
+      type: "object",
+      properties: { session_id: { type: "string" }, script: { type: "string" } },
+      required: ["session_id", "script"],
+    },
+  },
+  {
+    name: "env.request_approval",
+    description:
+      "Phase 3 (setup sessions only): mark the environment pending_approval with the current setup script attached. Sean approves or rejects in the dashboard; Tensor cannot approve its own setup.",
+    inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"] },
+  },
+  {
+    name: "env.publish",
+    description:
+      "Phase 3 (setup sessions only): publish the environment at a new version. Only callable when the environment is in 'approved' state (dashboard approval). Snapshots the setup session's workspace as the version's checkpoint; run sessions then restore it on session.create.",
+    inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"] },
+  },
+  {
+    name: "env.list",
+    description: "Phase 3: list all environments with folded status (draft / pending_approval / approved / published), published version, and current script revision.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "env.get",
+    description: "Phase 3: full folded state of one environment: status, published version, checkpoint ref, current setup script, and the full script history (each revision, and which environment version it was published as).",
+    inputSchema: {
+      type: "object",
+      properties: { environment: { type: "string" } },
+      required: ["environment"],
+    },
+  },
 ] as const;
 
 function textResult(value: unknown, isError = false): Record<string, unknown> {
@@ -220,6 +269,7 @@ export class McpServer {
         case "session.list": {
           const sessions = d.listSessionStates().map((s) => ({
             session_id: s.session_id,
+            kind: s.kind,
             status: s.status,
             environment: s.environment,
             project: s.project,
@@ -233,6 +283,44 @@ export class McpServer {
         case "session.stop": {
           await d.stopSession(sid());
           return textResult({ ok: true, stopped: args.session_id });
+        }
+        case "env.setup_start": {
+          const r = await d.startSetupSession({
+            environment: String(args.environment ?? ""),
+            provider: args.provider as string | undefined,
+          });
+          return textResult(r);
+        }
+        case "env.set_script": {
+          const r = await d.setEnvScript(sid(), String(args.script ?? ""));
+          return textResult(r);
+        }
+        case "env.request_approval": {
+          const r = await d.requestEnvApproval(sid());
+          return textResult(r);
+        }
+        case "env.publish": {
+          const r = await d.publishEnvironment(sid());
+          return textResult(r);
+        }
+        case "env.list": {
+          const envs = d.listEnvironmentStates().map((e) => ({
+            name: e.name,
+            status: e.status,
+            provider: e.provider,
+            version: e.version,
+            checkpoint_ref: e.checkpoint_ref,
+            script_revision: e.script_revision,
+            setup_session_id: e.setup_session_id,
+            updated_at: e.updated_at,
+          }));
+          return textResult(envs);
+        }
+        case "env.get": {
+          const name = typeof args.environment === "string" ? args.environment : typeof args.name === "string" ? args.name : "";
+          const state = d.getEnvironmentState(name);
+          if (!state) return textResult(`unknown environment ${name}`, true);
+          return textResult(state);
         }
         default:
           return textResult(`unknown tool: ${name}`, true);

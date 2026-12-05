@@ -149,4 +149,22 @@ export class SpritesProvider implements ComputeProvider {
     if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
     await this.api.deleteSprite(session.provider_ref);
   }
+
+  // Phase 3 checkpoints: the documented Sprites client surface implemented
+  // here (create / exec / delete) exposes no checkpoint or snapshot
+  // endpoint, so workspace snapshots are UNSUPPORTED until the provider is
+  // live and a documented API for them is wired in. These throw on purpose:
+  // reporting a checkpoint_ref that does not exist would fake a successful
+  // publish, which is worse than failing loudly.
+  async snapshotWorkspace(_session: ProviderSession, _snapshotId: string): Promise<string> {
+    throw new Error(
+      "sprites provider: workspace checkpoints unsupported until live — the documented Sprites API client exposes no checkpoint/snapshot endpoint, so no checkpoint was taken",
+    );
+  }
+
+  async restoreWorkspace(_session: ProviderSession, _checkpointRef: string): Promise<void> {
+    throw new Error(
+      "sprites provider: workspace checkpoints unsupported until live — the documented Sprites API client exposes no checkpoint/snapshot endpoint, so nothing was restored",
+    );
+  }
 }
