@@ -22,6 +22,8 @@ import {
   type SessionStatus,
   type TodoItem,
   type ToolCallRecord,
+  type WakeCondition,
+  type WakeRecord,
 } from "./types.js";
 
 /** Normalize one raw todo entry (as passed to session.set_todos) into a TodoItem. */
@@ -51,8 +53,8 @@ export class EventStore {
 
   /**
    * Subscribe to events at the moment they are persisted (not on duplicate
-   * redelivery). This is the feed the dashboard SSE stream and the future
-   * Phase 4 hook read from — both observe the persisted log only, per
+   * redelivery). This is the feed the dashboard SSE stream and the Phase 4
+   * wake engine read from — both observe the persisted log only, per
    * design §7. Returns an unsubscribe function.
    */
   onAppend(fn: (ev: SessionEvent) => void): () => void {
@@ -94,6 +96,18 @@ export class EventStore {
         ts          TEXT NOT NULL,
         payload     TEXT NOT NULL,
         PRIMARY KEY (tenant_id, session_id, seq)
+      );
+      CREATE TABLE IF NOT EXISTS wake_records (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id   TEXT NOT NULL,
+        session_id  TEXT NOT NULL,
+        condition   TEXT NOT NULL,
+        event_seq   INTEGER NOT NULL,
+        detail      TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        delivered   INTEGER NOT NULL DEFAULT 0,
+        delivered_at TEXT,
+        UNIQUE (tenant_id, session_id, event_seq)
       );
     `);
     // Migration for stores created before Phase 3: sessions gain a kind
@@ -289,6 +303,9 @@ export class EventStore {
       tool_calls: [],
       processes: [],
       intent_notes: [] as IntentNote[],
+      waiting: null,
+      completion: null,
+      failure: null,
       last_seq: 0,
       event_count: 0,
     };
@@ -308,8 +325,40 @@ export class EventStore {
           if (typeof p.project === "string") state.project = p.project;
           if (typeof p.provider === "string") state.provider = p.provider;
           break;
-        case "session.state_changed":
-          if (typeof p.status === "string") state.status = p.status as SessionStatus;
+        case "session.state_changed": {
+          if (typeof p.status === "string") {
+            const next = p.status as SessionStatus;
+            // Terminal outcomes are sticky: session.stop emits a
+            // state_changed to "stopped" as teardown, and that must not
+            // erase a recorded completion/failure — "done" vs "stopped"
+            // is exactly how finished work is told from abandoned work.
+            const stickyOutcome =
+              (state.status === "done" || state.status === "failed") && next === "stopped";
+            if (!stickyOutcome) state.status = next;
+            if (next !== "waiting") state.waiting = null;
+          }
+          break;
+        }
+        case "session.waiting":
+          state.status = "waiting";
+          state.waiting = {
+            question: typeof p.question === "string" ? p.question : "",
+            since: ev.ts,
+          };
+          break;
+        case "session.resumed":
+          if (state.status === "waiting") state.status = "running";
+          state.waiting = null;
+          break;
+        case "session.completed":
+          state.status = "done";
+          state.waiting = null;
+          state.completion = { summary: typeof p.summary === "string" ? p.summary : null, at: ev.ts };
+          break;
+        case "session.failed":
+          state.status = "failed";
+          state.waiting = null;
+          state.failure = { error: typeof p.error === "string" ? p.error : null, at: ev.ts };
           break;
         case "todos.updated":
           if (Array.isArray(p.todos)) state.todos = p.todos.map(normalizeTodo);
@@ -382,6 +431,77 @@ export class EventStore {
       if (s) out.push(s);
     }
     return out;
+  }
+
+  // ---- wake records (Phase 4) ----
+
+  /**
+   * Insert a wake record for a triggering event. Deduped on
+   * (tenant_id, session_id, event_seq): returns false when a record for
+   * that event already exists, so re-evaluating an event (broker
+   * redelivery, engine backfill on restart) never creates a second wake.
+   */
+  insertWakeRecord(rec: {
+    tenant_id: string;
+    session_id: string;
+    condition: WakeCondition;
+    event_seq: number;
+    detail: Record<string, unknown>;
+    created_at: string;
+  }): boolean {
+    const res = this.db
+      .prepare(
+        `INSERT INTO wake_records (tenant_id, session_id, condition, event_seq, detail, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (tenant_id, session_id, event_seq) DO NOTHING`,
+      )
+      .run(rec.tenant_id, rec.session_id, rec.condition, rec.event_seq, JSON.stringify(rec.detail), rec.created_at);
+    return Number(res.changes) === 1;
+  }
+
+  /** Wake records for the tenant, oldest first; optionally only undelivered ones. */
+  listWakeRecords(tenantId: string, opts: { undeliveredOnly?: boolean } = {}): WakeRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, session_id, condition, event_seq, detail, created_at, delivered, delivered_at
+         FROM wake_records WHERE tenant_id = ? ${opts.undeliveredOnly ? "AND delivered = 0" : ""}
+         ORDER BY id ASC`,
+      )
+      .all(tenantId) as unknown as {
+      id: number;
+      session_id: string;
+      condition: string;
+      event_seq: number;
+      detail: string;
+      created_at: string;
+      delivered: number;
+      delivered_at: string | null;
+    }[];
+    return rows.map((r) => ({
+      id: Number(r.id),
+      tenant_id: tenantId,
+      session_id: r.session_id,
+      condition: r.condition as WakeCondition,
+      event_seq: Number(r.event_seq),
+      detail: JSON.parse(r.detail) as Record<string, unknown>,
+      created_at: r.created_at,
+      delivered: Number(r.delivered) === 1,
+      delivered_at: r.delivered_at,
+    }));
+  }
+
+  /**
+   * Mark one wake record delivered. Returns true only when this call made
+   * the transition (unknown id or already delivered -> false).
+   */
+  markWakeDelivered(tenantId: string, id: number): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE wake_records SET delivered = 1, delivered_at = ?
+         WHERE tenant_id = ? AND id = ? AND delivered = 0`,
+      )
+      .run(new Date().toISOString(), tenantId, id);
+    return Number(res.changes) === 1;
   }
 
   // ---- environments (Phase 3) ----

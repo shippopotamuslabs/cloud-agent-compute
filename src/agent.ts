@@ -275,4 +275,27 @@ export class SessionAgent {
   postMessage(text: string): void {
     this.outbox.emit("message.posted", { text });
   }
+
+  // ---- Phase 4: waiting state + terminal outcomes (events only, no
+  // tool-call wrapper, same as set_todos / post_message) ----
+
+  /** Enter the waiting state: Tensor is blocked on Sean (decision/approval). */
+  setWaiting(question: string): SessionEvent {
+    return this.outbox.emit("session.waiting", { question });
+  }
+
+  /** Leave the waiting state (the explicit resume: session.clear_waiting). */
+  clearWaiting(): SessionEvent {
+    return this.outbox.emit("session.resumed", {});
+  }
+
+  /** Mark the session's work finished (distinct from teardown via session.stop). */
+  completeSession(summary?: string): SessionEvent {
+    return this.outbox.emit("session.completed", summary ? { summary } : {});
+  }
+
+  /** Mark the session's work failed (distinct from teardown via session.stop). */
+  failSession(error?: string): SessionEvent {
+    return this.outbox.emit("session.failed", error ? { error } : {});
+  }
 }

@@ -18,6 +18,15 @@ export const EVENT_TYPES = [
   "checkpoint.created",
   "intent.note_left",
   "session.heartbeat",
+  // Phase 4: the wake loop. session.waiting / session.resumed carry the
+  // waiting state (design §8 step 6); session.completed / session.failed are
+  // the explicit terminal-outcome markers that distinguish finished or
+  // failed work from a merely stopped (abandoned) session — a bare
+  // session.state_changed to "stopped" cannot tell those apart.
+  "session.waiting",
+  "session.resumed",
+  "session.completed",
+  "session.failed",
   // Phase 3: environment setup lifecycle. These events are carried by the
   // environment's setup session (same broker/store pipeline, same tenant),
   // and environment state is folded from them — see store.foldEnvironmentState.
@@ -87,7 +96,63 @@ export interface IntentNote {
   text: string;
 }
 
+/** Why a session is waiting on Sean (Phase 4), exposed by the fold while status is "waiting". */
+export interface WaitingInfo {
+  /** The question / decision / approval Tensor is blocked on. */
+  question: string;
+  /** Timestamp of the session.waiting event that entered the waiting state. */
+  since: string;
+}
+
+/** Terminal outcome of a completed session (session.completed). */
+export interface CompletionInfo {
+  summary: string | null;
+  at: string;
+}
+
+/** Terminal outcome of a failed session (session.failed). */
+export interface FailureInfo {
+  error: string | null;
+  at: string;
+}
+
 export type SessionKind = "run" | "setup";
+
+// ---- Phase 4: wake records ----
+
+/**
+ * The conditions that wake Tensor (design §3 hook, §11 open question 3 —
+ * resolved: completions, failures, waiting-state entries, and intent notes
+ * wake; heartbeats and ordinary tool calls never do). "process.failed" is
+ * the background-process trigger: a process.exited with a nonzero code in a
+ * still-live session.
+ */
+export type WakeCondition =
+  | "session.completed"
+  | "session.failed"
+  | "session.waiting"
+  | "intent.note_left"
+  | "process.failed";
+
+/**
+ * A durable wake record: one per triggering event, deduped on
+ * (tenant_id, session_id, event_seq). The Muse hook polls for
+ * undelivered records and marks them delivered after surfacing them.
+ */
+export interface WakeRecord {
+  id: number;
+  tenant_id: string;
+  session_id: string;
+  condition: WakeCondition;
+  /** Seq of the persisted event that triggered this record. */
+  event_seq: number;
+  /** Condition-specific context (question text, note text, error, exit code, ...). */
+  detail: Record<string, unknown>;
+  /** Timestamp of the triggering event. */
+  created_at: string;
+  delivered: boolean;
+  delivered_at: string | null;
+}
 
 /** Session state derived purely by folding the append-only event log. */
 export interface SessionState {
@@ -107,6 +172,12 @@ export interface SessionState {
   tool_calls: ToolCallRecord[];
   processes: ProcessRecord[];
   intent_notes: IntentNote[];
+  /** Non-null exactly while status is "waiting" (Phase 4). */
+  waiting: WaitingInfo | null;
+  /** Set by session.completed; survives a later teardown stop. */
+  completion: CompletionInfo | null;
+  /** Set by session.failed; survives a later teardown stop. */
+  failure: FailureInfo | null;
   last_seq: number;
   event_count: number;
 }

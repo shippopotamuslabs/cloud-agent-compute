@@ -118,6 +118,42 @@ const TOOLS = [
     },
   },
   {
+    name: "session.set_waiting",
+    description:
+      "Phase 4: put the session into the WAITING state because Tensor is blocked on Sean (a decision or an approval). Emits session.waiting with the question; the fold exposes it as state.waiting, the dashboard shows the question prominently, and the wake engine records a wake for the hook. Resume is explicit: call session.clear_waiting when Sean has answered — no other tool call clears waiting implicitly.",
+    inputSchema: {
+      type: "object",
+      properties: { session_id: { type: "string" }, question: { type: "string" } },
+      required: ["session_id", "question"],
+    },
+  },
+  {
+    name: "session.clear_waiting",
+    description:
+      "Phase 4: leave the waiting state (emits session.resumed; status returns to running and state.waiting clears). Call this once Sean has answered the question passed to session.set_waiting.",
+    inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"] },
+  },
+  {
+    name: "session.complete",
+    description:
+      "Phase 4: mark the session's work COMPLETE (emits session.completed; folded status becomes 'done'). This is the terminal-outcome marker that distinguishes finished work from an abandoned session — session.stop alone only records 'stopped'. Completion records a wake for the hook. It does not tear the session down; call session.stop afterwards as usual.",
+    inputSchema: {
+      type: "object",
+      properties: { session_id: { type: "string" }, summary: { type: "string" } },
+      required: ["session_id"],
+    },
+  },
+  {
+    name: "session.fail",
+    description:
+      "Phase 4: mark the session's work FAILED (emits session.failed; folded status becomes 'failed'). Records a wake for the hook. Does not tear the session down; call session.stop afterwards if the workspace should be destroyed.",
+    inputSchema: {
+      type: "object",
+      properties: { session_id: { type: "string" }, error: { type: "string" } },
+      required: ["session_id"],
+    },
+  },
+  {
     name: "session.get_state",
     description:
       "Return the session's folded state, derived purely from its persisted event log: status, environment, project, current todos (with per-item status), message feed, tool-call timeline (durations + exit status), processes, intent notes, and last activity time. Works for live and stopped sessions.",
@@ -260,6 +296,22 @@ export class McpServer {
           d.agentFor(sid()).postMessage(String(args.text ?? ""));
           await d.flushEvents();
           return textResult({ ok: true });
+        }
+        case "session.set_waiting": {
+          const ev = await d.setWaiting(sid(), String(args.question ?? ""));
+          return textResult({ ok: true, type: ev.type, seq: ev.seq });
+        }
+        case "session.clear_waiting": {
+          const ev = await d.clearWaiting(sid());
+          return textResult({ ok: true, type: ev.type, seq: ev.seq });
+        }
+        case "session.complete": {
+          const ev = await d.completeSession(sid(), args.summary as string | undefined);
+          return textResult({ ok: true, type: ev.type, seq: ev.seq });
+        }
+        case "session.fail": {
+          const ev = await d.failSession(sid(), args.error as string | undefined);
+          return textResult({ ok: true, type: ev.type, seq: ev.seq });
         }
         case "session.get_state": {
           const state = d.getState(sid());

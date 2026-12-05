@@ -1,4 +1,4 @@
-# Cloud Coding Compute (CAC) — Phases 1–3
+# Cloud Coding Compute (CAC) — Phases 1–4 (complete)
 
 An MCP daemon that gives Tensor rented compute with a durable, centralized
 session record — built for Sean, single-user. It implements the design in
@@ -15,12 +15,19 @@ tool-call timeline, processes, intent notes, and last activity;
 `session.get_state` / `session.list` MCP tools serve it; and a read-only
 dashboard web UI renders it live, with intent notes as its one input.
 
-**Phase 3 (setup flow, this code):** the environment lifecycle from design
-§5 — setup sessions (`kind: "setup"`) that build an environment on a naked
+**Phase 3 (setup flow):** the environment lifecycle from design §5 —
+setup sessions (`kind: "setup"`) that build an environment on a naked
 workspace, a versioned setup script, dashboard approval as the human gate,
 checkpoint publishing, and run sessions that restore the published
-checkpoint. The wake-up hook (Phase 4) is not here yet — but the dashboard
-emits the `intent.note_left` and `env.*` events the hook will read.
+checkpoint.
+
+**Phase 4 (wake loop, this code):** the waiting state
+(`session.set_waiting` / `session.clear_waiting`), explicit terminal
+outcomes (`session.complete` / `session.fail`), a wake-condition engine
+that turns persisted events into durable wake records, a hook feed on the
+dashboard server plus a `cac-hook` CLI a Muse hook can run, and DLQ
+visibility in the dashboard's system section. All four build phases are
+now complete; what remains is deployment (see the status file).
 
 ## Layout
 
@@ -46,7 +53,12 @@ src/
                         publishEnvironment, kind-gated to setup sessions
   mcp.ts                MCP over stdio (JSON-RPC), tools/list + tools/call
   dashboard.ts          read-only HTTP dashboard (own port) + SSE live updates;
-                        Phase 3 adds the environments view + approve/reject input
+                        Phase 3 adds the environments view + approve/reject input;
+                        Phase 4 adds the waiting banner, the system (DLQ) section,
+                        and the hook feed endpoints (machine-only, no UI control)
+  wake.ts               Phase 4 wake-condition engine: persisted events -> wake records
+  hook-cli.ts           Phase 4 hook client (bin: cac-hook): polls /api/wake, prints
+                        pending wake records as JSON lines, marks them delivered
   index.ts              entrypoint (stdio MCP + optional dashboard)
 test/
   e2e.test.ts           spawns the real daemon, drives it over MCP stdio, verifies the store + fold
@@ -55,6 +67,7 @@ test/
   harness.test.ts       Phase 2 fold: todos/messages/timeline, get_state + list tools, intent notes
   dashboard.test.ts     Phase 2 dashboard: token auth, folds over HTTP, note POST, read-only surface, SSE
   env.test.ts           Phase 3: kind gating, approval gate, publish, checkpoint restore, dashboard decisions
+  wake.test.ts          Phase 4: wake conditions + dedupe, waiting fold, fail/process triggers, hook CLI, DLQ API
 ```
 
 ## Invariants worth knowing
@@ -81,6 +94,12 @@ test/
   what gets approved is a specific script. Published versions and their
   checkpoints survive later setup passes; `session.create` always restores
   the latest published version.
+- **Wakes derive from the persisted log only (Phase 4).** The wake engine
+  reads `onAppend` (persisted events), never raw queue traffic, and writes
+  at most one wake record per event — dedupe key
+  `(tenant_id, session_id, event_seq)`. Wake conditions are completions,
+  failures, waiting-state entries, intent notes, and nonzero background
+  exits in live sessions; heartbeats and tool calls never wake.
 
 ## Run it
 
@@ -127,6 +146,9 @@ Routes:
 | `POST /api/sessions/<id>/notes` | input #1: appends one `intent.note_left` event (`{"text": "..."}`) |
 | `POST /api/environments/<name>/approve` | input #2 (Phase 3): appends one `env.approved` event |
 | `POST /api/environments/<name>/reject` | input #2 (Phase 3): appends one `env.rejected` event |
+| `GET /api/system` | JSON (Phase 4): broker DLQ count + dead-lettered messages (session, seq, type, attempts, last error); rendered as the home page's System section |
+| `GET /api/wake` | hook feed (Phase 4, machine-only): undelivered wake records as JSON |
+| `POST /api/wake/<id>/delivered` | hook feed (Phase 4, machine-only): mark one wake record delivered; 404 if unknown/already delivered. No UI control calls this |
 
 The surface is strictly read-only apart from those two inputs — any other
 write method returns 405. Neither input performs an action: a note is an
@@ -134,7 +156,12 @@ event Tensor sees later, and an approval decision only flips the
 environment's folded state — Tensor still has to call `env.publish`
 explicitly afterwards. Approve/Reject buttons render **only** for
 `pending_approval` environments, and the endpoints refuse (400) when the
-environment is not pending. Detail view deliberately omits git diff stats:
+environment is not pending. The session detail view shows a waiting
+session's question in a prominent banner above everything else (Phase 4),
+and the home page carries a System section with the broker DLQ (empty is
+the healthy state; entries show session, seq, attempts, and last error).
+The `/api/wake*` endpoints are machine endpoints for the hook — the page
+never calls them. Detail view deliberately omits git diff stats:
 the dashboard reads only the persisted event log, and a stopped local
 session's workspace is deleted, so a diff would not be reliable. Plain
 dependency-free HTML/CSS/JS, rendered with `textContent` throughout.
@@ -149,6 +176,8 @@ Environment variables:
 | `CAC_DASHBOARD_PORT` | dashboard HTTP port (loopback) | `8734` |
 | `SPRITES_TOKEN` | Fly/Sprites API token — **gates the sprites provider** | unset (provider unavailable) |
 | `CAC_SPRITES_API_URL` | Sprites API base URL override (tests) | `https://api.sprites.dev` |
+| `CAC_DASHBOARD_URL` | hook CLI only: dashboard base URL to poll for wakes | `http://127.0.0.1:8734` |
+| `CAC_HOOK_INTERVAL_S` | hook CLI only: poll interval in seconds (long-poll mode) | `60` |
 
 Point any MCP client at the daemon as a stdio server, e.g.:
 
@@ -168,6 +197,18 @@ processes), `session.read`, `session.write`, `session.edit`,
 Phase 2 read tools: `session.get_state` (one session's folded state from
 the persisted log — works for stopped sessions too) and `session.list`
 (all sessions with folded status and last activity).
+
+Phase 4 adds the wake-loop tools:
+
+| Tool | What |
+|---|---|
+| `session.set_waiting` | enter the **waiting** state with a question for Sean (decision/approval). Emits `session.waiting`; the fold exposes `waiting: {question, since}`; records a wake |
+| `session.clear_waiting` | leave the waiting state (emits `session.resumed`). Resume is **explicit by design** — no other tool call clears waiting implicitly, so the log shows exactly when Tensor picked the session back up |
+| `session.complete` | mark the work **complete** (emits `session.completed`, folded status `done`, optional summary). The terminal-outcome marker that distinguishes finished work from an abandoned session — `session.stop` alone only records `stopped`. Does not tear down; call `session.stop` after |
+| `session.fail` | mark the work **failed** (emits `session.failed`, folded status `failed`, optional error text). Does not tear down |
+
+Terminal outcomes are sticky in the fold: a teardown `session.stop` after
+`session.complete` / `session.fail` leaves the status at `done` / `failed`.
 
 Phase 3 adds the environment setup surface (design §5):
 
@@ -201,6 +242,68 @@ File operations are scoped to the session workspace — absolute paths and
 pid/log/exit files under `.cac-runtime/proc/` in the workspace, so they
 belong to the session, not to any connection.
 
+## Wake loop (Phase 4)
+
+The hook half of the design (§3, §8): Tensor should be *woken* when a
+session needs or finishes with Sean, without Sean watching the dashboard.
+
+**Wake conditions** (design §11 open question 3, resolved): a wake record
+is written when — and only when — a persisted event shows
+
+- `session.completed` → condition `session.completed`
+- `session.failed` → condition `session.failed`
+- `session.waiting` (session entered the waiting state) → `session.waiting`
+- `intent.note_left` (Sean left a note) → `intent.note_left`
+- `process.exited` with a **nonzero** exit code while the session is still
+  live (folded status running/idle/waiting) → `process.failed`. This
+  trigger is deliberately simple: exits are usually *discovered* by a
+  refresh during a later `process_list`/`process_log` call, so the rule
+  does not guess whether Tensor was actively driving — any nonzero
+  background exit in a live session wakes, exactly once. Exits in sessions
+  that already completed/failed/stopped do not wake (the terminal event
+  already told the story).
+
+Heartbeats and ordinary tool calls **never** produce wake records.
+
+**Mechanics.** `WakeEngine` (`src/wake.ts`) subscribes to the store's
+`onAppend` hook, so it evaluates **persisted events only** — never raw
+queue traffic. On daemon start it backfills from the persisted log, so
+events persisted while the daemon was down still wake. Each fired
+condition writes one row to the `wake_records` table (tenant_id,
+session_id, condition, triggering event seq, detail, created_at,
+delivered flag), deduped on `(tenant_id, session_id, event_seq)`:
+re-evaluating an event — broker redelivery or a restart backfill — can
+never create a second record.
+
+**The hook feed + CLI.** The dashboard server exposes the feed
+(`GET /api/wake`, `POST /api/wake/<id>/delivered`, same token auth as
+every dashboard route). The client is `cac-hook` (`src/hook-cli.ts`):
+
+```bash
+npm run build
+CAC_DASHBOARD_TOKEN=<token> node dist/src/hook-cli.js --once   # one poll, print, mark delivered, exit
+CAC_DASHBOARD_TOKEN=<token> node dist/src/hook-cli.js          # poll forever (default every 60s)
+```
+
+Each undelivered record is printed to stdout as one JSON line, then
+marked delivered — printing happens *before* the mark, so a failed mark
+means the record prints again next poll (at-least-once surfacing, never
+silent loss). Flags: `--once`, `--interval <sec>` (or
+`CAC_HOOK_INTERVAL_S`), `--url <url>` (or `CAC_DASHBOARD_URL`, default
+`http://127.0.0.1:8734`), `--token <token>` (or `CAC_DASHBOARD_TOKEN`).
+
+**How a Muse hook would invoke it** (documentation only — registering a
+real hook in Sean's Muse runtime is a deploy-time step that needs his
+go-ahead; nothing in this repo registers anything): a hook firing on
+session start or on a timer runs the `--once` form and feeds the printed
+JSON lines to Tensor as wake notifications; or a supervisor runs the
+long-poll form and forwards its stdout lines the same way.
+
+**DLQ visibility.** The home page's System section (backed by
+`GET /api/system`) shows the broker dead-letter count and, when non-zero,
+each dead-lettered message — session, seq, type, attempts, last error —
+read from the broker store. Read-only, like the rest of the UI.
+
 ## Providers
 
 - **local** — always available. A session is a directory under
@@ -231,9 +334,9 @@ belong to the session, not to any connection.
 npm test    # builds, then runs node --test over dist/test/*.test.js
 ```
 
-Expected: 9 tests, all passing — broker contract (3), MCP end-to-end (1),
+Expected: 12 tests, all passing — broker contract (3), MCP end-to-end (1),
 sprites gate + mock API (2), Phase 2 harness fold + tools (1), Phase 2
-dashboard HTTP (1), Phase 3 setup flow (1). The e2e test spawns the real
+dashboard HTTP (1), Phase 3 setup flow (1), Phase 4 wake loop (3). The e2e test spawns the real
 daemon subprocess, creates a session on the local provider,
 writes/reads/edits a file, runs foreground and background exec, kills the
 background process, stops the session, then opens the event store and
@@ -250,7 +353,16 @@ the setup tools by kind, publish refused before approval, approval via the
 dashboard endpoints (token-gated, exactly one event), publish at v1, a run
 session restored from the checkpoint (files present, `.cac-runtime`
 absent, checkpoint surviving the setup session's destruction), the reject
-path back to draft, and env events reaching the SSE stream.
+path back to draft, and env events reaching the SSE stream. The wake tests
+prove: completing a session yields exactly one wake record and a broker
+redelivery of the triggering event yields no second one; entering waiting
+(fold exposes `waiting.question`/`since`) and leaving an intent note each
+yield one record with the right condition, while `session.clear_waiting`
+resumes without waking; ordinary tool calls, todos, messages, and
+heartbeats yield zero records; `session.fail` and a nonzero background
+exit each wake once (a clean exit does not); the hook CLI in `--once`
+mode prints the pending records, marks them delivered, and prints nothing
+on a second run; and `/api/system` exposes the DLQ only behind the token.
 
 ## Known simplifications
 

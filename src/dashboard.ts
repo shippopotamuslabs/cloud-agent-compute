@@ -13,8 +13,14 @@
 //        approval does nothing until Tensor explicitly calls env.publish.
 //    There is no dispatch, kill, steer, or any other mutating control.
 //  - Everything rendered here is folded from the same persisted event log
-//    the hook will read (design §7). The dashboard never touches the
-//    broker or the providers.
+//    the hook reads (design §7). The dashboard never touches the
+//    providers; its only broker contact is READING the DLQ for the
+//    system section (Phase 4, design §7: dead letters are visible, never
+//    silent).
+//  - Phase 4 adds two MACHINE endpoints for the Muse hook (not UI
+//    controls; nothing in the page calls them): GET /api/wake lists
+//    undelivered wake records and POST /api/wake/<id>/delivered marks one
+//    delivered after the hook has surfaced it.
 //  - Live updates are server-sent events pushed at the moment an event is
 //    PERSISTED (EventStore.onAppend), not polled from the raw queue.
 //  - Auth: a static bearer token from CAC_DASHBOARD_TOKEN, checked on
@@ -184,6 +190,29 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
 
+        // ---- Phase 4: system section data (broker DLQ, read-only) ----
+        if (req.method === "GET" && path === "/api/system") {
+          const dlq = daemon.listDlq();
+          sendJson(res, 200, { dlq_count: dlq.length, dlq });
+          return;
+        }
+
+        // ---- Phase 4: hook feed (machine endpoints, not UI controls) ----
+        if (req.method === "GET" && path === "/api/wake") {
+          sendJson(res, 200, daemon.listPendingWakes());
+          return;
+        }
+        const wakeDelivered = path.match(/^\/api\/wake\/(\d+)\/delivered$/);
+        if (req.method === "POST" && wakeDelivered) {
+          const id = Number.parseInt(wakeDelivered[1], 10);
+          if (!daemon.markWakeDelivered(id)) {
+            sendJson(res, 404, { error: `no undelivered wake record ${id}` });
+            return;
+          }
+          sendJson(res, 200, { ok: true, id });
+          return;
+        }
+
         // ---- the ONE permitted input: append an intent note ----
         const notePost = path.match(/^\/api\/sessions\/([^/]+)\/notes$/);
         if (req.method === "POST" && notePost) {
@@ -238,7 +267,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         if (path.startsWith("/api/") || path === "/" || path === "/environments" || path.startsWith("/sessions/")) {
           sendJson(res, 405, {
             error:
-              "method not allowed: the dashboard is read-only apart from POST /api/sessions/:id/notes and POST /api/environments/:name/(approve|reject)",
+              "method not allowed: the dashboard is read-only apart from POST /api/sessions/:id/notes, POST /api/environments/:name/(approve|reject), and the hook's POST /api/wake/:id/delivered",
           });
           return;
         }
@@ -337,6 +366,11 @@ const PAGE = `<!DOCTYPE html>
   .call .meta { color: #8b98a9; font-size: 12px; }
   .call .err { color: #f85149; }
   .note { padding: 6px 0; border-bottom: 1px dashed #1b222d; white-space: pre-wrap; }
+  section.waiting { border-color: #d2992288; }
+  section.waiting > h2 { color: #d29922; border-bottom-color: #d2992233; }
+  .waiting-q { font-size: 15px; white-space: pre-wrap; word-break: break-word; }
+  section.dlq-alert { border-color: #f8514988; }
+  section.dlq-alert > h2 { color: #f85149; border-bottom-color: #f8514933; }
   textarea { width: 100%; min-height: 64px; background: #0b0e13; color: #d6dde7; border: 1px solid #2c3644; border-radius: 6px; padding: 8px; font: inherit; }
   button { background: #16202e; color: #d6dde7; border: 1px solid #2c3644; border-radius: 6px; padding: 6px 14px; font: inherit; cursor: pointer; }
   button:hover { border-color: #6ea8fe; }
@@ -409,6 +443,30 @@ async function renderList() {
   }
   main.appendChild(s);
   main.appendChild(await environmentsSection());
+  main.appendChild(await systemSection());
+}
+
+// System section (Phase 4): the broker dead-letter queue, read-only.
+// Dead-lettered events are shown as a system warning (design §7) instead
+// of vanishing: session, seq, type, attempts, and the last error.
+async function systemSection() {
+  const sys = await api("/api/system");
+  const dlq = sys.dlq || [];
+  const { s, body } = sectionEl("System");
+  if (!dlq.length) {
+    body.appendChild(el("p", "muted", "Broker dead-letter queue is empty. All published events have been persisted."));
+    return s;
+  }
+  s.classList.add("dlq-alert");
+  body.appendChild(el("p", "err", dlq.length + " dead-lettered message(s) — these events failed processing repeatedly and are NOT in the persisted log:"));
+  for (const m of dlq) {
+    const d = el("div", "call");
+    d.appendChild(el("span", "tool", m.type));
+    d.appendChild(el("span", "meta", "  · session " + String(m.session_id).slice(0, 8) + "… · seq " + m.seq + " · attempts " + m.attempts + " · dead-lettered " + m.dead_lettered_at));
+    d.appendChild(el("div", "err small", m.last_error || ""));
+    body.appendChild(d);
+  }
+  return s;
 }
 
 // Environments view (Phase 3): every environment, its folded status, its
@@ -485,6 +543,26 @@ async function renderDetail(id) {
   const back = el("a", null, "all sessions"); back.href = "/";
   head.appendChild(back);
   main.appendChild(head);
+
+  // Waiting on Sean (Phase 4): shown prominently, above everything else —
+  // this is the question Tensor is blocked on.
+  if (st.waiting) {
+    const { s, body } = sectionEl("⏸ Waiting for Sean");
+    s.classList.add("waiting");
+    body.appendChild(el("div", "waiting-q", st.waiting.question));
+    body.appendChild(el("p", "muted small", "waiting since " + st.waiting.since + " — answer in the Muse, or leave an intent note below."));
+    main.appendChild(s);
+  }
+
+  // Terminal outcome (Phase 4)
+  if (st.completion || st.failure) {
+    const { s, body } = sectionEl(st.completion ? "Outcome — completed" : "Outcome — failed");
+    const info = st.completion || st.failure;
+    const text = st.completion ? st.completion.summary : st.failure.error;
+    body.appendChild(el("div", null, text || "(no summary recorded)"));
+    body.appendChild(el("p", "muted small", (st.completion ? "completed " : "failed ") + info.at));
+    main.appendChild(s);
+  }
 
   // Todos
   {

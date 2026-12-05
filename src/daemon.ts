@@ -5,16 +5,18 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { SessionAgent } from "./agent.js";
-import { LocalBroker, type Broker } from "./broker.js";
+import { LocalBroker, type Broker, type DlqEntry } from "./broker.js";
 import { Outbox } from "./outbox.js";
 import { EventPump } from "./pump.js";
 import { EventStore } from "./store.js";
+import { WakeEngine } from "./wake.js";
 import {
   DEFAULT_TENANT,
   type EnvironmentState,
   type SessionEvent,
   type SessionKind,
   type SessionState,
+  type WakeRecord,
 } from "./types.js";
 import type { ComputeProvider, ProviderSession } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
@@ -50,6 +52,7 @@ export class Daemon {
   readonly store: EventStore;
   readonly broker: Broker;
   readonly pump: EventPump;
+  readonly wake: WakeEngine;
   readonly tenantId: string;
   private providers = new Map<string, ComputeProvider>();
   private live = new Map<string, LiveSession>();
@@ -59,6 +62,10 @@ export class Daemon {
     this.store = new EventStore(join(opts.dataDir, "events.db"));
     this.broker = new LocalBroker(join(opts.dataDir, "broker.db"));
     this.pump = new EventPump(this.broker, this.store);
+    // Phase 4: the wake engine backfills from the persisted log and then
+    // follows newly persisted events, writing durable wake records.
+    this.wake = new WakeEngine(this.store, this.tenantId);
+    this.wake.start();
     const local = new LocalProvider(join(opts.dataDir, "workspaces"), join(opts.dataDir, "checkpoints"));
     this.providers.set(local.name, local);
     const sprites = new SpritesProvider();
@@ -72,6 +79,7 @@ export class Daemon {
   async shutdown(): Promise<void> {
     this.pump.stop();
     await this.pump.drain();
+    this.wake.stop();
     this.broker.close();
     this.store.close();
   }
@@ -418,6 +426,87 @@ export class Daemon {
       .some((e) => e.seq === ev.seq && e.type === "intent.note_left");
     if (!persisted) throw new Error("intent note was not persisted (broker delivery failed)");
     return ev;
+  }
+
+  // ---- Phase 4: waiting state + terminal outcomes ----
+
+  /**
+   * Emit one intent-level event through a LIVE session's agent (the outbox
+   * owns the seq counter), drain the pump, and verify the event persisted
+   * before returning — the same discipline as addIntentNote.
+   */
+  private async emitViaLiveAgent(
+    sessionId: string,
+    emit: (agent: SessionAgent) => SessionEvent,
+  ): Promise<SessionEvent> {
+    const live = this.live.get(sessionId);
+    if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
+    const ev = emit(live.agent);
+    live.agent.flushEvents();
+    await this.pump.drain();
+    const persisted = this.store
+      .getEvents(this.tenantId, sessionId)
+      .some((e) => e.seq === ev.seq && e.type === ev.type);
+    if (!persisted) throw new Error(`${ev.type} event was not persisted (broker delivery failed)`);
+    return ev;
+  }
+
+  /**
+   * Put the session into the waiting state (session.set_waiting): Tensor is
+   * blocked on Sean for a decision or an approval. Emits session.waiting
+   * with the question; the fold exposes it as state.waiting and the wake
+   * engine records a wake for the hook.
+   */
+  async setWaiting(sessionId: string, question: string): Promise<SessionEvent> {
+    const q = typeof question === "string" ? question.trim() : "";
+    if (!q) throw new Error("question is required");
+    if (q.length > 4000) throw new Error("question too long (max 4000 chars)");
+    return this.emitViaLiveAgent(sessionId, (agent) => agent.setWaiting(q));
+  }
+
+  /**
+   * Leave the waiting state (session.clear_waiting): emits session.resumed.
+   * Resume is EXPLICIT — no other tool call clears waiting implicitly — so
+   * the log always shows exactly when Tensor picked the session back up.
+   */
+  async clearWaiting(sessionId: string): Promise<SessionEvent> {
+    return this.emitViaLiveAgent(sessionId, (agent) => agent.clearWaiting());
+  }
+
+  /**
+   * Mark the session's work complete (session.complete): emits
+   * session.completed, the terminal-outcome marker that distinguishes
+   * finished work from an abandoned session (a bare stop). This does NOT
+   * tear the session down — session.stop remains the teardown step.
+   */
+  async completeSession(sessionId: string, summary?: string): Promise<SessionEvent> {
+    const s = typeof summary === "string" ? summary.trim() : "";
+    if (s.length > 4000) throw new Error("summary too long (max 4000 chars)");
+    return this.emitViaLiveAgent(sessionId, (agent) => agent.completeSession(s || undefined));
+  }
+
+  /** Mark the session's work failed (session.fail): emits session.failed. */
+  async failSession(sessionId: string, error?: string): Promise<SessionEvent> {
+    const s = typeof error === "string" ? error.trim() : "";
+    if (s.length > 4000) throw new Error("error text too long (max 4000 chars)");
+    return this.emitViaLiveAgent(sessionId, (agent) => agent.failSession(s || undefined));
+  }
+
+  // ---- Phase 4: wake feed + DLQ (read surfaces for dashboard / hook) ----
+
+  /** Undelivered wake records, oldest first — the hook feed. */
+  listPendingWakes(): WakeRecord[] {
+    return this.store.listWakeRecords(this.tenantId, { undeliveredOnly: true });
+  }
+
+  /** Mark one wake record delivered (hook CLI, after surfacing it). */
+  markWakeDelivered(id: number): boolean {
+    return this.store.markWakeDelivered(this.tenantId, id);
+  }
+
+  /** Dead-lettered broker messages for the tenant (dashboard system section). */
+  listDlq(): DlqEntry[] {
+    return this.broker.listDlq(this.tenantId);
   }
 
   /** Pump until every published event is persisted (tests / graceful paths). */
