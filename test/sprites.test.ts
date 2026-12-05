@@ -1,13 +1,26 @@
 // Sprites provider tests: (1) the activation gate — without credentials the
 // provider reports unavailable and makes no network calls; (2) against a
-// local mock HTTP server, the provider issues the documented API calls
-// (PUT create, POST exec, DELETE) with the bearer token. The live Fly API
-// is never touched.
+// local mock HTTP server, the provider issues the LIVE-VERIFIED API calls
+// (POST create with a JSON name body, exec with repeated `cmd` query params
+// and framed octet-stream responses, DELETE expecting 204, GET list) with
+// the bearer token; (3) the exec frame parser separates stdout/stderr and
+// surfaces nonzero exit codes. Shapes verified live on 2026-12-05 — see
+// ~/workspace/custom-connectors/custom.sprites/CONNECTOR.md. The live Fly
+// API is never touched here.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
-import { SpritesProvider } from "../src/providers/sprites.js";
+import { SpritesProvider, parseSpritesExecFrames } from "../src/providers/sprites.js";
+
+/** Build a framed exec response body: marker-prefixed chunks + exit frame. */
+function framed(chunks: { stdout?: string; stderr?: string }, exitCode: number): Buffer {
+  const parts: Buffer[] = [];
+  if (chunks.stdout) parts.push(Buffer.from([0x01]), Buffer.from(chunks.stdout, "utf8"));
+  if (chunks.stderr) parts.push(Buffer.from([0x02]), Buffer.from(chunks.stderr, "utf8"));
+  parts.push(Buffer.from([0x03, exitCode]));
+  return Buffer.concat(parts);
+}
 
 test("sprites provider is unavailable without credentials", () => {
   const savedA = process.env.SPRITES_TOKEN;
@@ -24,18 +37,73 @@ test("sprites provider is unavailable without credentials", () => {
   }
 });
 
-test("sprites provider speaks the documented API shape (mock server)", { timeout: 30_000 }, async () => {
+test("sprites exec frame parser separates stdout/stderr and reads the exit code", () => {
+  const out = parseSpritesExecFrames(framed({ stdout: "hello out\n", stderr: "oops err\n" }, 7));
+  assert.equal(out.stdout, "hello out\n");
+  assert.equal(out.stderr, "oops err\n");
+  assert.equal(out.exit_code, 7);
+
+  const ok = parseSpritesExecFrames(framed({ stdout: "fine\n" }, 0));
+  assert.equal(ok.stdout, "fine\n");
+  assert.equal(ok.stderr, "");
+  assert.equal(ok.exit_code, 0);
+
+  // Multiple stdout chunks concatenate in order.
+  const multi = parseSpritesExecFrames(
+    Buffer.concat([Buffer.from([0x01]), Buffer.from("a"), Buffer.from([0x01]), Buffer.from("b"), Buffer.from([0x03, 0])]),
+  );
+  assert.equal(multi.stdout, "ab");
+  assert.equal(multi.exit_code, 0);
+});
+
+test("sprites exec frame parser treats a missing exit frame as failure", () => {
+  const out = parseSpritesExecFrames(Buffer.concat([Buffer.from([0x01]), Buffer.from("partial")]));
+  assert.equal(out.stdout, "partial");
+  assert.equal(out.exit_code, 1);
+  assert.match(out.stderr, /without an exit frame/);
+});
+
+test("sprites provider speaks the live-verified API shape (mock server)", { timeout: 30_000 }, async () => {
   const seen: { method: string; url: string; auth: string | undefined; body: string }[] = [];
   const server: Server = createServer((req, res) => {
-    let body = "";
-    req.on("data", (c) => (body += c));
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c as Buffer));
     req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
       seen.push({ method: req.method!, url: req.url!, auth: req.headers.authorization, body });
-      res.setHeader("Content-Type", "application/json");
-      if (req.method === "POST" && req.url!.endsWith("/exec")) {
-        res.end(JSON.stringify({ stdout: "hello from sprite\n", stderr: "", exit_code: 0 }));
+      const url = new URL(req.url!, "http://127.0.0.1");
+      if (req.method === "POST" && url.pathname === "/v1/sprites") {
+        const name = (JSON.parse(body) as { name: string }).name;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            id: "spr_test",
+            name,
+            status: "running",
+            url: `https://${name}.sprites.dev`,
+            organization: "test-org",
+          }),
+        );
+      } else if (req.method === "GET" && url.pathname === "/v1/sprites") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ sprites: [{ id: "spr_test", name: "cac-sean-x" }], org: { name: "test-org" } }));
+      } else if (req.method === "POST" && url.pathname.endsWith("/exec")) {
+        const argv = url.searchParams.getAll("cmd");
+        const shell = argv[2] ?? "";
+        res.setHeader("Content-Type", "application/octet-stream");
+        if (shell.includes("echo hello")) {
+          res.end(framed({ stdout: "hello from sprite\n" }, 0));
+        } else if (shell.includes("exit 3")) {
+          res.end(framed({ stderr: "boom\n" }, 3));
+        } else {
+          res.end(framed({}, 0));
+        }
+      } else if (req.method === "DELETE" && url.pathname.startsWith("/v1/sprites/")) {
+        res.statusCode = 204;
+        res.end();
       } else {
-        res.end(JSON.stringify({ ok: true }));
+        res.statusCode = 404;
+        res.end(JSON.stringify({ error: "not found" }));
       }
     });
   });
@@ -54,19 +122,50 @@ test("sprites provider speaks the documented API shape (mock server)", { timeout
 
     const out = await session.channel.run("echo hello");
     assert.equal(out.stdout, "hello from sprite\n");
+    assert.equal(out.stderr, "");
     assert.equal(out.exit_code, 0);
+
+    const failing = await session.channel.run("exit 3");
+    assert.equal(failing.exit_code, 3);
+    assert.equal(failing.stderr, "boom\n");
+
+    const list = await p.listSprites();
+    assert.equal(list.sprites.length, 1);
+    assert.equal(list.sprites[0].name, "cac-sean-x");
+    assert.equal((list.org as { name: string }).name, "test-org");
 
     await p.destroySession(session);
 
-    const create = seen.find((r) => r.method === "PUT");
-    assert.ok(create, "sprite created via PUT");
-    assert.match(create.url, /^\/v1\/sprites\/cac-sean-/);
+    // Create: POST /v1/sprites with a JSON {"name": ...} body — never PUT.
+    const create = seen.find((r) => r.method === "POST" && new URL(r.url, "http://x").pathname === "/v1/sprites");
+    assert.ok(create, "sprite created via POST /v1/sprites");
     assert.equal(create.auth, "Bearer test-token");
-    const exec = seen.find((r) => r.method === "POST" && r.url.endsWith("/exec") && r.body.includes("echo hello"));
+    assert.deepEqual(JSON.parse(create.body), { name: session.provider_ref });
+    assert.equal(
+      seen.some((r) => r.method === "PUT"),
+      false,
+      "provider must not use the PUT create shape (404 live)",
+    );
+
+    // Exec: POST .../exec with repeated cmd query params (bash -c <shell>)
+    // and NO JSON command body.
+    const exec = seen.find((r) => {
+      if (r.method !== "POST") return false;
+      const u = new URL(r.url, "http://x");
+      return u.pathname.endsWith("/exec") && (u.searchParams.getAll("cmd")[2] ?? "").includes("echo hello");
+    });
     assert.ok(exec, "exec called with the user command");
-    assert.match(JSON.parse(exec.body).command, /echo hello/);
+    const execUrl = new URL(exec.url, "http://x");
+    const argv = execUrl.searchParams.getAll("cmd");
+    assert.equal(argv[0], "bash");
+    assert.equal(argv[1], "-c");
+    assert.match(argv[2], /echo hello/);
+    assert.equal(exec.body, "", "exec sends no JSON command body");
+
+    // Delete: DELETE /v1/sprites/{name}.
     const del = seen.find((r) => r.method === "DELETE");
     assert.ok(del, "sprite destroyed via DELETE");
+    assert.equal(new URL(del.url, "http://x").pathname, `/v1/sprites/${session.provider_ref}`);
   } finally {
     server.close();
   }

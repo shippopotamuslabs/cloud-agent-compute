@@ -1,15 +1,30 @@
-// Sprites provider: real client code against the documented Fly.io Sprites
-// REST API (https://api.sprites.dev):
-//   PUT    /v1/sprites/{name}            create a sprite
-//   POST   /v1/sprites/{name}/exec       run a command, JSON body {"command": "..."}
-//   DELETE /v1/sprites/{name}            destroy a sprite
+// Sprites provider: client for the Fly.io Sprites REST API
+// (https://api.sprites.dev), using the LIVE-VERIFIED shapes recorded in
+// ~/workspace/custom-connectors/custom.sprites/CONNECTOR.md (verified end
+// to end on 2026-12-05 through the connector's sprites_api.py helper):
+//
+//   POST   /v1/sprites                  create, JSON body {"name": "<name>"}
+//                                       (PUT /v1/sprites/{name} returns
+//                                       404 "sprite not found" — the product
+//                                       page shows that shape, it is wrong)
+//   GET    /v1/sprites                  list: {sprites: [...], org: {...}}
+//   POST   /v1/sprites/{name}/exec      command as repeated `cmd` query
+//                                       params, one per argv element, NO
+//                                       JSON body (a {"command": ...} body
+//                                       runs nothing). Response is
+//                                       application/octet-stream framed
+//                                       with one-byte markers — see
+//                                       parseSpritesExecFrames.
+//   DELETE /v1/sprites/{name}           destroy, expects 204.
+//
 // Auth: `Authorization: Bearer <token>` where the token comes from
-// SPRITES_TOKEN (the documented env var) or CAC_SPRITES_TOKEN.
+// SPRITES_TOKEN or CAC_SPRITES_TOKEN.
 //
 // ACTIVATION GATE: this provider reports itself unavailable unless a token
 // is present in the environment. It never creates an account and, without
-// a token, never makes a network call. It is therefore UNTESTED against
-// live Fly by design until Sean provides an account (see status file).
+// a token, never makes a network call. The provider's shapes are verified
+// live via the connector helper; the daemon itself is mock-tested only
+// (see test/sprites.test.ts) until a token is wired in at deploy time.
 // CAC_SPRITES_API_URL overrides the base URL (used by the mock-server test).
 
 import type { ExecChannel } from "../channel.js";
@@ -20,6 +35,72 @@ export interface SpritesOptions {
   token?: string;
   baseUrl?: string;
   timeoutMs?: number;
+}
+
+export interface SpriteInfo {
+  id?: string;
+  name: string;
+  status?: string;
+  url?: string;
+  organization?: string;
+}
+
+export interface SpriteList {
+  sprites: SpriteInfo[];
+  org: Record<string, unknown> | null;
+}
+
+/**
+ * Parse a Sprites exec response body into stdout / stderr / exit_code.
+ *
+ * The response is application/octet-stream framed with ONE-BYTE markers:
+ * 0x01 prefixes a stdout chunk, 0x02 prefixes a stderr chunk, and a final
+ * 0x03 frame's second byte is the exit code. The byte stream carries NO
+ * length prefixes, so frame splitting follows the marker bytes themselves:
+ * a chunk's payload runs until the next byte that can start a frame. This
+ * is exactly the approach the live-verified connector helper
+ * (sprites_api.py) takes — text output rarely contains these control
+ * bytes, so treating them as boundaries is reliable in practice — and it
+ * is deliberately NOT a length-prefixed parser; do not "improve" it into
+ * one, the wire format has no lengths to read.
+ */
+export function parseSpritesExecFrames(raw: Buffer): ExecResult {
+  const stdoutParts: Buffer[] = [];
+  const stderrParts: Buffer[] = [];
+  let exitCode: number | null = null;
+  let i = 0;
+  while (i < raw.length) {
+    const marker = raw[i];
+    if (marker === 0x03) {
+      exitCode = i + 1 < raw.length ? raw[i + 1] : null;
+      break;
+    }
+    // Collect this chunk's payload until the next plausible frame start:
+    // a marker byte that is followed by at least one more byte. (A marker
+    // value as the very last byte of the stream is payload, not a frame —
+    // same rule as the verified helper.)
+    let j = i + 1;
+    const buf: number[] = [];
+    while (j < raw.length) {
+      const b = raw[j];
+      if ((b === 0x01 || b === 0x02 || b === 0x03) && j + 1 < raw.length) break;
+      buf.push(b);
+      j += 1;
+    }
+    if (marker === 0x01) stdoutParts.push(Buffer.from(buf));
+    else if (marker === 0x02) stderrParts.push(Buffer.from(buf));
+    i = j > i ? j : i + 1;
+  }
+  const stdout = Buffer.concat(stdoutParts).toString("utf8");
+  let stderr = Buffer.concat(stderrParts).toString("utf8");
+  if (exitCode === null) {
+    // No exit frame: the stream ended abnormally. Report failure rather
+    // than guessing success.
+    if (stderr && !stderr.endsWith("\n")) stderr += "\n";
+    stderr += "sprites exec: response stream ended without an exit frame";
+    exitCode = 1;
+  }
+  return { stdout, stderr, exit_code: exitCode };
 }
 
 export class SpritesExecChannel implements ExecChannel {
@@ -33,8 +114,8 @@ export class SpritesExecChannel implements ExecChannel {
   async run(command: string, opts: { input?: string; timeout_ms?: number } = {}): Promise<ExecResult> {
     let full = `cd "${this.workdir}" && ${command}`;
     if (opts.input !== undefined) {
-      // The REST exec shape has no documented stdin field, so deliver stdin
-      // as a base64 temp file redirected into the command.
+      // The exec shape has no stdin field, so deliver stdin as a base64
+      // temp file redirected into the command.
       const b64 = Buffer.from(opts.input, "utf8").toString("base64");
       full = `printf '%s' '${b64}' | base64 -d > /tmp/.cac-stdin && ${full} < /tmp/.cac-stdin`;
     }
@@ -49,56 +130,105 @@ class SpritesApi {
     private timeoutMs: number,
   ) {}
 
-  private async request(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<{ status: number; text: string }> {
+  private async fetchWithTimeout(
+    url: string,
+    init: { method: string; headers?: Record<string, string>; body?: string },
+    timeoutMs?: number,
+  ): Promise<Response> {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs ?? this.timeoutMs);
     try {
-      const res = await fetch(`${this.baseUrl}${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${this.token}`,
-          "Content-Type": "application/json",
-        },
-        body: body === undefined ? undefined : JSON.stringify(body),
+      return await fetch(url, {
+        method: init.method,
+        headers: { Authorization: `Bearer ${this.token}`, ...init.headers },
+        body: init.body,
         signal: ctrl.signal,
       });
-      return { status: res.status, text: await res.text() };
     } finally {
       clearTimeout(timer);
     }
   }
 
-  async createSprite(name: string): Promise<void> {
-    const res = await this.request("PUT", `/v1/sprites/${encodeURIComponent(name)}`, {});
+  private async requestJson(
+    method: string,
+    path: string,
+    body?: unknown,
+    timeoutMs?: number,
+  ): Promise<{ status: number; text: string }> {
+    const res = await this.fetchWithTimeout(
+      `${this.baseUrl}${path}`,
+      {
+        method,
+        headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      },
+      timeoutMs,
+    );
+    return { status: res.status, text: await res.text() };
+  }
+
+  /** POST /v1/sprites with {"name": name}. Returns the created sprite. */
+  async createSprite(name: string): Promise<SpriteInfo> {
+    const res = await this.requestJson("POST", "/v1/sprites", { name });
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`sprites: create ${name} failed: HTTP ${res.status}: ${res.text.slice(0, 300)}`);
     }
+    try {
+      const j = JSON.parse(res.text) as Record<string, unknown>;
+      return {
+        id: typeof j.id === "string" ? j.id : undefined,
+        name: typeof j.name === "string" ? j.name : name,
+        status: typeof j.status === "string" ? j.status : undefined,
+        url: typeof j.url === "string" ? j.url : undefined,
+        organization: typeof j.organization === "string" ? j.organization : undefined,
+      };
+    } catch {
+      // A 2xx with a non-JSON body still means the sprite was created.
+      return { name };
+    }
   }
 
+  /** GET /v1/sprites → {sprites: [...], org: {...}}. */
+  async listSprites(): Promise<SpriteList> {
+    const res = await this.requestJson("GET", "/v1/sprites");
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`sprites: list failed: HTTP ${res.status}: ${res.text.slice(0, 300)}`);
+    }
+    const j = JSON.parse(res.text) as Record<string, unknown>;
+    const sprites = Array.isArray(j.sprites) ? (j.sprites as SpriteInfo[]) : [];
+    const org = j.org && typeof j.org === "object" ? (j.org as Record<string, unknown>) : null;
+    return { sprites, org };
+  }
+
+  /** DELETE /v1/sprites/{name}; the API answers 204 with no body. */
   async deleteSprite(name: string): Promise<void> {
-    const res = await this.request("DELETE", `/v1/sprites/${encodeURIComponent(name)}`);
+    const res = await this.requestJson("DELETE", `/v1/sprites/${encodeURIComponent(name)}`);
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`sprites: delete ${name} failed: HTTP ${res.status}: ${res.text.slice(0, 300)}`);
     }
   }
 
+  /**
+   * POST /v1/sprites/{name}/exec with the command as repeated `cmd` query
+   * parameters — argv is ["bash", "-c", command], matching the verified
+   * helper, since this provider's channel runs shell command strings.
+   * The request body is empty; the response is the framed octet stream
+   * parsed by parseSpritesExecFrames.
+   */
   async exec(name: string, command: string, timeoutMs?: number): Promise<ExecResult> {
-    const res = await this.request("POST", `/v1/sprites/${encodeURIComponent(name)}/exec`, { command }, timeoutMs);
+    const params = new URLSearchParams();
+    for (const part of ["bash", "-c", command]) params.append("cmd", part);
+    const url = `${this.baseUrl}/v1/sprites/${encodeURIComponent(name)}/exec?${params.toString()}`;
+    const res = await this.fetchWithTimeout(url, { method: "POST", body: "" }, timeoutMs);
+    const raw = Buffer.from(await res.arrayBuffer());
     if (res.status < 200 || res.status >= 300) {
-      return { stdout: "", stderr: `sprites exec failed: HTTP ${res.status}: ${res.text.slice(0, 300)}`, exit_code: 1 };
+      return {
+        stdout: "",
+        stderr: `sprites exec failed: HTTP ${res.status}: ${raw.toString("utf8").slice(0, 300)}`,
+        exit_code: 1,
+      };
     }
-    // The documented quick-start posts {"command": "..."}; response bodies in
-    // the wild are JSON with stdout/stderr/exit fields. Parse defensively and
-    // fall back to treating the raw body as stdout.
-    try {
-      const j = JSON.parse(res.text) as Record<string, unknown>;
-      const stdout = typeof j.stdout === "string" ? j.stdout : "";
-      const stderr = typeof j.stderr === "string" ? j.stderr : "";
-      const code = j.exit_code ?? j.exitCode ?? j.code;
-      return { stdout, stderr, exit_code: typeof code === "number" ? code : 0 };
-    } catch {
-      return { stdout: res.text, stderr: "", exit_code: 0 };
-    }
+    return parseSpritesExecFrames(raw);
   }
 }
 
@@ -133,6 +263,12 @@ export class SpritesProvider implements ComputeProvider {
     return this.reason;
   }
 
+  /** List the org's sprites (GET /v1/sprites). Throws when unavailable. */
+  async listSprites(): Promise<SpriteList> {
+    if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
+    return this.api.listSprites();
+  }
+
   async createSession(spec: SessionSpec): Promise<ProviderSession> {
     if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
     const name = spriteNameFor(spec);
@@ -150,21 +286,21 @@ export class SpritesProvider implements ComputeProvider {
     await this.api.deleteSprite(session.provider_ref);
   }
 
-  // Phase 3 checkpoints: the documented Sprites client surface implemented
-  // here (create / exec / delete) exposes no checkpoint or snapshot
-  // endpoint, so workspace snapshots are UNSUPPORTED until the provider is
-  // live and a documented API for them is wired in. These throw on purpose:
-  // reporting a checkpoint_ref that does not exist would fake a successful
-  // publish, which is worse than failing loudly.
+  // Phase 3 checkpoints: the Sprites API has checkpoint endpoints, but
+  // they are UNVERIFIED through this connector (see the connector doc's
+  // Limits section), so workspace snapshots stay UNSUPPORTED here until a
+  // live call proves their shape. These throw on purpose: reporting a
+  // checkpoint_ref that does not exist would fake a successful publish,
+  // which is worse than failing loudly.
   async snapshotWorkspace(_session: ProviderSession, _snapshotId: string): Promise<string> {
     throw new Error(
-      "sprites provider: workspace checkpoints unsupported until live — the documented Sprites API client exposes no checkpoint/snapshot endpoint, so no checkpoint was taken",
+      "sprites provider: workspace checkpoints unsupported until live-verified — the Sprites checkpoint endpoints are untested, so no checkpoint was taken",
     );
   }
 
   async restoreWorkspace(_session: ProviderSession, _checkpointRef: string): Promise<void> {
     throw new Error(
-      "sprites provider: workspace checkpoints unsupported until live — the documented Sprites API client exposes no checkpoint/snapshot endpoint, so nothing was restored",
+      "sprites provider: workspace checkpoints unsupported until live-verified — the Sprites checkpoint endpoints are untested, so nothing was restored",
     );
   }
 }

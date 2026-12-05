@@ -63,7 +63,7 @@ src/
 test/
   e2e.test.ts           spawns the real daemon, drives it over MCP stdio, verifies the store + fold
   broker.test.ts        poison event -> DLQ; unacked -> redelivery; duplicates fold harmlessly
-  sprites.test.ts       credential gate + documented API shape against a mock HTTP server
+  sprites.test.ts       credential gate + live-verified API shapes against a mock HTTP server + exec frame parser
   harness.test.ts       Phase 2 fold: todos/messages/timeline, get_state + list tools, intent notes
   dashboard.test.ts     Phase 2 dashboard: token auth, folds over HTTP, note POST, read-only surface, SSE
   env.test.ts           Phase 3: kind gating, approval gate, publish, checkpoint restore, dashboard decisions
@@ -313,17 +313,27 @@ read from the broker store. Read-only, like the rest of the UI.
   `$CAC_DATA_DIR/checkpoints/tenants/<tenant>/environments/<name>/v<n>/`,
   copied out of the setup workspace **excluding `.cac-runtime/`**, and
   copied back in on `session.create`.
-- **sprites** — real client code against the documented Sprites REST API
-  (`PUT /v1/sprites/{name}`, `POST /v1/sprites/{name}/exec`,
-  `DELETE /v1/sprites/{name}`, `Authorization: Bearer <token>`). It reports
-  itself **unavailable** and makes no network calls unless `SPRITES_TOKEN`
-  (or `CAC_SPRITES_TOKEN`) is present. It has **not** been run against live
-  Fly — that waits on Sean's account. Its request shapes are verified
-  against a mock server in `test/sprites.test.ts`. Note: for Phase 1 the
-  in-session agent runs daemon-side and drives the Sprite through the exec
-  API; deploying the agent inside the Sprite is a later refinement.
-  **Checkpoints on sprites are unsupported until live:** the documented
-  client surface used here exposes no checkpoint/snapshot endpoint, so
+- **sprites** — real client code against the Sprites REST API using the
+  shapes **verified live on 2026-12-05** through the custom.sprites
+  connector helper (see
+  `~/workspace/custom-connectors/custom.sprites/CONNECTOR.md`):
+  `POST /v1/sprites` with a JSON `{"name": ...}` body to create (the
+  product page's `PUT /v1/sprites/{name}` returns 404 live),
+  `GET /v1/sprites` to list, `POST /v1/sprites/{name}/exec` with the
+  command as repeated `cmd` query parameters (`bash -c <command>`, no JSON
+  body) returning an `application/octet-stream` framed with one-byte
+  markers (0x01 stdout, 0x02 stderr, 0x03 + exit-code byte), and
+  `DELETE /v1/sprites/{name}` (204). Auth is
+  `Authorization: Bearer <token>`. It reports itself **unavailable** and
+  makes no network calls unless `SPRITES_TOKEN` (or `CAC_SPRITES_TOKEN`)
+  is present. The live calls themselves were made through the connector
+  helper, not the daemon; the daemon's client is verified against a mock
+  server in `test/sprites.test.ts`, which asserts the verified shapes.
+  Note: for Phase 1 the in-session agent runs daemon-side and drives the
+  Sprite through the exec API; deploying the agent inside the Sprite is a
+  later refinement.
+  **Checkpoints on sprites are unsupported until live-verified:** the
+  Sprites checkpoint endpoints exist but are untested, so
   `snapshotWorkspace`/`restoreWorkspace` throw a clear error rather than
   recording a checkpoint that does not exist — `env.publish` on a sprites
   setup session fails loudly and the environment stays `approved`.
@@ -334,8 +344,8 @@ read from the broker store. Read-only, like the rest of the UI.
 npm test    # builds, then runs node --test over dist/test/*.test.js
 ```
 
-Expected: 12 tests, all passing — broker contract (3), MCP end-to-end (1),
-sprites gate + mock API (2), Phase 2 harness fold + tools (1), Phase 2
+Expected: 14 tests, all passing — broker contract (3), MCP end-to-end (1),
+sprites gate + mock API + frame parser (4), Phase 2 harness fold + tools (1), Phase 2
 dashboard HTTP (1), Phase 3 setup flow (1), Phase 4 wake loop (3). The e2e test spawns the real
 daemon subprocess, creates a session on the local provider,
 writes/reads/edits a file, runs foreground and background exec, kills the
