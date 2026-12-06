@@ -32,7 +32,7 @@
 // Dependency-free: node:http + one inline HTML page (no frameworks).
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { Daemon } from "./daemon.js";
 import type { SessionEvent, SessionState } from "./types.js";
 
@@ -131,6 +131,21 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
 
       // ---- auth: every route, no exceptions ----
       if (!tokenMatches(requestToken(req, url), opts.token)) {
+        // Diagnostic (kept deliberately): never log credential values, only
+        // their shape — which channels carried something and how long it
+        // was. Added 2026-12-05 while chasing a live login failure where
+        // the correct link token still produced a 401 through the proxy.
+        const q = url.searchParams.get("token");
+        const cookieNames = (req.headers.cookie ?? "")
+          .split(";")
+          .map((p) => p.trim().split("=")[0])
+          .filter(Boolean);
+        const fp = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 8);
+        process.stderr.write(
+          `[cac] dashboard 401: path=${path} query_token=${q ? `len${q.length} fp${fp(q)}` : "absent"} ` +
+            `expected=len${opts.token.length} fp${fp(opts.token)} ` +
+            `bearer=${req.headers.authorization ? "present" : "absent"} cookies=[${cookieNames.join(",")}]\n`,
+        );
         sendJson(res, 401, { error: "unauthorized: dashboard token required" });
         return;
       }
