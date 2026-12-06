@@ -25,7 +25,7 @@ import { posix as pathPosix } from "node:path";
 import { shq } from "../agent.js";
 import type { ExecChannel } from "../channel.js";
 import type { ExecResult } from "../types.js";
-import type { BootstrapFile, ComputeProvider, ProviderSession, SessionSpec } from "./index.js";
+import type { BootstrapFile, ComputeProvider, OrphanVerifyVm, ProviderSession, SessionSpec } from "./index.js";
 
 export interface FlyMachinesOptions {
   token?: string;
@@ -43,6 +43,13 @@ interface MachineRecord {
   id: string;
   instance_id?: string;
   state?: string;
+}
+
+interface MachineListEntry {
+  id: string;
+  name?: string;
+  state?: string;
+  config?: { metadata?: Record<string, string> };
 }
 
 class FlyMachinesApi {
@@ -83,6 +90,7 @@ class FlyMachinesApi {
     cpus: number;
     memoryMb: number;
     files?: Array<{ guest_path: string; raw_value: string }>;
+    metadata?: Record<string, string>;
   }): Promise<MachineRecord> {
     const config: Record<string, unknown> = {
       image: spec.image,
@@ -90,6 +98,7 @@ class FlyMachinesApi {
       guest: { cpu_kind: spec.cpuKind, cpus: spec.cpus, memory_mb: spec.memoryMb },
       auto_destroy: false,
       ...(spec.files && spec.files.length > 0 ? { files: spec.files } : {}),
+      ...(spec.metadata ? { metadata: spec.metadata } : {}),
     };
     const body: Record<string, unknown> = {
       name: spec.name,
@@ -156,6 +165,15 @@ class FlyMachinesApi {
       throw new Error(`fly-machines: delete ${id} failed: HTTP ${res.status}: ${res.text.slice(0, 300)}`);
     }
   }
+
+  async listMachines(): Promise<MachineListEntry[]> {
+    const res = await this.requestJson("GET", "");
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`fly-machines: list in ${this.app} failed: HTTP ${res.status}: ${res.text.slice(0, 300)}`);
+    }
+    const parsed = JSON.parse(res.text);
+    return Array.isArray(parsed) ? (parsed as MachineListEntry[]) : [];
+  }
 }
 
 export class FlyMachinesExecChannel implements ExecChannel {
@@ -176,15 +194,21 @@ export class FlyMachinesExecChannel implements ExecChannel {
   }
 }
 
+function sanitizeTenant(tenantId: string): string {
+  return (
+    tenantId
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 16) || "default"
+  );
+}
+
 function machineNameFor(spec: SessionSpec): string {
-  const tenant = spec.tenant_id
-    .toLowerCase()
-    .replace(/[^a-z0-9-]/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 16);
+  const tenant = sanitizeTenant(spec.tenant_id);
   const unique = spec.session_id.replace(/[^a-f0-9]/gi, "").toLowerCase().slice(0, 16);
-  return `cac-${tenant || "default"}-${unique}`;
+  return spec.purpose === "verify" ? `cac-${tenant}-verify-${unique}` : `cac-${tenant}-${unique}`;
 }
 
 export class FlyMachinesProvider implements ComputeProvider {
@@ -242,6 +266,15 @@ export class FlyMachinesProvider implements ComputeProvider {
       guest_path: f.path,
       raw_value: Buffer.from(f.content, "utf8").toString("base64"),
     }));
+    const metadata =
+      spec.purpose === "verify"
+        ? {
+            cac_purpose: "verify",
+            cac_tenant_id: spec.tenant_id,
+            cac_environment: spec.environment,
+            cac_verify_session_id: spec.session_id,
+          }
+        : undefined;
     const machine = await this.api.createMachine({
       name: machineNameFor(spec),
       region: this.region,
@@ -250,6 +283,7 @@ export class FlyMachinesProvider implements ComputeProvider {
       cpus: this.cpus,
       memoryMb: this.memoryMb,
       files,
+      metadata,
     });
     try {
       await this.api.waitStarted(machine.id, machine.instance_id);
@@ -272,6 +306,29 @@ export class FlyMachinesProvider implements ComputeProvider {
   async destroySession(session: ProviderSession): Promise<void> {
     if (!this.api) throw new Error(this.reason ?? "fly-machines provider unavailable");
     await this.api.deleteMachine(session.provider_ref);
+  }
+
+  async listVerificationVms(tenantId: string): Promise<OrphanVerifyVm[]> {
+    if (!this.api) throw new Error(this.reason ?? "fly-machines provider unavailable");
+    const prefix = `cac-${sanitizeTenant(tenantId)}-verify-`;
+    const machines = await this.api.listMachines();
+    return machines
+      .filter((m) => {
+        if (!m.id || m.state === "destroyed") return false;
+        const metaMatch =
+          m.config?.metadata?.cac_purpose === "verify" && m.config?.metadata?.cac_tenant_id === tenantId;
+        const nameMatch =
+          typeof m.name === "string" &&
+          m.name.startsWith(prefix) &&
+          /^[a-f0-9]{16}$/.test(m.name.slice(prefix.length));
+        return metaMatch || nameMatch;
+      })
+      .map((m) => ({ provider_ref: m.id, label: m.name ?? m.id }));
+  }
+
+  async destroyByRef(providerRef: string): Promise<void> {
+    if (!this.api) throw new Error(this.reason ?? "fly-machines provider unavailable");
+    await this.api.deleteMachine(providerRef);
   }
 
   async writeBootstrapFile(session: ProviderSession, file: BootstrapFile): Promise<string> {

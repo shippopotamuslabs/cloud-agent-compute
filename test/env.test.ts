@@ -153,17 +153,22 @@ test("phase 3: setup sessions, dashboard approval gate, publish, checkpoint rest
     const approved = await call("env.get", { environment: "test-env" });
     assert.equal(approved.status, "approved");
 
-    // ---- (b, part 2) publish succeeds after dashboard approval via clean-room verification ----
+    // ---- (b, part 2) publish starts asynchronously and finishes via clean-room verification ----
     const pub = await call("env.publish", { session_id: setupSid });
-    assert.equal(pub.version, 1);
-    assert.equal(pub.status, "published");
+    assert.equal(pub.target_version, 1);
+    assert.equal(pub.status, "publishing");
     assert.equal(pub.strategy, "clean-room-replay");
     assert.equal(pub.script_revision, 2);
     assert.equal(pub.script_sha256, req.script_sha256);
-    assert.equal(typeof pub.verification_duration_ms, "number");
-    const published = await call("env.get", { environment: "test-env" });
+    let published: any = null;
+    for (let i = 0; i < 200; i++) {
+      published = await call("env.get", { environment: "test-env" });
+      if (published.status !== "publishing") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
     assert.equal(published.status, "published");
     assert.equal(published.version, 1);
+    assert.equal(typeof published.published_verification_duration_ms, "number");
     assert.equal(published.published_script, v2Script);
     assert.equal(published.published_script_sha256, req.script_sha256);
     assert.equal(published.script_history[0].published_as_version, null, "rev 1 was never published");

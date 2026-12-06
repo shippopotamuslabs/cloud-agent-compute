@@ -10,13 +10,22 @@ export interface BootstrapFile {
   mode?: string;
 }
 
+export type SessionPurpose = "session" | "verify";
+
 export interface SessionSpec {
   tenant_id: string;
   session_id: string;
   environment: string;
   project: string;
+  /** Distinguishes ordinary sessions from disposable clean-room verification VMs. */
+  purpose?: SessionPurpose;
   /** Optional files staged at VM creation (e.g. Fly Machines config.files). */
   bootstrapFiles?: BootstrapFile[];
+}
+
+export interface OrphanVerifyVm {
+  provider_ref: string;
+  label?: string;
 }
 
 export interface ProviderSession {
@@ -40,4 +49,8 @@ export interface ComputeProvider {
    * into a provisioned session VM and return the guest path where it was placed.
    */
   writeBootstrapFile(session: ProviderSession, file: BootstrapFile): Promise<string>;
+  /** List provider VMs marked as verification VMs for a tenant (for boot-time orphan reaping). */
+  listVerificationVms?(tenantId: string): Promise<OrphanVerifyVm[]>;
+  /** Destroy a verification VM directly by its provider_ref (used by boot-time orphan reaping). */
+  destroyByRef?(providerRef: string): Promise<void>;
 }

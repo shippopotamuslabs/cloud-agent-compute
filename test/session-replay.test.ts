@@ -45,6 +45,19 @@ async function waitForSessionTerminalOrRunning(mcp: McpServer, sessionId: string
   throw new Error(`session ${sessionId} stayed in provisioning past ${timeoutMs}ms`);
 }
 
+async function waitForEnvPublished(mcp: McpServer, environment: string, timeoutMs = 15_000): Promise<any> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const st = parseTool(await mcp.callTool("env.get", { environment }));
+    if (st.status === "published") return st;
+    if (st.status !== "publishing") {
+      throw new Error(`environment ${environment} failed to publish (status: ${st.status}, error: ${st.last_publish_error?.message})`);
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`environment ${environment} stayed in publishing past ${timeoutMs}ms`);
+}
+
 test("async session.create replay: non-blocking provisioning, tool guard, draft isolation, failure/timeout wakes with zero leaked VMs", { timeout: 90_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-replay-local-"));
   const daemon = new Daemon({
@@ -79,6 +92,7 @@ test("async session.create replay: non-blocking provisioning, tool guard, draft 
     assert.equal(app1.status, 201);
     await app1.text();
     await mcp.callTool("env.publish", { session_id: setup.session_id });
+    await waitForEnvPublished(mcp, "async-env");
 
     // Draft v2 and request approval (not published): session.create must still replay v1!
     const v2Script = "#!/bin/bash\necho v2 > version.txt\necho v2only > v2.txt\n";
@@ -131,6 +145,7 @@ test("async session.create replay: non-blocking provisioning, tool guard, draft 
     assert.equal(appFail.status, 201);
     await appFail.text();
     await mcp.callTool("env.publish", { session_id: setupFail.session_id });
+    await waitForEnvPublished(mcp, "fail-replay-env");
     await mcp.callTool("session.stop", { session_id: setupFail.session_id });
 
     // Flip flag so replay fails on session.create
@@ -177,6 +192,7 @@ test("async session.create replay: non-blocking provisioning, tool guard, draft 
     assert.equal(appTo.status, 201);
     await appTo.text();
     await mcp.callTool("env.publish", { session_id: setupTo.session_id });
+    await waitForEnvPublished(mcp, "timeout-replay-env");
     await mcp.callTool("session.stop", { session_id: setupTo.session_id });
 
     writeFileSync(slowFlag, "slow", "utf8");
@@ -221,6 +237,9 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
         liveSprites.set(name, { files: new Map(), cleaned: false });
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ name, status: "running" }));
+      } else if (req.method === "GET" && u.pathname === "/v1/sprites") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ sprites: [...liveSprites.keys()].map((name) => ({ name })), org: null }));
       } else if (req.method === "PUT" && u.pathname.endsWith("/fs/write")) {
         const name = decodeURIComponent(u.pathname.split("/")[3]);
         const path = u.searchParams.get("path") ?? "";
@@ -274,6 +293,8 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
         }
         liveMachines.set(id, { files, cleaned: false });
         res.end(JSON.stringify({ id, instance_id: `inst_${machineSeq}`, state: "created" }));
+      } else if (req.method === "GET" && u.pathname === "/v1/apps/cac-app/machines") {
+        res.end(JSON.stringify([...liveMachines.keys()].map((id) => ({ id, state: "started" }))));
       } else if (req.method === "GET" && u.pathname.endsWith("/wait")) {
         res.end(JSON.stringify({ ok: true, state: "started" }));
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
@@ -334,6 +355,7 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
       body: JSON.stringify({ script_revision: spSet.script_revision, script_sha256: spSet.script_sha256 }),
     }).then((r) => r.text());
     await mcp.callTool("env.publish", { session_id: spSetup.session_id });
+    await waitForEnvPublished(mcp, "sp-replay");
     await mcp.callTool("session.stop", { session_id: spSetup.session_id });
 
     // Provider-mismatch refusal BEFORE creating any VM
@@ -380,6 +402,7 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
       body: JSON.stringify({ script_revision: flSet.script_revision, script_sha256: flSet.script_sha256 }),
     }).then((r) => r.text());
     await mcp.callTool("env.publish", { session_id: flSetup.session_id });
+    await waitForEnvPublished(mcp, "fl-replay");
     await mcp.callTool("session.stop", { session_id: flSetup.session_id });
 
     const flRun = parseTool(await mcp.callTool("session.create", { environment: "fl-replay" }));

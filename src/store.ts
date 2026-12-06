@@ -19,6 +19,7 @@ import {
   type IntentNote,
   type ProcessRecord,
   type SessionEvent,
+  type SessionKind,
   type SessionState,
   type SessionStatus,
   type TodoItem,
@@ -205,6 +206,26 @@ export class EventStore {
       .prepare(`SELECT 1 AS x FROM sessions WHERE tenant_id = ? AND session_id = ?`)
       .get(tenantId, sessionId) as { x: number } | undefined;
     return row !== undefined;
+  }
+
+  getSessionRecord(
+    tenantId: string,
+    sessionId: string,
+  ): { session_id: string; environment: string | null; kind: SessionKind; provider: string } | null {
+    const row = this.db
+      .prepare(
+        `SELECT session_id, environment, kind, provider FROM sessions WHERE tenant_id = ? AND session_id = ?`,
+      )
+      .get(tenantId, sessionId) as
+      | { session_id: string; environment: string | null; kind: string; provider: string }
+      | undefined;
+    if (!row) return null;
+    return {
+      session_id: row.session_id,
+      environment: row.environment,
+      kind: row.kind === "setup" ? "setup" : "run",
+      provider: row.provider,
+    };
   }
 
   listSessions(tenantId: string): string[] {
@@ -602,6 +623,7 @@ export class EventStore {
       published_strategy: null,
       published_verification_duration_ms: null,
       last_publish_error: null,
+      publishing: null,
       script_history: [],
       setup_session_id: null,
       created_at: reg.created_at,
@@ -620,6 +642,7 @@ export class EventStore {
           state.pending_script_sha256 = null;
           state.approved_script_revision = null;
           state.approved_script_sha256 = null;
+          state.publishing = null;
           break;
         case "env.script_updated": {
           if (typeof p.script === "string") {
@@ -644,6 +667,7 @@ export class EventStore {
           state.approved_script_revision = null;
           state.approved_script_sha256 = null;
           state.last_publish_error = null;
+          state.publishing = null;
           break;
         }
         case "env.approval_requested": {
@@ -658,6 +682,7 @@ export class EventStore {
                 : state.script_sha256;
           state.approved_script_revision = null;
           state.approved_script_sha256 = null;
+          state.publishing = null;
           break;
         }
         case "env.approved": {
@@ -674,6 +699,7 @@ export class EventStore {
               typeof p.script_sha256 === "string" ? p.script_sha256 : state.pending_script_sha256;
             state.pending_script_revision = null;
             state.pending_script_sha256 = null;
+            state.publishing = null;
           }
           break;
         }
@@ -682,9 +708,28 @@ export class EventStore {
             state.status = "draft";
             state.pending_script_revision = null;
             state.pending_script_sha256 = null;
+            state.publishing = null;
+          }
+          break;
+        case "env.publish_started":
+          if (state.status === "approved") {
+            state.status = "publishing";
+            state.last_publish_error = null;
+            state.publishing = {
+              script_revision:
+                typeof p.script_revision === "number" ? p.script_revision : state.approved_script_revision,
+              script_sha256:
+                typeof p.script_sha256 === "string" ? p.script_sha256 : state.approved_script_sha256,
+              target_version: typeof p.target_version === "number" ? p.target_version : state.version + 1,
+              provider: typeof p.provider === "string" ? p.provider : state.provider,
+              verify_session_id: typeof p.verify_session_id === "string" ? p.verify_session_id : null,
+              started_at: ev.ts,
+            };
           }
           break;
         case "env.publish_failed":
+          if (state.status === "publishing") state.status = "approved";
+          state.publishing = null;
           state.last_publish_error = {
             message: typeof p.error === "string" ? p.error : "publish verification failed",
             script_revision: typeof p.script_revision === "number" ? p.script_revision : null,
@@ -717,6 +762,7 @@ export class EventStore {
             state.published_verification_duration_ms = p.verification_duration_ms;
           }
           state.last_publish_error = null;
+          state.publishing = null;
           state.pending_script_revision = null;
           state.pending_script_sha256 = null;
           state.approved_script_revision = null;

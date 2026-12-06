@@ -5,10 +5,10 @@
 // Environments use the same clean-room script replay mechanism as every
 // cloud provider: no directory snapshots, no workspace divergence.
 
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { LocalExecChannel } from "../channel.js";
-import type { BootstrapFile, ComputeProvider, ProviderSession, SessionSpec } from "./index.js";
+import type { BootstrapFile, ComputeProvider, OrphanVerifyVm, ProviderSession, SessionSpec } from "./index.js";
 
 export class LocalProvider implements ComputeProvider {
   readonly name = "local";
@@ -31,7 +31,8 @@ export class LocalProvider implements ComputeProvider {
 
   async createSession(spec: SessionSpec): Promise<ProviderSession> {
     if (!this.enabled) throw new Error(`local provider: ${this.unavailableReason()}`);
-    const workdir = join(this.rootDir, "tenants", spec.tenant_id, "sessions", spec.session_id, "workspace");
+    const dirName = spec.purpose === "verify" ? `verify-${spec.session_id}` : spec.session_id;
+    const workdir = join(this.rootDir, "tenants", spec.tenant_id, "sessions", dirName, "workspace");
     mkdirSync(workdir, { recursive: true });
     return { provider_ref: workdir, channel: new LocalExecChannel(workdir) };
   }
@@ -40,6 +41,28 @@ export class LocalProvider implements ComputeProvider {
     const target = basename(session.provider_ref) === "workspace"
       ? dirname(session.provider_ref)
       : session.provider_ref;
+    rmSync(target, { recursive: true, force: true });
+  }
+
+  async listVerificationVms(tenantId: string): Promise<OrphanVerifyVm[]> {
+    const sessionsDir = join(this.rootDir, "tenants", tenantId, "sessions");
+    if (!existsSync(sessionsDir)) return [];
+    const out: OrphanVerifyVm[] = [];
+    for (const entry of readdirSync(sessionsDir)) {
+      if (entry.startsWith("verify-")) {
+        out.push({ provider_ref: join(sessionsDir, entry), label: entry });
+      }
+    }
+    return out;
+  }
+
+  async destroyByRef(providerRef: string): Promise<void> {
+    const tenantsRoot = resolve(this.rootDir, "tenants");
+    const target = resolve(providerRef);
+    const rel = relative(tenantsRoot, target);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel) || !basename(target).startsWith("verify-")) {
+      throw new Error(`local provider: refusing to delete unexpected verification path: ${providerRef}`);
+    }
     rmSync(target, { recursive: true, force: true });
   }
 

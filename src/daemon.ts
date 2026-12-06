@@ -15,6 +15,7 @@ import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
   DEFAULT_TENANT,
   type EnvironmentState,
+  type EventType,
   type SessionEvent,
   type SessionKind,
   type SessionState,
@@ -62,6 +63,15 @@ interface LiveSession {
   provisioningPromise?: Promise<void>;
 }
 
+interface ActivePublish {
+  environment: string;
+  setupSessionId: string;
+  verifySessionId: string;
+  verifyProviderRef?: string;
+  abortController: AbortController;
+  promise?: Promise<void>;
+}
+
 /** Environment names become path segments in checkpoint ids; keep them tame. */
 export function validateEnvironmentName(name: unknown): string {
   if (typeof name !== "string" || name.length === 0) throw new Error("environment name is required");
@@ -83,6 +93,9 @@ export class Daemon {
   readonly tenantId: string;
   private providers = new Map<string, ComputeProvider>();
   private live = new Map<string, LiveSession>();
+  private publishingEnvs = new Map<string, ActivePublish>();
+  private envEventChains = new Map<string, Promise<void>>();
+  private bootSweepPromise: Promise<{ reapedVms: number; failedEnvs: string[] }> | null = null;
   private bootstrapTimeoutMs?: number;
   private bootstrapPollIntervalMs?: number;
 
@@ -110,6 +123,13 @@ export class Daemon {
 
   start(): void {
     this.pump.start();
+    if (!this.bootSweepPromise) {
+      this.bootSweepPromise = this.sweepOrphanedPublishes().catch(() => ({ reapedVms: 0, failedEnvs: [] }));
+    }
+  }
+
+  async waitForBootSweep(): Promise<{ reapedVms: number; failedEnvs: string[] }> {
+    return this.bootSweepPromise ?? { reapedVms: 0, failedEnvs: [] };
   }
 
   async shutdown(): Promise<void> {
@@ -119,6 +139,13 @@ export class Daemon {
         l.abortProvisioning?.abort();
         if (l.provisioningPromise) inflight.push(l.provisioningPromise);
       }
+    }
+    for (const pub of this.publishingEnvs.values()) {
+      pub.abortController.abort();
+      if (pub.promise) inflight.push(pub.promise);
+    }
+    if (this.bootSweepPromise) {
+      inflight.push(this.bootSweepPromise.then(() => undefined));
     }
     if (inflight.length > 0) await Promise.allSettled(inflight);
     this.pump.stop();
@@ -393,6 +420,82 @@ export class Daemon {
     return live;
   }
 
+  /**
+   * Resolve the setup session for env.publish. Works both for live setup
+   * sessions and for persisted setup sessions whose environment is waiting in
+   * `approved` across a daemon restart.
+   */
+  private resolvePublishSetupSession(sessionId: string): { environment: string; sessionId: string } {
+    const live = this.live.get(sessionId);
+    if (live) {
+      if (live.kind !== "setup") {
+        throw new Error(
+          `setup tools require a setup session; session ${sessionId} is a ${live.kind} session (environment setup happens only in sessions started by env.setup_start)`,
+        );
+      }
+      return { environment: live.environment, sessionId };
+    }
+    const reg = this.store.getSessionRecord(this.tenantId, sessionId);
+    if (!reg) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
+    if (reg.kind !== "setup") {
+      throw new Error(
+        `setup tools require a setup session; session ${sessionId} is a ${reg.kind} session (environment setup happens only in sessions started by env.setup_start)`,
+      );
+    }
+    if (!reg.environment) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
+    const envState = this.store.foldEnvironmentState(this.tenantId, reg.environment);
+    if (!envState || envState.setup_session_id !== sessionId) {
+      throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
+    }
+    return { environment: reg.environment, sessionId };
+  }
+
+  /**
+   * Emit one env.* lifecycle event onto a setup session, serialized per
+   * sessionId so background verification and boot sweeps never collide on seq.
+   */
+  private emitEnvEvent(
+    sessionId: string,
+    type: EventType,
+    payload: Record<string, unknown>,
+  ): Promise<SessionEvent> {
+    const prev = this.envEventChains.get(sessionId) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(async () => {
+      let ev: SessionEvent;
+      const live = this.live.get(sessionId);
+      if (live) {
+        ev = live.agent.emitEvent(type, payload);
+        await live.agent.flushEvents();
+      } else {
+        await this.pump.drain();
+        ev = {
+          tenant_id: this.tenantId,
+          session_id: sessionId,
+          seq: this.store.lastSeq(this.tenantId, sessionId) + 1,
+          type,
+          ts: new Date().toISOString(),
+          payload,
+        };
+        await this.broker.publish(ev);
+      }
+      await this.pump.drain();
+      const persisted = this.store
+        .getEvents(this.tenantId, sessionId)
+        .some((e) => e.seq === ev.seq && e.type === type);
+      if (!persisted) throw new Error(`${type} event was not persisted (broker delivery failed)`);
+      return ev;
+    });
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.envEventChains.set(sessionId, tail);
+    void tail.then(() => {
+      if (this.envEventChains.get(sessionId) === tail) this.envEventChains.delete(sessionId);
+    });
+    return run;
+  }
+
   // ---- Phase 3: environment setup flow ----
 
   /**
@@ -418,7 +521,10 @@ export class Daemon {
 
     if (existingEnv) {
       const envState = this.store.foldEnvironmentState(this.tenantId, name);
-      if (envState && (envState.status === "pending_approval" || envState.status === "approved")) {
+      if (
+        envState &&
+        (envState.status === "pending_approval" || envState.status === "approved" || envState.status === "publishing")
+      ) {
         throw new Error(
           `environment ${name} is ${envState.status}; it must be published or rejected before a new setup pass starts`,
         );
@@ -481,6 +587,11 @@ export class Daemon {
       provider: live.provider.name,
     });
     const envState = this.store.foldEnvironmentState(this.tenantId, name);
+    if (this.publishingEnvs.has(name) || envState?.status === "publishing") {
+      throw new Error(
+        `environment ${name} is currently publishing; wait for verification to finish before editing the setup script`,
+      );
+    }
     const revision = (envState?.script_revision ?? 0) + 1;
     const script_sha256 = sha256Hex(script);
     live.agent.emitEvent("env.script_updated", {
@@ -533,28 +644,29 @@ export class Daemon {
   }
 
   /**
-   * Publish the environment via clean-room verification: ONLY from the
-   * approved state. Provisions a fresh disposable VM on the environment's
-   * target provider, delivers the exact approved script (SHA-256 verified),
-   * runs it non-interactively with a scrubbed env (`bash -euo pipefail`,
-   * `DEBIAN_FRONTEND=noninteractive`), and destroys the verification VM in
-   * finally on every outcome. Emits env.published only on exit 0; failures
-   * emit env.publish_failed and keep status approved for retry.
+   * Publish the environment via asynchronous clean-room verification: ONLY
+   * from the approved state. Validates synchronously, records
+   * `env.publish_started` (moving folded status to `publishing`), starts
+   * daemon-owned background verification on a fresh disposable VM, and
+   * returns promptly. Verification destroys the VM in finally on every
+   * outcome and emits either `env.published` or `env.publish_failed` once,
+   * waking the driver through the WakeEngine.
    */
   async publishEnvironment(sessionId: string): Promise<{
     environment: string;
-    version: number;
-    status: string;
+    target_version: number;
+    status: "publishing";
     provider: string;
     strategy: string;
     script_revision: number;
     script_sha256: string;
-    verification_duration_ms: number;
   }> {
-    const live = this.setupSessionFor(sessionId);
-    const name = live.environment;
+    const { environment: name } = this.resolvePublishSetupSession(sessionId);
     const envState = this.store.foldEnvironmentState(this.tenantId, name);
     if (!envState) throw new Error(`unknown environment ${name}`);
+    if (this.publishingEnvs.has(name) || envState.status === "publishing") {
+      throw new Error(`environment ${name} is already publishing; wait for verification to finish`);
+    }
     if (envState.status !== "approved") {
       throw new Error(
         `environment ${name} is not approved (status: ${envState.status}); publish requires dashboard approval first (env.request_approval, then Sean approves)`,
@@ -585,95 +697,295 @@ export class Daemon {
 
     const script = envState.current_script;
     const scriptRevision = envState.script_revision;
-    const version = envState.version + 1;
+    const targetVersion = envState.version + 1;
+    const verifySessionId = randomUUID();
     const verifyNonce = randomUUID().replace(/-/g, "").slice(0, 12);
     const bootstrapFile = makeBootstrapFile(script, verifyNonce);
+    const abortController = new AbortController();
 
-    let verifySession = null;
-    let failureRecorded = false;
+    const activePublish: ActivePublish = {
+      environment: name,
+      setupSessionId: sessionId,
+      verifySessionId,
+      abortController,
+    };
+    this.publishingEnvs.set(name, activePublish);
+
     try {
+      await this.emitEnvEvent(sessionId, "env.publish_started", {
+        environment: name,
+        provider: envState.provider,
+        target_version: targetVersion,
+        script_revision: scriptRevision,
+        script_sha256: currentSha,
+        strategy: PUBLISH_STRATEGY,
+        verify_session_id: verifySessionId,
+      });
+    } catch (err) {
+      if (this.publishingEnvs.get(name) === activePublish) this.publishingEnvs.delete(name);
+      throw err;
+    }
+
+    activePublish.promise = this.runPublishVerification({
+      activePublish,
+      name,
+      setupSessionId: sessionId,
+      provider,
+      providerName: envState.provider,
+      script,
+      expectedSha256: currentSha,
+      scriptRevision,
+      targetVersion,
+      verifySessionId,
+      bootstrapFile,
+      nonce: verifyNonce,
+      signal: abortController.signal,
+    });
+
+    return {
+      environment: name,
+      target_version: targetVersion,
+      status: "publishing",
+      provider: envState.provider,
+      strategy: PUBLISH_STRATEGY,
+      script_revision: scriptRevision,
+      script_sha256: currentSha,
+    };
+  }
+
+  private async runPublishVerification(args: {
+    activePublish: ActivePublish;
+    name: string;
+    setupSessionId: string;
+    provider: ComputeProvider;
+    providerName: string;
+    script: string;
+    expectedSha256: string;
+    scriptRevision: number;
+    targetVersion: number;
+    verifySessionId: string;
+    bootstrapFile: BootstrapFile;
+    nonce: string;
+    signal: AbortSignal;
+  }): Promise<void> {
+    const {
+      activePublish,
+      name,
+      setupSessionId,
+      provider,
+      providerName,
+      script,
+      expectedSha256,
+      scriptRevision,
+      targetVersion,
+      verifySessionId,
+      bootstrapFile,
+      nonce,
+      signal,
+    } = args;
+
+    let verifySession: ProviderSession | null = null;
+    let verifyDestroyed = false;
+    let outcomeEmitted = false;
+
+    const destroyVerifySessionOnce = async (): Promise<void> => {
+      if (verifySession && !verifyDestroyed) {
+        verifyDestroyed = true;
+        await provider.destroySession(verifySession).catch(() => undefined);
+      }
+    };
+
+    const releaseLock = (): void => {
+      if (this.publishingEnvs.get(name) === activePublish) {
+        this.publishingEnvs.delete(name);
+      }
+    };
+
+    const emitFailureOnce = async (detail: {
+      error: string;
+      exitCode: number | null;
+      durationMs: number | null;
+      timedOut: boolean;
+    }): Promise<void> => {
+      if (outcomeEmitted) return;
+      outcomeEmitted = true;
+      await destroyVerifySessionOnce();
+      releaseLock();
+      await this.emitEnvEvent(setupSessionId, "env.publish_failed", {
+        environment: name,
+        provider: providerName,
+        script_revision: scriptRevision,
+        script_sha256: expectedSha256,
+        verify_session_id: verifySessionId,
+        error: detail.error,
+        exit_code: detail.exitCode,
+        duration_ms: detail.durationMs,
+        timed_out: detail.timedOut,
+      }).catch(() => undefined);
+    };
+
+    try {
+      if (signal.aborted) {
+        await emitFailureOnce({
+          error: "publish verification interrupted by daemon shutdown",
+          exitCode: null,
+          durationMs: null,
+          timedOut: false,
+        });
+        return;
+      }
+
       verifySession = await provider.createSession({
         tenant_id: this.tenantId,
-        session_id: randomUUID(),
+        session_id: verifySessionId,
         environment: name,
         project: `${name}-verify`,
+        purpose: "verify",
         bootstrapFiles: [bootstrapFile],
       });
+      activePublish.verifyProviderRef = verifySession.provider_ref;
+
+      if (signal.aborted) {
+        await emitFailureOnce({
+          error: "publish verification interrupted by daemon shutdown",
+          exitCode: null,
+          durationMs: null,
+          timedOut: false,
+        });
+        return;
+      }
+
       const result = await runBootstrapScript({
         provider,
         providerSession: verifySession,
         script,
-        expectedSha256: currentSha,
+        expectedSha256,
         bootstrapFile,
-        nonce: verifyNonce,
+        nonce,
         timeoutMs: this.bootstrapTimeoutMs,
         pollIntervalMs: this.bootstrapPollIntervalMs,
+        signal,
       });
-      if (!result.ok) {
-        const errMsg = result.error ?? `clean-room publish verification failed (exit ${result.exitCode ?? "unknown"})`;
-        live.agent.emitEvent("env.publish_failed", {
-          environment: name,
-          provider: envState.provider,
-          script_revision: scriptRevision,
-          script_sha256: currentSha,
-          error: errMsg,
-          exit_code: result.exitCode,
-          duration_ms: result.durationMs,
-          timed_out: result.timedOut,
+
+      if (signal.aborted || result.aborted) {
+        await emitFailureOnce({
+          error: "publish verification interrupted by daemon shutdown",
+          exitCode: null,
+          durationMs: result.durationMs,
+          timedOut: false,
         });
-        failureRecorded = true;
-        await live.agent.flushEvents();
-        await this.pump.drain();
-        throw new Error(errMsg);
+        return;
       }
 
-      live.agent.emitEvent("env.published", {
+      if (!result.ok) {
+        const errMsg = result.error ?? `clean-room publish verification failed (exit ${result.exitCode ?? "unknown"})`;
+        await emitFailureOnce({
+          error: errMsg,
+          exitCode: result.exitCode,
+          durationMs: result.durationMs,
+          timedOut: result.timedOut,
+        });
+        return;
+      }
+
+      if (outcomeEmitted) return;
+      outcomeEmitted = true;
+      await destroyVerifySessionOnce();
+      releaseLock();
+      await this.emitEnvEvent(setupSessionId, "env.published", {
         environment: name,
-        version,
+        version: targetVersion,
         script,
         script_revision: scriptRevision,
-        script_sha256: currentSha,
-        provider: envState.provider,
+        script_sha256: expectedSha256,
+        provider: providerName,
         strategy: PUBLISH_STRATEGY,
         verification_duration_ms: result.durationMs,
-      });
-      await live.agent.flushEvents();
-      await this.pump.drain();
-      return {
-        environment: name,
-        version,
-        status: "published",
-        provider: envState.provider,
-        strategy: PUBLISH_STRATEGY,
-        script_revision: scriptRevision,
-        script_sha256: currentSha,
-        verification_duration_ms: result.durationMs,
-      };
+        verify_session_id: verifySessionId,
+      }).catch(() => undefined);
     } catch (err) {
-      // If an error occurred before env.publish_failed was emitted (e.g. VM
-      // provision or file delivery failed), record env.publish_failed so
-      // status stays approved and the dashboard displays the error.
-      if (!failureRecorded) {
-        const errMsg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
-        live.agent.emitEvent("env.publish_failed", {
-          environment: name,
-          provider: envState.provider,
-          script_revision: scriptRevision,
-          script_sha256: currentSha,
-          error: errMsg,
+      const errMsg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
+      await emitFailureOnce({
+        error: errMsg,
+        exitCode: null,
+        durationMs: null,
+        timedOut: false,
+      });
+    } finally {
+      await destroyVerifySessionOnce();
+      releaseLock();
+    }
+  }
+
+  /**
+   * Reap any verification VMs orphaned by a previous daemon crash/restart
+   * mid-publish, and fail any environment stuck in `publishing` without an
+   * active in-memory publish task so it returns to `approved` for retry.
+   */
+  async sweepOrphanedPublishes(): Promise<{ reapedVms: number; failedEnvs: string[] }> {
+    const activeRefs = new Set<string>();
+    for (const pub of this.publishingEnvs.values()) {
+      if (pub.verifyProviderRef) activeRefs.add(pub.verifyProviderRef);
+    }
+
+    let reapedVms = 0;
+    for (const provider of this.providers.values()) {
+      if (!provider.available() || !provider.listVerificationVms || !provider.destroyByRef) continue;
+      let vms;
+      try {
+        vms = await provider.listVerificationVms(this.tenantId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes("HTTP 404")) {
+          process.stderr.write(`[cac] boot sweep: failed to list ${provider.name} verification VMs: ${msg}\n`);
+        }
+        continue;
+      }
+      for (const vm of vms) {
+        if (activeRefs.has(vm.provider_ref)) continue;
+        try {
+          await provider.destroyByRef(vm.provider_ref);
+          reapedVms += 1;
+          process.stderr.write(
+            `[cac] boot sweep: reaped orphaned verification VM (${provider.name}: ${vm.label ?? vm.provider_ref})\n`,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          process.stderr.write(
+            `[cac] boot sweep: failed to reap ${provider.name} verification VM ${vm.provider_ref}: ${msg}\n`,
+          );
+        }
+      }
+    }
+
+    const failedEnvs: string[] = [];
+    for (const envState of this.store.listEnvironmentStates(this.tenantId)) {
+      if (envState.status !== "publishing") continue;
+      if (this.publishingEnvs.has(envState.name)) continue;
+      if (!envState.setup_session_id) continue;
+      try {
+        await this.emitEnvEvent(envState.setup_session_id, "env.publish_failed", {
+          environment: envState.name,
+          provider: envState.publishing?.provider ?? envState.provider,
+          script_revision:
+            envState.publishing?.script_revision ?? envState.approved_script_revision ?? envState.script_revision,
+          script_sha256:
+            envState.publishing?.script_sha256 ?? envState.approved_script_sha256 ?? envState.script_sha256,
+          verify_session_id: envState.publishing?.verify_session_id ?? null,
+          error: "publish verification interrupted by daemon restart",
           exit_code: null,
           duration_ms: null,
           timed_out: false,
+          orphaned_on_boot: true,
         });
-        await live.agent.flushEvents().catch(() => undefined);
-        await this.pump.drain().catch(() => undefined);
-      }
-      throw err;
-    } finally {
-      if (verifySession) {
-        await provider.destroySession(verifySession).catch(() => undefined);
+        failedEnvs.push(envState.name);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`[cac] boot sweep: failed to fail stuck publish for ${envState.name}: ${msg}\n`);
       }
     }
+
+    return { reapedVms, failedEnvs };
   }
 
   /**

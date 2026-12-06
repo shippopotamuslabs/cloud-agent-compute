@@ -35,6 +35,7 @@ export const EVENT_TYPES = [
   "env.approval_requested",
   "env.approved",
   "env.rejected",
+  "env.publish_started",
   "env.published",
   "env.publish_failed",
 ] as const;
@@ -133,7 +134,9 @@ export type WakeCondition =
   | "session.failed"
   | "session.waiting"
   | "intent.note_left"
-  | "process.failed";
+  | "process.failed"
+  | "env.published"
+  | "env.publish_failed";
 
 /**
  * A durable wake record: one per triggering event, deduped on
@@ -191,7 +194,7 @@ export interface ExecResult {
 
 // ---- Phase 3: environments ----
 
-export type EnvironmentStatus = "draft" | "pending_approval" | "approved" | "published";
+export type EnvironmentStatus = "draft" | "pending_approval" | "approved" | "publishing" | "published";
 
 /** One recorded version of an environment's setup script. */
 export interface EnvScriptVersion {
@@ -213,6 +216,16 @@ export interface EnvironmentPublishError {
   exit_code: number | null;
   duration_ms: number | null;
   at: string;
+}
+
+/** In-flight publish verification metadata recorded by env.publish_started. */
+export interface EnvironmentPublishingInfo {
+  script_revision: number | null;
+  script_sha256: string | null;
+  target_version: number | null;
+  provider: string | null;
+  verify_session_id: string | null;
+  started_at: string;
 }
 
 /**
@@ -259,6 +272,8 @@ export interface EnvironmentState {
   published_verification_duration_ms: number | null;
   /** Last publish verification failure (cleared when a subsequent publish or script update occurs). */
   last_publish_error: EnvironmentPublishError | null;
+  /** In-flight publish verification metadata (non-null while status is "publishing"). */
+  publishing: EnvironmentPublishingInfo | null;
   /** Every recorded script revision, oldest first. */
   script_history: EnvScriptVersion[];
   /** Session id of the most recent setup session for this environment. */

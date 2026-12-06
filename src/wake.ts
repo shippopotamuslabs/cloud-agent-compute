@@ -21,6 +21,8 @@
 //  - process.exited with a nonzero exit code while -> "process.failed"
 //    the session is still live (folded status
 //    running / idle / waiting)
+//  - env.published event                           -> "env.published"
+//  - env.publish_failed event                      -> "env.publish_failed"
 //
 // The process trigger is deliberately simple, and its simplification is
 // this: the exit is usually *discovered* by a refresh during a later
@@ -125,8 +127,33 @@ export class WakeEngine {
         };
         break;
       }
+      case "env.published":
+        condition = "env.published";
+        detail = {
+          ...(typeof p.environment === "string" ? { environment: p.environment } : {}),
+          ...(typeof p.version === "number" ? { version: p.version } : {}),
+          ...(typeof p.provider === "string" ? { provider: p.provider } : {}),
+          ...(typeof p.script_revision === "number" ? { script_revision: p.script_revision } : {}),
+          ...(typeof p.script_sha256 === "string" ? { script_sha256: p.script_sha256 } : {}),
+          ...(typeof p.verification_duration_ms === "number"
+            ? { verification_duration_ms: p.verification_duration_ms }
+            : {}),
+        };
+        break;
+      case "env.publish_failed":
+        condition = "env.publish_failed";
+        detail = {
+          ...(typeof p.environment === "string" ? { environment: p.environment } : {}),
+          ...(typeof p.provider === "string" ? { provider: p.provider } : {}),
+          ...(typeof p.script_revision === "number" ? { script_revision: p.script_revision } : {}),
+          ...(typeof p.script_sha256 === "string" ? { script_sha256: p.script_sha256 } : {}),
+          ...(typeof p.error === "string" ? { error: p.error } : {}),
+          ...(typeof p.exit_code === "number" || p.exit_code === null ? { exit_code: p.exit_code } : {}),
+          ...(typeof p.timed_out === "boolean" ? { timed_out: p.timed_out } : {}),
+        };
+        break;
       default:
-        return; // heartbeats, tool calls, todos, messages, env.* — never wake
+        return; // heartbeats, tool calls, todos, messages, env.setup_started/script_updated/approval_requested/approved/rejected/publish_started — never wake
     }
     if (!condition) return;
     const inserted = this.store.insertWakeRecord({

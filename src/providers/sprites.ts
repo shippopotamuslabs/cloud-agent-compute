@@ -30,7 +30,7 @@
 import { readFileSync } from "node:fs";
 import type { ExecChannel } from "../channel.js";
 import type { ExecResult } from "../types.js";
-import type { BootstrapFile, ComputeProvider, ProviderSession, SessionSpec } from "./index.js";
+import type { BootstrapFile, ComputeProvider, OrphanVerifyVm, ProviderSession, SessionSpec } from "./index.js";
 
 export interface SpritesOptions {
   token?: string;
@@ -257,19 +257,23 @@ class SpritesApi {
   }
 }
 
-function spriteNameFor(spec: SessionSpec): string {
-  // Sprites rejects names that end in a hyphen ("invalid sprite name
-  // format", learned live 2026-12-05: a 24-char UUID slice ends mid-group
-  // on a '-'). Build the unique part from hex digits only, and trim the
-  // tenant segment, so the name always starts and ends alphanumeric.
-  const tenant = spec.tenant_id
+function sanitizeTenant(tenantId: string): string {
+  return tenantId
     .toLowerCase()
     .replace(/[^a-z0-9-]/g, "-")
     .replace(/-+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 16);
+}
+
+function spriteNameFor(spec: SessionSpec): string {
+  // Sprites rejects names that end in a hyphen ("invalid sprite name
+  // format", learned live 2026-12-05: a 24-char UUID slice ends mid-group
+  // on a '-'). Build the unique part from hex digits only, and trim the
+  // tenant segment, so the name always starts and ends alphanumeric.
+  const tenant = sanitizeTenant(spec.tenant_id);
   const unique = spec.session_id.replace(/[^a-f0-9]/gi, "").toLowerCase().slice(0, 16);
-  return `cac-${tenant}-${unique}`;
+  return spec.purpose === "verify" ? `cac-${tenant}-verify-${unique}` : `cac-${tenant}-${unique}`;
 }
 
 export class SpritesProvider implements ComputeProvider {
@@ -337,6 +341,20 @@ export class SpritesProvider implements ComputeProvider {
   async destroySession(session: ProviderSession): Promise<void> {
     if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
     await this.api.deleteSprite(session.provider_ref);
+  }
+
+  async listVerificationVms(tenantId: string): Promise<OrphanVerifyVm[]> {
+    if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
+    const prefix = `cac-${sanitizeTenant(tenantId)}-verify-`;
+    const { sprites } = await this.api.listSprites();
+    return sprites
+      .filter((s) => typeof s.name === "string" && s.name.startsWith(prefix) && /^[a-f0-9]{16}$/.test(s.name.slice(prefix.length)))
+      .map((s) => ({ provider_ref: s.name, label: s.name }));
+  }
+
+  async destroyByRef(providerRef: string): Promise<void> {
+    if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
+    await this.api.deleteSprite(providerRef);
   }
 
   async writeBootstrapFile(session: ProviderSession, file: BootstrapFile): Promise<string> {

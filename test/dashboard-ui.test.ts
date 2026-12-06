@@ -84,7 +84,7 @@ test("dashboard and login page apply dark/light gospel palette, glass header, an
     assert.ok(dashHtml.includes("Appends a note to this session's event log for Tensor to read on its next turn."));
 
     // UI/UX polish: status pills, live indicator, todos, exit colors, focus rings, skip link, phone responsive
-    for (const st of ["provisioning", "running", "waiting", "done", "failed", "stopped"]) {
+    for (const st of ["provisioning", "running", "waiting", "done", "failed", "stopped", "publishing"]) {
       assert.ok(dashHtml.includes(`.st-${st}`), `status pill style .st-${st}`);
     }
     assert.ok(dashHtml.includes("live-dot"), "SSE live indicator dot");
@@ -315,6 +315,26 @@ test("dashboard client routes isolate pages, support back navigation, dedupe env
             created_at: "2026-12-06T02:00:00Z",
             updated_at: "2026-12-06T02:10:00Z",
           },
+          {
+            name: "verifying-env",
+            provider: "sprites",
+            status: "publishing",
+            version: 0,
+            current_script: "#!/bin/sh\napt-get update\n",
+            script_revision: 1,
+            script_sha256: "c".repeat(64),
+            publishing: {
+              script_revision: 1,
+              script_sha256: "c".repeat(64),
+              target_version: 1,
+              provider: "sprites",
+              verify_session_id: "verify-1234",
+              started_at: "2026-12-06T02:15:00Z",
+            },
+            script_history: [{ script_revision: 1, script: "#!/bin/sh\napt-get update\n", ts: "2026-12-06T02:14:00Z", published_as_version: null }],
+            created_at: "2026-12-06T02:14:00Z",
+            updated_at: "2026-12-06T02:15:00Z",
+          },
         ];
       }
       if (path === "/api/system") {
@@ -421,13 +441,18 @@ test("dashboard client routes isolate pages, support back navigation, dedupe env
     assert.equal(navEnvs.getAttribute("aria-current"), "page");
     assert.equal(navSessions.classList.contains("active"), false);
 
-    // Verify dedupe: "default" appears once, "android" appears once (v1 published version kept)
+    // Verify dedupe: "default", "android" (v1 published kept), and "verifying-env" (publishing state)
     const envSection = mainNode.children[0];
     const envBody = envSection.children[1];
-    assert.equal(envBody.children.length, 2, "two unique environments rendered once each");
+    assert.equal(envBody.children.length, 3, "three unique environments rendered once each");
     const renderedNames = envBody.children.map((card: any) => card.children[0].children[0].textContent);
-    assert.deepEqual(renderedNames, ["default", "android"]);
+    assert.deepEqual(renderedNames, ["default", "android", "verifying-env"]);
     assert.ok(collectText(envBody.children[1]).includes("v1 published"), "dedupe picks higher version");
+    const pubCardText = collectText(envBody.children[2]);
+    assert.ok(pubCardText.includes("publishing"), "renders publishing status badge");
+    assert.ok(pubCardText.includes("Clean-room verification running"), "renders publishing banner");
+    assert.ok(pubCardText.includes("Verifying script"), "renders verifying script label");
+    assert.equal(pubCardText.includes("Approve"), false, "no Approve button while publishing");
 
     // 3. Click "System" nav link -> client-side route to /system, renders ONLY System
     fetchedPaths.length = 0;
@@ -483,7 +508,7 @@ test("dashboard client routes isolate pages, support back navigation, dedupe env
     pendingResponses[1].resolve(dataForPath("/api/environments"));
     await Promise.all([p1, p2]);
     assert.deepEqual(sectionTitles(mainNode), ["Environments"]);
-    assert.equal(mainNode.children[0].children[1].children.length, 2);
+    assert.equal(mainNode.children[0].children[1].children.length, 3);
 
     // 7. Stale cross-route fetch does not overwrite new route
     pendingResponses = [];

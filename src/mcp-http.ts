@@ -29,6 +29,7 @@ function bearerMatches(req: IncomingMessage, expected: string): boolean {
 }
 
 function sendJson(res: ServerResponse, status: number, value: unknown): void {
+  if (res.writableEnded || res.destroyed) return;
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
   res.end(JSON.stringify(value));
 }
@@ -88,8 +89,10 @@ export async function handleMcpHttpRequest(
   const out = await mcp.handleJsonRpc(parsed as Parameters<McpServer["handleJsonRpc"]>[0]);
   if (out === null) {
     // Notification: accepted, no body (Streamable HTTP contract).
-    res.writeHead(202, { "cache-control": "no-store" });
-    res.end();
+    if (!res.writableEnded && !res.destroyed) {
+      res.writeHead(202, { "cache-control": "no-store" });
+      res.end();
+    }
     return;
   }
   sendJson(res, 200, out);
