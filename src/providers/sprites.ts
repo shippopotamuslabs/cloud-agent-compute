@@ -112,7 +112,7 @@ export class SpritesExecChannel implements ExecChannel {
     private api: SpritesApi,
   ) {}
 
-  async run(command: string, opts: { input?: string; timeout_ms?: number } = {}): Promise<ExecResult> {
+  async run(command: string, opts: { input?: string; timeout_ms?: number; signal?: AbortSignal } = {}): Promise<ExecResult> {
     // mkdir -p first, always: on a fresh sprite the workspace does not
     // exist yet, so a bare `cd` prefix deadlocks the bootstrap (learned
     // live 2026-12-05 — createSession's own mkdir call cd'd into the
@@ -125,7 +125,7 @@ export class SpritesExecChannel implements ExecChannel {
       const b64 = Buffer.from(opts.input, "utf8").toString("base64");
       full = `printf '%s' '${b64}' | base64 -d > /tmp/.cac-stdin && ${full} < /tmp/.cac-stdin`;
     }
-    return this.api.exec(this.spriteName, full, opts.timeout_ms);
+    return this.api.exec(this.spriteName, full, opts.timeout_ms, opts.signal);
   }
 }
 
@@ -240,20 +240,39 @@ class SpritesApi {
    * The request body is empty; the response is the framed octet stream
    * parsed by parseSpritesExecFrames.
    */
-  async exec(name: string, command: string, timeoutMs?: number): Promise<ExecResult> {
+  async exec(name: string, command: string, timeoutMs?: number, signal?: AbortSignal): Promise<ExecResult> {
+    if (signal?.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
     const params = new URLSearchParams();
     for (const part of ["bash", "-c", command]) params.append("cmd", part);
     const url = `${this.baseUrl}/v1/sprites/${encodeURIComponent(name)}/exec?${params.toString()}`;
-    const res = await this.fetchWithTimeout(url, { method: "POST", body: "" }, timeoutMs);
-    const raw = Buffer.from(await res.arrayBuffer());
-    if (res.status < 200 || res.status >= 300) {
-      return {
-        stdout: "",
-        stderr: `sprites exec failed: HTTP ${res.status}: ${raw.toString("utf8").slice(0, 300)}`,
-        exit_code: 1,
-      };
+    const ctrl = new AbortController();
+    const onAbort = () => ctrl.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    // Keep the timer armed across both response headers and streaming body
+    // download so a long attached exec still enforces its timeout.
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs ?? this.timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.token}` },
+        body: "",
+        signal: ctrl.signal,
+      });
+      const raw = Buffer.from(await res.arrayBuffer());
+      if (res.status < 200 || res.status >= 300) {
+        return {
+          stdout: "",
+          stderr: `sprites exec failed: HTTP ${res.status}: ${raw.toString("utf8").slice(0, 300)}`,
+          exit_code: 1,
+        };
+      }
+      return parseSpritesExecFrames(raw);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
     }
-    return parseSpritesExecFrames(raw);
   }
 }
 
@@ -278,6 +297,8 @@ function spriteNameFor(spec: SessionSpec): string {
 
 export class SpritesProvider implements ComputeProvider {
   readonly name = "sprites";
+  readonly bootstrapStrategy = "attached" as const;
+  readonly requiresBackgroundKeepalive = true;
   private api: SpritesApi | null;
   private reason: string | null;
 

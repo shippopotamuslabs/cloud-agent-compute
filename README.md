@@ -411,6 +411,7 @@ runtime.
 | `CAC_TENANT_ID` | `tenantId` | tenant id stamped on every entity | `default` |
 | `CAC_NO_STDIO` | `noStdio` | `1` = service mode (no stdio MCP; disables `local` provider unless opted in) | `false` |
 | `CAC_ENABLE_LOCAL_PROVIDER` | — | `1` = allow the `local` provider in service mode (`CAC_NO_STDIO=1`) | unset |
+| `CAC_ENV_BOOTSTRAP_TIMEOUT_MS` | `bootstrapTimeoutMs` | clean-room environment bootstrap timeout (ms) for publish and session replay | `600000` |
 | `CAC_BROKER` | `broker.type` | `cloudflare` for Cloudflare Queues; anything else = local SQLite broker | `local` |
 | `CAC_CF_API_TOKEN` | `broker.cloudflare.apiToken` | Cloudflare token (Queues Edit) | unset |
 | `CAC_CF_TOKEN_FILE` | `broker.cloudflare.tokenFile` | file to read the Cloudflare token from instead | unset |

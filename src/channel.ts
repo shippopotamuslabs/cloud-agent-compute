@@ -10,7 +10,7 @@ import type { ExecResult } from "./types.js";
 export interface ExecChannel {
   /** Absolute path of the session workspace inside the environment. */
   readonly workdir: string;
-  run(command: string, opts?: { input?: string; timeout_ms?: number }): Promise<ExecResult>;
+  run(command: string, opts?: { input?: string; timeout_ms?: number; signal?: AbortSignal }): Promise<ExecResult>;
 }
 
 const MAX_OUTPUT = 1_000_000; // cap captured output at ~1 MB per stream
@@ -19,8 +19,11 @@ const MAX_OUTPUT = 1_000_000; // cap captured output at ~1 MB per stream
 export class LocalExecChannel implements ExecChannel {
   constructor(readonly workdir: string) {}
 
-  run(command: string, opts: { input?: string; timeout_ms?: number } = {}): Promise<ExecResult> {
-    return new Promise((resolve) => {
+  run(command: string, opts: { input?: string; timeout_ms?: number; signal?: AbortSignal } = {}): Promise<ExecResult> {
+    if (opts.signal?.aborted) {
+      return Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
+    }
+    return new Promise((resolve, reject) => {
       // Scrubbed environment: a local session must never inherit the
       // daemon's own env, which carries every provider/dashboard
       // credential. Only the handful of vars a shell session needs.
@@ -34,13 +37,27 @@ export class LocalExecChannel implements ExecChannel {
       let stdout = "";
       let stderr = "";
       let settled = false;
+      const onAbort = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          child.kill("SIGKILL");
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        }
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", onAbort);
+      };
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
+          opts.signal?.removeEventListener("abort", onAbort);
           child.kill("SIGKILL");
           resolve({ stdout, stderr: stderr + "\n[ cac: command timed out ]", exit_code: 124 });
         }
       }, opts.timeout_ms ?? 120_000);
+      opts.signal?.addEventListener("abort", onAbort, { once: true });
       child.stdout.on("data", (d: Buffer) => {
         if (stdout.length < MAX_OUTPUT) stdout += d.toString("utf8");
       });
@@ -50,14 +67,14 @@ export class LocalExecChannel implements ExecChannel {
       child.on("error", (err) => {
         if (!settled) {
           settled = true;
-          clearTimeout(timer);
+          cleanup();
           resolve({ stdout, stderr: stderr + String(err), exit_code: 127 });
         }
       });
       child.on("close", (code) => {
         if (!settled) {
           settled = true;
-          clearTimeout(timer);
+          cleanup();
           resolve({ stdout, stderr, exit_code: code ?? 1 });
         }
       });

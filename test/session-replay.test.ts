@@ -251,7 +251,9 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
         const shell = u.searchParams.getAll("cmd")[2] ?? "";
         const sp = liveSprites.get(name);
         res.setHeader("Content-Type", "application/octet-stream");
-        if (shell.includes("setsid bash -c")) {
+        if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) {
+          res.end(framed({}, failSpriteRunReplay ? 9 : 0));
+        } else if (shell.includes("setsid bash -c")) {
           res.end(framed({ stdout: "9001\n" }, 0));
         } else if (shell.includes('echo "EXIT')) {
           res.end(framed({ stdout: `EXIT ${failSpriteRunReplay ? 9 : 0}\n` }, 0));

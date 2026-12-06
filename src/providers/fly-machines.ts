@@ -69,7 +69,9 @@ class FlyMachinesApi {
     path: string,
     body?: unknown,
     timeoutMs?: number,
+    signal?: AbortSignal,
   ): Promise<{ status: number; text: string }> {
+    const timeoutSig = AbortSignal.timeout(timeoutMs ?? this.timeoutMs);
     const res = await fetch(`${this.appBase}${path}`, {
       method,
       headers: {
@@ -77,7 +79,7 @@ class FlyMachinesApi {
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs ?? this.timeoutMs),
+      signal: signal ? AbortSignal.any([timeoutSig, signal]) : timeoutSig,
     });
     return { status: res.status, text: await res.text() };
   }
@@ -129,7 +131,7 @@ class FlyMachinesApi {
     }
   }
 
-  async exec(id: string, command: string, timeoutMs?: number): Promise<ExecResult> {
+  async exec(id: string, command: string, timeoutMs?: number, signal?: AbortSignal): Promise<ExecResult> {
     const effectiveMs = timeoutMs ?? 60_000;
     const timeoutSec = Math.max(1, Math.ceil(effectiveMs / 1000));
     const res = await this.requestJson(
@@ -137,6 +139,7 @@ class FlyMachinesApi {
       `/${encodeURIComponent(id)}/exec`,
       { command: ["bash", "-c", command], timeout: timeoutSec },
       Math.max(this.timeoutMs, timeoutSec * 1000 + 5_000),
+      signal,
     );
     if (res.status < 200 || res.status >= 300) {
       return {
@@ -184,13 +187,13 @@ export class FlyMachinesExecChannel implements ExecChannel {
     private api: FlyMachinesApi,
   ) {}
 
-  async run(command: string, opts: { input?: string; timeout_ms?: number } = {}): Promise<ExecResult> {
+  async run(command: string, opts: { input?: string; timeout_ms?: number; signal?: AbortSignal } = {}): Promise<ExecResult> {
     let full = `mkdir -p "${this.workdir}" && cd "${this.workdir}" && ${command}`;
     if (opts.input !== undefined) {
       const b64 = Buffer.from(opts.input, "utf8").toString("base64");
       full = `printf '%s' '${b64}' | base64 -d > /tmp/.cac-stdin && ${full} < /tmp/.cac-stdin`;
     }
-    return this.api.exec(this.machineId, full, opts.timeout_ms);
+    return this.api.exec(this.machineId, full, opts.timeout_ms, opts.signal);
   }
 }
 
@@ -213,6 +216,8 @@ function machineNameFor(spec: SessionSpec): string {
 
 export class FlyMachinesProvider implements ComputeProvider {
   readonly name = "fly-machines";
+  readonly bootstrapStrategy = "detached" as const;
+  readonly requiresBackgroundKeepalive = false;
   private api: FlyMachinesApi | null;
   private reason: string | null;
   private region?: string;

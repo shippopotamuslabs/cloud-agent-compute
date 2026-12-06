@@ -135,6 +135,7 @@ export class Daemon {
   async shutdown(): Promise<void> {
     const inflight: Promise<void>[] = [];
     for (const l of this.live.values()) {
+      inflight.push(l.agent.close());
       if (l.provisioning) {
         l.abortProvisioning?.abort();
         if (l.provisioningPromise) inflight.push(l.provisioningPromise);
@@ -273,7 +274,12 @@ export class Daemon {
       throw err;
     }
     const outbox = new Outbox(this.broker, this.tenantId, session_id);
-    const agent = new SessionAgent(providerSession.channel, outbox, session_id);
+    const agent = new SessionAgent(providerSession.channel, outbox, session_id, {
+      keepaliveForBackground: Boolean(provider.requiresBackgroundKeepalive),
+      onBackgroundProcessesUpdated: () => {
+        void this.pump.drain().catch(() => undefined);
+      },
+    });
     const abortController = isAsyncBootstrap ? new AbortController() : undefined;
     const liveEntry: LiveSession = {
       agent,
@@ -558,7 +564,12 @@ export class Daemon {
         kind: "setup",
       });
       const outbox = new Outbox(this.broker, this.tenantId, session_id);
-      const agent = new SessionAgent(providerSession.channel, outbox, session_id);
+      const agent = new SessionAgent(providerSession.channel, outbox, session_id, {
+        keepaliveForBackground: Boolean(provider.requiresBackgroundKeepalive),
+        onBackgroundProcessesUpdated: () => {
+          void this.pump.drain().catch(() => undefined);
+        },
+      });
       this.live.set(session_id, { agent, provider, providerSession, kind: "setup", environment: name });
       agent.emitCreated({ environment: name, project: name, provider: providerName, kind: "setup" });
       agent.emitEvent("env.setup_started", { environment: name, provider: providerName });
@@ -1117,6 +1128,7 @@ export class Daemon {
       }
       if (!this.live.has(sessionId)) return;
     }
+    await live.agent.close();
     live.agent.emitState("stopped");
     await live.agent.flushEvents();
     await this.pump.drain();

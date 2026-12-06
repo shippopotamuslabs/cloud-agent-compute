@@ -4,12 +4,14 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { DEFAULT_BOOTSTRAP_TIMEOUT_MS } from "./env-bootstrap.js";
 import { resolveEnvWithDeprecation } from "./env.js";
 
 export interface CacConfigFile {
   dataDir?: string;
   tenantId?: string;
   noStdio?: boolean;
+  bootstrapTimeoutMs?: number;
   broker?: {
     type?: "local" | "cloudflare";
     cloudflare?: {
@@ -55,6 +57,7 @@ export interface CacConfig {
   dataDir: string;
   tenantId: string;
   noStdio: boolean;
+  bootstrapTimeoutMs: number;
   broker: {
     type: "local" | "cloudflare";
     cloudflare: {
@@ -140,6 +143,9 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
   out.dataDir = optionalString(raw, "dataDir", "root");
   out.tenantId = optionalString(raw, "tenantId", "root");
   out.noStdio = optionalBoolean(raw, "noStdio", "root");
+  if (raw.bootstrapTimeoutMs !== undefined) {
+    out.bootstrapTimeoutMs = parseTimeoutMs(raw.bootstrapTimeoutMs, "bootstrapTimeoutMs");
+  }
 
   if (raw.broker !== undefined) {
     if (!isRecord(raw.broker)) throw new Error("config error: broker must be an object");
@@ -319,11 +325,17 @@ export function loadConfig(opts?: {
       ? parseTimeoutMs(env.CAC_WAKE_WEBHOOK_TIMEOUT_MS, "CAC_WAKE_WEBHOOK_TIMEOUT_MS")
       : (file.wake?.webhookTimeoutMs ?? 5000);
 
+  const bootstrapTimeoutMs =
+    env.CAC_ENV_BOOTSTRAP_TIMEOUT_MS !== undefined && env.CAC_ENV_BOOTSTRAP_TIMEOUT_MS !== ""
+      ? parseTimeoutMs(env.CAC_ENV_BOOTSTRAP_TIMEOUT_MS, "CAC_ENV_BOOTSTRAP_TIMEOUT_MS")
+      : (file.bootstrapTimeoutMs ?? DEFAULT_BOOTSTRAP_TIMEOUT_MS);
+
   return {
     configFile,
     dataDir: nonEmpty(env.CAC_DATA_DIR) ?? file.dataDir ?? join(cwd, ".data"),
     tenantId: nonEmpty(env.CAC_TENANT_ID) ?? file.tenantId ?? "default",
     noStdio: env.CAC_NO_STDIO !== undefined ? env.CAC_NO_STDIO === "1" : (file.noStdio ?? false),
+    bootstrapTimeoutMs,
     broker: {
       type: brokerType,
       cloudflare: {
@@ -383,6 +395,7 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
     dataDir: cfg.dataDir,
     tenantId: cfg.tenantId,
     noStdio: cfg.noStdio,
+    bootstrapTimeoutMs: cfg.bootstrapTimeoutMs,
     broker: {
       type: cfg.broker.type,
       cloudflare: {
