@@ -45,6 +45,20 @@ cac-daemon at sprites.dev/account), not the token Muse's connector uses.
 
 ## 3. Deploy
 
+From a prebuilt GHCR image (recommended — no local build or tarball upload):
+
+```sh
+fly deploy --image ghcr.io/shippopotamuslabs/cloud-agent-compute:<tag> -a browntown-cac-daemon
+```
+
+> **One-time GHCR setup:** After the first `v*` tag push publishes the image,
+> a `shippopotamuslabs` org admin must flip the `cloud-agent-compute` package
+> visibility from Private to **Public** in GitHub's package settings so Fly.io
+> can pull it without registry credentials (the Actions workflow cannot change
+> package visibility itself).
+
+Or, to build directly from a local checkout:
+
 ```sh
 fly deploy -a browntown-cac-daemon
 ```
