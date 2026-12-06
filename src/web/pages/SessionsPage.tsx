@@ -1,12 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   computeSessionCounts,
   filterSessions,
   sortSessions,
   sortSessionsByActivity,
 } from "../../dashboard-format.js";
-import { api } from "../api.js";
-import { CopyButton } from "../components/CopyButton.js";
+import { api, copyToClipboard } from "../api.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import { StatusBadge } from "../components/StatusBadge.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
@@ -83,7 +82,73 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
   const [filter, setFilter] = useState<SessionsFilterState>(() => parseSessionsFilterFromSearch(urlSearch));
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const [busySessionId, setBusySessionId] = useState<string | null>(null);
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [openMenuSessionId, setOpenMenuSessionId] = useState<string | null>(null);
+  const [menuOpenUp, setMenuOpenUp] = useState(false);
   const reqSeqRef = useRef(0);
+
+  const toggleExpanded = useCallback((sessionId: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(sessionId)) next.delete(sessionId);
+      else next.add(sessionId);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (openMenuSessionId === null) return;
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const menuId = target?.closest("[data-row-menu-id]")?.getAttribute("data-row-menu-id");
+      if (menuId !== openMenuSessionId) {
+        setOpenMenuSessionId(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpenMenuSessionId(null);
+      }
+    };
+    document.addEventListener("click", onDocClick);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("click", onDocClick);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openMenuSessionId]);
+
+  const handleCopyId = useCallback(
+    async (sessionId: string) => {
+      setOpenMenuSessionId(null);
+      try {
+        const ok = await copyToClipboard(sessionId);
+        if (ok) showToast("Copied to clipboard.", "ok");
+        else showToast("Copy unavailable in this browser context.", "err");
+      } catch {
+        showToast("Copy unavailable in this browser context.", "err");
+      }
+    },
+    [showToast],
+  );
+
+  const handleOpenMenuToggle = useCallback(
+    (sessionId: string, triggerEl: HTMLElement) => {
+      if (openMenuSessionId === sessionId) {
+        setOpenMenuSessionId(null);
+        return;
+      }
+      const rect = triggerEl.getBoundingClientRect();
+      setMenuOpenUp(
+        typeof window !== "undefined" &&
+          window.innerHeight > 0 &&
+          rect.bottom > 0 &&
+          rect.bottom + 120 > window.innerHeight,
+      );
+      setOpenMenuSessionId(sessionId);
+    },
+    [openMenuSessionId],
+  );
 
   useEffect(() => {
     setFilter(parseSessionsFilterFromSearch(urlSearch));
@@ -199,7 +264,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
   const filteredFlag = isSessionsFiltered(filter);
 
   return (
-    <section>
+    <section className="sessions-section">
       <h2>Sessions</h2>
       <div className="body">
         {waitingSessions.length > 0 && (
@@ -437,28 +502,26 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
               </button>
             </div>
           ) : (
-            <div className="table-wrap">
+            <div className="table-wrap sessions-table-wrap">
               <table className="sessions-table">
                 <colgroup>
                   <col className="col-status" />
                   <col className="col-project" />
                   <col className="col-env" />
-                  <col className="col-provider" />
-                  <col className="col-activity" />
-                  <col className="col-events" />
                   <col className="col-session" />
+                  <col className="col-activity" />
                   <col className="col-actions" />
                 </colgroup>
                 <thead>
                   <tr>
-                    <th>Status</th>
-                    <th>Project</th>
-                    <th>Environment</th>
-                    <th>Provider</th>
-                    <th>Last activity</th>
-                    <th className="col-events">Events</th>
-                    <th>Session</th>
-                    <th className="col-actions">Actions</th>
+                    <th className="col-status">Status</th>
+                    <th className="col-project">Project</th>
+                    <th className="col-env">Environment</th>
+                    <th className="col-session">Session</th>
+                    <th className="col-activity">Last activity</th>
+                    <th className="col-actions">
+                      <span className="sr-only">Actions</span>
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
@@ -471,110 +534,223 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
                           ? `Todos: ${sess.todo_progress.done}/${sess.todo_progress.total}`
                           : "";
                     const isBusy = busySessionId === sess.session_id;
+                    const isExpanded = expandedIds.has(sess.session_id);
+                    const isMenuOpen = openMenuSessionId === sess.session_id;
+                    const shortId = sess.session_id.slice(0, 8);
+                    const kindLabel =
+                      sess.kind === "setup" ? "Setup" : sess.kind === "run" ? "Run" : sess.kind || "Run";
+                    const rowClass = [
+                      "session-row",
+                      isExpanded ? "is-expanded" : "",
+                      isMenuOpen ? "menu-open" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ");
                     return (
-                      <tr key={sess.session_id}>
-                        <td data-label="Status">
-                          <div className="status-stack">
-                            <StatusBadge status={sess.status} />
-                            {sess.live && <span className="tag tag-live">Live VM</span>}
-                            {sess.kind === "setup" && <span className="tag tag-setup">Setup</span>}
-                            {sess.archived && <span className="tag tag-archived">Archived</span>}
-                          </div>
-                        </td>
-                        <td data-label="Project" className="col-project">
-                          {sess.project ? (
-                            <span className="cell-trunc" title={sess.project}>
-                              {sess.project}
-                            </span>
-                          ) : (
-                            <span className="muted">-</span>
-                          )}
-                          {subText && (
-                            <div className="subline" title={subText}>
-                              {subText}
+                      <Fragment key={sess.session_id}>
+                        <tr
+                          className={rowClass}
+                          onClick={(e) => {
+                            if (
+                              (e.target as HTMLElement | null)?.closest(
+                                "a, button, [role='menu'], [role='menuitem'], input, select",
+                              )
+                            ) {
+                              return;
+                            }
+                            toggleExpanded(sess.session_id);
+                          }}
+                        >
+                          <td data-label="Status" className="col-status">
+                            <div className="status-cell">
+                              <button
+                                type="button"
+                                className="btn-ghost row-expand-btn"
+                                aria-expanded={isExpanded}
+                                aria-label={`${isExpanded ? "Collapse" : "Expand"} details for session ${shortId}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleExpanded(sess.session_id);
+                                }}
+                              >
+                                <svg
+                                  className="row-chevron"
+                                  width="14"
+                                  height="14"
+                                  viewBox="0 0 16 16"
+                                  aria-hidden="true"
+                                >
+                                  <path
+                                    d="M6 3.5L10.5 8L6 12.5"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth="1.75"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  />
+                                </svg>
+                              </button>
+                              <div className="status-stack">
+                                <StatusBadge status={sess.status} />
+                                {sess.live && <span className="tag tag-live">Live VM</span>}
+                                {sess.kind === "setup" && <span className="tag tag-setup">Setup</span>}
+                                {sess.archived && <span className="tag tag-archived">Archived</span>}
+                              </div>
                             </div>
-                          )}
-                        </td>
-                        <td data-label="Environment">
-                          {!sess.environment ? (
-                            <span className="muted">-</span>
-                          ) : sess.environment !== "default" ? (
-                            <a
-                              className="cell-trunc"
-                              href={`/environments/${encodeURIComponent(sess.environment)}`}
-                              title={sess.environment}
-                            >
-                              {sess.environment}
-                            </a>
-                          ) : (
-                            <span className="cell-trunc" title={sess.environment}>
-                              {sess.environment}
-                            </span>
-                          )}
-                        </td>
-                        <td data-label="Provider">
-                          {sess.provider ? (
-                            <span className="cell-trunc" title={sess.provider}>
-                              {sess.provider}
-                            </span>
-                          ) : (
-                            <span className="muted">-</span>
-                          )}
-                        </td>
-                        <td data-label="Last activity" className="muted small col-activity">
-                          <TimeDisplay iso={sess.last_activity_at} includeRelative className="ts" />
-                        </td>
-                        <td data-label="Events" className="mono col-events">
-                          {String(sess.event_count)}
-                        </td>
-                        <td data-label="Session">
-                          <a
-                            className="mono"
-                            href={`/sessions/${encodeURIComponent(sess.session_id)}`}
-                            title={sess.session_id}
-                          >
-                            {`${sess.session_id.slice(0, 8)}…`}
-                          </a>
-                        </td>
-                        <td data-label="Actions" className="col-actions">
-                          <div className="row-actions">
-                            <CopyButton text={sess.session_id} label="Copy" />
-                            {sess.live || !isTerminalStatus(sess.status) ? (
-                              <button
-                                type="button"
-                                className="btn-danger btn-sm"
-                                onClick={() =>
-                                  setPendingConfirm({ kind: "stop", sessionId: sess.session_id })
-                                }
-                              >
-                                Stop
-                              </button>
-                            ) : !sess.archived ? (
-                              <button
-                                type="button"
-                                className="btn-ghost btn-sm"
-                                disabled={isBusy}
-                                onClick={() => {
-                                  void handleArchiveToggle(sess.session_id, true);
-                                }}
-                              >
-                                Archive
-                              </button>
+                          </td>
+                          <td data-label="Project" className="col-project">
+                            {sess.project ? (
+                              <span className="cell-trunc" title={sess.project}>
+                                {sess.project}
+                              </span>
                             ) : (
+                              <span className="muted">-</span>
+                            )}
+                            {subText && (
+                              <div className="subline" title={subText}>
+                                {subText}
+                              </div>
+                            )}
+                          </td>
+                          <td data-label="Environment" className="col-env">
+                            {!sess.environment ? (
+                              <span className="muted">-</span>
+                            ) : sess.environment !== "default" ? (
+                              <a
+                                className="cell-trunc"
+                                href={`/environments/${encodeURIComponent(sess.environment)}`}
+                                title={sess.environment}
+                              >
+                                {sess.environment}
+                              </a>
+                            ) : (
+                              <span className="cell-trunc" title={sess.environment}>
+                                {sess.environment}
+                              </span>
+                            )}
+                          </td>
+                          <td data-label="Session" className="col-session">
+                            <a
+                              className="mono"
+                              href={`/sessions/${encodeURIComponent(sess.session_id)}`}
+                              title={sess.session_id}
+                            >
+                              {`${shortId}…`}
+                            </a>
+                          </td>
+                          <td data-label="Last activity" className="muted small col-activity">
+                            <TimeDisplay iso={sess.last_activity_at} includeRelative className="ts" />
+                          </td>
+                          <td data-label="Actions" className="col-actions">
+                            <div className="row-menu" data-row-menu-id={sess.session_id}>
                               <button
                                 type="button"
-                                className="btn-ghost btn-sm"
-                                disabled={isBusy}
-                                onClick={() => {
-                                  void handleArchiveToggle(sess.session_id, false);
+                                className="btn-ghost row-menu-trigger"
+                                aria-label={`Actions for session ${shortId}`}
+                                aria-haspopup="menu"
+                                aria-expanded={isMenuOpen}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleOpenMenuToggle(sess.session_id, e.currentTarget);
                                 }}
                               >
-                                Restore
+                                <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+                                  <circle cx="12" cy="5" r="2" fill="currentColor" />
+                                  <circle cx="12" cy="12" r="2" fill="currentColor" />
+                                  <circle cx="12" cy="19" r="2" fill="currentColor" />
+                                </svg>
                               </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
+                              {isMenuOpen && (
+                                <div
+                                  className={`row-menu-popup${menuOpenUp ? " open-up" : ""}`}
+                                  role="menu"
+                                  aria-label={`Actions for session ${shortId}`}
+                                >
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className="row-menu-item"
+                                    onClick={() => {
+                                      void handleCopyId(sess.session_id);
+                                    }}
+                                  >
+                                    Copy ID
+                                  </button>
+                                  {sess.live || !isTerminalStatus(sess.status) ? (
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className="row-menu-item row-menu-item-danger"
+                                      onClick={() => {
+                                        setOpenMenuSessionId(null);
+                                        setPendingConfirm({ kind: "stop", sessionId: sess.session_id });
+                                      }}
+                                    >
+                                      Stop
+                                    </button>
+                                  ) : !sess.archived ? (
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className="row-menu-item"
+                                      disabled={isBusy}
+                                      onClick={() => {
+                                        setOpenMenuSessionId(null);
+                                        void handleArchiveToggle(sess.session_id, true);
+                                      }}
+                                    >
+                                      Archive
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className="row-menu-item"
+                                      disabled={isBusy}
+                                      onClick={() => {
+                                        setOpenMenuSessionId(null);
+                                        void handleArchiveToggle(sess.session_id, false);
+                                      }}
+                                    >
+                                      Restore
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                        {isExpanded && (
+                          <tr className="session-detail-row">
+                            <td colSpan={6} className="session-detail-cell">
+                              <dl className="session-detail-panel">
+                                <div className="session-detail-item">
+                                  <dt>Provider</dt>
+                                  <dd>{sess.provider || "-"}</dd>
+                                </div>
+                                <div className="session-detail-item">
+                                  <dt>Events</dt>
+                                  <dd className="mono">{String(sess.event_count)}</dd>
+                                </div>
+                                <div className="session-detail-item">
+                                  <dt>Kind</dt>
+                                  <dd>{kindLabel}</dd>
+                                </div>
+                                <div className="session-detail-item session-detail-wide">
+                                  <dt>Session ID</dt>
+                                  <dd className="mono">{sess.session_id}</dd>
+                                </div>
+                                {sess.last_error && (
+                                  <div className="session-detail-item session-detail-wide">
+                                    <dt>Error</dt>
+                                    <dd className="err">{sess.last_error}</dd>
+                                  </div>
+                                )}
+                              </dl>
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
                     );
                   })}
                 </tbody>

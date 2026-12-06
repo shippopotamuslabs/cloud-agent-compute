@@ -108,11 +108,23 @@ test("dashboard and login page apply dark/light gospel palette, glass header, pi
     assert.match(dashHtml, /backdrop-filter:\s*blur\(24px\)/);
     assert.match(dashHtml, /min-height:\s*64px/);
 
-    // Layout overhaul CSS checks: wide container, fixed Sessions columns, right-aligned Events, System grid
+    // Layout & density CSS checks: wide container, fixed 5-col + actions Sessions table, detail panel, popup menu, breadcrumb header, System grid
     assert.match(dashHtml, /max-width:\s*1600px/, "wide viewport max-width");
     assert.match(dashHtml, /table\.sessions-table\s*\{\s*table-layout:\s*fixed/, "fixed sessions table layout");
-    assert.ok(dashHtml.includes("col.col-status") && dashHtml.includes("col.col-project"), "sessions colgroup classes");
-    assert.match(dashHtml, /th\.col-events,\s*table\.sessions-table\s+td\.col-events\s*\{\s*text-align:\s*right/, "right-aligned events column");
+    for (const cls of [
+      "col.col-status",
+      "col.col-project",
+      "col.col-env",
+      "col.col-session",
+      "col.col-activity",
+      "col.col-actions",
+      ".breadcrumb",
+      ".session-pills",
+      ".row-menu-popup",
+      ".session-detail-panel",
+    ]) {
+      assert.ok(dashHtml.includes(cls), `sessions/detail CSS includes ${cls}`);
+    }
     assert.ok(dashHtml.includes(".stats-grid") && dashHtml.includes("repeat(4, minmax(0, 1fr))"), "responsive System stat grid");
     assert.equal(dashHtml.includes("bootstrap"), false, "no Bootstrap");
 
@@ -577,11 +589,14 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     assert.equal((mainEl.textContent || "").includes("old-proj"), false, "archived hidden by default");
     assert.ok((mainEl.textContent || "").includes("Ship release?"), "waiting banner shown");
 
-    // Copy session ID from Actions cell
-    const copyBtns = await view.findAllByRole("button", { name: "Copy" });
-    dom.fireEvent.click(copyBtns[0]);
+    // Copy session ID from Actions popup menu
+    const menuTriggers = await view.findAllByRole("button", { name: /^Actions for session / });
+    dom.fireEvent.click(menuTriggers[0]);
+    const copyMenuItem = await view.findByRole("menuitem", { name: "Copy ID" });
+    dom.fireEvent.click(copyMenuItem);
     await dom.flush(15);
     assert.deepEqual(dom.copiedTexts, ["run-live-1111"]);
+    assert.equal(view.container.querySelector('[role="menu"]'), null, "menu closes on selection");
 
     // Search filter + live SSE state change keeps counts, banner, rows, and search focus consistent
     const searchInput = view.container.querySelector("#sess-search") as HTMLInputElement;
@@ -618,9 +633,10 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     assert.ok((archTable.textContent || "").includes("old-proj"));
     assert.equal((archTable.textContent || "").includes("stratum"), false);
 
-    // Switch back to All (2) and trigger Stop inline confirm + Confirm stop
+    // Switch back to All (2) and trigger Stop via Actions menu -> Confirm stop
     dom.fireEvent.click(view.getByRole("button", { name: "All (2)" }));
-    dom.fireEvent.click(view.getByRole("button", { name: "Stop" }));
+    dom.fireEvent.click(view.getByRole("button", { name: "Actions for session run-live" }));
+    dom.fireEvent.click(view.getByRole("menuitem", { name: "Stop" }));
     dom.fireEvent.click(view.getByRole("button", { name: "Confirm stop" }));
     await dom.flush(30);
     assert.ok(posts.includes("/api/sessions/run-live-1111/stop"));
@@ -804,6 +820,181 @@ test("dashboard environments management, detail page history, and system overvie
     assert.ok(sysText.includes("sprites") && sysText.includes("disabled in service mode"));
     assert.ok(sysText.includes("session.waiting"));
     assert.ok(sysText.includes("Dead-letter queue is empty. Every published event landed in the log."));
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("sessions table shows 5 default columns, expandable details, more-vert menu, and clean session header breadcrumb", { timeout: 30_000 }, async () => {
+  const posts: string[] = [];
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: async (url: string, opts?: RequestInit) => {
+      if (opts?.method === "POST") {
+        posts.push(url);
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+      if (url === "/api/sessions") {
+        return {
+          ok: true,
+          json: async () => [
+            {
+              session_id: "setup-fail-12345678",
+              kind: "setup",
+              status: "failed",
+              live: false,
+              archived: false,
+              environment: "cac-live-test",
+              project: "cac-live-test",
+              provider: "sprites",
+              last_activity_at: "2026-12-06T12:00:00Z",
+              event_count: 11,
+              last_error: "Setup script exited with status 1: missing dependency",
+            },
+            {
+              session_id: "done-proj-87654321",
+              kind: "run",
+              status: "done",
+              live: false,
+              archived: false,
+              environment: "android",
+              project: "shippopotamus-cloud-agent-compute-service",
+              provider: "fly-machines",
+              last_activity_at: "2026-12-06T11:00:00Z",
+              event_count: 4,
+            },
+          ],
+        };
+      }
+      if (url === "/api/sessions/setup-fail-12345678") {
+        return {
+          ok: true,
+          json: async () => ({
+            session_id: "setup-fail-12345678",
+            kind: "setup",
+            status: "failed",
+            live: false,
+            archived: false,
+            environment: "cac-live-test",
+            project: "cac-live-test",
+            provider: "sprites",
+            created_at: "2026-12-06T11:50:00Z",
+            last_activity_at: "2026-12-06T12:00:00Z",
+            event_count: 11,
+            failure: { error: "Setup script exited with status 1: missing dependency", at: "2026-12-06T12:00:00Z" },
+            todos: [],
+            messages: [],
+            tool_calls: [],
+            processes: [],
+            intent_notes: [],
+          }),
+        };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+
+  try {
+    const view = dom.render(React.createElement(App, { hashMode: false }));
+    await dom.flush(30);
+
+    // 1. Sessions table headers: exactly 5 default columns + Actions
+    const thTexts = Array.from(view.container.querySelectorAll("table.sessions-table thead th")).map((th) =>
+      (th.textContent || "").trim(),
+    );
+    assert.deepEqual(thTexts, ["Status", "Project", "Environment", "Session", "Last activity", "Actions"]);
+
+    // Default collapsed rows omit Provider and Event count cells
+    const tableTextBefore = view.container.querySelector("table.sessions-table")?.textContent || "";
+    assert.equal(tableTextBefore.includes("fly-machines"), false);
+    assert.equal(view.container.querySelector(".session-detail-row"), null);
+
+    // 2. Expand row by clicking chevron and by clicking row
+    const expandBtn = view.getByRole("button", { name: "Expand details for session setup-fa" });
+    dom.fireEvent.click(expandBtn);
+    await dom.flush(10);
+    assert.equal(expandBtn.getAttribute("aria-expanded"), "true");
+    const detailPanel = view.container.querySelector(".session-detail-panel");
+    assert.ok(detailPanel);
+    const detailText = detailPanel.textContent || "";
+    assert.ok(detailText.includes("sprites"), "expanded row shows provider");
+    assert.ok(detailText.includes("11"), "expanded row shows event count");
+    assert.ok(detailText.includes("Setup"), "expanded row shows kind");
+    assert.ok(detailText.includes("setup-fail-12345678"), "expanded row shows full session ID");
+    assert.ok(detailText.includes("Setup script exited with status 1: missing dependency"), "expanded row shows error text");
+
+    // Clicking the second row itself expands it
+    const secondRow = Array.from(view.container.querySelectorAll("tr.session-row"))[1];
+    dom.fireEvent.click(secondRow);
+    await dom.flush(10);
+    const expandedPanels = view.container.querySelectorAll(".session-detail-panel");
+    assert.equal(expandedPanels.length, 2);
+    assert.ok((expandedPanels[1].textContent || "").includes("fly-machines"));
+
+    // 3. More-vert menu: opens, closes on outside click and Escape, Copy ID and Archive work
+    const trigger1 = view.getByRole("button", { name: "Actions for session setup-fa" });
+    dom.fireEvent.click(trigger1);
+    assert.ok(view.getByRole("menu", { name: "Actions for session setup-fa" }));
+    assert.ok(view.getByRole("menuitem", { name: "Copy ID" }));
+    assert.ok(view.getByRole("menuitem", { name: "Archive" }));
+
+    // Outside click closes menu
+    dom.fireEvent.click(document.body);
+    assert.equal(view.container.querySelector('[role="menu"]'), null);
+
+    // Escape closes menu
+    dom.fireEvent.click(trigger1);
+    assert.ok(view.getByRole("menu"));
+    dom.fireEvent.keyDown(document, { key: "Escape" });
+    assert.equal(view.container.querySelector('[role="menu"]'), null);
+
+    // Copy ID from popup menu
+    dom.fireEvent.click(trigger1);
+    dom.fireEvent.click(view.getByRole("menuitem", { name: "Copy ID" }));
+    await dom.flush(15);
+    assert.deepEqual(dom.copiedTexts, ["setup-fail-12345678"]);
+    assert.equal(view.container.querySelector('[role="menu"]'), null);
+
+    // Archive from popup menu
+    dom.fireEvent.click(view.getByRole("button", { name: "Actions for session done-pro" }));
+    dom.fireEvent.click(view.getByRole("menuitem", { name: "Archive" }));
+    await dom.flush(20);
+    assert.deepEqual(posts, ["/api/sessions/done-proj-87654321/archive"]);
+    assert.equal(view.container.querySelector('[role="menu"]'), null);
+
+    // 4. Session detail page header: breadcrumb, no "All sessions", no duplicate project/env links, labeled metadata, unclipped pills
+    dom.fireEvent.click(view.container.querySelector('a[href="/sessions/setup-fail-12345678"]')!);
+    await dom.flush(30);
+
+    const mainEl = view.container.querySelector("main")!;
+    const headerEl = mainEl.querySelector(".session-header")!;
+    assert.ok(headerEl, "renders .session-header");
+    assert.equal((mainEl.textContent || "").includes("All sessions"), false, "no All sessions link");
+
+    const breadcrumb = headerEl.querySelector('nav[aria-label="Breadcrumb"]')!;
+    assert.ok(breadcrumb, "renders breadcrumb nav");
+    assert.deepEqual(
+      Array.from(breadcrumb.children).map((el) => (el.textContent || "").trim()),
+      ["Sessions", "/", "cac-live-test", "/", "setup-fa"],
+    );
+
+    const pills = headerEl.querySelector(".session-pills")!;
+    assert.ok(pills);
+    assert.ok((pills.textContent || "").includes("failed"));
+    assert.ok((pills.textContent || "").includes("Historical"));
+    assert.ok((pills.textContent || "").includes("Setup"));
+
+    const headerText = headerEl.textContent || "";
+    assert.ok(headerText.includes("Environment: cac-live-test"));
+    assert.ok(headerText.includes("Provider: sprites"));
+    // Project name appears once in breadcrumb; environment appears once in Environment: label (2 total, not 3 bare links)
+    assert.equal(headerText.match(/cac-live-test/g)?.length, 2);
+
+    // Breadcrumb "Sessions" navigates back to "/"
+    dom.fireEvent.click(breadcrumb.querySelector('a[href="/"]')!);
+    await dom.flush(25);
+    assert.equal(dom.win.location.pathname, "/");
+    assert.ok(view.container.querySelector("table.sessions-table"));
   } finally {
     await dom.cleanup();
   }

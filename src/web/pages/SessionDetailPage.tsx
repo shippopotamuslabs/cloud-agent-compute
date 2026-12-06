@@ -192,47 +192,83 @@ export function SessionDetailPage({
 
   return (
     <>
-      <div className="detail-head">
-        <StatusBadge status={st.status} />
-        <span className={st.live ? "tag tag-live" : "tag"}>
-          {st.live ? "Live VM" : "Historical"}
-        </span>
-        {st.kind === "setup" && <span className="tag tag-setup">Setup</span>}
-        {st.archived && <span className="tag tag-archived">Archived</span>}
-        {st.project && (
-          <a
-            className="trunc"
-            href={`/?q=${encodeURIComponent(st.project)}`}
-            title={`Filter sessions by project ${st.project}`}
-          >
-            {st.project}
-          </a>
-        )}
-        {st.environment &&
-          (st.environment !== "default" ? (
-            <a
-              className="trunc"
-              href={`/environments/${encodeURIComponent(st.environment)}`}
-              title={`Open environment ${st.environment}`}
-            >
-              {st.environment}
-            </a>
-          ) : (
-            <span className="trunc muted">{st.environment}</span>
-          ))}
-        {st.provider && <span className="muted small">{st.provider}</span>}
-        <span className="muted small">
-          {st.created_at && (
+      <div className="session-header">
+        <nav className="breadcrumb" aria-label="Breadcrumb">
+          <a href="/">Sessions</a>
+          <span className="breadcrumb-sep" aria-hidden="true">/</span>
+          {st.project && (
             <>
-              created <TimeDisplay iso={st.created_at} /> ·{" "}
+              <a
+                className="breadcrumb-item"
+                href={`/?q=${encodeURIComponent(st.project)}`}
+                title={`Filter sessions by project ${st.project}`}
+              >
+                {st.project}
+              </a>
+              <span className="breadcrumb-sep" aria-hidden="true">/</span>
             </>
           )}
-          last activity <TimeDisplay iso={st.last_activity_at} includeRelative /> ·{" "}
-          {`${st.event_count} events`}
-        </span>
-        <a className="back-link" href="/">
-          All sessions
-        </a>
+          <span className="breadcrumb-current mono" aria-current="page" title={sessionId}>
+            {sessionId.slice(0, 8)}
+          </span>
+        </nav>
+
+        <div className="session-pills">
+          <StatusBadge status={st.status} />
+          <span className={st.live ? "tag tag-live" : "tag"}>
+            {st.live ? "Live VM" : "Historical"}
+          </span>
+          {st.kind === "setup" && <span className="tag tag-setup">Setup</span>}
+          {st.kind && st.kind !== "run" && st.kind !== "setup" && (
+            <span className="tag">{st.kind}</span>
+          )}
+          {st.archived && <span className="tag tag-archived">Archived</span>}
+        </div>
+
+        {(st.environment || st.provider) && (
+          <div className="session-meta-row">
+            {st.environment && (
+              <span className="session-meta-item">
+                <span className="session-meta-label">Environment: </span>
+                {st.environment !== "default" ? (
+                  <a
+                    href={`/environments/${encodeURIComponent(st.environment)}`}
+                    title={`Open environment ${st.environment}`}
+                  >
+                    {st.environment}
+                  </a>
+                ) : (
+                  <span>{st.environment}</span>
+                )}
+              </span>
+            )}
+            {st.environment && st.provider && (
+              <span className="session-meta-sep" aria-hidden="true">·</span>
+            )}
+            {st.provider && (
+              <span className="session-meta-item">
+                <span className="session-meta-label">Provider: </span>
+                <span>{st.provider}</span>
+              </span>
+            )}
+          </div>
+        )}
+
+        <div className="session-meta-row muted small">
+          {st.created_at && (
+            <>
+              <span>
+                Created <TimeDisplay iso={st.created_at} />
+              </span>
+              <span className="session-meta-sep" aria-hidden="true">·</span>
+            </>
+          )}
+          <span>
+            Last activity <TimeDisplay iso={st.last_activity_at} includeRelative />
+          </span>
+          <span className="session-meta-sep" aria-hidden="true">·</span>
+          <span>{`${st.event_count} events`}</span>
+        </div>
       </div>
 
       <div>
