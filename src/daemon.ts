@@ -9,7 +9,7 @@ import { LocalBroker, type Broker, type DlqEntry } from "./broker.js";
 import { Outbox } from "./outbox.js";
 import { EventPump } from "./pump.js";
 import { EventStore } from "./store.js";
-import { WakeEngine } from "./wake.js";
+import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
   DEFAULT_TENANT,
   type EnvironmentState,
@@ -37,6 +37,8 @@ export interface DaemonOptions {
    * library/test use.
    */
   localProviderEnabled?: boolean;
+  /** Optional wake webhook target (fire-and-forget POST on new wake records). */
+  wakeWebhook?: WakeWebhookOptions;
 }
 
 interface LiveSession {
@@ -76,7 +78,7 @@ export class Daemon {
     this.pump = new EventPump(this.broker, this.store);
     // Phase 4: the wake engine backfills from the persisted log and then
     // follows newly persisted events, writing durable wake records.
-    this.wake = new WakeEngine(this.store, this.tenantId);
+    this.wake = new WakeEngine(this.store, this.tenantId, opts.wakeWebhook);
     this.wake.start();
     const local = new LocalProvider(
       join(opts.dataDir, "workspaces"),

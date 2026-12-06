@@ -459,6 +459,39 @@ export class EventStore {
     return Number(res.changes) === 1;
   }
 
+  /** Fetch one wake record by its deduplicating event key. */
+  getWakeRecordByEvent(tenantId: string, sessionId: string, eventSeq: number): WakeRecord | null {
+    const r = this.db
+      .prepare(
+        `SELECT id, session_id, condition, event_seq, detail, created_at, delivered, delivered_at
+         FROM wake_records WHERE tenant_id = ? AND session_id = ? AND event_seq = ?`,
+      )
+      .get(tenantId, sessionId, eventSeq) as
+      | {
+          id: number;
+          session_id: string;
+          condition: string;
+          event_seq: number;
+          detail: string;
+          created_at: string;
+          delivered: number;
+          delivered_at: string | null;
+        }
+      | undefined;
+    if (!r) return null;
+    return {
+      id: Number(r.id),
+      tenant_id: tenantId,
+      session_id: r.session_id,
+      condition: r.condition as WakeCondition,
+      event_seq: Number(r.event_seq),
+      detail: JSON.parse(r.detail) as Record<string, unknown>,
+      created_at: r.created_at,
+      delivered: Number(r.delivered) === 1,
+      delivered_at: r.delivered_at,
+    };
+  }
+
   /** Wake records for the tenant, oldest first; optionally only undelivered ones. */
   listWakeRecords(tenantId: string, opts: { undeliveredOnly?: boolean } = {}): WakeRecord[] {
     const rows = this.db

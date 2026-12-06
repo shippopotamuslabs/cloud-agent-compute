@@ -58,6 +58,13 @@ const daemon = new Daemon({
     token: cfg.providers.sprites.token,
     baseUrl: cfg.providers.sprites.apiUrl,
   },
+  wakeWebhook: cfg.wake.webhookUrl
+    ? {
+        url: cfg.wake.webhookUrl,
+        secret: cfg.wake.webhookSecret,
+        timeoutMs: cfg.wake.webhookTimeoutMs,
+      }
+    : undefined,
 });
 daemon.start();
 process.stderr.write(`[cac] broker: ${brokerLabel}\n`);

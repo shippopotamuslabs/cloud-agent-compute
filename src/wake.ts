@@ -32,8 +32,30 @@
 // check runs against the session's final folded state, with the same
 // effect for sessions that reached a terminal state.)
 
+import { createHmac, timingSafeEqual } from "node:crypto";
 import type { EventStore } from "./store.js";
-import type { SessionEvent, WakeCondition } from "./types.js";
+import type { SessionEvent, WakeCondition, WakeRecord } from "./types.js";
+
+export interface WakeWebhookOptions {
+  url: string;
+  secret?: string;
+  timeoutMs?: number;
+  onError?: (msg: string) => void;
+}
+
+/** Sign a raw JSON wake payload with HMAC-SHA256 (`sha256=<hex>`). */
+export function signWakePayload(rawBody: string, secret: string): string {
+  return `sha256=${createHmac("sha256", secret).update(rawBody, "utf8").digest("hex")}`;
+}
+
+/** Verify an `X-CAC-Signature` header against a raw request body in constant time. */
+export function verifyWakeSignature(rawBody: string, signatureHeader: string | undefined, secret: string): boolean {
+  if (!signatureHeader || !secret) return false;
+  const expected = signWakePayload(rawBody, secret);
+  const a = Buffer.from(signatureHeader, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 export class WakeEngine {
   private unsubscribe: (() => void) | null = null;
@@ -41,6 +63,7 @@ export class WakeEngine {
   constructor(
     private store: EventStore,
     private tenantId: string,
+    private webhook?: WakeWebhookOptions,
   ) {}
 
   /**
@@ -106,7 +129,7 @@ export class WakeEngine {
         return; // heartbeats, tool calls, todos, messages, env.* — never wake
     }
     if (!condition) return;
-    this.store.insertWakeRecord({
+    const inserted = this.store.insertWakeRecord({
       tenant_id: ev.tenant_id,
       session_id: ev.session_id,
       condition,
@@ -114,5 +137,35 @@ export class WakeEngine {
       detail,
       created_at: ev.ts,
     });
+    if (inserted && this.webhook?.url) {
+      const record = this.store.getWakeRecordByEvent(ev.tenant_id, ev.session_id, ev.seq);
+      if (record) void this.dispatchWebhook(record);
+    }
+  }
+
+  private async dispatchWebhook(record: WakeRecord): Promise<void> {
+    if (!this.webhook?.url) return;
+    const logErr = this.webhook.onError ?? ((msg: string) => process.stderr.write(`${msg}\n`));
+    const rawBody = JSON.stringify(record);
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (this.webhook.secret) {
+      headers["x-cac-signature"] = signWakePayload(rawBody, this.webhook.secret);
+    }
+    try {
+      const res = await fetch(this.webhook.url, {
+        method: "POST",
+        headers,
+        body: rawBody,
+        signal: AbortSignal.timeout(this.webhook.timeoutMs ?? 5_000),
+      });
+      await res.text().catch(() => undefined);
+      if (!res.ok) {
+        logErr(`[cac] wake webhook delivery failed (wake ${record.id}, HTTP ${res.status})`);
+      }
+    } catch (err) {
+      logErr(
+        `[cac] wake webhook delivery error (wake ${record.id}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 }
