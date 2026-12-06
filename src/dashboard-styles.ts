@@ -209,10 +209,14 @@ export const THEME_CSS = `
   @media (pointer: coarse) {
     button { min-height: 48px; }
     .btn-sm { min-height: 40px; padding: 6px 14px; }
+    .row-expand-btn { width: 36px; height: 36px; min-height: 36px; padding: 0; }
+    .row-menu-trigger { width: 36px; height: 36px; min-height: 36px; padding: 0; }
+    .row-menu-item { min-height: 40px; }
   }
   @media (prefers-reduced-motion: reduce) {
     button { transition: none; }
     button:not(:disabled):active { transform: none; }
+    .row-expand-btn .row-chevron { transition: none; }
   }
   input[type="password"], input[type="text"], input[type="search"], select, textarea {
     width: 100%;
@@ -395,27 +399,140 @@ export const DASHBOARD_CSS = `
     header nav a:active, .bottom-nav a:active { transform: none; }
   }
   main { width: 100%; max-width: 1600px; margin: 0 auto; padding: 16px 24px 32px; }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
   .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   .table-wrap { width: 100%; overflow-x: auto; }
+  section.sessions-section { overflow: visible; }
+  section.sessions-section > h2 { border-radius: 13px 13px 0 0; }
+  .sessions-table-wrap { width: 100%; overflow: visible; }
   table { width: 100%; border-collapse: collapse; }
   th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border-subtle); vertical-align: middle; }
   tbody tr:last-child td { border-bottom: none; }
   tbody tr:hover td { background: var(--surface-2); }
   th { color: var(--text-tertiary); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; }
   table.sessions-table { table-layout: fixed; width: 100%; }
-  table.sessions-table col.col-status { width: 116px; }
+  table.sessions-table th { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  table.sessions-table col.col-status { width: 140px; }
   table.sessions-table col.col-project { width: auto; }
-  table.sessions-table col.col-env { width: 136px; }
-  table.sessions-table col.col-provider { width: 108px; }
-  table.sessions-table col.col-activity { width: 172px; }
-  table.sessions-table col.col-events { width: 70px; }
-  table.sessions-table col.col-session { width: 116px; }
-  table.sessions-table col.col-actions { width: 152px; }
-  table.sessions-table th.col-events, table.sessions-table td.col-events { text-align: right; font-variant-numeric: tabular-nums; }
-  table.sessions-table th.col-actions, table.sessions-table td.col-actions { text-align: right; }
+  table.sessions-table th.col-project, table.sessions-table td.col-project { min-width: 140px; }
+  table.sessions-table col.col-env { width: 150px; }
+  table.sessions-table col.col-session { width: 108px; }
+  table.sessions-table col.col-activity { width: 184px; }
+  table.sessions-table col.col-actions { width: 44px; }
+  table.sessions-table th.col-actions, table.sessions-table td.col-actions { text-align: right; padding-left: 4px; padding-right: 6px; }
   table.sessions-table td.col-activity { line-height: 1.35; }
-  table.sessions-table td.col-actions .row-actions { flex-wrap: nowrap; }
   table.sessions-table .badge { padding: 2px 8px; }
+  table.sessions-table tbody tr.session-row { cursor: pointer; }
+  table.sessions-table tbody tr.session-row.menu-open { position: relative; z-index: 25; }
+  table.sessions-table tbody tr.session-row.is-expanded td { border-bottom-color: transparent; }
+  table.sessions-table tbody tr.session-detail-row:hover td { background: transparent; }
+  .status-cell { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .row-expand-btn {
+    width: 26px;
+    height: 26px;
+    min-height: 26px;
+    padding: 0;
+    flex-shrink: 0;
+    border-color: transparent;
+    background: transparent;
+    color: var(--text-tertiary);
+  }
+  .row-expand-btn:hover:not(:disabled) {
+    background: var(--surface-3);
+    border-color: var(--border-default);
+    color: var(--text-primary);
+  }
+  .row-expand-btn .row-chevron { transition: transform 140ms ease; }
+  .row-expand-btn[aria-expanded="true"] .row-chevron { transform: rotate(90deg); }
+  td.session-detail-cell {
+    padding: 0 10px 12px 38px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: transparent;
+  }
+  dl.session-detail-panel {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-subtle);
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    gap: 8px 16px;
+  }
+  .session-detail-item { min-width: 0; }
+  .session-detail-wide { grid-column: 1 / -1; }
+  .session-detail-item dt {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-tertiary);
+    margin: 0 0 2px;
+  }
+  .session-detail-item dd {
+    margin: 0;
+    font-size: 13px;
+    color: var(--text-primary);
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+  .session-detail-item dd.err { color: var(--danger); white-space: pre-wrap; }
+  .row-menu { position: relative; display: inline-flex; justify-content: flex-end; }
+  .row-menu-trigger {
+    width: 32px;
+    height: 32px;
+    min-height: 32px;
+    padding: 0;
+    border-color: transparent;
+    background: transparent;
+    color: var(--text-secondary);
+  }
+  .row-menu-trigger:hover:not(:disabled), .row-menu-trigger[aria-expanded="true"] {
+    background: var(--surface-2);
+    border-color: var(--border-default);
+    color: var(--text-primary);
+  }
+  .row-menu-popup {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 4px);
+    z-index: 30;
+    min-width: 136px;
+    padding: 4px;
+    border-radius: 12px;
+    background: var(--surface-overlay);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    display: grid;
+    gap: 2px;
+  }
+  .row-menu-popup.open-up { top: auto; bottom: calc(100% + 4px); }
+  .row-menu-item {
+    width: 100%;
+    min-height: 34px;
+    padding: 6px 12px;
+    justify-content: flex-start;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 500;
+    text-align: left;
+  }
+  .row-menu-item:hover:not(:disabled) { background: var(--surface-2); border-color: transparent; }
+  .row-menu-item-danger { color: var(--danger); }
+  .row-menu-item-danger:hover:not(:disabled) { background: var(--danger-bg); border-color: transparent; }
   .status-stack { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
   .cell-trunc {
     display: block;
@@ -443,6 +560,7 @@ export const DASHBOARD_CSS = `
     font-size: 12px;
     font-weight: 500;
     white-space: nowrap;
+    flex-shrink: 0;
   }
   .badge::before {
     content: "";
@@ -463,6 +581,7 @@ export const DASHBOARD_CSS = `
     background: var(--surface-2);
     color: var(--text-secondary);
     white-space: nowrap;
+    flex-shrink: 0;
   }
   .tag-live { color: var(--success); background: var(--success-bg); border-color: var(--success-border); }
   .tag-setup { color: var(--accent-tinted-text); background: var(--accent-muted-bg); border-color: var(--accent-border-subtle); }
@@ -617,6 +736,44 @@ export const DASHBOARD_CSS = `
     margin: 0 0 12px;
   }
   .detail-head .back-link { margin-left: auto; font-size: 13px; font-weight: 500; }
+  .session-header {
+    display: grid;
+    gap: 8px;
+    margin: 0 0 12px;
+    min-width: 0;
+  }
+  .breadcrumb {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    font-size: 14px;
+    line-height: 1.4;
+    min-width: 0;
+  }
+  .breadcrumb a { font-weight: 500; min-width: 0; overflow-wrap: anywhere; }
+  .breadcrumb-sep { color: var(--text-faint); user-select: none; }
+  .breadcrumb-current { color: var(--text-primary); font-weight: 600; }
+  .session-pills {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    min-width: 0;
+  }
+  .session-pills .badge, .session-pills .tag { flex-shrink: 0; max-width: 100%; line-height: 1.4; }
+  .session-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
+    font-size: 13px;
+    color: var(--text-secondary);
+    min-width: 0;
+  }
+  .session-meta-item { min-width: 0; overflow-wrap: anywhere; }
+  .session-meta-label { color: var(--text-tertiary); font-weight: 500; }
+  .session-meta-sep { color: var(--text-faint); user-select: none; }
   .muted { color: var(--text-tertiary); }
   .small { font-size: 12px; }
   section {
@@ -780,20 +937,18 @@ export const DASHBOARD_CSS = `
   }
   @media (max-width: 1080px) {
     table.sessions-table th, table.sessions-table td { padding: 8px 6px; }
-    table.sessions-table col.col-status { width: 102px; }
-    table.sessions-table col.col-env { width: 112px; }
-    table.sessions-table col.col-provider { width: 92px; }
-    table.sessions-table col.col-activity { width: 148px; }
-    table.sessions-table col.col-events { width: 62px; }
-    table.sessions-table col.col-session { width: 96px; }
-    table.sessions-table col.col-actions { width: 140px; }
+    table.sessions-table col.col-status { width: 126px; }
+    table.sessions-table col.col-env { width: 132px; }
+    table.sessions-table col.col-session { width: 98px; }
+    table.sessions-table col.col-activity { width: 152px; }
+    table.sessions-table col.col-actions { width: 44px; }
   }
   @media (max-width: 960px) {
     header { padding: 10px 16px; }
     main { padding: 12px 16px 24px; }
     .sys-columns { grid-template-columns: 1fr; gap: 14px; }
   }
-  @media (max-width: 820px) {
+  @media (max-width: 760px) {
     table.sessions-table colgroup { display: none; }
     table.sessions-table thead {
       position: absolute;
@@ -803,9 +958,19 @@ export const DASHBOARD_CSS = `
       clip: rect(0, 0, 0, 0);
       white-space: nowrap;
     }
-    table.sessions-table tbody tr {
+    table.sessions-table tbody tr.session-row {
+      position: relative;
       display: block;
       padding: 10px 0;
+      border-bottom: 1px solid var(--border-default);
+    }
+    table.sessions-table tbody tr.session-row.is-expanded {
+      border-bottom: none;
+      padding-bottom: 6px;
+    }
+    table.sessions-table tbody tr.session-detail-row {
+      display: block;
+      padding: 0 0 10px;
       border-bottom: 1px solid var(--border-default);
     }
     table.sessions-table tbody tr:last-child { border-bottom: none; }
@@ -819,14 +984,28 @@ export const DASHBOARD_CSS = `
       border-bottom: none;
       text-align: right;
       width: auto;
+      min-width: 0;
     }
-    table.sessions-table tbody td.col-actions { text-align: right; }
-    table.sessions-table tbody td.col-actions .row-actions { flex-wrap: wrap; }
+    table.sessions-table tbody td.col-status {
+      justify-content: flex-start;
+      padding-right: 44px;
+      text-align: left;
+    }
+    table.sessions-table tbody td.col-status::before { display: none; }
+    table.sessions-table tbody td.col-actions {
+      position: absolute;
+      top: 6px;
+      right: 0;
+      padding: 0;
+      text-align: right;
+    }
+    table.sessions-table tbody td.col-actions::before { display: none; }
     table.sessions-table tbody td.col-project {
       flex-direction: column;
       align-items: stretch;
       text-align: left;
       gap: 2px;
+      min-width: 0;
     }
     table.sessions-table tbody td::before {
       content: attr(data-label);
@@ -839,7 +1018,13 @@ export const DASHBOARD_CSS = `
     table.sessions-table tbody td.col-project .cell-trunc,
     table.sessions-table tbody td.col-project .subline { max-width: 100%; text-align: left; }
     table.sessions-table tbody td .cell-trunc { max-width: 60vw; text-align: right; }
-    .status-stack { justify-content: flex-end; }
+    table.sessions-table tbody td.session-detail-cell {
+      display: block;
+      padding: 0;
+      text-align: left;
+    }
+    table.sessions-table tbody td.session-detail-cell::before { display: none; }
+    .status-stack { justify-content: flex-start; }
   }
   @media (max-width: 640px) {
     header { flex-wrap: wrap; gap: 8px 10px; padding: 8px 12px; }
