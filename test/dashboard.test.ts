@@ -147,7 +147,7 @@ test("dashboard: token auth, folds served, intent note appends exactly one event
       ["POST", "/api/sessions"],
       ["DELETE", `/api/sessions/${sid}`],
       ["PUT", `/api/sessions/${sid}`],
-      ["POST", `/api/sessions/${sid}/stop`],
+      ["DELETE", "/api/environments/default"],
     ] as const) {
       const r = await fetch(base + path, { method, headers: authed });
       assert.equal(r.status, 405, `${method} ${path} -> 405 (read-only surface)`);

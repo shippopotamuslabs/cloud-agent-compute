@@ -114,9 +114,21 @@ test("sortSessionsByActivity sorts descending by last_activity_at with created_a
   );
 });
 
-test("resolveDashboardRoute resolves /, /environments, /system, and /sessions/:id", () => {
+test("resolveDashboardRoute resolves /, /environments, /environments/:name, /system, and /sessions/:id", () => {
   assert.deepEqual(resolveDashboardRoute("/"), { page: "sessions", sessionId: null });
   assert.deepEqual(resolveDashboardRoute("/environments"), { page: "environments", sessionId: null });
+  assert.deepEqual(resolveDashboardRoute("/environments/stratum-android"), {
+    page: "environment_detail",
+    sessionId: null,
+    envName: "stratum-android",
+  });
+  assert.deepEqual(resolveDashboardRoute("/environments/my%20env"), {
+    page: "environment_detail",
+    sessionId: null,
+    envName: "my env",
+  });
+  assert.equal(resolveDashboardRoute("/environments/"), null);
+  assert.equal(resolveDashboardRoute("/environments/a/b"), null);
   assert.deepEqual(resolveDashboardRoute("/system"), { page: "system", sessionId: null });
   assert.deepEqual(resolveDashboardRoute("/sessions/abc-123"), { page: "session_detail", sessionId: "abc-123" });
   assert.deepEqual(resolveDashboardRoute("/sessions/id%20with%20space"), {
