@@ -7,12 +7,16 @@ import vm from "node:vm";
 import { Daemon } from "../src/daemon.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import {
+  computeSessionCounts,
   dedupeEnvironments,
+  filterSessions,
+  filterToolCalls,
   formatDuration,
   formatLocalTime,
   formatRelativeTime,
   formatTimestamp,
   resolveDashboardRoute,
+  sortSessions,
   sortSessionsByActivity,
 } from "../src/dashboard-format.js";
 
@@ -163,6 +167,114 @@ test("dedupeEnvironments removes duplicates by name and prefers fresher/higher v
   assert.equal(out[1].version, 2, "higher published version kept for android");
   assert.equal(out[2].script_revision, 3, "higher script_revision kept for ios");
   assert.deepEqual(dedupeEnvironments([]), []);
+});
+
+test("filterSessions, sortSessions, computeSessionCounts, and filterToolCalls work purely", () => {
+  const sessions = [
+    {
+      session_id: "s1",
+      kind: "run",
+      status: "running",
+      live: true,
+      archived: false,
+      environment: "default",
+      project: "beta",
+      provider: "sprites",
+      created_at: "2026-12-06T01:00:00Z",
+      last_activity_at: "2026-12-06T04:00:00Z",
+      event_count: 10,
+    },
+    {
+      session_id: "s2",
+      kind: "setup",
+      status: "waiting",
+      live: true,
+      archived: false,
+      environment: "android",
+      project: "alpha",
+      provider: "sprites",
+      created_at: "2026-12-06T03:00:00Z",
+      last_activity_at: "2026-12-06T02:00:00Z",
+      event_count: 25,
+      waiting_question: "Approve SDK?",
+    },
+    {
+      session_id: "s3",
+      kind: "run",
+      status: "done",
+      live: false,
+      archived: true,
+      environment: "android",
+      project: "gamma",
+      provider: "local",
+      created_at: "2026-12-06T02:00:00Z",
+      last_activity_at: "2026-12-06T03:00:00Z",
+      event_count: 5,
+    },
+  ];
+
+  assert.deepEqual(computeSessionCounts(sessions), {
+    total: 2,
+    active: 2,
+    live: 2,
+    waiting: 1,
+    done: 0,
+    failed: 0,
+    stopped: 0,
+    archived: 1,
+  });
+
+  assert.deepEqual(
+    filterSessions(sessions).map((s) => s.session_id),
+    ["s1", "s2"],
+    "default excludes archived",
+  );
+  assert.deepEqual(
+    filterSessions(sessions, { archivedMode: "only" }).map((s) => s.session_id),
+    ["s3"],
+  );
+  assert.deepEqual(
+    filterSessions(sessions, { query: "approve sdk", archivedMode: "include" }).map((s) => s.session_id),
+    ["s2"],
+  );
+  assert.deepEqual(
+    filterSessions(sessions, { kind: "setup" }).map((s) => s.session_id),
+    ["s2"],
+  );
+  assert.deepEqual(
+    sortSessions(filterSessions(sessions), "project").map((s) => s.session_id),
+    ["s2", "s1"],
+  );
+  assert.deepEqual(
+    sortSessions(filterSessions(sessions), "events").map((s) => s.session_id),
+    ["s2", "s1"],
+  );
+  assert.deepEqual(
+    sortSessions(filterSessions(sessions), "created").map((s) => s.session_id),
+    ["s2", "s1"],
+  );
+
+  const calls = [
+    { tool: "session.read", target: "README.md", finished_at: "2026-12-06T01:00:00Z", exit_status: 0 },
+    { tool: "session.exec", target: "npm test", finished_at: "2026-12-06T01:01:00Z", exit_status: 1, error: "failed" },
+    { tool: "session.exec", target: "sleep 10" },
+  ];
+  assert.deepEqual(
+    filterToolCalls(calls, { status: "failed" }).map((c) => c.target),
+    ["npm test"],
+  );
+  assert.deepEqual(
+    filterToolCalls(calls, { status: "running" }).map((c) => c.target),
+    ["sleep 10"],
+  );
+  assert.deepEqual(
+    filterToolCalls(calls, { query: "npm", newestFirst: true }).map((c) => c.target),
+    ["npm test"],
+  );
+  assert.deepEqual(
+    filterToolCalls(calls, { newestFirst: true }).map((c) => c.target),
+    ["sleep 10", "npm test", "README.md"],
+  );
 });
 
 test("dashboard HTML embeds valid JS time formatting without innerHTML", { timeout: 30_000 }, async () => {
