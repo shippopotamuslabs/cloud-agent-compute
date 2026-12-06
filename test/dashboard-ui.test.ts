@@ -466,11 +466,13 @@ test("dashboard client routes isolate pages, support back navigation, dedupe env
     // Verify dedupe: "default", "android" (v1 published kept), and "verifying-env" (publishing state)
     const envSection = mainNode.children[0];
     const envBody = envSection.children[1];
-    assert.equal(envBody.children.length, 3, "three unique environments rendered once each");
-    const renderedNames = envBody.children.map((card: any) => card.children[0].children[0].textContent);
+    const envListWrap = envBody.children.find((c: any) => c.classList?.contains("env-list"));
+    assert.ok(envListWrap, "expected .env-list wrapper");
+    assert.equal(envListWrap.children.length, 3, "three unique environments rendered once each");
+    const renderedNames = envListWrap.children.map((card: any) => card.children[0].children[0].textContent);
     assert.deepEqual(renderedNames, ["default", "android", "verifying-env"]);
-    assert.ok(collectText(envBody.children[1]).includes("v1 published"), "dedupe picks higher version");
-    const pubCardText = collectText(envBody.children[2]);
+    assert.ok(collectText(envListWrap.children[1]).includes("v1 published"), "dedupe picks higher version");
+    const pubCardText = collectText(envListWrap.children[2]);
     assert.ok(pubCardText.includes("publishing"), "renders publishing status badge");
     assert.ok(pubCardText.includes("Clean-room verification running"), "renders publishing banner");
     assert.ok(pubCardText.includes("Verifying script"), "renders verifying script label");
@@ -530,7 +532,8 @@ test("dashboard client routes isolate pages, support back navigation, dedupe env
     pendingResponses[1].resolve(dataForPath("/api/environments"));
     await Promise.all([p1, p2]);
     assert.deepEqual(sectionTitles(mainNode), ["Environments"]);
-    assert.equal(mainNode.children[0].children[1].children.length, 3);
+    const raceEnvList = mainNode.children[0].children[1].children.find((c: any) => c.classList?.contains("env-list"));
+    assert.equal(raceEnvList.children.length, 3);
 
     // 7. Stale cross-route fetch does not overwrite new route
     pendingResponses = [];
@@ -876,6 +879,261 @@ test("dashboard sessions discovery, management actions, detail event log, and qu
     assert.ok(envBtn);
     envBtn.listeners.click[0]();
     assert.equal(locationObj.pathname, "/environments/android");
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("dashboard environments management, detail page history, and system overview/providers/wakes", { timeout: 30_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-envsys-ui-"));
+  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
+  daemon.start();
+  let dash: RunningDashboard | null = null;
+  try {
+    dash = await startDashboard(daemon, { token: "envsys-tok", port: 0 });
+    const html = await (
+      await fetch(`http://127.0.0.1:${dash.port}/`, { headers: { authorization: "Bearer envsys-tok" } })
+    ).text();
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch);
+
+    const makeStubEl = (tag: string, id = "") => {
+      const attrs = new Map<string, string>();
+      const classes = new Set<string>();
+      const listeners: Record<string, Array<(e?: any) => Promise<void> | void>> = {};
+      const node: any = {
+        tag,
+        tagName: tag.toUpperCase(),
+        id,
+        dataset: {},
+        children: [],
+        parentElement: null,
+        hidden: false,
+        value: "",
+        _textContent: "",
+        get textContent() { return this._textContent; },
+        set textContent(v: string) { this._textContent = v; },
+        set className(v: string) {
+          classes.clear();
+          for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c);
+        },
+        get className() { return [...classes].join(" "); },
+        classList: {
+          toggle(c: string, force?: boolean) {
+            if (force === undefined) classes.has(c) ? classes.delete(c) : classes.add(c);
+            else if (force) classes.add(c);
+            else classes.delete(c);
+          },
+          add(c: string) { classes.add(c); },
+          contains(c: string) { return classes.has(c); },
+        },
+        appendChild(c: any) { if (c && typeof c === "object") c.parentElement = this; this.children.push(c); return c; },
+        removeChild(c: any) { this.children = this.children.filter((x: any) => x !== c); },
+        replaceChildren(...args: any[]) { this.children = []; for (const a of args) this.appendChild(a); },
+        addEventListener(type: string, fn: (e?: any) => Promise<void> | void) { (listeners[type] ||= []).push(fn); },
+        listeners,
+        setAttribute(k: string, v: string) { attrs.set(k, String(v)); },
+        removeAttribute(k: string) { attrs.delete(k); },
+        getAttribute(k: string) { return k === "href" ? this.href ?? null : k === "datetime" ? this.dateTime : attrs.get(k) ?? null; },
+        hasAttribute(k: string) { return attrs.has(k); },
+        focus() {},
+      };
+      return node;
+    };
+    const collectText = (n: any): string =>
+      !n ? "" : typeof n.text === "string" ? n.text : [n.textContent || "", ...(n.children || []).map(collectText)].join(" ");
+    const findAll = (n: any, pred: (x: any) => boolean): any[] =>
+      !n || typeof n !== "object" ? [] : [...(pred(n) ? [n] : []), ...(n.children || []).flatMap((c: any) => findAll(c, pred))];
+
+    const mainNode = makeStubEl("main", "main");
+    const elementsById: Record<string, any> = {
+      main: mainNode,
+      live: makeStubEl("span", "live"),
+      "live-text": makeStubEl("span", "live-text"),
+      "nav-sessions": makeStubEl("a", "nav-sessions"),
+      "nav-envs": makeStubEl("a", "nav-envs"),
+      "nav-system": makeStubEl("a", "nav-system"),
+      "qj-open": makeStubEl("button", "qj-open"),
+      "qj-root": makeStubEl("div", "qj-root"),
+      "toast-host": makeStubEl("div", "toast-host"),
+    };
+    let curPath = "/environments";
+    const posts: Array<{ url: string; body: unknown }> = [];
+    const ctx: Record<string, unknown> = {
+      Intl, Date, Math, Number, String, Array, Map, Set, URL, URLSearchParams, Error, JSON,
+      document: {
+        title: "",
+        documentElement: makeStubEl("html"),
+        getElementById: (id: string) => elementsById[id] || makeStubEl("div", id),
+        createElement: (tag: string) => makeStubEl(tag),
+        createTextNode: (text: string) => ({ text }),
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      window: { addEventListener: () => {} },
+      location: {
+        origin: "http://localhost",
+        get pathname() { return curPath; },
+        search: "",
+        get href() { return "http://localhost" + curPath; },
+      },
+      history: {
+        pushState(_s: unknown, _t: string, p: string) { curPath = p.split("?")[0]; },
+        replaceState() {},
+      },
+      fetch: (url: string, opts?: any) => {
+        if (opts?.method === "POST") {
+          posts.push({ url, body: opts.body ? JSON.parse(opts.body) : null });
+          return Promise.resolve({ ok: true, json: async () => ({ ok: true }) });
+        }
+        if (url === "/api/environments") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => [
+              {
+                name: "approved-env",
+                provider: "sprites",
+                status: "approved",
+                archived: false,
+                version: 0,
+                current_script: "echo approved",
+                script_revision: 1,
+                script_sha256: "d".repeat(64),
+                approved_script_revision: 1,
+                approved_script_sha256: "d".repeat(64),
+                setup_session_id: "setup-1111",
+                setup_session_live: false,
+                session_count: 2,
+                live_session_count: 1,
+                script_history: [{ script_revision: 1, script: "echo approved", script_sha256: "d".repeat(64), ts: "2026-12-06T01:00:00Z", published_as_version: null }],
+                created_at: "2026-12-06T01:00:00Z",
+                updated_at: "2026-12-06T01:05:00Z",
+              },
+              {
+                name: "archived-env",
+                provider: "local",
+                status: "published",
+                archived: true,
+                version: 1,
+                published_script: "echo old",
+                published_script_revision: 1,
+                published_script_sha256: "e".repeat(64),
+                current_script: "echo old",
+                script_revision: 1,
+                script_sha256: "e".repeat(64),
+                setup_session_id: "setup-2222",
+                setup_session_live: false,
+                session_count: 0,
+                live_session_count: 0,
+                script_history: [{ script_revision: 1, script: "echo old", script_sha256: "e".repeat(64), ts: "2026-12-05T01:00:00Z", published_as_version: 1 }],
+                created_at: "2026-12-05T01:00:00Z",
+                updated_at: "2026-12-05T01:05:00Z",
+              },
+            ],
+          });
+        }
+        if (url === "/api/environments/approved-env") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              name: "approved-env",
+              provider: "sprites",
+              status: "approved",
+              archived: false,
+              version: 0,
+              current_script: "echo approved",
+              script_revision: 1,
+              script_sha256: "d".repeat(64),
+              approved_script_revision: 1,
+              approved_script_sha256: "d".repeat(64),
+              setup_session_id: "setup-1111",
+              setup_session_live: false,
+              session_count: 1,
+              live_session_count: 0,
+              script_history: [{ script_revision: 1, script: "echo approved", script_sha256: "d".repeat(64), ts: "2026-12-06T01:00:00Z", published_as_version: null }],
+              created_at: "2026-12-06T01:00:00Z",
+              updated_at: "2026-12-06T01:05:00Z",
+            }),
+          });
+        }
+        if (url === "/api/sessions") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => [{ session_id: "run-9999", status: "done", environment: "approved-env", project: "demo", provider: "sprites", last_activity_at: "2026-12-06T02:00:00Z", event_count: 5 }],
+          });
+        }
+        if (url === "/api/system") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              version: "0.9.9",
+              broker: "cloudflare-queues",
+              uptime_ms: 45_000,
+              sse_clients: 2,
+              providers: [{ name: "sprites", available: true, reason: null }, { name: "local", available: false, reason: "disabled in service mode" }],
+              counts: { sessions_total: 4, sessions_live: 1, sessions_waiting: 1, environments_pending_approval: 1 },
+              wakes: { pending: 1, total: 2, recent: [{ id: 1, condition: "session.waiting", session_id: "run-9999", event_seq: 4, created_at: "2026-12-06T02:00:00Z", delivered: false }] },
+              dlq_count: 0,
+              dlq: [],
+            }),
+          });
+        }
+        throw new Error("unexpected fetch: " + url);
+      },
+      EventSource: class { onopen() {} onerror() {} onmessage() {} },
+      setInterval: () => 0,
+      setTimeout: () => 0,
+      encodeURIComponent,
+      decodeURIComponent,
+    };
+    vm.runInNewContext(scriptMatch[1], ctx);
+    const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+    await flush();
+
+    // Environments list shows approved-env (not archived-env), Publish button sends exact revision + sha256
+    const envText = collectText(mainNode);
+    assert.ok(envText.includes("approved-env"));
+    assert.ok(envText.includes("2 sessions (1 live)"));
+    assert.equal(envText.includes("archived-env"), false);
+
+    const pubBtn = findAll(mainNode, (n) => n.tag === "button" && n.textContent === "Publish")[0];
+    assert.ok(pubBtn);
+    await pubBtn.listeners.click[0]();
+    await flush();
+    assert.deepEqual(posts[0], {
+      url: "/api/environments/approved-env/publish",
+      body: { script_revision: 1, script_sha256: "d".repeat(64) },
+    });
+
+    // Click Archived (1) -> Restore button sends /unarchive
+    const archKpi = findAll(mainNode, (n) => n.tag === "button" && n.textContent === "Archived (1)")[0];
+    archKpi.listeners.click[0]();
+    assert.ok(collectText(mainNode).includes("archived-env"));
+    const restoreBtn = findAll(mainNode, (n) => n.tag === "button" && n.textContent === "Restore")[0];
+    assert.ok(restoreBtn);
+    await restoreBtn.listeners.click[0]();
+    await flush();
+    assert.equal(posts[1].url, "/api/environments/archived-env/unarchive");
+
+    // Navigate to /environments/approved-env detail page -> summary, history, sessions
+    (ctx as any).navigate("/environments/approved-env");
+    await flush();
+    const detailText = collectText(mainNode);
+    assert.ok(detailText.includes("Environment summary"));
+    assert.ok(detailText.includes("Script revision history"));
+    assert.ok(detailText.includes("rev 1"));
+    assert.ok(detailText.includes("demo"));
+
+    // Navigate to /system -> Overview, Compute providers, Wake feed, DLQ
+    (ctx as any).navigate("/system");
+    await flush();
+    const sysText = collectText(mainNode);
+    assert.ok(sysText.includes("Cloudflare Queues"));
+    assert.ok(sysText.includes("sprites") && sysText.includes("disabled in service mode"));
+    assert.ok(sysText.includes("session.waiting"));
+    assert.ok(sysText.includes("Dead-letter queue is empty. Every published event landed in the log."));
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();

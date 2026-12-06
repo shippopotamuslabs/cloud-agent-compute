@@ -3,8 +3,10 @@
 // DOM HTML string injection) so commands/messages/scripts stay plain text.
 
 import {
+  computeEnvironmentCounts,
   computeSessionCounts,
   dedupeEnvironments,
+  filterEnvironments,
   filterSessions,
   filterToolCalls,
   formatDuration,
@@ -113,6 +115,8 @@ ${filterSessions.toString()}
 ${sortSessions.toString()}
 ${computeSessionCounts.toString()}
 ${filterToolCalls.toString()}
+${filterEnvironments.toString()}
+${computeEnvironmentCounts.toString()}
 
 const draftNotesBySession = new Map();
 const toolFilterBySession = new Map();
@@ -813,11 +817,71 @@ function buildSystemSection(sys) {
   const dlq = (sys && sys.dlq) || [];
   updateBadgeEl(navBadgeSystem, dlq.length);
   const { s, body } = sectionEl("System");
+  if (dlq.length) s.classList.add("dlq-alert");
+
+  if (sys && (sys.version || sys.broker || sys.counts)) {
+    body.appendChild(el("h3", "sys-subhead", "Overview"));
+    const grid = el("div", "kv-grid");
+    const addKv = (label, val) => {
+      const card = el("div", "kv-card");
+      card.appendChild(el("div", "kv-label", label));
+      card.appendChild(el("div", "kv-val mono", String(val)));
+      grid.appendChild(card);
+    };
+    if (sys.version) addKv("Version", "v" + sys.version);
+    if (sys.broker) addKv("Broker", sys.broker === "cloudflare-queues" ? "Cloudflare Queues" : "Local SQLite");
+    if (typeof sys.uptime_ms === "number") addKv("Uptime", formatDuration(sys.uptime_ms) || "0ms");
+    if (typeof sys.sse_clients === "number") addKv("Live streams", sys.sse_clients);
+    if (sys.counts) {
+      addKv("Live sessions", sys.counts.sessions_live + " / " + sys.counts.sessions_total);
+      addKv("Waiting sessions", sys.counts.sessions_waiting);
+      addKv("Pending approvals", sys.counts.environments_pending_approval);
+    }
+    addKv("Dead letters", dlq.length);
+    body.appendChild(grid);
+  }
+
+  if (sys && Array.isArray(sys.providers) && sys.providers.length) {
+    body.appendChild(el("h3", "sys-subhead", "Compute providers"));
+    for (const p of sys.providers) {
+      const row = el("div", "call");
+      row.appendChild(el("span", "tool", p.name));
+      row.appendChild(document.createTextNode("  "));
+      row.appendChild(el("span", "badge " + (p.available ? "st-running" : "st-stopped"), p.available ? "available" : "unavailable"));
+      if (p.reason) row.appendChild(el("span", "meta", "  · " + p.reason));
+      body.appendChild(row);
+    }
+  }
+
+  if (sys && sys.wakes && typeof sys.wakes.total === "number") {
+    body.appendChild(el("h3", "sys-subhead", "Wake feed (" + sys.wakes.pending + " pending, " + sys.wakes.total + " total)"));
+    const recent = sys.wakes.recent || [];
+    if (!recent.length) {
+      body.appendChild(el("p", "muted small", "No wake records yet."));
+    } else {
+      for (const w of recent) {
+        const row = el("div", "call");
+        row.appendChild(el("span", "tool", w.condition));
+        row.appendChild(document.createTextNode("  "));
+        row.appendChild(el("span", "badge " + (w.delivered ? "st-done" : "st-waiting"), w.delivered ? "delivered" : "pending"));
+        const meta = el("span", "meta", "  · ");
+        const sl = el("a", "mono", String(w.session_id).slice(0, 8) + "…");
+        sl.href = "/sessions/" + encodeURIComponent(w.session_id);
+        sl.title = w.session_id;
+        meta.appendChild(sl);
+        meta.appendChild(document.createTextNode(" · seq " + w.event_seq + " · "));
+        meta.appendChild(timeEl(w.created_at, true));
+        row.appendChild(meta);
+        body.appendChild(row);
+      }
+    }
+  }
+
+  body.appendChild(el("h3", "sys-subhead", "Dead-letter queue"));
   if (!dlq.length) {
     body.appendChild(el("p", "muted", "Dead-letter queue is empty. Every published event landed in the log."));
     return s;
   }
-  s.classList.add("dlq-alert");
   body.appendChild(el("p", "err", dlq.length + " dead-lettered " + (dlq.length === 1 ? "message" : "messages") + ". " + (dlq.length === 1 ? "This event" : "These events") + " failed validation and stayed out of the log."));
   for (const m of dlq) {
     const d = el("div", "call");
@@ -842,23 +906,257 @@ function shortSha(sha) {
   return sha ? String(sha).slice(0, 12) : "";
 }
 
-function buildEnvironmentsSection(envs) {
-  updateBadgeEl(navBadgeEnvs, envs.filter((x) => !x.archived && x.status === "pending_approval").length);
-  const { s, body } = sectionEl("Environments");
-  if (!envs.length) {
-    body.appendChild(el("p", "muted", "No environments yet. Tensor starts them with env.setup_start."));
-    return s;
+let latestEnvsCache = [];
+let envFilter = {
+  query: "",
+  status: "all",
+  provider: "all",
+  archivedMode: "exclude",
+};
+
+function resetEnvFilter() {
+  envFilter = { query: "", status: "all", provider: "all", archivedMode: "exclude" };
+}
+
+function isEnvFiltered() {
+  return (
+    Boolean(envFilter.query) ||
+    envFilter.status !== "all" ||
+    envFilter.provider !== "all" ||
+    envFilter.archivedMode !== "exclude"
+  );
+}
+
+function renderScriptBlock(labelText, fullSha, scriptText) {
+  const block = el("div", "env-script-block");
+  if (labelText || scriptText != null) {
+    const head = el("div", "code-head");
+    const lbl = el("div", "env-script-label", labelText || "Script");
+    if (fullSha) lbl.title = fullSha;
+    head.appendChild(lbl);
+    if (scriptText != null) {
+      const copyBtn = el("button", "btn-ghost btn-sm", "Copy script");
+      copyBtn.type = "button";
+      copyBtn.addEventListener("click", () => copyText(scriptText, copyBtn));
+      head.appendChild(copyBtn);
+    }
+    block.appendChild(head);
   }
-  for (const env of envs) {
-    const wrap = el("div", "call");
+  block.appendChild(el("pre", "script", scriptText != null ? scriptText : "No setup script recorded yet."));
+  return block;
+}
+
+function renderEnvManagementControls(env, container, confirmSlot) {
+  if (env.status === "pending_approval") {
+    const actions = el("div", "env-actions");
+    const status = el("span", "muted small", "");
+    const pendingRev = env.pending_script_revision != null ? env.pending_script_revision : env.script_revision;
+    const pendingSha = env.pending_script_sha256 || env.script_sha256;
+    const mkBtn = (label, cls, action) => {
+      const b = el("button", cls, label);
+      b.type = "button";
+      b.addEventListener("click", async () => {
+        b.disabled = true;
+        try {
+          await api("/api/environments/" + encodeURIComponent(env.name) + "/" + action, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ script_revision: pendingRev, script_sha256: pendingSha }),
+          });
+          status.textContent = action === "approve" ? "Approved. Event appended to the log." : "Rejected. Event appended to the log.";
+          showToast(status.textContent, "ok");
+          refresh();
+        } catch (e) {
+          if (e && e.status === 409) {
+            status.textContent = "Script changed before approval saved. Reloading the latest revision.";
+            showToast(status.textContent, "err");
+            refresh();
+          } else {
+            status.textContent = "Save failed (" + e.message + "). Try again.";
+            b.disabled = false;
+          }
+        }
+      });
+      return b;
+    };
+    actions.appendChild(mkBtn("Approve", "btn-approve", "approve"));
+    actions.appendChild(mkBtn("Reject", "btn-reject", "reject"));
+    actions.appendChild(status);
+    actions.appendChild(el("span", "muted small", "Appends one decision event. Tensor publishes the verified environment separately."));
+    container.appendChild(actions);
+  }
+
+  if (env.status === "approved" && !env.archived) {
+    const pubActions = el("div", "env-actions");
+    const appRev = env.approved_script_revision != null ? env.approved_script_revision : env.script_revision;
+    const appSha = env.approved_script_sha256 || env.script_sha256;
+    const pubBtn = el("button", "btn-primary", env.last_publish_error ? "Retry publish" : "Publish");
+    pubBtn.type = "button";
+    pubBtn.addEventListener("click", async () => {
+      pubBtn.disabled = true;
+      try {
+        await api("/api/environments/" + encodeURIComponent(env.name) + "/publish", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ script_revision: appRev, script_sha256: appSha }),
+        });
+        showToast("Publish verification started.", "ok");
+        refresh();
+      } catch (e) {
+        pubBtn.disabled = false;
+        showToast("Publish failed (" + e.message + "). Try again.", "err");
+      }
+    });
+    pubActions.appendChild(pubBtn);
+    pubActions.appendChild(el("span", "muted small", "Runs clean-room verification on a fresh VM for this approved script."));
+    container.appendChild(pubActions);
+  }
+
+  if (env.name !== "default" && env.status !== "publishing" && !env.setup_session_live) {
+    const archActions = el("div", "env-actions");
+    if (!env.archived) {
+      const archBtn = el("button", "btn-ghost btn-sm", "Archive");
+      archBtn.type = "button";
+      archBtn.addEventListener("click", () => {
+        inlineConfirm(
+          confirmSlot,
+          "Hides " + env.name + " and blocks new sessions from using it. Its history stays intact.",
+          "Confirm archive",
+          "btn-danger",
+          async () => {
+            await api("/api/environments/" + encodeURIComponent(env.name) + "/archive", { method: "POST" });
+            showToast("Environment archived.", "ok");
+            refresh();
+          },
+        );
+      });
+      archActions.appendChild(archBtn);
+    } else {
+      const restBtn = el("button", "btn-ghost btn-sm", "Restore");
+      restBtn.type = "button";
+      restBtn.addEventListener("click", async () => {
+        restBtn.disabled = true;
+        try {
+          await api("/api/environments/" + encodeURIComponent(env.name) + "/unarchive", { method: "POST" });
+          showToast("Environment restored.", "ok");
+          refresh();
+        } catch (e) {
+          restBtn.disabled = false;
+          showToast("Restore failed (" + e.message + "). Try again.", "err");
+        }
+      });
+      archActions.appendChild(restBtn);
+    }
+    container.appendChild(archActions);
+  }
+}
+
+function renderEnvStatusBanners(env, container) {
+  if (env.status === "publishing") {
+    const pub = env.publishing || {};
+    const pubBox = el("div", "env-publishing");
+    const pubParts = ["Clean-room verification running"];
+    if (pub.script_revision != null) pubParts.push("rev " + pub.script_revision);
+    if (pub.target_version != null) pubParts.push("v" + pub.target_version);
+    const line = el("div", null, pubParts.join(" · ") + (pub.started_at ? " · started " : ""));
+    if (pub.started_at) line.appendChild(timeEl(pub.started_at, true));
+    pubBox.appendChild(line);
+    container.appendChild(pubBox);
+  }
+
+  if (env.last_publish_error) {
+    const pe = env.last_publish_error;
+    const errBox = el("div", "env-error");
+    const errHead = ["Publish verification failed"];
+    if (pe.script_revision != null) errHead.push("rev " + pe.script_revision);
+    if (pe.exit_code != null) errHead.push("exit " + pe.exit_code);
+    if (pe.duration_ms != null) errHead.push(formatDuration(pe.duration_ms));
+    const headLine = el("div", null, errHead.join(" · ") + (pe.at ? " · " : ""));
+    if (pe.at) headLine.appendChild(timeEl(pe.at, true));
+    errBox.appendChild(headLine);
+    if (pe.message) errBox.appendChild(el("div", "mono", pe.message));
+    container.appendChild(errBox);
+  }
+}
+
+function renderEnvScripts(env, container) {
+  const hasPublishedScript = env.version > 0 && env.published_script != null;
+  const draftDiffersFromPublished =
+    hasPublishedScript &&
+    (env.status !== "published" ||
+      (env.published_script_revision != null && env.script_revision !== env.published_script_revision) ||
+      (env.published_script_sha256 && env.script_sha256 && env.script_sha256 !== env.published_script_sha256));
+
+  if (hasPublishedScript) {
+    const pubParts = ["Published script (v" + env.version];
+    if (env.published_script_revision != null) pubParts.push("rev " + env.published_script_revision);
+    if (env.published_script_sha256) pubParts.push("sha256 " + shortSha(env.published_script_sha256));
+    container.appendChild(renderScriptBlock(pubParts.join(" · ") + ")", env.published_script_sha256, env.published_script));
+  }
+
+  if (!hasPublishedScript || draftDiffersFromPublished) {
+    const pubInfo = env.publishing || null;
+    const curSha = (pubInfo && pubInfo.script_sha256) || env.pending_script_sha256 || env.approved_script_sha256 || env.script_sha256;
+    const curRev = (pubInfo && pubInfo.script_revision) || env.pending_script_revision || env.approved_script_revision || env.script_revision;
+    const roleLabel =
+      env.status === "pending_approval" ? "Pending approval script"
+      : env.status === "publishing" ? "Verifying script"
+      : env.status === "approved" ? "Approved script"
+      : hasPublishedScript ? "Draft script (unpublished)"
+      : "Setup script";
+    let labelText = "";
+    if (env.current_script != null) {
+      const curParts = [roleLabel];
+      if (curRev) curParts.push("rev " + curRev);
+      if (curSha) curParts.push("sha256 " + shortSha(curSha));
+      labelText = curParts.join(" · ");
+    }
+    container.appendChild(renderScriptBlock(labelText, curSha, env.current_script));
+  }
+}
+
+function renderEnvironmentsList(container, confirmSlot, envs) {
+  const filtered = filterEnvironments(envs, envFilter);
+  if (!envs.length) {
+    container.replaceChildren(el("p", "muted", "No environments yet. Tensor starts them with env.setup_start."));
+    return;
+  }
+  if (!filtered.length) {
+    const empty = el("div", "env-actions");
+    empty.appendChild(el("span", "muted", "No environments match these filters."));
+    const resetBtn = el("button", "btn-ghost btn-sm", "Reset filters");
+    resetBtn.type = "button";
+    resetBtn.addEventListener("click", () => {
+      resetEnvFilter();
+      if (container.parentElement) populateEnvironmentsBody(container.parentElement, latestEnvsCache);
+    });
+    empty.appendChild(resetBtn);
+    container.replaceChildren(empty);
+    return;
+  }
+
+  const cards = [];
+  for (const env of filtered) {
+    const wrap = el("div", "call env-card");
     const head = el("div");
-    head.appendChild(el("span", "tool", env.name));
+    const nameLink = el("a", "tool", env.name);
+    nameLink.href = "/environments/" + encodeURIComponent(env.name);
+    head.appendChild(nameLink);
     head.appendChild(el("span", null, "  "));
     head.appendChild(badge(env.status));
+    if (env.archived) {
+      head.appendChild(el("span", null, " "));
+      head.appendChild(el("span", "tag tag-archived", "Archived"));
+    }
     const meta = [];
     meta.push(env.provider || "");
     meta.push(env.version > 0 ? "v" + env.version + " published" : "unpublished");
-    if (env.script_revision) meta.push("script rev " + env.script_revision + " of " + env.script_history.length);
+    const histLen = Array.isArray(env.script_history) ? env.script_history.length : 0;
+    if (env.script_revision) meta.push("script rev " + env.script_revision + " of " + histLen);
+    if (typeof env.published_verification_duration_ms === "number") {
+      const vd = formatDuration(env.published_verification_duration_ms);
+      if (vd) meta.push("verified in " + vd);
+    }
     const metaEl = el("span", "meta", "  · " + meta.filter(Boolean).join(" · "));
     const envTs = env.updated_at || env.created_at;
     if (envTs) {
@@ -868,113 +1166,129 @@ function buildEnvironmentsSection(envs) {
     head.appendChild(metaEl);
     wrap.appendChild(head);
 
-    if (env.status === "publishing") {
-      const pub = env.publishing || {};
-      const pubBox = el("div", "env-publishing");
-      const pubParts = ["Clean-room verification running"];
-      if (pub.script_revision != null) pubParts.push("rev " + pub.script_revision);
-      if (pub.target_version != null) pubParts.push("v" + pub.target_version);
-      const line = el("div", null, pubParts.join(" · ") + (pub.started_at ? " · started " : ""));
-      if (pub.started_at) line.appendChild(timeEl(pub.started_at, true));
-      pubBox.appendChild(line);
-      wrap.appendChild(pubBox);
+    const linksRow = el("div", "env-actions");
+    if (typeof env.session_count === "number") {
+      const sessLabel = env.session_count + (env.session_count === 1 ? " session" : " sessions") + (env.live_session_count > 0 ? " (" + env.live_session_count + " live)" : "");
+      const sLink = el("a", "small", sessLabel);
+      sLink.href = "/?env=" + encodeURIComponent(env.name);
+      linksRow.appendChild(sLink);
     }
-
-    if (env.last_publish_error) {
-      const pe = env.last_publish_error;
-      const errBox = el("div", "env-error");
-      const errHead = ["Publish verification failed"];
-      if (pe.script_revision != null) errHead.push("rev " + pe.script_revision);
-      if (pe.exit_code != null) errHead.push("exit " + pe.exit_code);
-      if (pe.duration_ms != null) errHead.push(formatDuration(pe.duration_ms));
-      const headLine = el("div", null, errHead.join(" · ") + (pe.at ? " · " : ""));
-      if (pe.at) headLine.appendChild(timeEl(pe.at, true));
-      errBox.appendChild(headLine);
-      if (pe.message) errBox.appendChild(el("div", "mono", pe.message));
-      wrap.appendChild(errBox);
+    if (env.setup_session_id) {
+      const setupLink = el("a", "small", env.setup_session_live ? "Setup session (live)" : "Setup session");
+      setupLink.href = "/sessions/" + encodeURIComponent(env.setup_session_id);
+      linksRow.appendChild(setupLink);
     }
+    const histLink = el("a", "small", "Details");
+    histLink.href = "/environments/" + encodeURIComponent(env.name);
+    linksRow.appendChild(histLink);
+    if (linksRow.children.length) wrap.appendChild(linksRow);
 
-    const hasPublishedScript = env.version > 0 && env.published_script != null;
-    const draftDiffersFromPublished =
-      hasPublishedScript &&
-      (env.status !== "published" ||
-        (env.published_script_revision != null && env.script_revision !== env.published_script_revision) ||
-        (env.published_script_sha256 && env.script_sha256 && env.script_sha256 !== env.published_script_sha256));
-
-    if (hasPublishedScript) {
-      const pubBlock = el("div", "env-script-block");
-      const pubParts = ["Published script (v" + env.version];
-      if (env.published_script_revision != null) pubParts.push("rev " + env.published_script_revision);
-      if (env.published_script_sha256) pubParts.push("sha256 " + shortSha(env.published_script_sha256));
-      const pubLabel = el("div", "env-script-label", pubParts.join(" · ") + ")");
-      if (env.published_script_sha256) pubLabel.title = env.published_script_sha256;
-      pubBlock.appendChild(pubLabel);
-      pubBlock.appendChild(el("pre", "script", env.published_script));
-      wrap.appendChild(pubBlock);
-    }
-
-    if (!hasPublishedScript || draftDiffersFromPublished) {
-      const curBlock = el("div", "env-script-block");
-      const pubInfo = env.publishing || null;
-      const curSha = (pubInfo && pubInfo.script_sha256) || env.pending_script_sha256 || env.approved_script_sha256 || env.script_sha256;
-      const curRev = (pubInfo && pubInfo.script_revision) || env.pending_script_revision || env.approved_script_revision || env.script_revision;
-      const roleLabel =
-        env.status === "pending_approval" ? "Pending approval script"
-        : env.status === "publishing" ? "Verifying script"
-        : env.status === "approved" ? "Approved script"
-        : hasPublishedScript ? "Draft script (unpublished)"
-        : "Setup script";
-      if (env.current_script != null) {
-        const curParts = [roleLabel];
-        if (curRev) curParts.push("rev " + curRev);
-        if (curSha) curParts.push("sha256 " + shortSha(curSha));
-        const curLabel = el("div", "env-script-label", curParts.join(" · "));
-        if (curSha) curLabel.title = curSha;
-        curBlock.appendChild(curLabel);
-      }
-      curBlock.appendChild(el("pre", "script", env.current_script != null ? env.current_script : "No setup script recorded yet."));
-      wrap.appendChild(curBlock);
-    }
-
-    if (env.status === "pending_approval") {
-      const actions = el("div", "env-actions");
-      const status = el("span", "muted small", "");
-      const pendingRev = env.pending_script_revision != null ? env.pending_script_revision : env.script_revision;
-      const pendingSha = env.pending_script_sha256 || env.script_sha256;
-      const mkBtn = (label, cls, action) => {
-        const b = el("button", cls, label);
-        b.addEventListener("click", async () => {
-          b.disabled = true;
-          try {
-            await api("/api/environments/" + encodeURIComponent(env.name) + "/" + action, {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({ script_revision: pendingRev, script_sha256: pendingSha }),
-            });
-            status.textContent = action === "approve" ? "Approved. Event appended to the log." : "Rejected. Event appended to the log.";
-            showToast(status.textContent, "ok");
-            refresh();
-          } catch (e) {
-            if (e && e.status === 409) {
-              status.textContent = "Script changed before approval saved. Reloading the latest revision.";
-              showToast(status.textContent, "err");
-              refresh();
-            } else {
-              status.textContent = "Save failed (" + e.message + "). Try again.";
-              b.disabled = false;
-            }
-          }
-        });
-        return b;
-      };
-      actions.appendChild(mkBtn("Approve", "btn-approve", "approve"));
-      actions.appendChild(mkBtn("Reject", "btn-reject", "reject"));
-      actions.appendChild(status);
-      actions.appendChild(el("span", "muted small", "Appends one decision event. Tensor publishes the verified environment separately."));
-      wrap.appendChild(actions);
-    }
-    body.appendChild(wrap);
+    renderEnvStatusBanners(env, wrap);
+    renderEnvScripts(env, wrap);
+    renderEnvManagementControls(env, wrap, confirmSlot);
+    cards.push(wrap);
   }
+  container.replaceChildren(...cards);
+}
+
+function populateEnvironmentsBody(body, envs) {
+  const counts = computeEnvironmentCounts(envs);
+  const nodes = [];
+
+  const kpi = el("div", "kpi-strip");
+  const mkKpi = (label, active, warn, onClick) => {
+    const b = el("button", "kpi-pill" + (active ? " active" : "") + (warn ? " warn" : ""), label);
+    b.type = "button";
+    b.addEventListener("click", onClick);
+    return b;
+  };
+  kpi.appendChild(
+    mkKpi("All (" + counts.total + ")", envFilter.archivedMode === "exclude" && envFilter.status === "all", false, () => {
+      envFilter.archivedMode = "exclude";
+      envFilter.status = "all";
+      populateEnvironmentsBody(body, latestEnvsCache);
+    }),
+  );
+  for (const [key, label, count, warn] of [
+    ["pending_approval", "Pending approval", counts.pending_approval, counts.pending_approval > 0],
+    ["approved", "Approved", counts.approved, false],
+    ["publishing", "Publishing", counts.publishing, false],
+    ["published", "Published", counts.published, false],
+    ["draft", "Draft", counts.draft, false],
+  ]) {
+    kpi.appendChild(
+      mkKpi(label + " (" + count + ")", envFilter.archivedMode === "exclude" && envFilter.status === key, warn, () => {
+        envFilter.archivedMode = "exclude";
+        envFilter.status = envFilter.status === key ? "all" : key;
+        populateEnvironmentsBody(body, latestEnvsCache);
+      }),
+    );
+  }
+  kpi.appendChild(
+    mkKpi("Archived (" + counts.archived + ")", envFilter.archivedMode === "only", false, () => {
+      envFilter.archivedMode = envFilter.archivedMode === "only" ? "exclude" : "only";
+      envFilter.status = "all";
+      populateEnvironmentsBody(body, latestEnvsCache);
+    }),
+  );
+  nodes.push(kpi);
+
+  const toolbar = el("div", "toolbar");
+  const search = el("input", "search-input");
+  search.id = "env-search";
+  search.type = "search";
+  search.placeholder = "Filter environments by name, provider, or script";
+  search.value = envFilter.query;
+  search.addEventListener("input", () => {
+    envFilter.query = search.value;
+    renderEnvironmentsList(listWrap, confirmSlot, latestEnvsCache);
+    clearBtn.hidden = !isEnvFiltered();
+  });
+  toolbar.appendChild(search);
+
+  const provSel = el("select", "filter-select");
+  provSel.setAttribute("aria-label", "Provider");
+  const provs = new Set();
+  for (const x of envs) {
+    if (x.provider) provs.add(x.provider);
+  }
+  for (const [val, txt] of [["all", "All providers"], ...[...provs].map((p) => [p, p])]) {
+    const opt = el("option", null, txt);
+    opt.value = val;
+    if (val === envFilter.provider) opt.selected = true;
+    provSel.appendChild(opt);
+  }
+  provSel.addEventListener("change", () => {
+    envFilter.provider = provSel.value;
+    populateEnvironmentsBody(body, latestEnvsCache);
+  });
+  toolbar.appendChild(provSel);
+
+  const clearBtn = el("button", "btn-ghost btn-sm", "Clear filters");
+  clearBtn.type = "button";
+  clearBtn.hidden = !isEnvFiltered();
+  clearBtn.addEventListener("click", () => {
+    resetEnvFilter();
+    populateEnvironmentsBody(body, latestEnvsCache);
+  });
+  toolbar.appendChild(clearBtn);
+  nodes.push(toolbar);
+
+  const confirmSlot = el("div");
+  nodes.push(confirmSlot);
+
+  const listWrap = el("div", "env-list");
+  renderEnvironmentsList(listWrap, confirmSlot, envs);
+  nodes.push(listWrap);
+
+  body.replaceChildren(...nodes);
+}
+
+function buildEnvironmentsSection(envs) {
+  latestEnvsCache = envs;
+  updateBadgeEl(navBadgeEnvs, envs.filter((x) => !x.archived && x.status === "pending_approval").length);
+  const { s, body } = sectionEl("Environments");
+  populateEnvironmentsBody(body, envs);
   return s;
 }
 
@@ -982,7 +1296,154 @@ async function renderEnvironmentsPage(seq) {
   const envs = dedupeEnvironments(await api("/api/environments"));
   if (seq !== renderSeq) return;
   document.title = "CAC: Environments";
+  const activeEl = typeof document.activeElement !== "undefined" ? document.activeElement : null;
+  const keepSearchFocus = activeEl && activeEl.id === "env-search";
+  const selStart = keepSearchFocus && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
+  const selEnd = keepSearchFocus && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
+
   main.replaceChildren(buildEnvironmentsSection(envs));
+
+  if (keepSearchFocus && typeof document.getElementById === "function") {
+    const nextSearch = document.getElementById("env-search");
+    if (nextSearch && typeof nextSearch.focus === "function") {
+      nextSearch.focus();
+      if (selStart !== null && selEnd !== null && typeof nextSearch.setSelectionRange === "function") {
+        nextSearch.setSelectionRange(selStart, selEnd);
+      }
+    }
+  }
+}
+
+async function renderEnvironmentDetail(envName, seq) {
+  const [env, allSessions] = await Promise.all([
+    api("/api/environments/" + encodeURIComponent(envName)),
+    api("/api/sessions"),
+  ]);
+  if (seq !== renderSeq) return;
+  document.title = "CAC: " + env.name;
+  const nodes = [];
+
+  const head = el("div", "detail-head");
+  head.appendChild(el("span", "tool", env.name));
+  head.appendChild(badge(env.status));
+  if (env.archived) head.appendChild(el("span", "tag tag-archived", "Archived"));
+  if (env.provider) head.appendChild(el("span", "muted small", env.provider));
+  const back = el("a", "back-link", "All environments");
+  back.href = "/environments";
+  head.appendChild(back);
+  nodes.push(head);
+
+  const metaSec = sectionEl("Environment summary");
+  const grid = el("div", "kv-grid");
+  const addKv = (label, valNode) => {
+    const card = el("div", "kv-card");
+    card.appendChild(el("div", "kv-label", label));
+    const v = el("div", "kv-val");
+    if (typeof valNode === "string") v.textContent = valNode;
+    else v.appendChild(valNode);
+    card.appendChild(v);
+    grid.appendChild(card);
+  };
+  addKv("Provider", env.provider || "-");
+  addKv("Published version", env.version > 0 ? "v" + env.version : "Unpublished");
+  if (env.published_strategy) addKv("Strategy", env.published_strategy);
+  if (typeof env.published_verification_duration_ms === "number") {
+    addKv("Verification time", formatDuration(env.published_verification_duration_ms) || "-");
+  }
+  addKv("Latest revision", env.script_revision ? "rev " + env.script_revision : "None");
+  if (env.script_sha256) {
+    const shaRow = el("div", "env-actions");
+    shaRow.appendChild(el("span", "mono small", shortSha(env.script_sha256)));
+    const copySha = el("button", "btn-ghost btn-sm", "Copy");
+    copySha.type = "button";
+    copySha.addEventListener("click", () => copyText(env.script_sha256, copySha));
+    shaRow.appendChild(copySha);
+    addKv("Current SHA-256", shaRow);
+  }
+  if (env.setup_session_id) {
+    const sl = el("a", "mono small", env.setup_session_id.slice(0, 8) + "…");
+    sl.href = "/sessions/" + encodeURIComponent(env.setup_session_id);
+    sl.title = env.setup_session_id;
+    addKv("Setup session", sl);
+  }
+  addKv("Updated", timeEl(env.updated_at || env.created_at, true));
+  metaSec.body.appendChild(grid);
+  renderEnvStatusBanners(env, metaSec.body);
+  const confirmSlot = el("div");
+  renderEnvManagementControls(env, metaSec.body, confirmSlot);
+  metaSec.body.appendChild(confirmSlot);
+  nodes.push(metaSec.s);
+
+  const scriptsSec = sectionEl("Setup scripts");
+  renderEnvScripts(env, scriptsSec.body);
+  nodes.push(scriptsSec.s);
+
+  const histSec = sectionEl("Script revision history");
+  const history = Array.isArray(env.script_history) ? [...env.script_history].reverse() : [];
+  if (!history.length) {
+    histSec.body.appendChild(el("p", "muted", "No script revisions recorded yet."));
+  } else {
+    for (const rev of history) {
+      const row = el("div", "call");
+      const rHead = el("div", "code-head");
+      const left = el("div");
+      left.appendChild(el("span", "tool", "rev " + rev.script_revision));
+      if (rev.published_as_version != null) {
+        left.appendChild(document.createTextNode("  "));
+        left.appendChild(el("span", "badge st-published", "published v" + rev.published_as_version));
+      }
+      const rMeta = el("span", "meta", "  · " + shortSha(rev.script_sha256) + " · ");
+      rMeta.appendChild(timeEl(rev.ts, true));
+      left.appendChild(rMeta);
+      rHead.appendChild(left);
+
+      const btns = el("div", "row-actions");
+      const pre = el("pre", "script", rev.script || "");
+      pre.hidden = true;
+      const togBtn = el("button", "btn-ghost btn-sm", "Show script");
+      togBtn.type = "button";
+      togBtn.addEventListener("click", () => {
+        pre.hidden = !pre.hidden;
+        togBtn.textContent = pre.hidden ? "Show script" : "Hide script";
+      });
+      const copyBtn = el("button", "btn-ghost btn-sm", "Copy script");
+      copyBtn.type = "button";
+      copyBtn.addEventListener("click", () => copyText(rev.script || "", copyBtn));
+      btns.appendChild(togBtn);
+      btns.appendChild(copyBtn);
+      rHead.appendChild(btns);
+      row.appendChild(rHead);
+      row.appendChild(pre);
+      histSec.body.appendChild(row);
+    }
+  }
+  nodes.push(histSec.s);
+
+  const envSessions = sortSessionsByActivity((allSessions || []).filter((x) => x.environment === env.name));
+  const sessSec = sectionEl("Sessions using this environment (" + envSessions.length + ")");
+  if (!envSessions.length) {
+    sessSec.body.appendChild(el("p", "muted", "No sessions have used this environment yet."));
+  } else {
+    const viewAll = el("div", "mgmt-row");
+    const vaLink = el("a", "small", "Filter in Sessions");
+    vaLink.href = "/?env=" + encodeURIComponent(env.name);
+    viewAll.appendChild(vaLink);
+    sessSec.body.appendChild(viewAll);
+    for (const sess of envSessions.slice(0, 15)) {
+      const row = el("div", "call");
+      row.appendChild(badge(sess.status));
+      row.appendChild(document.createTextNode("  "));
+      const sl = el("a", "mono", sess.session_id.slice(0, 8) + "…");
+      sl.href = "/sessions/" + encodeURIComponent(sess.session_id);
+      row.appendChild(sl);
+      row.appendChild(el("span", "meta", "  · " + (sess.project || "default") + " · "));
+      row.appendChild(timeEl(sess.last_activity_at, true, "ts"));
+      sessSec.body.appendChild(row);
+    }
+  }
+  nodes.push(sessSec.s);
+
+  main.replaceChildren(...nodes);
 }
 
 async function renderDetail(id, seq) {
@@ -1028,8 +1489,7 @@ async function renderDetail(id, seq) {
   nodes.push(head);
 
   const mgmtWrap = el("div");
-  const mgmtRow = el("div", "env-actions");
-  mgmtRow.style = "margin: 0 0 12px;";
+  const mgmtRow = el("div", "env-actions mgmt-row");
   mgmtRow.appendChild(el("span", "mono small muted", id));
   const copyIdBtn = el("button", "btn-ghost btn-sm", "Copy ID");
   copyIdBtn.type = "button";
@@ -1120,7 +1580,7 @@ async function renderDetail(id, seq) {
     else {
       const prog = el("div", "todo-progress");
       const bar = el("div", "todo-progress-bar");
-      bar.style = "width: " + Math.round((doneCount / st.todos.length) * 100) + "%;";
+      bar.setAttribute("style", "width: " + Math.round((doneCount / st.todos.length) * 100) + "%;");
       prog.appendChild(bar);
       body.appendChild(prog);
       const ul = el("ul", "todo-list");
@@ -1166,8 +1626,7 @@ async function renderDetail(id, seq) {
       body.appendChild(el("p", "muted", "No tool calls yet."));
     } else {
       body.appendChild(el("div", "muted small", summaryParts.join(" · ")));
-      const tcToolbar = el("div", "toolbar");
-      tcToolbar.style = "margin-top: 8px;";
+      const tcToolbar = el("div", "toolbar tc-toolbar");
       const tcSearch = el("input", "search-input");
       tcSearch.id = "tc-search";
       tcSearch.type = "search";
@@ -1403,6 +1862,7 @@ async function refresh() {
   }
   try {
     if (route.page === "session_detail" && route.sessionId) await renderDetail(route.sessionId, seq);
+    else if (route.page === "environment_detail" && route.envName) await renderEnvironmentDetail(route.envName, seq);
     else if (route.page === "environments") await renderEnvironmentsPage(seq);
     else if (route.page === "system") await renderSystemPage(seq);
     else await renderSessionsPage(seq);
