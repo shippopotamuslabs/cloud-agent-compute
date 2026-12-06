@@ -38,6 +38,7 @@ import type { McpServer } from "./mcp.js";
 import { handleMcpHttpRequest } from "./mcp-http.js";
 import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
 import { verifyPassword } from "./password.js";
+import { formatLocalTime, formatRelativeTime, formatTimestamp } from "./dashboard-format.js";
 import type { SessionEvent, SessionState } from "./types.js";
 
 export interface DashboardOptions {
@@ -583,11 +584,29 @@ const PAGE = `<!DOCTYPE html>
 "use strict";
 const main = document.getElementById("main");
 const liveEl = document.getElementById("live");
+${formatLocalTime.toString()}
+${formatRelativeTime.toString()}
+${formatTimestamp.toString()}
 function el(tag, cls, text) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
   if (text != null) e.textContent = text;
   return e;
+}
+function timeEl(iso, includeRelative, cls) {
+  if (!iso) return el("span", cls || "muted", "—");
+  const fmt = formatTimestamp(iso, { includeRelative: !!includeRelative });
+  const t = el("time", cls || null, fmt.text);
+  t.dateTime = iso;
+  t.title = fmt.title;
+  if (includeRelative) t.dataset.rel = "1";
+  return t;
+}
+function refreshRelativeTimes() {
+  for (const t of document.querySelectorAll('time[data-rel="1"]')) {
+    const iso = t.getAttribute("datetime");
+    if (iso) t.textContent = formatTimestamp(iso, { includeRelative: true }).text;
+  }
 }
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -624,7 +643,9 @@ async function renderList() {
       tr.appendChild(el("td", null, sess.project || "—"));
       tr.appendChild(el("td", null, sess.environment || "—"));
       tr.appendChild(el("td", null, sess.provider || "—"));
-      tr.appendChild(el("td", "muted small", sess.last_activity_at || "—"));
+      const tdLast = el("td", "muted small");
+      tdLast.appendChild(timeEl(sess.last_activity_at, true, "ts"));
+      tr.appendChild(tdLast);
       tr.appendChild(el("td", null, String(sess.event_count)));
       const tdId = el("td");
       const a = el("a", null, sess.session_id.slice(0, 8) + "…");
@@ -656,7 +677,9 @@ async function systemSection() {
   for (const m of dlq) {
     const d = el("div", "call");
     d.appendChild(el("span", "tool", m.type));
-    d.appendChild(el("span", "meta", "  · session " + String(m.session_id).slice(0, 8) + "… · seq " + m.seq + " · attempts " + m.attempts + " · dead-lettered " + m.dead_lettered_at));
+    const meta = el("span", "meta", "  · session " + String(m.session_id).slice(0, 8) + "… · seq " + m.seq + " · attempts " + m.attempts + " · dead-lettered ");
+    meta.appendChild(timeEl(m.dead_lettered_at, true));
+    d.appendChild(meta);
     d.appendChild(el("div", "err small", m.last_error || ""));
     body.appendChild(d);
   }
@@ -685,8 +708,13 @@ async function environmentsSection() {
     meta.push(env.provider || "");
     meta.push(env.version > 0 ? "published v" + env.version : "never published");
     if (env.script_revision) meta.push("script rev " + env.script_revision + " of " + env.script_history.length);
-    if (env.updated_at) meta.push("updated " + env.updated_at);
-    head.appendChild(el("span", "meta", "  · " + meta.filter(Boolean).join(" · ")));
+    const metaEl = el("span", "meta", "  · " + meta.filter(Boolean).join(" · "));
+    const envTs = env.updated_at || env.created_at;
+    if (envTs) {
+      metaEl.appendChild(document.createTextNode(env.updated_at ? " · updated " : " · created "));
+      metaEl.appendChild(timeEl(envTs, true));
+    }
+    head.appendChild(metaEl);
     wrap.appendChild(head);
     const pre = el("pre", "script", env.current_script != null ? env.current_script : "(no setup script recorded yet)");
     wrap.appendChild(pre);
@@ -733,7 +761,16 @@ async function renderDetail(id) {
   const head = el("p");
   head.appendChild(badge(st.status));
   head.appendChild(el("span", null, "  " + (st.project || "") + " · " + (st.environment || "") + " · " + (st.provider || "") + " · "));
-  head.appendChild(el("span", "muted small", "last activity " + (st.last_activity_at || "—") + " · " + st.event_count + " events · "));
+  const headMeta = el("span", "muted small");
+  if (st.created_at) {
+    headMeta.appendChild(document.createTextNode("created "));
+    headMeta.appendChild(timeEl(st.created_at, false));
+    headMeta.appendChild(document.createTextNode(" · "));
+  }
+  headMeta.appendChild(document.createTextNode("last activity "));
+  headMeta.appendChild(timeEl(st.last_activity_at, true));
+  headMeta.appendChild(document.createTextNode(" · " + st.event_count + " events · "));
+  head.appendChild(headMeta);
   const back = el("a", null, "all sessions"); back.href = "/";
   head.appendChild(back);
   main.appendChild(head);
@@ -744,7 +781,11 @@ async function renderDetail(id) {
     const { s, body } = sectionEl("⏸ Waiting for Sean");
     s.classList.add("waiting");
     body.appendChild(el("div", "waiting-q", st.waiting.question));
-    body.appendChild(el("p", "muted small", "waiting since " + st.waiting.since + " — answer in the Muse, or leave an intent note below."));
+    const wp = el("p", "muted small");
+    wp.appendChild(document.createTextNode("waiting since "));
+    wp.appendChild(timeEl(st.waiting.since, true));
+    wp.appendChild(document.createTextNode(" — answer in the Muse, or leave an intent note below."));
+    body.appendChild(wp);
     main.appendChild(s);
   }
 
@@ -754,7 +795,10 @@ async function renderDetail(id) {
     const info = st.completion || st.failure;
     const text = st.completion ? st.completion.summary : st.failure.error;
     body.appendChild(el("div", null, text || "(no summary recorded)"));
-    body.appendChild(el("p", "muted small", (st.completion ? "completed " : "failed ") + info.at));
+    const op = el("p", "muted small");
+    op.appendChild(document.createTextNode(st.completion ? "completed " : "failed "));
+    op.appendChild(timeEl(info.at, true));
+    body.appendChild(op);
     main.appendChild(s);
   }
 
@@ -781,7 +825,7 @@ async function renderDetail(id) {
     if (!st.messages.length) body.appendChild(el("p", "muted", "No messages posted."));
     for (const m of st.messages) {
       const d = el("div", "msg");
-      d.appendChild(el("span", "ts", m.ts));
+      d.appendChild(timeEl(m.ts, false, "ts"));
       d.appendChild(el("span", null, m.text));
       body.appendChild(d);
     }
@@ -794,7 +838,7 @@ async function renderDetail(id) {
     if (!st.tool_calls.length) body.appendChild(el("p", "muted", "No tool calls yet."));
     for (const c of st.tool_calls) {
       const d = el("div", "call");
-      d.appendChild(el("span", "ts", c.started_at || ""));
+      d.appendChild(timeEl(c.started_at, false, "ts"));
       d.appendChild(el("span", "tool", c.tool));
       if (c.target) d.appendChild(el("span", "target", "  " + c.target));
       const meta = [];
@@ -817,7 +861,13 @@ async function renderDetail(id) {
       const d = el("div", "call");
       d.appendChild(el("span", "tool", p.command || "(no command)"));
       const state = p.exited_at ? "exited" + (p.exit_code != null ? " (" + p.exit_code + ")" : "") : "running";
-      d.appendChild(el("span", "meta", "  · pid " + (p.pid != null ? p.pid : "?") + " · " + state + " · started " + (p.started_at || "")));
+      const pm = el("span", "meta", "  · pid " + (p.pid != null ? p.pid : "?") + " · " + state + " · started ");
+      pm.appendChild(timeEl(p.started_at, true));
+      if (p.exited_at) {
+        pm.appendChild(document.createTextNode(" · exited "));
+        pm.appendChild(timeEl(p.exited_at, true));
+      }
+      d.appendChild(pm);
       body.appendChild(d);
     }
     main.appendChild(s);
@@ -828,7 +878,8 @@ async function renderDetail(id) {
     const { s, body } = sectionEl("Intent notes for Tensor");
     for (const n of st.intent_notes || []) {
       const d = el("div", "note");
-      d.appendChild(el("span", "ts muted small", n.ts + "  "));
+      d.appendChild(timeEl(n.ts, true, "ts muted small"));
+      d.appendChild(document.createTextNode("  "));
       d.appendChild(el("span", null, n.text));
       body.appendChild(d);
     }
@@ -879,6 +930,7 @@ async function refresh() {
   }
 }
 refresh();
+setInterval(refreshRelativeTimes, 60_000);
 const es = new EventSource("/api/events");
 es.onopen = () => { liveEl.textContent = "● live"; liveEl.className = "live on"; };
 es.onerror = () => { liveEl.textContent = "○ disconnected"; liveEl.className = "live"; };
