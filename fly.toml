@@ -10,6 +10,10 @@ primary_region = "iad"
   dockerfile = "Dockerfile"
 
 [env]
+  CAC_BROKER = "cloudflare"
+  CAC_CF_ACCOUNT_ID = "ddb43ba40e073ef60d82a80d0aeea36b"
+  CAC_CF_QUEUE_ID = "b58e2c60c7014f9689adf0d66dabb59c"
+  CAC_CF_DLQ_ID = "d47e807283264b81b54487df8dd711d3"
   CAC_NO_STDIO = "1"
   CAC_DASHBOARD_HOST = "0.0.0.0"
   CAC_DASHBOARD_PORT = "8734"
