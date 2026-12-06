@@ -38,7 +38,7 @@ import type { McpServer } from "./mcp.js";
 import { handleMcpHttpRequest } from "./mcp-http.js";
 import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
 import { verifyPassword } from "./password.js";
-import { formatLocalTime, formatRelativeTime, formatTimestamp } from "./dashboard-format.js";
+import { formatDuration, formatLocalTime, formatRelativeTime, formatTimestamp, sortSessionsByActivity } from "./dashboard-format.js";
 import type { SessionEvent, SessionState } from "./types.js";
 
 export interface DashboardOptions {
@@ -795,14 +795,66 @@ const PAGE = `<!DOCTYPE html>
   }
   header nav a:hover { background: var(--surface-2); color: var(--text-primary); text-decoration: none; }
   header nav a.active { background: var(--accent-muted-bg); color: var(--nav-active-text); }
-  header .live { margin-left: auto; color: var(--text-tertiary); font-size: 12px; font-weight: 500; }
-  header .live.on { color: var(--success); }
+  .skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 8px;
+    z-index: 30;
+    padding: 8px 16px;
+    border-radius: 9999px;
+    background: var(--accent-base);
+    color: var(--on-accent);
+    font-weight: 600;
+  }
+  .skip-link:focus-visible { left: 16px; }
+  header .live {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 9999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-1);
+    color: var(--text-tertiary);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .live-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--text-faint);
+    flex-shrink: 0;
+  }
+  header .live.on { color: var(--success); border-color: var(--success-border); background: var(--success-bg); }
+  header .live.on .live-dot { background: var(--success); animation: live-pulse 2.2s ease-in-out infinite; }
+  header .live.off { color: var(--danger); border-color: var(--danger-border); background: var(--danger-bg); }
+  header .live.off .live-dot { background: var(--danger); }
+  @keyframes live-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.45; transform: scale(0.85); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    header .live.on .live-dot { animation: none; }
+  }
   main { padding: 16px; max-width: 1100px; margin: 0 auto; }
   .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .table-wrap { width: 100%; overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; }
   th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border-subtle); vertical-align: middle; }
   tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover td { background: var(--surface-2); }
   th { color: var(--text-tertiary); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .trunc {
+    display: inline-block;
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: bottom;
+  }
   .badge {
     display: inline-flex;
     align-items: center;
@@ -814,6 +866,14 @@ const PAGE = `<!DOCTYPE html>
     font-size: 12px;
     font-weight: 500;
     white-space: nowrap;
+  }
+  .badge::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+    flex-shrink: 0;
   }
   .st-running { color: var(--success); background: var(--success-bg); border-color: var(--success-border); }
   .st-waiting { color: var(--warning); background: var(--warning-bg); border-color: var(--warning-border); }
@@ -840,6 +900,14 @@ const PAGE = `<!DOCTYPE html>
   }
   .env-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
   .note-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+  .detail-head {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    align-items: center;
+    margin: 0 0 16px;
+  }
+  .detail-head .back-link { margin-left: auto; font-size: 13px; font-weight: 500; }
   .muted { color: var(--text-tertiary); }
   .small { font-size: 12px; }
   section {
@@ -861,9 +929,29 @@ const PAGE = `<!DOCTYPE html>
     border-bottom: 1px solid var(--border-subtle);
   }
   section > .body { padding: 12px 16px; }
-  ul { margin: 0; padding-left: 18px; }
-  li { margin: 4px 0; }
-  .todo-done { color: var(--text-tertiary); text-decoration: line-through; }
+  .todo-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  .todo-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-subtle);
+  }
+  .todo-ind { width: 16px; text-align: center; font-weight: 700; flex-shrink: 0; }
+  .todo-text { flex: 1; min-width: 0; word-break: break-word; }
+  .todo-done .todo-ind { color: var(--success); }
+  .todo-done .todo-text { color: var(--text-tertiary); text-decoration: line-through; }
+  .todo-in-progress {
+    background: var(--warning-bg);
+    border-color: var(--warning-border);
+    border-left: 3px solid var(--warning);
+  }
+  .todo-in-progress .todo-ind { color: var(--warning); }
+  .todo-in-progress .todo-text { color: var(--text-primary); font-weight: 500; }
+  .todo-pending .todo-ind { color: var(--text-faint); }
+  .todo-pending .todo-text { color: var(--text-secondary); }
   .msg { padding: 8px 0; border-bottom: 1px dashed var(--border-subtle); white-space: pre-wrap; word-break: break-word; }
   .msg:last-child { border-bottom: none; }
   .msg .ts, .call .ts, td .ts { color: var(--text-tertiary); font-size: 12px; margin-right: 8px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
@@ -872,6 +960,9 @@ const PAGE = `<!DOCTYPE html>
   .call .tool { color: var(--text-primary); font-family: var(--font-mono); font-weight: 600; }
   .call .target { color: var(--info); font-family: var(--font-mono); }
   .call .meta { color: var(--text-tertiary); font-size: 12px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .exit-ok { color: var(--success); font-weight: 500; }
+  .exit-fail { color: var(--danger); font-weight: 600; }
+  .exit-run { color: var(--warning); font-weight: 500; }
   .call .err { color: var(--danger); }
   .note { padding: 8px 0; border-bottom: 1px dashed var(--border-subtle); white-space: pre-wrap; }
   section.waiting { border-color: var(--warning-border); }
@@ -880,23 +971,83 @@ const PAGE = `<!DOCTYPE html>
   section.dlq-alert { border-color: var(--danger-border); }
   section.dlq-alert > h2 { color: var(--danger); border-bottom-color: var(--danger-border); background: var(--danger-bg); }
   .err { color: var(--danger); }
+  @media (max-width: 640px) {
+    header { flex-wrap: wrap; gap: 8px 12px; padding: 10px 12px; }
+    header .sub { display: none; }
+    main { padding: 12px; }
+    section > .body { padding: 12px; }
+    table.sessions-table thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+    }
+    table.sessions-table tbody tr {
+      display: block;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--border-default);
+    }
+    table.sessions-table tbody tr:last-child { border-bottom: none; }
+    table.sessions-table tbody tr:hover td { background: transparent; }
+    table.sessions-table tbody td {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 4px 0;
+      border-bottom: none;
+      text-align: right;
+    }
+    table.sessions-table tbody td::before {
+      content: attr(data-label);
+      color: var(--text-tertiary);
+      font-size: 12px;
+      font-weight: 600;
+      text-align: left;
+      flex-shrink: 0;
+    }
+    .trunc { max-width: 60vw; text-align: right; }
+    .detail-head .back-link { margin-left: 0; }
+    .env-actions button, .note-actions button { flex: 1 1 auto; }
+  }
 </style>
 </head>
 <body>
+<a class="skip-link" href="#main">Skip to content</a>
 <header>
   <span class="brand">CAC</span>
   <span class="sub">Read-only session log</span>
-  <nav><a href="/">Sessions</a><a href="/environments">Environments</a></nav>
-  <span class="live" id="live">Connecting...</span>
+  <nav aria-label="Primary"><a id="nav-sessions" href="/">Sessions</a><a id="nav-envs" href="/environments">Environments</a></nav>
+  <span class="live" id="live" aria-live="polite"><span class="live-dot" aria-hidden="true"></span><span id="live-text">Connecting...</span></span>
 </header>
-<main id="main"><p class="muted">Loading...</p></main>
+<main id="main" tabindex="-1"><p class="muted">Loading...</p></main>
 <script>
 "use strict";
 const main = document.getElementById("main");
 const liveEl = document.getElementById("live");
+const liveTextEl = document.getElementById("live-text");
+const navSessions = document.getElementById("nav-sessions");
+const navEnvs = document.getElementById("nav-envs");
 ${formatLocalTime.toString()}
 ${formatRelativeTime.toString()}
 ${formatTimestamp.toString()}
+${formatDuration.toString()}
+${sortSessionsByActivity.toString()}
+function updateNav() {
+  const isEnv = location.pathname === "/environments";
+  if (navSessions) {
+    navSessions.classList.toggle("active", !isEnv);
+    if (!isEnv) navSessions.setAttribute("aria-current", "page");
+    else navSessions.removeAttribute("aria-current");
+  }
+  if (navEnvs) {
+    navEnvs.classList.toggle("active", isEnv);
+    if (isEnv) navEnvs.setAttribute("aria-current", "page");
+    else navEnvs.removeAttribute("aria-current");
+  }
+}
 function el(tag, cls, text) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -924,8 +1075,21 @@ async function api(path, opts) {
   return r.json();
 }
 function badge(status) {
-  const b = el("span", "badge st-" + status, status);
+  const label = String(status || "unknown").replace(/_/g, " ");
+  const b = el("span", "badge st-" + status, label);
   return b;
+}
+function truncCell(label, value) {
+  const td = el("td");
+  td.dataset.label = label;
+  if (!value) {
+    td.appendChild(el("span", "muted", "-"));
+    return td;
+  }
+  const s = el("span", "trunc", value);
+  s.title = value;
+  td.appendChild(s);
+  return td;
 }
 function sectionEl(title) {
   const s = el("section");
@@ -937,34 +1101,46 @@ function sectionEl(title) {
 
 async function renderList() {
   document.title = "CAC: Sessions";
-  const sessions = await api("/api/sessions");
+  const sessions = sortSessionsByActivity(await api("/api/sessions"));
   main.replaceChildren();
   const { s, body } = sectionEl("Sessions");
   if (!sessions.length) {
     body.appendChild(el("p", "muted", "No sessions yet. Start a session through MCP and it shows up here."));
   } else {
-    const table = el("table");
+    const wrap = el("div", "table-wrap");
+    const table = el("table", "sessions-table");
+    const thead = el("thead");
     const head = el("tr");
     for (const h of ["Status", "Project", "Environment", "Provider", "Last activity", "Events", "Session"]) head.appendChild(el("th", null, h));
-    table.appendChild(head);
+    thead.appendChild(head);
+    table.appendChild(thead);
+    const tbody = el("tbody");
     for (const sess of sessions) {
       const tr = el("tr");
-      const tdStatus = el("td"); tdStatus.appendChild(badge(sess.status)); tr.appendChild(tdStatus);
-      tr.appendChild(el("td", null, sess.project || "-"));
-      tr.appendChild(el("td", null, sess.environment || "-"));
-      tr.appendChild(el("td", null, sess.provider || "-"));
+      const tdStatus = el("td"); tdStatus.dataset.label = "Status"; tdStatus.appendChild(badge(sess.status)); tr.appendChild(tdStatus);
+      tr.appendChild(truncCell("Project", sess.project));
+      tr.appendChild(truncCell("Environment", sess.environment));
+      tr.appendChild(truncCell("Provider", sess.provider));
       const tdLast = el("td", "muted small");
+      tdLast.dataset.label = "Last activity";
       tdLast.appendChild(timeEl(sess.last_activity_at, true, "ts"));
       tr.appendChild(tdLast);
-      tr.appendChild(el("td", null, String(sess.event_count)));
+      const tdEvents = el("td", "mono");
+      tdEvents.dataset.label = "Events";
+      tdEvents.textContent = String(sess.event_count);
+      tr.appendChild(tdEvents);
       const tdId = el("td");
-      const a = el("a", null, sess.session_id.slice(0, 8) + "…");
+      tdId.dataset.label = "Session";
+      const a = el("a", "mono", sess.session_id.slice(0, 8) + "…");
       a.href = "/sessions/" + encodeURIComponent(sess.session_id);
+      a.title = sess.session_id;
       tdId.appendChild(a);
       tr.appendChild(tdId);
-      table.appendChild(tr);
+      tbody.appendChild(tr);
     }
-    body.appendChild(table);
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    body.appendChild(wrap);
   }
   main.appendChild(s);
   main.appendChild(await environmentsSection());
@@ -1068,9 +1244,10 @@ async function renderDetail(id) {
   document.title = "CAC: " + (st.project || id.slice(0, 8));
   main.replaceChildren();
 
-  const head = el("p");
+  const head = el("div", "detail-head");
   head.appendChild(badge(st.status));
-  head.appendChild(el("span", null, "  " + (st.project || "") + " · " + (st.environment || "") + " · " + (st.provider || "") + " · "));
+  const labels = [st.project, st.environment, st.provider].filter(Boolean).join(" · ");
+  if (labels) head.appendChild(el("span", "trunc", labels));
   const headMeta = el("span", "muted small");
   if (st.created_at) {
     headMeta.appendChild(document.createTextNode("created "));
@@ -1079,9 +1256,9 @@ async function renderDetail(id) {
   }
   headMeta.appendChild(document.createTextNode("last activity "));
   headMeta.appendChild(timeEl(st.last_activity_at, true));
-  headMeta.appendChild(document.createTextNode(" · " + st.event_count + " events · "));
+  headMeta.appendChild(document.createTextNode(" · " + st.event_count + " events"));
   head.appendChild(headMeta);
-  const back = el("a", null, "All sessions"); back.href = "/";
+  const back = el("a", "back-link", "All sessions"); back.href = "/";
   head.appendChild(back);
   main.appendChild(head);
 
@@ -1114,14 +1291,20 @@ async function renderDetail(id) {
 
   // Todos
   {
-    const { s, body } = sectionEl("Todos");
+    const doneCount = st.todos.filter((t) => t.status === "done").length;
+    const title = st.todos.length ? "Todos (" + doneCount + "/" + st.todos.length + " done)" : "Todos";
+    const { s, body } = sectionEl(title);
     if (!st.todos.length) body.appendChild(el("p", "muted", "No todos yet."));
     else {
-      const ul = el("ul");
+      const ul = el("ul", "todo-list");
       for (const t of st.todos) {
-        const li = el("li", t.status === "done" ? "todo-done" : null);
-        li.appendChild(el("span", "badge st-" + (t.status === "done" ? "done" : t.status === "in_progress" ? "waiting" : "idle"), t.status));
-        li.appendChild(el("span", null, " " + t.text));
+        const isDone = t.status === "done";
+        const isProg = t.status === "in_progress" || t.status === "in-progress";
+        const rowCls = isDone ? "todo-item todo-done" : isProg ? "todo-item todo-in-progress" : "todo-item todo-pending";
+        const li = el("li", rowCls);
+        li.appendChild(el("span", "todo-ind", isDone ? "✓" : isProg ? "•" : "○"));
+        li.appendChild(el("span", "badge st-" + (isDone ? "done" : isProg ? "waiting" : "idle"), isDone ? "done" : isProg ? "in progress" : String(t.status || "pending").replace(/_/g, " ")));
+        li.appendChild(el("span", "todo-text", t.text));
         ul.appendChild(li);
       }
       body.appendChild(ul);
@@ -1151,12 +1334,20 @@ async function renderDetail(id) {
       d.appendChild(timeEl(c.started_at, false, "ts"));
       d.appendChild(el("span", "tool", c.tool));
       if (c.target) d.appendChild(el("span", "target", "  " + c.target));
-      const meta = [];
+      const metaEl = el("span", "meta");
       if (c.finished_at) {
-        if (typeof c.duration_ms === "number") meta.push(c.duration_ms + " ms");
-        if (c.exit_status !== undefined) meta.push("exit " + c.exit_status);
-      } else meta.push("running");
-      d.appendChild(el("span", "meta", "  · " + meta.join(" · ")));
+        const dur = formatDuration(c.duration_ms);
+        if (dur) metaEl.appendChild(document.createTextNode("  · " + dur));
+        if (c.exit_status !== undefined) {
+          metaEl.appendChild(document.createTextNode("  · "));
+          const ok = c.exit_status === 0 || c.exit_status === "0" || c.exit_status === "ok";
+          metaEl.appendChild(el("span", ok ? "exit-ok" : "exit-fail", "exit " + c.exit_status));
+        }
+      } else {
+        metaEl.appendChild(document.createTextNode("  · "));
+        metaEl.appendChild(el("span", "exit-run", "running"));
+      }
+      d.appendChild(metaEl);
       if (c.error) d.appendChild(el("div", "err small", c.error));
       body.appendChild(d);
     }
@@ -1170,8 +1361,15 @@ async function renderDetail(id) {
     for (const p of st.processes) {
       const d = el("div", "call");
       d.appendChild(el("span", "tool", p.command || "Unknown command"));
-      const state = p.exited_at ? "exited" + (p.exit_code != null ? " (" + p.exit_code + ")" : "") : "running";
-      const pm = el("span", "meta", "  · pid " + (p.pid != null ? p.pid : "?") + " · " + state + " · started ");
+      const pm = el("span", "meta", "  · pid " + (p.pid != null ? p.pid : "?") + " · ");
+      if (p.exited_at) {
+        const stateText = "exited" + (p.exit_code != null ? " (" + p.exit_code + ")" : "");
+        const stateCls = p.exit_code === 0 ? "exit-ok" : p.exit_code != null ? "exit-fail" : null;
+        pm.appendChild(el("span", stateCls, stateText));
+      } else {
+        pm.appendChild(el("span", "exit-run", "running"));
+      }
+      pm.appendChild(document.createTextNode(" · started "));
       pm.appendChild(timeEl(p.started_at, true));
       if (p.exited_at) {
         pm.appendChild(document.createTextNode(" · exited "));
@@ -1232,6 +1430,7 @@ function currentDetailId() {
   return m ? decodeURIComponent(m[1]) : null;
 }
 async function refresh() {
+  updateNav();
   try {
     const id = currentDetailId();
     if (id) await renderDetail(id);
@@ -1244,8 +1443,16 @@ async function refresh() {
 refresh();
 setInterval(refreshRelativeTimes, 60_000);
 const es = new EventSource("/api/events");
-es.onopen = () => { liveEl.textContent = "Live"; liveEl.className = "live on"; };
-es.onerror = () => { liveEl.textContent = "Disconnected"; liveEl.className = "live"; };
+es.onopen = () => {
+  liveEl.className = "live on";
+  if (liveTextEl) liveTextEl.textContent = "Live";
+};
+es.onerror = () => {
+  liveEl.className = "live off";
+  if (liveTextEl) {
+    liveTextEl.textContent = typeof EventSource !== "undefined" && es.readyState === EventSource.CONNECTING ? "Reconnecting..." : "Disconnected";
+  }
+};
 let refreshQueued = false;
 es.onmessage = () => {
   if (refreshQueued) return;
