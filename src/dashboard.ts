@@ -934,6 +934,7 @@ const PAGE = `<!DOCTYPE html>
     background: currentColor;
     flex-shrink: 0;
   }
+  .st-provisioning { color: var(--info); background: var(--info-bg); border-color: var(--info-border); }
   .st-running { color: var(--success); background: var(--success-bg); border-color: var(--success-border); }
   .st-waiting { color: var(--warning); background: var(--warning-bg); border-color: var(--warning-border); }
   .st-failed { color: var(--danger); background: var(--danger-bg); border-color: var(--danger-border); }

@@ -20,7 +20,7 @@ import { posix as pathPosix } from "node:path";
 import type { ExecChannel } from "./channel.js";
 import type { Outbox } from "./outbox.js";
 import { redactSecrets } from "./script-safety.js";
-import type { EventType, ExecResult, SessionEvent } from "./types.js";
+import type { EventType, ExecResult, SessionEvent, SessionStatus } from "./types.js";
 
 export { redactSecrets };
 
@@ -49,9 +49,26 @@ export class SessionAgent {
 
   // ---- lifecycle events (called by the daemon) ----
 
-  emitCreated(meta: { environment: string; project: string; provider: string; kind?: string }): void {
-    this.outbox.emit("session.created", { ...meta });
-    this.outbox.emit("session.state_changed", { status: "running" });
+  emitCreated(meta: {
+    environment: string;
+    project: string;
+    provider: string;
+    kind?: string;
+    initialStatus?: SessionStatus;
+    published_script_revision?: number;
+    published_script_sha256?: string;
+  }): void {
+    const initial = meta.initialStatus ?? "running";
+    this.outbox.emit("session.created", {
+      environment: meta.environment,
+      project: meta.project,
+      provider: meta.provider,
+      ...(meta.kind ? { kind: meta.kind } : {}),
+      ...(meta.initialStatus ? { initial_status: meta.initialStatus } : {}),
+      ...(meta.published_script_revision !== undefined ? { published_script_revision: meta.published_script_revision } : {}),
+      ...(meta.published_script_sha256 !== undefined ? { published_script_sha256: meta.published_script_sha256 } : {}),
+    });
+    this.outbox.emit("session.state_changed", { status: initial });
   }
 
   emitState(status: string): void {
