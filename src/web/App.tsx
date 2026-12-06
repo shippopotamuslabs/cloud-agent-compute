@@ -1,0 +1,309 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { resolveDashboardRoute } from "../dashboard-format.js";
+import { BottomNav, Header } from "./components/Header.js";
+import { QuickJumpModal } from "./components/QuickJumpModal.js";
+import { ToastHost } from "./components/ToastHost.js";
+import { DashboardActionsContext, NowContext } from "./context.js";
+import { EnvironmentDetailPage } from "./pages/EnvironmentDetailPage.js";
+import { EnvironmentsPage } from "./pages/EnvironmentsPage.js";
+import { SessionDetailPage } from "./pages/SessionDetailPage.js";
+import { SessionsPage } from "./pages/SessionsPage.js";
+import { SystemPage } from "./pages/SystemPage.js";
+import type {
+  LiveConnectionState,
+  NavBadges,
+  ThemePref,
+  ToastItem,
+  ToastTone,
+  ToolCallFilterState,
+} from "./types.js";
+
+function readThemePref(): ThemePref {
+  try {
+    if (typeof localStorage !== "undefined") {
+      const v = localStorage.getItem("cac_theme");
+      if (v === "dark" || v === "light" || v === "auto") return v;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "auto";
+}
+
+function applyThemeToRoot(mode: ThemePref): void {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  if (!root) return;
+  if (mode === "dark" || mode === "light") {
+    root.setAttribute("data-theme", mode);
+  } else {
+    root.removeAttribute("data-theme");
+  }
+}
+
+export interface AppProps {
+  hashMode?: boolean;
+}
+
+export function App({ hashMode = false }: AppProps) {
+  const [urlState, setUrlState] = useState<{ pathname: string; search: string }>(() => ({
+    pathname: typeof location !== "undefined" ? location.pathname || "/" : "/",
+    search: typeof location !== "undefined" && typeof location.search === "string" ? location.search : "",
+  }));
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [themePref, setThemePref] = useState<ThemePref>(() => readThemePref());
+  const [liveState, setLiveState] = useState<LiveConnectionState>("connecting");
+  const [liveText, setLiveText] = useState("Connecting...");
+  const [quickJumpOpen, setQuickJumpOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [badges, setBadges] = useState<NavBadges>({
+    sessionsWaiting: 0,
+    envsPending: 0,
+    systemDlq: 0,
+  });
+
+  const toastSeqRef = useRef(0);
+  const toastTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const draftNotesRef = useRef<Map<string, string>>(new Map());
+  const toolFilterRef = useRef<Map<string, ToolCallFilterState>>(new Map());
+  const eventLogOpenRef = useRef<Map<string, boolean>>(new Map());
+
+  const route = useMemo(
+    () => resolveDashboardRoute(urlState.pathname) || { page: "sessions" as const, sessionId: null },
+    [urlState.pathname],
+  );
+
+  useEffect(() => {
+    applyThemeToRoot(themePref);
+  }, [themePref]);
+
+  const cycleTheme = useCallback(() => {
+    setThemePref((prev) => {
+      const next: ThemePref = prev === "auto" ? "dark" : prev === "dark" ? "light" : "auto";
+      try {
+        if (typeof localStorage !== "undefined") localStorage.setItem("cac_theme", next);
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  const showToast = useCallback((message: string, tone: ToastTone = "info") => {
+    const id = ++toastSeqRef.current;
+    setToasts((prev) => [...prev, { id, message, tone }]);
+    const timer = setTimeout(() => {
+      toastTimersRef.current.delete(timer);
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3600);
+    toastTimersRef.current.add(timer);
+  }, []);
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const t of timers) clearTimeout(t);
+      timers.clear();
+    };
+  }, []);
+
+  const triggerRefresh = useCallback(() => {
+    setRefreshTick((t) => t + 1);
+  }, []);
+
+  const navigate = useCallback((href: string) => {
+    const qIdx = href.indexOf("?");
+    const targetPath = qIdx === -1 ? href : href.slice(0, qIdx);
+    const targetSearch = qIdx === -1 ? "" : href.slice(qIdx);
+    setUrlState((cur) => {
+      if (targetPath === cur.pathname && targetSearch === cur.search) return cur;
+      if (typeof history !== "undefined" && typeof history.pushState === "function") {
+        history.pushState(null, "", href);
+      }
+      return { pathname: targetPath, search: targetSearch };
+    });
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setUrlState({
+        pathname: location.pathname || "/",
+        search: typeof location.search === "string" ? location.search : "",
+      });
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && String(e.key || "").toLowerCase() === "k") {
+        e.preventDefault();
+        setQuickJumpOpen((prev) => !prev);
+        return;
+      }
+      if (e.key === "Escape") {
+        setQuickJumpOpen((prev) => {
+          if (prev) e.preventDefault();
+          return false;
+        });
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName ? target.tagName.toUpperCase() : "";
+      if (
+        e.key === "/" &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        tag !== "INPUT" &&
+        tag !== "TEXTAREA" &&
+        tag !== "SELECT"
+      ) {
+        e.preventDefault();
+        setQuickJumpOpen(true);
+      }
+    };
+
+    const onClick = (e: MouseEvent) => {
+      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+        return;
+      }
+      if (typeof history === "undefined" || typeof history.pushState !== "function") return;
+      let node = e.target as HTMLElement | null;
+      while (node && node.tagName !== "A") {
+        node = node.parentElement;
+      }
+      if (!node || typeof node.getAttribute !== "function") return;
+      const href = node.getAttribute("href");
+      if (
+        !href ||
+        href.startsWith("#") ||
+        (node as HTMLAnchorElement).target ||
+        node.hasAttribute("download")
+      ) {
+        return;
+      }
+      let targetUrl: URL;
+      try {
+        targetUrl = new URL(href, location.href || "http://localhost");
+      } catch {
+        return;
+      }
+      if (location.origin && targetUrl.origin !== location.origin) return;
+      if (!resolveDashboardRoute(targetUrl.pathname)) return;
+      e.preventDefault();
+      navigate(targetUrl.pathname + (targetUrl.search || ""));
+    };
+
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("click", onClick);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("click", onClick);
+    };
+  }, [navigate]);
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setNowTick(Date.now());
+    }, 60_000);
+    return () => clearInterval(interval);
+  }, []);
+
+  useEffect(() => {
+    if (typeof EventSource === "undefined") return;
+    const es = new EventSource("/api/events");
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    es.onopen = () => {
+      setLiveState("on");
+      setLiveText("Live");
+    };
+    es.onerror = () => {
+      setLiveState("off");
+      setLiveText(
+        typeof EventSource !== "undefined" && es.readyState === EventSource.CONNECTING
+          ? "Reconnecting..."
+          : "Disconnected",
+      );
+    };
+    es.onmessage = () => {
+      if (refreshTimer) return;
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        setRefreshTick((t) => t + 1);
+      }, 150);
+    };
+    return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      if (typeof es.close === "function") es.close();
+    };
+  }, []);
+
+  const handleWaitingCount = useCallback((count: number) => {
+    setBadges((prev) => (prev.sessionsWaiting === count ? prev : { ...prev, sessionsWaiting: count }));
+  }, []);
+
+  const handlePendingCount = useCallback((count: number) => {
+    setBadges((prev) => (prev.envsPending === count ? prev : { ...prev, envsPending: count }));
+  }, []);
+
+  const handleDlqCount = useCallback((count: number) => {
+    setBadges((prev) => (prev.systemDlq === count ? prev : { ...prev, systemDlq: count }));
+  }, []);
+
+  const actions = useMemo(
+    () => ({ navigate, showToast, triggerRefresh }),
+    [navigate, showToast, triggerRefresh],
+  );
+
+  return (
+    <DashboardActionsContext.Provider value={actions}>
+      <NowContext.Provider value={nowTick}>
+        <a className="skip-link" href="#main">
+          Skip to content
+        </a>
+        <Header
+          route={route}
+          badges={badges}
+          themePref={themePref}
+          onCycleTheme={cycleTheme}
+          onOpenQuickJump={() => setQuickJumpOpen(true)}
+          liveState={liveState}
+          liveText={liveText}
+          hashMode={hashMode}
+        />
+        <main id="main" tabIndex={-1}>
+          {route.page === "session_detail" && route.sessionId ? (
+            <SessionDetailPage
+              sessionId={route.sessionId}
+              refreshTick={refreshTick}
+              draftNotesMap={draftNotesRef.current}
+              toolFilterMap={toolFilterRef.current}
+              eventLogOpenMap={eventLogOpenRef.current}
+            />
+          ) : route.page === "environment_detail" && route.envName ? (
+            <EnvironmentDetailPage envName={route.envName} refreshTick={refreshTick} />
+          ) : route.page === "environments" ? (
+            <EnvironmentsPage
+              refreshTick={refreshTick}
+              onPendingCountChange={handlePendingCount}
+            />
+          ) : route.page === "system" ? (
+            <SystemPage refreshTick={refreshTick} onDlqCountChange={handleDlqCount} />
+          ) : (
+            <SessionsPage
+              urlSearch={urlState.search}
+              refreshTick={refreshTick}
+              onWaitingCountChange={handleWaitingCount}
+            />
+          )}
+        </main>
+        <BottomNav route={route} />
+        <ToastHost toasts={toasts} />
+        <QuickJumpModal open={quickJumpOpen} onClose={() => setQuickJumpOpen(false)} />
+      </NowContext.Provider>
+    </DashboardActionsContext.Provider>
+  );
+}

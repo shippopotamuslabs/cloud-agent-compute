@@ -46,7 +46,7 @@ import { handleMcpHttpRequest } from "./mcp-http.js";
 import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
 import { verifyPassword } from "./password.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
-import { buildDashboardPage, buildLoginPage } from "./dashboard-client.js";
+import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
 
 export interface DashboardOptions {
@@ -390,10 +390,23 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       }
 
       try {
-        // ---- HTML shell (sessions, detail, environments, system share one shell; JS routes by path) ----
+        // ---- HTML shell (sessions, detail, environments, system share one shell; React routes by path) ----
         if (req.method === "GET" && resolveDashboardRoute(path) !== null) {
           res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
           res.end(buildDashboardPage({ hashMode }));
+          return;
+        }
+        if (path === "/assets/dashboard.js") {
+          if (req.method !== "GET") {
+            sendJson(res, 405, { error: "method not allowed" });
+            return;
+          }
+          const bundle = getDashboardBundle();
+          res.writeHead(200, {
+            "content-type": "application/javascript; charset=utf-8",
+            "cache-control": "no-store",
+          });
+          res.end(bundle.code);
           return;
         }
 

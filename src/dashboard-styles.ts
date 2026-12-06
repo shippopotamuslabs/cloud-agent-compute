@@ -121,6 +121,7 @@ export const THEME_CSS = `
   * { box-sizing: border-box; }
   body {
     margin: 0;
+    overflow-x: clip;
     background: var(--bg-base);
     color: var(--text-primary);
     font: 400 14px/1.5 var(--font-sans);
@@ -280,14 +281,14 @@ export const DASHBOARD_CSS = `
     top: 0;
     z-index: 20;
     min-height: 64px;
-    padding: 12px 16px;
+    padding: 10px 24px;
     border-radius: 0;
     background: var(--glass-top-bg);
     backdrop-filter: blur(24px) saturate(140%);
     -webkit-backdrop-filter: blur(24px) saturate(140%);
     border-bottom: 1px solid var(--glass-top-border);
     display: flex;
-    gap: 12px 16px;
+    gap: 10px 16px;
     align-items: center;
   }
   @supports not (backdrop-filter: blur(1px)) {
@@ -393,17 +394,39 @@ export const DASHBOARD_CSS = `
     header nav a, .bottom-nav a { transition: none; }
     header nav a:active, .bottom-nav a:active { transform: none; }
   }
-  main { padding: 16px; max-width: 1140px; margin: 0 auto; }
-  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  main { width: 100%; max-width: 1600px; margin: 0 auto; padding: 16px 24px 32px; }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   .table-wrap { width: 100%; overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border-subtle); vertical-align: middle; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border-subtle); vertical-align: middle; }
   tbody tr:last-child td { border-bottom: none; }
   tbody tr:hover td { background: var(--surface-2); }
   th { color: var(--text-tertiary); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; }
+  table.sessions-table { table-layout: fixed; width: 100%; }
+  table.sessions-table col.col-status { width: 116px; }
+  table.sessions-table col.col-project { width: auto; }
+  table.sessions-table col.col-env { width: 136px; }
+  table.sessions-table col.col-provider { width: 108px; }
+  table.sessions-table col.col-activity { width: 172px; }
+  table.sessions-table col.col-events { width: 70px; }
+  table.sessions-table col.col-session { width: 116px; }
+  table.sessions-table col.col-actions { width: 152px; }
+  table.sessions-table th.col-events, table.sessions-table td.col-events { text-align: right; font-variant-numeric: tabular-nums; }
+  table.sessions-table th.col-actions, table.sessions-table td.col-actions { text-align: right; }
+  table.sessions-table td.col-activity { line-height: 1.35; }
+  table.sessions-table td.col-actions .row-actions { flex-wrap: nowrap; }
+  table.sessions-table .badge { padding: 2px 8px; }
+  .status-stack { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+  .cell-trunc {
+    display: block;
+    width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .trunc {
     display: inline-block;
-    max-width: 220px;
+    max-width: 280px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -458,8 +481,8 @@ export const DASHBOARD_CSS = `
   .kpi-strip {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
-    margin-bottom: 12px;
+    gap: 6px;
+    margin-bottom: 10px;
   }
   .kpi-pill {
     min-height: 34px;
@@ -486,11 +509,11 @@ export const DASHBOARD_CSS = `
     flex-wrap: wrap;
     gap: 8px;
     align-items: center;
-    margin-bottom: 12px;
+    margin-bottom: 10px;
   }
   .toolbar .search-input { flex: 1 1 220px; min-width: 160px; }
   .toolbar .filter-select { width: auto; min-width: 130px; flex: 0 1 auto; }
-  .subline { font-size: 12px; color: var(--text-tertiary); margin-top: 2px; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .subline { font-size: 12px; color: var(--text-tertiary); margin-top: 2px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .row-actions { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: flex-end; }
   .confirm-bar {
     display: flex;
@@ -498,6 +521,7 @@ export const DASHBOARD_CSS = `
     gap: 8px;
     align-items: center;
     margin-top: 8px;
+    margin-bottom: 10px;
     padding: 10px 12px;
     border-radius: 12px;
     border: 1px solid var(--warning-border);
@@ -514,20 +538,35 @@ export const DASHBOARD_CSS = `
     margin-bottom: 4px;
   }
   pre.script {
-    margin: 8px 0;
-    padding: 12px;
+    margin: 6px 0;
+    padding: 10px 12px;
     background: var(--code-bg);
     border: 1px solid var(--border-subtle);
     border-radius: 8px;
     white-space: pre-wrap;
     word-break: break-word;
+    overflow-wrap: anywhere;
     max-height: 320px;
     overflow: auto;
     font-family: var(--font-mono);
     font-size: 12px;
     line-height: 1.5;
   }
-  .env-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+  .env-card-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 6px 12px;
+  }
+  .env-card-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    min-width: 0;
+  }
+  .env-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px; }
   .env-script-block { margin-top: 8px; }
   .env-script-label { font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 4px; }
   .env-error {
@@ -540,6 +579,7 @@ export const DASHBOARD_CSS = `
     font-size: 12px;
     white-space: pre-wrap;
     word-break: break-word;
+    overflow-wrap: anywhere;
   }
   .env-publishing {
     margin: 8px 0;
@@ -551,10 +591,10 @@ export const DASHBOARD_CSS = `
     font-size: 12px;
   }
   .note-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
-  .mgmt-row { margin: 0 0 12px; }
+  .mgmt-row { margin: 0 0 10px; }
   .tc-toolbar { margin-top: 8px; }
   .sys-subhead {
-    margin: 16px 0 8px;
+    margin: 14px 0 8px;
     font-size: 12px;
     font-weight: 600;
     text-transform: uppercase;
@@ -562,12 +602,19 @@ export const DASHBOARD_CSS = `
     color: var(--text-tertiary);
   }
   .sys-subhead:first-child { margin-top: 0; }
+  .sys-columns {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px;
+    margin-bottom: 14px;
+  }
+  .sys-columns .sys-subhead { margin-top: 0; }
   .detail-head {
     display: flex;
     flex-wrap: wrap;
     gap: 8px 12px;
     align-items: center;
-    margin: 0 0 16px;
+    margin: 0 0 12px;
   }
   .detail-head .back-link { margin-left: auto; font-size: 13px; font-weight: 500; }
   .muted { color: var(--text-tertiary); }
@@ -575,14 +622,14 @@ export const DASHBOARD_CSS = `
   section {
     border: 1px solid var(--border-default);
     border-radius: 14px;
-    margin: 0 0 16px;
+    margin: 0 0 12px;
     background: var(--surface-1);
     box-shadow: var(--card-shadow);
     overflow: hidden;
   }
   section > h2 {
     margin: 0;
-    padding: 12px 16px;
+    padding: 10px 16px;
     font-size: 12px;
     font-weight: 600;
     text-transform: uppercase;
@@ -591,9 +638,15 @@ export const DASHBOARD_CSS = `
     border-bottom: 1px solid var(--border-subtle);
   }
   section > .body { padding: 12px 16px; }
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
   .kv-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
     gap: 10px;
     margin-bottom: 12px;
   }
@@ -602,9 +655,10 @@ export const DASHBOARD_CSS = `
     border-radius: 10px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-subtle);
+    min-width: 0;
   }
   .kv-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-tertiary); }
-  .kv-val { font-size: 14px; font-weight: 600; color: var(--text-primary); margin-top: 2px; word-break: break-word; }
+  .kv-val { font-size: 13px; font-weight: 600; color: var(--text-primary); margin-top: 2px; word-break: break-word; overflow-wrap: anywhere; }
   .todo-progress { height: 6px; border-radius: 9999px; background: var(--surface-2); overflow: hidden; margin-bottom: 10px; }
   .todo-progress-bar { height: 100%; background: var(--success); border-radius: 9999px; }
   .todo-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
@@ -618,7 +672,7 @@ export const DASHBOARD_CSS = `
     background: var(--bg-subtle);
   }
   .todo-ind { width: 16px; text-align: center; font-weight: 700; flex-shrink: 0; }
-  .todo-text { flex: 1; min-width: 0; word-break: break-word; }
+  .todo-text { flex: 1; min-width: 0; word-break: break-word; overflow-wrap: anywhere; }
   .todo-done .todo-ind { color: var(--success); }
   .todo-done .todo-text { color: var(--text-tertiary); text-decoration: line-through; }
   .todo-in-progress {
@@ -630,25 +684,26 @@ export const DASHBOARD_CSS = `
   .todo-in-progress .todo-text { color: var(--text-primary); font-weight: 500; }
   .todo-pending .todo-ind { color: var(--text-faint); }
   .todo-pending .todo-text { color: var(--text-secondary); }
-  .msg { padding: 8px 0; border-bottom: 1px dashed var(--border-subtle); white-space: pre-wrap; word-break: break-word; }
+  .msg { padding: 8px 0; border-bottom: 1px dashed var(--border-subtle); white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
   .msg:last-child { border-bottom: none; }
   .msg .ts, .call .ts, td .ts { color: var(--text-tertiary); font-size: 12px; margin-right: 8px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-  .call { padding: 10px 0; border-bottom: 1px dashed var(--border-subtle); word-break: break-word; }
+  td .ts { margin-right: 0; }
+  .call { padding: 9px 0; border-bottom: 1px dashed var(--border-subtle); word-break: break-word; overflow-wrap: anywhere; }
   .call:last-child { border-bottom: none; }
   .call .tool { color: var(--text-primary); font-family: var(--font-mono); font-weight: 600; }
-  .call .target { color: var(--info); font-family: var(--font-mono); }
-  .call .meta { color: var(--text-tertiary); font-size: 12px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .call .target { color: var(--info); font-family: var(--font-mono); overflow-wrap: anywhere; }
+  .call .meta { color: var(--text-tertiary); font-size: 12px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   .exit-ok { color: var(--success); font-weight: 500; }
   .exit-fail { color: var(--danger); font-weight: 600; }
   .exit-run { color: var(--warning); font-weight: 500; }
   .call .err { color: var(--danger); }
-  .note { padding: 8px 0; border-bottom: 1px dashed var(--border-subtle); white-space: pre-wrap; }
+  .note { padding: 8px 0; border-bottom: 1px dashed var(--border-subtle); white-space: pre-wrap; overflow-wrap: anywhere; }
   section.waiting { border-color: var(--warning-border); }
   section.waiting > h2 { color: var(--warning); border-bottom-color: var(--warning-border); background: var(--warning-bg); }
-  .waiting-q { font-size: 16px; font-weight: 500; white-space: pre-wrap; word-break: break-word; color: var(--text-primary); }
+  .waiting-q { font-size: 16px; font-weight: 500; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; color: var(--text-primary); }
   section.dlq-alert { border-color: var(--danger-border); }
   section.dlq-alert > h2 { color: var(--danger); border-bottom-color: var(--danger-border); background: var(--danger-bg); }
-  .err { color: var(--danger); }
+  .err { color: var(--danger); overflow-wrap: anywhere; }
   .toast-host {
     position: fixed;
     right: 16px;
@@ -717,33 +772,29 @@ export const DASHBOARD_CSS = `
     background: var(--accent-muted-bg);
     border-color: var(--accent-border-subtle);
   }
-  @media (max-width: 640px) {
-    header { flex-wrap: wrap; gap: 8px 10px; padding: 10px 12px; }
-    header .sub { display: none; }
-    header nav { display: none; }
-    .bottom-nav {
-      display: flex;
-      position: fixed;
-      left: 0;
-      right: 0;
-      bottom: 0;
-      z-index: 20;
-      min-height: 68px;
-      padding: 6px 12px calc(6px + env(safe-area-inset-bottom));
-      background: var(--glass-bottom-bg);
-      backdrop-filter: blur(20px) saturate(140%);
-      -webkit-backdrop-filter: blur(20px) saturate(140%);
-      justify-content: space-around;
-      align-items: center;
-      gap: 6px;
-    }
-    @supports not (backdrop-filter: blur(1px)) {
-      .bottom-nav { background: var(--surface-1); }
-    }
-    .bottom-nav a { flex: 1 1 0; justify-content: center; min-height: 40px; }
-    main { padding: 12px 12px 92px; }
-    .toast-host { bottom: 84px; right: 12px; left: 12px; max-width: none; }
-    section > .body { padding: 12px; }
+  @media (min-width: 760px) and (max-width: 1359px) {
+    .stats-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  }
+  @media (max-width: 759px) {
+    .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 1080px) {
+    table.sessions-table th, table.sessions-table td { padding: 8px 6px; }
+    table.sessions-table col.col-status { width: 102px; }
+    table.sessions-table col.col-env { width: 112px; }
+    table.sessions-table col.col-provider { width: 92px; }
+    table.sessions-table col.col-activity { width: 148px; }
+    table.sessions-table col.col-events { width: 62px; }
+    table.sessions-table col.col-session { width: 96px; }
+    table.sessions-table col.col-actions { width: 140px; }
+  }
+  @media (max-width: 960px) {
+    header { padding: 10px 16px; }
+    main { padding: 12px 16px 24px; }
+    .sys-columns { grid-template-columns: 1fr; gap: 14px; }
+  }
+  @media (max-width: 820px) {
+    table.sessions-table colgroup { display: none; }
     table.sessions-table thead {
       position: absolute;
       width: 1px;
@@ -767,6 +818,15 @@ export const DASHBOARD_CSS = `
       padding: 4px 0;
       border-bottom: none;
       text-align: right;
+      width: auto;
+    }
+    table.sessions-table tbody td.col-actions { text-align: right; }
+    table.sessions-table tbody td.col-actions .row-actions { flex-wrap: wrap; }
+    table.sessions-table tbody td.col-project {
+      flex-direction: column;
+      align-items: stretch;
+      text-align: left;
+      gap: 2px;
     }
     table.sessions-table tbody td::before {
       content: attr(data-label);
@@ -776,7 +836,43 @@ export const DASHBOARD_CSS = `
       text-align: left;
       flex-shrink: 0;
     }
-    .trunc { max-width: 60vw; text-align: right; }
+    table.sessions-table tbody td.col-project .cell-trunc,
+    table.sessions-table tbody td.col-project .subline { max-width: 100%; text-align: left; }
+    table.sessions-table tbody td .cell-trunc { max-width: 60vw; text-align: right; }
+    .status-stack { justify-content: flex-end; }
+  }
+  @media (max-width: 640px) {
+    header { flex-wrap: wrap; gap: 8px 10px; padding: 8px 12px; }
+    header .sub { display: none; }
+    header nav { display: none; }
+    .header-right { gap: 6px; }
+    .bottom-nav {
+      display: flex;
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 20;
+      min-height: 68px;
+      padding: 6px 12px calc(6px + env(safe-area-inset-bottom));
+      background: var(--glass-bottom-bg);
+      backdrop-filter: blur(20px) saturate(140%);
+      -webkit-backdrop-filter: blur(20px) saturate(140%);
+      justify-content: space-around;
+      align-items: center;
+      gap: 6px;
+    }
+    @supports not (backdrop-filter: blur(1px)) {
+      .bottom-nav { background: var(--surface-1); }
+    }
+    .bottom-nav a { flex: 1 1 0; justify-content: center; min-height: 40px; }
+    main { padding: 12px 12px 88px; }
+    .toast-host { bottom: 84px; right: 12px; left: 12px; max-width: none; }
+    section > .body { padding: 12px; }
+    .kv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .toolbar .search-input { flex: 1 1 100%; min-width: 0; }
+    .toolbar .filter-select { flex: 1 1 calc(50% - 4px); min-width: 0; }
+    .trunc { max-width: 60vw; }
     .detail-head .back-link { margin-left: 0; }
     .env-actions button, .note-actions button { flex: 1 1 auto; }
   }

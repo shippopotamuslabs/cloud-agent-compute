@@ -4,9 +4,16 @@
     "cac-hook": "dist/src/hook-cli.js",
     "cac-setup": "dist/src/setup-cli.js"
   },
-  "description": "Cloud Coding Compute \u2014 MCP daemon giving Tensor rented micro-VM compute with a durable session event log. Phases 1\u20134 (single-user): skeleton, harness surface + dashboard, environment setup flow, wake loop.",
+  "description": "Cloud Coding Compute — MCP daemon giving Tensor rented micro-VM compute with a durable session event log. Phases 1–4 (single-user): skeleton, harness surface + dashboard, environment setup flow, wake loop.",
   "devDependencies": {
+    "@testing-library/react": "^16.3.3",
     "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.28.2",
+    "happy-dom": "^21.0.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "typescript": "^5.9.3"
   },
   "engines": {
@@ -15,7 +22,8 @@
   "name": "cloud-agent-compute",
   "private": true,
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && npm run build:web",
+    "build:web": "esbuild src/web/main.tsx --bundle --format=iife --target=es2022 --minify --jsx=automatic --define:process.env.NODE_ENV='\"production\"' --outfile=dist/dashboard/app.js",
     "config:print": "node dist/src/index.js --print-config",
     "doctor": "node dist/src/doctor-cli.js",
     "hook": "node dist/src/hook-cli.js",

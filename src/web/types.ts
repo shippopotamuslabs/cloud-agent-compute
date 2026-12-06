@@ -1,0 +1,129 @@
+import type { EnvironmentState, SessionState } from "../types.js";
+
+export interface SessionSummary {
+  session_id: string;
+  kind?: "run" | "setup" | string;
+  status: string;
+  live?: boolean;
+  archived?: boolean;
+  archived_at?: string | null;
+  environment?: string | null;
+  project?: string | null;
+  provider?: string | null;
+  created_at?: string | null;
+  last_activity_at?: string | null;
+  event_count: number;
+  waiting_question?: string | null;
+  todo_progress?: { done: number; total: number };
+  last_error?: string | null;
+  completion_summary?: string | null;
+}
+
+export type SessionDetail = SessionState & {
+  live?: boolean;
+};
+
+export interface SessionEventRow {
+  seq: number;
+  type: string;
+  ts: string;
+  payload: Record<string, unknown>;
+}
+
+export type EnvironmentView = EnvironmentState & {
+  session_count?: number;
+  live_session_count?: number;
+  setup_session_live?: boolean;
+};
+
+export interface SystemDlqItem {
+  type: string;
+  session_id: string;
+  seq: number;
+  attempts: number;
+  dead_lettered_at: string;
+  last_error?: string;
+}
+
+export interface SystemProviderInfo {
+  name: string;
+  available: boolean;
+  reason?: string | null;
+}
+
+export interface SystemWakeRecord {
+  id?: number;
+  condition: string;
+  session_id: string;
+  event_seq: number;
+  created_at: string;
+  delivered: boolean;
+}
+
+export interface SystemPayload {
+  dlq_count: number;
+  dlq: SystemDlqItem[];
+  version?: string;
+  tenant_id?: string;
+  started_at?: string;
+  uptime_ms?: number;
+  broker?: string;
+  sse_clients?: number;
+  providers?: SystemProviderInfo[];
+  counts?: {
+    sessions_total: number;
+    sessions_live: number;
+    sessions_waiting: number;
+    sessions_archived?: number;
+    environments_total?: number;
+    environments_pending_approval: number;
+    environments_publishing?: number;
+    environments_archived?: number;
+  };
+  wakes?: {
+    pending: number;
+    total: number;
+    recent?: SystemWakeRecord[];
+  };
+}
+
+export interface SessionsFilterState {
+  query: string;
+  status: string;
+  environment: string;
+  provider: string;
+  kind: string;
+  sortBy: string;
+  archivedMode: "exclude" | "only" | "include";
+}
+
+export interface EnvFilterState {
+  query: string;
+  status: string;
+  provider: string;
+  archivedMode: "exclude" | "only" | "include";
+}
+
+export interface ToolCallFilterState {
+  query: string;
+  status: string;
+  newestFirst: boolean;
+}
+
+export type ToastTone = "ok" | "err" | "info";
+
+export interface ToastItem {
+  id: number;
+  message: string;
+  tone: ToastTone;
+}
+
+export type ThemePref = "auto" | "dark" | "light";
+
+export type LiveConnectionState = "connecting" | "on" | "off";
+
+export interface NavBadges {
+  sessionsWaiting: number;
+  envsPending: number;
+  systemDlq: number;
+}
