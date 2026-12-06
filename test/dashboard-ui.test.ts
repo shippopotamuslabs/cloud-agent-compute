@@ -110,6 +110,24 @@ test("dashboard and login page apply dark/light gospel palette, glass header, an
       assert.equal(unauth.status, 401, `unauthenticated GET ${apiPath} -> 401`);
       await unauth.text();
     }
+
+    // PR 2 Gospel UI foundation checks: theme overrides, mobile bottom glass nav, toast host, sign out in hash mode
+    assert.ok(dashHtml.includes('[data-theme="dark"]'), "explicit dark theme override");
+    assert.ok(dashHtml.includes('[data-theme="light"]'), "explicit light theme override");
+    assert.ok(dashHtml.includes("bottom-nav") && dashHtml.includes("blur(20px)"), "mobile bottom glass nav bar");
+    assert.ok(dashHtml.includes('id="toast-host"'), "toast host container");
+    assert.ok(dashHtml.includes('action="/logout"') && dashHtml.includes("Sign out"), "hash mode renders Sign out button");
+
+    // Legacy token mode omits Sign out button
+    const legacyDash = await startDashboard(daemon, { token: "legacy-ui-tok", port: 0 });
+    try {
+      const legacyHtml = await (
+        await fetch(`http://127.0.0.1:${legacyDash.port}/`, { headers: { authorization: "Bearer legacy-ui-tok" } })
+      ).text();
+      assert.equal(legacyHtml.includes('action="/logout"'), false, "legacy mode omits Sign out form");
+    } finally {
+      await legacyDash.close();
+    }
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();
@@ -135,6 +153,7 @@ test("dashboard client routes isolate pages, support back navigation, dedupe env
     const makeStubEl = (tag: string, id = "") => {
       const attrs = new Map<string, string>();
       const classes = new Set<string>();
+      const listeners: Record<string, Array<() => Promise<void> | void>> = {};
       const node: any = {
         tag,
         tagName: tag.toUpperCase(),
@@ -180,7 +199,10 @@ test("dashboard client routes isolate pages, support back navigation, dedupe env
           this.children = [];
           for (const a of args) this.appendChild(a);
         },
-        addEventListener() {},
+        addEventListener(type: string, fn: () => Promise<void> | void) {
+          (listeners[type] ||= []).push(fn);
+        },
+        listeners,
         setAttribute(k: string, v: string) {
           attrs.set(k, String(v));
         },
@@ -523,6 +545,29 @@ test("dashboard client routes isolate pages, support back navigation, dedupe env
     await flushMicrotasks();
     assert.equal(locationObj.pathname, "/system");
     assert.deepEqual(sectionTitles(mainNode), ["System"]);
+
+    // 8. Draft intent note survives refresh() on session detail
+    deferFetch = false;
+    (ctx as any).navigate("/sessions/sess-11112222");
+    await flushMicrotasks();
+    const findTag = (n: any, tag: string): any => {
+      if (!n || typeof n !== "object") return null;
+      if (n.tag === tag) return n;
+      for (const c of n.children || []) {
+        const hit = findTag(c, tag);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const ta1 = findTag(mainNode, "textarea");
+    assert.ok(ta1, "expected note textarea");
+    ta1.value = "unsent draft note";
+    assert.ok(ta1.listeners.input?.length, "textarea registers input listener");
+    ta1.listeners.input[0]();
+    await (ctx as any).refresh();
+    await flushMicrotasks();
+    const ta2 = findTag(mainNode, "textarea");
+    assert.equal(ta2.value, "unsent draft note", "draft note preserved across refresh");
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();
