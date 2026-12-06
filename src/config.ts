@@ -39,6 +39,7 @@ export interface CacConfigFile {
     host?: string;
     port?: number;
     dashboardPassword?: string;
+    dashboardPasswordHash?: string;
     mcpPassword?: string;
   };
   wake?: {
@@ -82,6 +83,7 @@ export interface CacConfig {
     host?: string;
     port: number;
     dashboardPassword?: string;
+    dashboardPasswordHash?: string;
     mcpPassword?: string;
   };
   wake: {
@@ -193,6 +195,7 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
       host: optionalString(h, "host", "http"),
       port: h.port !== undefined ? parsePort(h.port, "http.port") : undefined,
       dashboardPassword: optionalString(h, "dashboardPassword", "http"),
+      dashboardPasswordHash: optionalString(h, "dashboardPasswordHash", "http"),
       mcpPassword: optionalString(h, "mcpPassword", "http"),
     };
   }
@@ -299,6 +302,7 @@ export function loadConfig(opts?: {
   const dashboardPassword =
     resolveEnvWithDeprecation(env, "CAC_DASHBOARD_PASSWORD", "CAC_DASHBOARD_TOKEN", warn) ??
     file.http?.dashboardPassword;
+  const dashboardPasswordHash = nonEmpty(env.CAC_DASHBOARD_PASSWORD_HASH) ?? file.http?.dashboardPasswordHash;
   const mcpPassword =
     resolveEnvWithDeprecation(env, "CAC_MCP_PASSWORD", "CAC_MCP_TOKEN", warn) ?? file.http?.mcpPassword;
 
@@ -353,6 +357,7 @@ export function loadConfig(opts?: {
       host: nonEmpty(env.CAC_DASHBOARD_HOST) ?? file.http?.host,
       port,
       dashboardPassword,
+      dashboardPasswordHash,
       mcpPassword,
     },
     wake: {
@@ -403,6 +408,7 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
       host: cfg.http.host ?? null,
       port: cfg.http.port,
       dashboardPassword: maskSecret(cfg.http.dashboardPassword),
+      dashboardPasswordHash: cfg.http.dashboardPasswordHash ? "set" : null,
       mcpPassword: maskSecret(cfg.http.mcpPassword),
     },
     wake: {
