@@ -299,31 +299,75 @@ store, or returned by any tool.
 
 ## Configuration reference
 
-| Var | Meaning | Default |
-|---|---|---|
-| `CAC_DATA_DIR` | event store, broker DB (local mode), workspaces, checkpoints | `./.data` |
-| `CAC_TENANT_ID` | tenant id stamped on every entity (single-user today; set it to your own name) | `sean` |
-| `CAC_BROKER` | `cloudflare` for Cloudflare Queues; anything else = local SQLite broker | local |
-| `CAC_CF_API_TOKEN` | Cloudflare token (see above) | unset |
-| `CAC_CF_TOKEN_FILE` | file to read the Cloudflare token from instead | unset |
-| `CAC_CF_ACCOUNT_ID` | Cloudflare account ID (required with `CAC_BROKER=cloudflare`) | unset |
-| `CAC_CF_QUEUE_ID` | the main queue's ID (required with `CAC_BROKER=cloudflare`) | unset |
-| `CAC_CF_DLQ_ID` | the dead-letter queue's ID (enables the dashboard DLQ view) | unset |
-| `SPRITES_TOKEN` | Sprites token; gates the sprites provider | unset (provider unavailable) |
-| `CAC_SPRITES_TOKEN` | alternate name for the same token | unset |
-| `CAC_SPRITES_TOKEN_FILE` | file to read the Sprites token from instead | unset |
-| `CAC_SPRITES_API_URL` | Sprites API base URL override (tests) | `https://api.sprites.dev` |
-| `CAC_DASHBOARD_TOKEN` | dashboard password; unset = no HTTP listener at all | unset |
-| `CAC_DASHBOARD_PORT` | dashboard/MCP HTTP port | `8734` |
-| `CAC_DASHBOARD_HOST` | bind address; `0.0.0.0` on Fly, loopback otherwise | loopback |
-| `CAC_MCP_TOKEN` | MCP endpoint password; unset = no `/mcp` route | unset |
-| `CAC_NO_STDIO` | `1` = service mode (no stdio MCP; used on Fly) | unset |
-| `CAC_DASHBOARD_URL` | hook CLI only: dashboard base URL to poll | `http://127.0.0.1:8734` |
-| `CAC_HOOK_INTERVAL_S` | hook CLI only: long-poll interval, seconds | `60` |
+The daemon loads configuration from a JSON file (`./cac.json` if present, or
+the path in `CAC_CONFIG`) with sections for `broker`, `providers`, and `http`.
+Environment variables override values from the file. Every env-only deployment
+continues to work identically when no config file is present.
+
+```json
+{
+  "dataDir": "./.data",
+  "tenantId": "default",
+  "noStdio": false,
+  "broker": {
+    "type": "cloudflare",
+    "cloudflare": {
+      "accountId": "<your-account-id>",
+      "queueId": "<cac-events-queue-id>",
+      "dlqId": "<cac-events-dlq-queue-id>"
+    }
+  },
+  "providers": {
+    "sprites": {
+      "apiUrl": "https://api.sprites.dev"
+    }
+  },
+  "http": {
+    "host": "127.0.0.1",
+    "port": 8734
+  }
+}
+```
+
+Inspect the effective merged configuration (with every secret masked) before
+booting:
+
+```bash
+npm run config:print        # or: node dist/src/index.js --print-config
+```
+
+Keep secrets (`apiToken`, `token`, `dashboardPassword`, `mcpPassword`) out of
+committed files — supply them via environment variables (or `fly secrets set`)
+so they override the config file at runtime.
+
+### Environment variable overrides
+
+| Var | Config path | Meaning | Default |
+|---|---|---|---|
+| `CAC_CONFIG` | — | path to config JSON file | `./cac.json` if present |
+| `CAC_DATA_DIR` | `dataDir` | event store, broker DB (local mode), workspaces, checkpoints | `./.data` |
+| `CAC_TENANT_ID` | `tenantId` | tenant id stamped on every entity | `default` |
+| `CAC_BROKER` | `broker.type` | `cloudflare` for Cloudflare Queues; anything else = local SQLite broker | `local` |
+| `CAC_CF_API_TOKEN` | `broker.cloudflare.apiToken` | Cloudflare token (see above) | unset |
+| `CAC_CF_TOKEN_FILE` | `broker.cloudflare.tokenFile` | file to read the Cloudflare token from instead | unset |
+| `CAC_CF_ACCOUNT_ID` | `broker.cloudflare.accountId` | Cloudflare account ID (required with `CAC_BROKER=cloudflare`) | unset |
+| `CAC_CF_QUEUE_ID` | `broker.cloudflare.queueId` | the main queue's ID (required with `CAC_BROKER=cloudflare`) | unset |
+| `CAC_CF_DLQ_ID` | `broker.cloudflare.dlqId` | the dead-letter queue's ID (enables the dashboard DLQ view) | unset |
+| `SPRITES_TOKEN` | `providers.sprites.token` | Sprites token; gates the sprites provider | unset (provider unavailable) |
+| `CAC_SPRITES_TOKEN` | `providers.sprites.token` | alternate name for the same token | unset |
+| `CAC_SPRITES_TOKEN_FILE` | `providers.sprites.tokenFile` | file to read the Sprites token from instead | unset |
+| `CAC_SPRITES_API_URL` | `providers.sprites.apiUrl` | Sprites API base URL override (tests) | `https://api.sprites.dev` |
+| `CAC_DASHBOARD_PASSWORD` | `http.dashboardPassword` | dashboard password; unset = no HTTP listener at all (deprecated alias: `CAC_DASHBOARD_TOKEN`) | unset |
+| `CAC_DASHBOARD_PORT` | `http.port` | dashboard/MCP HTTP port | `8734` |
+| `CAC_DASHBOARD_HOST` | `http.host` | bind address; `0.0.0.0` on Fly, loopback otherwise | loopback |
+| `CAC_MCP_PASSWORD` | `http.mcpPassword` | MCP endpoint password; unset = no `/mcp` route (deprecated alias: `CAC_MCP_TOKEN`) | unset |
+| `CAC_NO_STDIO` | `noStdio` | `1` = service mode (no stdio MCP; used on Fly) | `false` |
+| `CAC_DASHBOARD_URL` | — | hook CLI only: dashboard base URL to poll | `http://127.0.0.1:8734` |
+| `CAC_HOOK_INTERVAL_S` | — | hook CLI only: long-poll interval, seconds | `60` |
 
 Note: the HTTP listener (dashboard + `/mcp`) exists only when
-`CAC_DASHBOARD_TOKEN` is set, and `/mcp` additionally requires
-`CAC_MCP_TOKEN`.
+`CAC_DASHBOARD_PASSWORD` (`http.dashboardPassword`) is set, and `/mcp`
+additionally requires `CAC_MCP_PASSWORD` (`http.mcpPassword`).
 
 ## Tools
 
