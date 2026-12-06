@@ -1,0 +1,74 @@
+# Deploying the daemon to its Fly Machine
+
+One-time setup, run from Sean's laptop. Everything else (code, config) is
+already in this bundle. Tensor cannot run these steps: Fly deployment
+needs flyctl with the account token, and Muse's access to that token is
+vault-mediated by design.
+
+## 0. Install flyctl and sign in
+
+```sh
+curl -L https://fly.io/install.sh | sh
+fly auth login
+```
+
+The installer prints a PATH line to add to your shell profile if `fly`
+is not found afterward (usually `export PATH="$HOME/.fly/bin:$PATH"`).
+
+## 1. Create the app and its volume
+
+From this bundle's directory:
+
+```sh
+fly apps create browntown-cac-daemon
+fly volumes create cac_data --size 1 --region iad -a browntown-cac-daemon
+```
+
+If the app name is taken, pick another, change `app =` in fly.toml to
+match, and use that name in every `-a` below.
+
+## 2. Set the secrets (write-only — no read ever returns them)
+
+```sh
+fly secrets set \
+  CAC_DASHBOARD_TOKEN=<the dashboard token Tensor gave you> \
+  SPRITES_TOKEN=<the dedicated cac-daemon Sprites token> \
+  -a browntown-cac-daemon
+```
+
+Use the dedicated Sprites token created for the daemon (the one named
+cac-daemon at sprites.dev/account), not the token Muse's connector uses.
+
+## 3. Deploy
+
+```sh
+fly deploy -a browntown-cac-daemon
+```
+
+## 4. Verify
+
+```sh
+fly logs -a browntown-cac-daemon
+```
+
+Look for two lines:
+
+- `[cac] provider sprites: available`
+- `[cac] dashboard: http://0.0.0.0:8734/ (token auth, read-only)`
+
+Then open the dashboard (same token as before, now at its permanent
+address):
+
+https://browntown-cac-daemon.fly.dev/?token=<the dashboard token>
+
+## Later updates
+
+Code changes redeploy with the same `fly deploy` from an updated bundle.
+Secrets rotate with `fly secrets set` (takes effect on the next deploy or
+machine restart) and revoke instantly at sprites.dev/account for the
+Sprites token.
+
+## Retiring the scaffolding Sprite
+
+Once this Machine is verified, the `cac-daemon` Sprite from step 1 is
+dead scaffolding — Tensor deletes it and its `daemon` service.

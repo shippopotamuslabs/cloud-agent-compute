@@ -1,0 +1,31 @@
+# Cloud Coding Compute daemon on a Fly Machine.
+# The daemon is the always-on control plane: it must never auto-stop,
+# which is why auto_stop_machines is off and min_machines_running is 1.
+# Secrets (CAC_DASHBOARD_TOKEN, SPRITES_TOKEN) are NOT here — they are set
+# once with `fly secrets set` and are never readable back through the API.
+app = "browntown-cac-daemon"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  CAC_NO_STDIO = "1"
+  CAC_DASHBOARD_HOST = "0.0.0.0"
+  CAC_DASHBOARD_PORT = "8734"
+  CAC_DATA_DIR = "/data"
+
+[[mounts]]
+  source = "cac_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8734
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "1gb"

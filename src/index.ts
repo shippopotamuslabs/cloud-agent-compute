@@ -29,8 +29,13 @@ let dashboard: RunningDashboard | null = null;
 const dashboardToken = process.env.CAC_DASHBOARD_TOKEN;
 if (dashboardToken) {
   const port = Number.parseInt(process.env.CAC_DASHBOARD_PORT ?? "8734", 10);
-  dashboard = await startDashboard(daemon, { token: dashboardToken, port });
-  process.stderr.write(`[cac] dashboard: http://127.0.0.1:${dashboard.port}/ (token auth, read-only)\n`);
+  // Default bind stays loopback. CAC_DASHBOARD_HOST=0.0.0.0 is for hosts
+  // whose ingress proxy reaches the process over a private interface
+  // (Fly Machines): the proxy is then the only public door, and the token
+  // gate still applies to every request.
+  const host = process.env.CAC_DASHBOARD_HOST;
+  dashboard = await startDashboard(daemon, { token: dashboardToken, port, host });
+  process.stderr.write(`[cac] dashboard: http://${host ?? "127.0.0.1"}:${dashboard.port}/ (token auth, read-only)\n`);
 } else {
   process.stderr.write("[cac] dashboard: disabled (CAC_DASHBOARD_TOKEN not set)\n");
 }
