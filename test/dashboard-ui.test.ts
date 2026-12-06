@@ -81,6 +81,18 @@ test("dashboard and login page apply dark/light gospel palette, glass header, an
     }
     assert.equal(dashHtml.includes("cannot start, stop, or steer"), false, "no negation pivot");
     assert.ok(dashHtml.includes("Appends a note to this session's event log for Tensor to read on its next turn."));
+
+    // UI/UX polish: status pills, live indicator, todos, exit colors, focus rings, skip link, phone responsive
+    for (const st of ["running", "waiting", "done", "failed", "stopped"]) {
+      assert.ok(dashHtml.includes(`.st-${st}`), `status pill style .st-${st}`);
+    }
+    assert.ok(dashHtml.includes("live-dot"), "SSE live indicator dot");
+    assert.ok(dashHtml.includes("todo-in-progress"), "todo in-progress state");
+    assert.ok(dashHtml.includes("exit-ok") && dashHtml.includes("exit-fail"), "tool-call exit status colors");
+    assert.ok(loginHtml.includes(":focus-visible") && dashHtml.includes(":focus-visible"), "keyboard focus states");
+    assert.match(dashHtml, /@media\s*\(\s*max-width:\s*640px\s*\)/, "phone-width responsive rules");
+    assert.ok(dashHtml.includes('class="skip-link"'), "skip to content link");
+    assert.ok(dashHtml.includes("aria-current"), "nav aria-current support");
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import vm from "node:vm";
 import { Daemon } from "../src/daemon.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
-import { formatLocalTime, formatRelativeTime, formatTimestamp } from "../src/dashboard-format.js";
+import { formatDuration, formatLocalTime, formatRelativeTime, formatTimestamp, sortSessionsByActivity } from "../src/dashboard-format.js";
 
 test("formatLocalTime formats ISO UTC timestamps in the requested timezone and handles empty/invalid input", () => {
   const iso = "2026-12-06T01:45:23.283Z";
@@ -59,6 +59,53 @@ test("formatTimestamp keeps absolute time visible, preserves exact ISO in title,
   assert.deepEqual(formatTimestamp(null), { absolute: "", relative: null, text: "", title: "" });
 });
 
+test("formatDuration formats ms, seconds, and minutes cleanly", () => {
+  assert.equal(formatDuration(0), "0ms");
+  assert.equal(formatDuration(42), "42ms");
+  assert.equal(formatDuration(999), "999ms");
+  assert.equal(formatDuration(1000), "1s");
+  assert.equal(formatDuration(1234), "1.2s");
+  assert.equal(formatDuration(1500), "1.5s");
+  assert.equal(formatDuration(12000), "12s");
+  assert.equal(formatDuration(59949), "59.9s");
+  assert.equal(formatDuration(59950), "1m");
+  assert.equal(formatDuration(92000), "1m 32s");
+  assert.equal(formatDuration(119999), "2m");
+  assert.equal(formatDuration(-1), "");
+  assert.equal(formatDuration(Number.NaN), "");
+  assert.equal(formatDuration(null), "");
+  assert.equal(formatDuration(undefined), "");
+});
+
+test("sortSessionsByActivity sorts descending by last_activity_at with created_at fallback and non-mutation", () => {
+  const input = [
+    { session_id: "b", last_activity_at: null, created_at: "2026-12-06T01:00:00Z" },
+    { session_id: "a", last_activity_at: "2026-12-06T03:00:00Z", created_at: "2026-12-06T00:00:00Z" },
+    { session_id: "c", last_activity_at: null, created_at: null },
+    { session_id: "d", last_activity_at: "2026-12-06T02:00:00Z", created_at: "2026-12-06T00:00:00Z" },
+  ];
+  const sorted = sortSessionsByActivity(input);
+  assert.deepEqual(
+    sorted.map((s) => s.session_id),
+    ["a", "d", "b", "c"],
+  );
+  assert.deepEqual(
+    input.map((s) => s.session_id),
+    ["b", "a", "c", "d"],
+    "must not mutate input array",
+  );
+
+  // Tie-break deterministically by session_id ascending
+  const tied = sortSessionsByActivity([
+    { session_id: "z", last_activity_at: "2026-12-06T03:00:00Z" },
+    { session_id: "a", last_activity_at: "2026-12-06T03:00:00Z" },
+  ]);
+  assert.deepEqual(
+    tied.map((s) => s.session_id),
+    ["a", "z"],
+  );
+});
+
 test("dashboard HTML embeds valid JS time formatting without innerHTML", { timeout: 30_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-fmt-"));
   const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
@@ -86,6 +133,7 @@ test("dashboard HTML embeds valid JS time formatting without innerHTML", { timeo
         tag,
         dataset: {},
         children: [],
+        classList: { toggle() {}, add() {} },
         appendChild(c: any) {
           this.children.push(c);
           return c;
@@ -94,6 +142,8 @@ test("dashboard HTML embeds valid JS time formatting without innerHTML", { timeo
           this.children = args;
         },
         addEventListener() {},
+        setAttribute() {},
+        removeAttribute() {},
         getAttribute(name: string) {
           return name === "datetime" ? this.dateTime : undefined;
         },
@@ -143,6 +193,18 @@ test("dashboard HTML embeds valid JS time formatting without innerHTML", { timeo
     assert.equal(timeNode.dateTime, "2026-12-06T01:45:23.283Z");
     assert.equal(timeNode.dataset.rel, "1");
     assert.ok(timeNode.textContent.includes("(") && timeNode.textContent.includes("ago)") || timeNode.textContent.length > 0);
+    assert.equal((ctx as any).formatDuration(92_000), "1m 32s");
+    assert.deepEqual(
+      Array.from(
+        (ctx as any)
+          .sortSessionsByActivity([
+            { session_id: "old", last_activity_at: "2026-12-06T01:00:00Z" },
+            { session_id: "new", last_activity_at: "2026-12-06T02:00:00Z" },
+          ])
+          .map((s: any) => s.session_id),
+      ),
+      ["new", "old"],
+    );
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();
