@@ -35,7 +35,17 @@ if (dashboardToken) {
   process.stderr.write("[cac] dashboard: disabled (CAC_DASHBOARD_TOKEN not set)\n");
 }
 
-const server = new McpServer(daemon);
-await server.serveStdio();
+if (process.env.CAC_NO_STDIO === "1") {
+  // Service mode (e.g. running as a Sprites service): no stdio client will
+  // ever attach, and serveStdio() resolves the moment stdin hits EOF, which
+  // would shut the daemon down immediately. Park forever instead; the
+  // dashboard server and the wake pump keep the event loop busy, and the
+  // process ends only when the service is stopped.
+  process.stderr.write("[cac] stdio MCP: disabled (CAC_NO_STDIO=1, service mode)\n");
+  await new Promise(() => {});
+} else {
+  const server = new McpServer(daemon);
+  await server.serveStdio();
+}
 if (dashboard) await dashboard.close();
 await daemon.shutdown();
