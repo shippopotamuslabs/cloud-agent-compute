@@ -551,6 +551,17 @@ export const DASHBOARD_CSS = `
     font-size: 12px;
   }
   .note-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+  .mgmt-row { margin: 0 0 12px; }
+  .tc-toolbar { margin-top: 8px; }
+  .sys-subhead {
+    margin: 16px 0 8px;
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-tertiary);
+  }
+  .sys-subhead:first-child { margin-top: 0; }
   .detail-head {
     display: flex;
     flex-wrap: wrap;

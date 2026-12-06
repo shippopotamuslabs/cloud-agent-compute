@@ -7,8 +7,10 @@ import vm from "node:vm";
 import { Daemon } from "../src/daemon.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import {
+  computeEnvironmentCounts,
   computeSessionCounts,
   dedupeEnvironments,
+  filterEnvironments,
   filterSessions,
   filterToolCalls,
   formatDuration,
@@ -274,6 +276,40 @@ test("filterSessions, sortSessions, computeSessionCounts, and filterToolCalls wo
   assert.deepEqual(
     filterToolCalls(calls, { newestFirst: true }).map((c) => c.target),
     ["sleep 10", "npm test", "README.md"],
+  );
+});
+
+test("filterEnvironments and computeEnvironmentCounts filter and count purely", () => {
+  const envs = [
+    { name: "default", provider: "local", status: "published", archived: false },
+    { name: "android", provider: "sprites", status: "pending_approval", archived: false, current_script: "apt-get install -y sdk" },
+    { name: "ios", provider: "fly-machines", status: "approved", archived: false, current_script: "echo ios" },
+    { name: "old-env", provider: "sprites", status: "draft", archived: true },
+  ];
+  assert.deepEqual(computeEnvironmentCounts(envs), {
+    total: 3,
+    pending_approval: 1,
+    approved: 1,
+    publishing: 0,
+    published: 1,
+    draft: 0,
+    archived: 1,
+  });
+  assert.deepEqual(
+    filterEnvironments(envs).map((e) => e.name),
+    ["default", "android", "ios"],
+  );
+  assert.deepEqual(
+    filterEnvironments(envs, { archivedMode: "only" }).map((e) => e.name),
+    ["old-env"],
+  );
+  assert.deepEqual(
+    filterEnvironments(envs, { query: "apt-get" }).map((e) => e.name),
+    ["android"],
+  );
+  assert.deepEqual(
+    filterEnvironments(envs, { status: "approved", provider: "fly-machines" }).map((e) => e.name),
+    ["ios"],
   );
 });
 

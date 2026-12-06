@@ -413,3 +413,91 @@ export function filterToolCalls<T extends FilterableToolCall>(
   });
   return o.newestFirst ? [...out].reverse() : out;
 }
+
+export interface FilterableEnvironment {
+  name?: string | null;
+  provider?: string | null;
+  status?: string | null;
+  archived?: boolean;
+  current_script?: string | null;
+  published_script?: string | null;
+}
+
+export interface EnvironmentFilterOptions {
+  query?: string;
+  status?: string;
+  provider?: string;
+  archivedMode?: "exclude" | "only" | "include";
+}
+
+export interface EnvironmentCounts {
+  total: number;
+  pending_approval: number;
+  approved: number;
+  publishing: number;
+  published: number;
+  draft: number;
+  archived: number;
+}
+
+/**
+ * Filter environments by archived visibility, status, provider, and text query.
+ */
+export function filterEnvironments<T extends FilterableEnvironment>(
+  envs: readonly T[],
+  opts?: EnvironmentFilterOptions,
+): T[] {
+  if (!Array.isArray(envs)) return [];
+  const o = opts || {};
+  const archivedMode = o.archivedMode || "exclude";
+  const status = o.status || "all";
+  const provider = o.provider || "all";
+  const q = typeof o.query === "string" ? o.query.trim().toLowerCase() : "";
+
+  return envs.filter((e) => {
+    if (!e) return false;
+    const isArch = Boolean(e.archived);
+    if (archivedMode === "exclude" && isArch) return false;
+    if (archivedMode === "only" && !isArch) return false;
+    if (status !== "all" && e.status !== status) return false;
+    if (provider !== "all" && (e.provider || "") !== provider) return false;
+    if (q) {
+      const hay = [e.name, e.provider, e.current_script, e.published_script]
+        .filter(Boolean)
+        .join("\n")
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * Count environments across lifecycle statuses (excluding archived from main total).
+ */
+export function computeEnvironmentCounts(envs: readonly FilterableEnvironment[]): EnvironmentCounts {
+  const counts: EnvironmentCounts = {
+    total: 0,
+    pending_approval: 0,
+    approved: 0,
+    publishing: 0,
+    published: 0,
+    draft: 0,
+    archived: 0,
+  };
+  if (!Array.isArray(envs)) return counts;
+  for (const e of envs) {
+    if (!e) continue;
+    if (e.archived) {
+      counts.archived += 1;
+      continue;
+    }
+    counts.total += 1;
+    if (e.status === "pending_approval") counts.pending_approval += 1;
+    else if (e.status === "approved") counts.approved += 1;
+    else if (e.status === "publishing") counts.publishing += 1;
+    else if (e.status === "published") counts.published += 1;
+    else if (e.status === "draft") counts.draft += 1;
+  }
+  return counts;
+}
