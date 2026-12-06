@@ -189,6 +189,7 @@ export function validateSetupScriptSize(
         provider: meta.provider,
         strategy: "clean-room-replay",
         verification_duration_ms: 999_999_999,
+        verify_session_id: "0".repeat(36),
       },
     },
   };

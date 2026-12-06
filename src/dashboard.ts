@@ -943,6 +943,7 @@ const PAGE = `<!DOCTYPE html>
   .st-draft { color: var(--text-tertiary); background: var(--neutral-bg); border-color: var(--neutral-border); }
   .st-pending_approval { color: var(--warning); background: var(--warning-bg); border-color: var(--warning-border); }
   .st-approved { color: var(--success); background: var(--success-bg); border-color: var(--success-border); }
+  .st-publishing { color: var(--accent-tinted-text); background: var(--accent-muted-bg); border-color: var(--accent-border-subtle); }
   .st-published { color: var(--info); background: var(--info-bg); border-color: var(--info-border); }
   pre.script {
     margin: 8px 0;
@@ -971,6 +972,15 @@ const PAGE = `<!DOCTYPE html>
     font-size: 12px;
     white-space: pre-wrap;
     word-break: break-word;
+  }
+  .env-publishing {
+    margin: 8px 0;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--accent-border-subtle);
+    background: var(--accent-muted-bg);
+    color: var(--accent-tinted-text);
+    font-size: 12px;
   }
   .note-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
   .detail-head {
@@ -1293,6 +1303,18 @@ function buildEnvironmentsSection(envs) {
     head.appendChild(metaEl);
     wrap.appendChild(head);
 
+    if (env.status === "publishing") {
+      const pub = env.publishing || {};
+      const pubBox = el("div", "env-publishing");
+      const pubParts = ["Clean-room verification running"];
+      if (pub.script_revision != null) pubParts.push("rev " + pub.script_revision);
+      if (pub.target_version != null) pubParts.push("v" + pub.target_version);
+      const line = el("div", null, pubParts.join(" · ") + (pub.started_at ? " · started " : ""));
+      if (pub.started_at) line.appendChild(timeEl(pub.started_at, true));
+      pubBox.appendChild(line);
+      wrap.appendChild(pubBox);
+    }
+
     if (env.last_publish_error) {
       const pe = env.last_publish_error;
       const errBox = el("div", "env-error");
@@ -1328,10 +1350,12 @@ function buildEnvironmentsSection(envs) {
 
     if (!hasPublishedScript || draftDiffersFromPublished) {
       const curBlock = el("div", "env-script-block");
-      const curSha = env.pending_script_sha256 || env.approved_script_sha256 || env.script_sha256;
-      const curRev = env.pending_script_revision || env.approved_script_revision || env.script_revision;
+      const pubInfo = env.publishing || null;
+      const curSha = (pubInfo && pubInfo.script_sha256) || env.pending_script_sha256 || env.approved_script_sha256 || env.script_sha256;
+      const curRev = (pubInfo && pubInfo.script_revision) || env.pending_script_revision || env.approved_script_revision || env.script_revision;
       const roleLabel =
         env.status === "pending_approval" ? "Pending approval script"
+        : env.status === "publishing" ? "Verifying script"
         : env.status === "approved" ? "Approved script"
         : hasPublishedScript ? "Draft script (unpublished)"
         : "Setup script";

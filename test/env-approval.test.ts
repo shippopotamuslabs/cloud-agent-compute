@@ -108,7 +108,14 @@ test("approval binds to script_revision and script_sha256 and rejects stale appr
     assert.equal(stateApproved.approved_script_sha256, shaV2);
 
     const pub = parseTool(await mcp.callTool("env.publish", { session_id: sid }));
-    assert.equal(pub.version, 1);
+    assert.equal(pub.status, "publishing");
+    assert.equal(pub.target_version, 1);
+    for (let i = 0; i < 200; i++) {
+      const st = parseTool(await mcp.callTool("env.get", { environment: "bind-env" }));
+      if (st.status === "published") break;
+      if (st.status !== "publishing") throw new Error(`unexpected publish status: ${st.status}`);
+      await new Promise((r) => setTimeout(r, 25));
+    }
 
     // Draft-after-publish isolation: drafting rev 3 keeps published_script* on rev 2
     const scriptV3 = "#!/bin/bash\necho v3-draft\n";

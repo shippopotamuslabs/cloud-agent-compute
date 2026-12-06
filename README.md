@@ -275,13 +275,18 @@ replayed asynchronously when run sessions start:
    changed). Approval attaches to that exact revision and hash — any later
    edit sends the draft back to `draft` without altering any already
    published version.
-3. The agent calls `env.publish`; the daemon provisions a fresh disposable
-   VM on the environment's target provider (`local`, `sprites`, or
+3. The agent calls `env.publish`; the daemon validates approval and hash
+   synchronously, records `env.publish_started` (moving status to
+   `publishing`), and returns promptly while verification runs in the
+   background. The daemon provisions a fresh disposable verification VM on
+   the environment's target provider (`local`, `sprites`, or
    `fly-machines`), runs the approved script non-interactively with a
    scrubbed environment (`bash -euo pipefail`,
-   `DEBIAN_FRONTEND=noninteractive`), destroys the verification VM on every
-   outcome, and emits `env.published` only on exit 0 (failures emit
-   `env.publish_failed` and keep status `approved` for retry).
+   `DEBIAN_FRONTEND=noninteractive`), destroys the verification VM in
+   `finally` on every outcome (and reaps orphaned verification VMs on
+   boot), and emits `env.published` on exit 0 or `env.publish_failed` on
+   failure/timeout (returning status to `approved` for retry). Both
+   outcomes record a wake so the driver learns the result without polling.
 4. `session.create {"environment": "<name>"}` provisions a fresh VM,
    delivers the published script (`/fs/write` on Sprites, `config.files`
    on Fly Machines), starts replay asynchronously, and returns immediately
@@ -296,8 +301,9 @@ none of this is required to start.
 ### 8. Wake notifications: webhook or `cac-hook` (optional)
 
 The daemon records a durable wake whenever a session completes, fails,
-enters the waiting state, receives a dashboard intent note, or a
-background process exits nonzero in a live session.
+enters the waiting state, receives a dashboard intent note, a background
+process exits nonzero in a live session, or an environment publish
+finishes (`env.published` or `env.publish_failed`).
 
 **Option A — Push webhook:** set `CAC_WAKE_WEBHOOK_URL` (or
 `wake.webhookUrl` in `cac.json`) and `CAC_WAKE_WEBHOOK_SECRET` (or
