@@ -20,7 +20,8 @@ interface JsonRpcRequest {
 const TOOLS = [
   {
     name: "session.create",
-    description: "Start a session on a named environment, in a named project. Returns the session_id.",
+    description:
+      "Start a session on a named environment, in a named project. Returns the session_id and initial status ('running' for default, 'provisioning' while a named environment script replays asynchronously).",
     inputSchema: {
       type: "object",
       properties: {

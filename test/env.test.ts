@@ -174,6 +174,13 @@ test("phase 3: setup sessions, dashboard approval gate, publish, checkpoint rest
 
     // ---- (c) a run session from the published environment replays the exact script ----
     const consumer = await call("session.create", { environment: "test-env", project: "consumer" });
+    assert.equal(consumer.status, "provisioning");
+    for (let i = 0; i < 100; i++) {
+      const st = await call("session.get_state", { session_id: consumer.session_id });
+      if (st.status === "running") break;
+      if (st.status === "failed") throw new Error(`consumer replay failed: ${st.failure?.error}`);
+      await new Promise((r) => setTimeout(r, 30));
+    }
     const marker = await call("session.read", { session_id: consumer.session_id, path: "tool-marker.txt" });
     assert.equal(marker, "installed\n");
     const toolOut = await call("session.exec", { session_id: consumer.session_id, command: "./bin/faketool" });
