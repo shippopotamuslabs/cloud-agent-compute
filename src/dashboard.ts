@@ -320,7 +320,7 @@ function loginPage(error?: string): string {
   return (
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width, initial-scale=1">` +
-    `<meta name="color-scheme" content="dark light"><title>CAC dashboard — log in</title>` +
+    `<meta name="color-scheme" content="dark light"><title>CAC dashboard: Log in</title>` +
     `<style>${THEME_CSS}</style></head>` +
     `<body><main class="login-shell"><div class="login-card">` +
     `<div><div class="login-brand">CAC</div><h1>CAC dashboard</h1></div>` +
@@ -508,7 +508,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         }
         await sleep(throttle.recordFailure(clientKey(req, "login")));
         res.writeHead(401, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(loginPage("Incorrect password."));
+        res.end(loginPage("Wrong password. Try again."));
         return;
       }
       if (hashMode && path === "/logout" && req.method === "POST") {
@@ -753,7 +753,7 @@ const PAGE = `<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
-<title>CAC — session harness</title>
+<title>CAC session harness</title>
 <style>
   ${THEME_CSS}
   header {
@@ -885,11 +885,11 @@ const PAGE = `<!DOCTYPE html>
 <body>
 <header>
   <span class="brand">CAC</span>
-  <span class="sub">cloud coding compute — session harness (read-only)</span>
-  <nav><a href="/">sessions</a><a href="/environments">environments</a></nav>
-  <span class="live" id="live">connecting…</span>
+  <span class="sub">Read-only session log</span>
+  <nav><a href="/">Sessions</a><a href="/environments">Environments</a></nav>
+  <span class="live" id="live">Connecting...</span>
 </header>
-<main id="main"><p class="muted">loading…</p></main>
+<main id="main"><p class="muted">Loading...</p></main>
 <script>
 "use strict";
 const main = document.getElementById("main");
@@ -904,7 +904,7 @@ function el(tag, cls, text) {
   return e;
 }
 function timeEl(iso, includeRelative, cls) {
-  if (!iso) return el("span", cls || "muted", "—");
+  if (!iso) return el("span", cls || "muted", "-");
   const fmt = formatTimestamp(iso, { includeRelative: !!includeRelative });
   const t = el("time", cls || null, fmt.text);
   t.dateTime = iso;
@@ -936,12 +936,12 @@ function sectionEl(title) {
 }
 
 async function renderList() {
-  document.title = "CAC — sessions";
+  document.title = "CAC: Sessions";
   const sessions = await api("/api/sessions");
   main.replaceChildren();
   const { s, body } = sectionEl("Sessions");
   if (!sessions.length) {
-    body.appendChild(el("p", "muted", "No sessions yet."));
+    body.appendChild(el("p", "muted", "No sessions yet. Start a session through MCP and it shows up here."));
   } else {
     const table = el("table");
     const head = el("tr");
@@ -950,9 +950,9 @@ async function renderList() {
     for (const sess of sessions) {
       const tr = el("tr");
       const tdStatus = el("td"); tdStatus.appendChild(badge(sess.status)); tr.appendChild(tdStatus);
-      tr.appendChild(el("td", null, sess.project || "—"));
-      tr.appendChild(el("td", null, sess.environment || "—"));
-      tr.appendChild(el("td", null, sess.provider || "—"));
+      tr.appendChild(el("td", null, sess.project || "-"));
+      tr.appendChild(el("td", null, sess.environment || "-"));
+      tr.appendChild(el("td", null, sess.provider || "-"));
       const tdLast = el("td", "muted small");
       tdLast.appendChild(timeEl(sess.last_activity_at, true, "ts"));
       tr.appendChild(tdLast);
@@ -979,11 +979,11 @@ async function systemSection() {
   const dlq = sys.dlq || [];
   const { s, body } = sectionEl("System");
   if (!dlq.length) {
-    body.appendChild(el("p", "muted", "Broker dead-letter queue is empty. All published events have been persisted."));
+    body.appendChild(el("p", "muted", "Dead-letter queue is empty. Every published event landed in the log."));
     return s;
   }
   s.classList.add("dlq-alert");
-  body.appendChild(el("p", "err", dlq.length + " dead-lettered message(s) — these events failed processing repeatedly and are NOT in the persisted log:"));
+  body.appendChild(el("p", "err", dlq.length + " dead-lettered " + (dlq.length === 1 ? "message" : "messages") + ". " + (dlq.length === 1 ? "This event" : "These events") + " failed validation and stayed out of the log."));
   for (const m of dlq) {
     const d = el("div", "call");
     d.appendChild(el("span", "tool", m.type));
@@ -999,13 +999,13 @@ async function systemSection() {
 // Environments view (Phase 3): every environment, its folded status, its
 // published version, and its current setup script as text. Approve/Reject
 // buttons appear ONLY for pending_approval environments; each appends
-// exactly one env.approved / env.rejected event and nothing else happens —
+// exactly one env.approved / env.rejected event and nothing else happens;
 // publishing is still Tensor's explicit env.publish call afterwards.
 async function environmentsSection() {
   const envs = await api("/api/environments");
   const { s, body } = sectionEl("Environments");
   if (!envs.length) {
-    body.appendChild(el("p", "muted", "No environments yet. Tensor creates them with env.setup_start."));
+    body.appendChild(el("p", "muted", "No environments yet. Tensor starts them with env.setup_start."));
     return s;
   }
   for (const env of envs) {
@@ -1016,7 +1016,7 @@ async function environmentsSection() {
     head.appendChild(badge(env.status));
     const meta = [];
     meta.push(env.provider || "");
-    meta.push(env.version > 0 ? "published v" + env.version : "never published");
+    meta.push(env.version > 0 ? "v" + env.version + " published" : "unpublished");
     if (env.script_revision) meta.push("script rev " + env.script_revision + " of " + env.script_history.length);
     const metaEl = el("span", "meta", "  · " + meta.filter(Boolean).join(" · "));
     const envTs = env.updated_at || env.created_at;
@@ -1026,7 +1026,7 @@ async function environmentsSection() {
     }
     head.appendChild(metaEl);
     wrap.appendChild(head);
-    const pre = el("pre", "script", env.current_script != null ? env.current_script : "(no setup script recorded yet)");
+    const pre = el("pre", "script", env.current_script != null ? env.current_script : "No setup script recorded yet.");
     wrap.appendChild(pre);
     if (env.status === "pending_approval") {
       const actions = el("div", "env-actions");
@@ -1037,10 +1037,10 @@ async function environmentsSection() {
           b.disabled = true;
           try {
             await api("/api/environments/" + encodeURIComponent(env.name) + "/" + action, { method: "POST" });
-            status.textContent = " " + action + " recorded — one event appended";
+            status.textContent = action === "approve" ? "Approved. Event appended to the log." : "Rejected. Event appended to the log.";
             refresh();
           } catch (e) {
-            status.textContent = " failed: " + e.message;
+            status.textContent = "Save failed (" + e.message + "). Try again.";
             b.disabled = false;
           }
         });
@@ -1049,7 +1049,7 @@ async function environmentsSection() {
       actions.appendChild(mkBtn("Approve", "btn-approve", "approve"));
       actions.appendChild(mkBtn("Reject", "btn-reject", "reject"));
       actions.appendChild(status);
-      actions.appendChild(el("span", "muted small", "Approval appends one event; Tensor still has to publish."));
+      actions.appendChild(el("span", "muted small", "Appends one decision event. Tensor publishes the image separately."));
       wrap.appendChild(actions);
     }
     body.appendChild(wrap);
@@ -1058,14 +1058,14 @@ async function environmentsSection() {
 }
 
 async function renderEnvironmentsPage() {
-  document.title = "CAC — environments";
+  document.title = "CAC: Environments";
   main.replaceChildren();
   main.appendChild(await environmentsSection());
 }
 
 async function renderDetail(id) {
   const st = await api("/api/sessions/" + encodeURIComponent(id));
-  document.title = "CAC — " + (st.project || id.slice(0, 8));
+  document.title = "CAC: " + (st.project || id.slice(0, 8));
   main.replaceChildren();
 
   const head = el("p");
@@ -1081,32 +1081,32 @@ async function renderDetail(id) {
   headMeta.appendChild(timeEl(st.last_activity_at, true));
   headMeta.appendChild(document.createTextNode(" · " + st.event_count + " events · "));
   head.appendChild(headMeta);
-  const back = el("a", null, "all sessions"); back.href = "/";
+  const back = el("a", null, "All sessions"); back.href = "/";
   head.appendChild(back);
   main.appendChild(head);
 
-  // Waiting on Sean (Phase 4): shown prominently, above everything else —
+  // Waiting on Sean (Phase 4): shown prominently, above everything else;
   // this is the question Tensor is blocked on.
   if (st.waiting) {
-    const { s, body } = sectionEl("⏸ Waiting for Sean");
+    const { s, body } = sectionEl("Waiting for Sean");
     s.classList.add("waiting");
     body.appendChild(el("div", "waiting-q", st.waiting.question));
     const wp = el("p", "muted small");
-    wp.appendChild(document.createTextNode("waiting since "));
+    wp.appendChild(document.createTextNode("Waiting since "));
     wp.appendChild(timeEl(st.waiting.since, true));
-    wp.appendChild(document.createTextNode(" — answer in the Muse, or leave an intent note below."));
+    wp.appendChild(document.createTextNode(". Answer in the Muse or leave a note below."));
     body.appendChild(wp);
     main.appendChild(s);
   }
 
   // Terminal outcome (Phase 4)
   if (st.completion || st.failure) {
-    const { s, body } = sectionEl(st.completion ? "Outcome — completed" : "Outcome — failed");
+    const { s, body } = sectionEl(st.completion ? "Outcome: Completed" : "Outcome: Failed");
     const info = st.completion || st.failure;
     const text = st.completion ? st.completion.summary : st.failure.error;
-    body.appendChild(el("div", null, text || "(no summary recorded)"));
+    body.appendChild(el("div", null, text || "No summary recorded."));
     const op = el("p", "muted small");
-    op.appendChild(document.createTextNode(st.completion ? "completed " : "failed "));
+    op.appendChild(document.createTextNode(st.completion ? "Completed " : "Failed "));
     op.appendChild(timeEl(info.at, true));
     body.appendChild(op);
     main.appendChild(s);
@@ -1115,7 +1115,7 @@ async function renderDetail(id) {
   // Todos
   {
     const { s, body } = sectionEl("Todos");
-    if (!st.todos.length) body.appendChild(el("p", "muted", "No todos set."));
+    if (!st.todos.length) body.appendChild(el("p", "muted", "No todos yet."));
     else {
       const ul = el("ul");
       for (const t of st.todos) {
@@ -1132,7 +1132,7 @@ async function renderDetail(id) {
   // Messages
   {
     const { s, body } = sectionEl("Messages");
-    if (!st.messages.length) body.appendChild(el("p", "muted", "No messages posted."));
+    if (!st.messages.length) body.appendChild(el("p", "muted", "No messages yet."));
     for (const m of st.messages) {
       const d = el("div", "msg");
       d.appendChild(timeEl(m.ts, false, "ts"));
@@ -1155,7 +1155,7 @@ async function renderDetail(id) {
       if (c.finished_at) {
         if (typeof c.duration_ms === "number") meta.push(c.duration_ms + " ms");
         if (c.exit_status !== undefined) meta.push("exit " + c.exit_status);
-      } else meta.push("running…");
+      } else meta.push("running");
       d.appendChild(el("span", "meta", "  · " + meta.join(" · ")));
       if (c.error) d.appendChild(el("div", "err small", c.error));
       body.appendChild(d);
@@ -1169,7 +1169,7 @@ async function renderDetail(id) {
     if (!st.processes.length) body.appendChild(el("p", "muted", "No background processes."));
     for (const p of st.processes) {
       const d = el("div", "call");
-      d.appendChild(el("span", "tool", p.command || "(no command)"));
+      d.appendChild(el("span", "tool", p.command || "Unknown command"));
       const state = p.exited_at ? "exited" + (p.exit_code != null ? " (" + p.exit_code + ")" : "") : "running";
       const pm = el("span", "meta", "  · pid " + (p.pid != null ? p.pid : "?") + " · " + state + " · started ");
       pm.appendChild(timeEl(p.started_at, true));
@@ -1193,10 +1193,10 @@ async function renderDetail(id) {
       d.appendChild(el("span", null, n.text));
       body.appendChild(d);
     }
-    const p = el("p", "muted small", "Leave a note for Tensor. It is appended to this session's event log and nothing else happens — Tensor reads it and decides. This dashboard cannot start, stop, or steer work.");
+    const p = el("p", "muted small", "Appends a note to this session's event log for Tensor to read on its next turn.");
     body.appendChild(p);
     const ta = el("textarea");
-    ta.placeholder = "Note for Tensor…";
+    ta.placeholder = "Write a note for Tensor";
     const btn = el("button", "btn-primary", "Append note");
     const status = el("span", "muted small", "");
     btn.addEventListener("click", async () => {
@@ -1210,10 +1210,10 @@ async function renderDetail(id) {
           body: JSON.stringify({ text }),
         });
         ta.value = "";
-        status.textContent = " note appended";
+        status.textContent = "Note appended.";
         refresh();
       } catch (e) {
-        status.textContent = " failed: " + e.message;
+        status.textContent = "Save failed (" + e.message + "). Your text stays in the box. Try again.";
       } finally {
         btn.disabled = false;
       }
@@ -1238,14 +1238,14 @@ async function refresh() {
     else if (location.pathname === "/environments") await renderEnvironmentsPage();
     else await renderList();
   } catch (e) {
-    main.replaceChildren(el("p", "err", "load failed: " + e.message));
+    main.replaceChildren(el("p", "err", "Load failed (" + e.message + "). Reload to try again."));
   }
 }
 refresh();
 setInterval(refreshRelativeTimes, 60_000);
 const es = new EventSource("/api/events");
-es.onopen = () => { liveEl.textContent = "● live"; liveEl.className = "live on"; };
-es.onerror = () => { liveEl.textContent = "○ disconnected"; liveEl.className = "live"; };
+es.onopen = () => { liveEl.textContent = "Live"; liveEl.className = "live on"; };
+es.onerror = () => { liveEl.textContent = "Disconnected"; liveEl.className = "live"; };
 let refreshQueued = false;
 es.onmessage = () => {
   if (refreshQueued) return;
