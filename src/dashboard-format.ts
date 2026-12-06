@@ -70,3 +70,45 @@ export function formatTimestamp(iso: string | null | undefined, opts?: FormatTim
   const text = relative ? `${absolute} (${relative})` : absolute;
   return { absolute, relative, text, title: String(iso) };
 }
+
+/**
+ * Format a duration in milliseconds as a concise human-readable string
+ * ("42ms", "1.4s", "1m 32s"). Returns "" for missing, negative, or non-finite values.
+ */
+export function formatDuration(ms: number | null | undefined): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 59_950) {
+    const secs = (ms / 1000).toFixed(1).replace(/\.0$/, "");
+    return `${secs}s`;
+  }
+  const totalSec = Math.round(ms / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const remSec = totalSec % 60;
+  return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
+}
+
+export interface ActivitySortable {
+  session_id?: string;
+  last_activity_at?: string | null;
+  created_at?: string | null;
+}
+
+/**
+ * Return a new array of sessions sorted descending by last_activity_at
+ * (falling back to created_at), with unparseable/missing timestamps last
+ * and deterministic tie-breaking by session_id.
+ */
+export function sortSessionsByActivity<T extends ActivitySortable>(sessions: readonly T[]): T[] {
+  return [...sessions].sort((a, b) => {
+    const ta = Date.parse((a && (a.last_activity_at || a.created_at)) || "");
+    const tb = Date.parse((b && (b.last_activity_at || b.created_at)) || "");
+    const aValid = !Number.isNaN(ta);
+    const bValid = !Number.isNaN(tb);
+    if (aValid && bValid && ta !== tb) return tb - ta;
+    if (aValid !== bValid) return aValid ? -1 : 1;
+    const sa = String((a && a.session_id) || "");
+    const sb = String((b && b.session_id) || "");
+    return sa < sb ? -1 : sa > sb ? 1 : 0;
+  });
+}
