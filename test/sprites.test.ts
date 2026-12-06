@@ -118,7 +118,7 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
       environment: "default",
       project: "mock",
     });
-    assert.match(session.provider_ref, /^cac-sean-/);
+    assert.match(session.provider_ref, /^cac-sean-[a-f0-9]{16}$/, "sprite names end alphanumeric (live API rejects a trailing hyphen)");
 
     const out = await session.channel.run("echo hello");
     assert.equal(out.stdout, "hello from sprite\n");

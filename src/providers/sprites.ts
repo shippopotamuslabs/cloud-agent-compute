@@ -234,8 +234,18 @@ class SpritesApi {
 }
 
 function spriteNameFor(spec: SessionSpec): string {
-  const clean = (s: string) => s.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-");
-  return `cac-${clean(spec.tenant_id)}-${clean(spec.session_id).slice(0, 24)}`;
+  // Sprites rejects names that end in a hyphen ("invalid sprite name
+  // format", learned live 2026-12-05: a 24-char UUID slice ends mid-group
+  // on a '-'). Build the unique part from hex digits only, and trim the
+  // tenant segment, so the name always starts and ends alphanumeric.
+  const tenant = spec.tenant_id
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 16);
+  const unique = spec.session_id.replace(/[^a-f0-9]/gi, "").toLowerCase().slice(0, 16);
+  return `cac-${tenant}-${unique}`;
 }
 
 export class SpritesProvider implements ComputeProvider {
