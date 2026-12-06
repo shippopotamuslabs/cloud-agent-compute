@@ -21,6 +21,7 @@ import {
 import type { ComputeProvider, ProviderSession } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
 import { SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
+import { FlyMachinesProvider, type FlyMachinesOptions } from "./providers/fly-machines.js";
 
 export interface DaemonOptions {
   dataDir: string;
@@ -29,6 +30,8 @@ export interface DaemonOptions {
   broker?: Broker;
   /** Sprites provider options (e.g. loaded from cac.json). */
   sprites?: SpritesOptions;
+  /** Fly Machines provider options (e.g. loaded from cac.json). */
+  flyMachines?: FlyMachinesOptions;
   /**
    * Whether the local provider may create sessions. A local session is a
    * shell on the daemon host itself, so this must be off wherever the
@@ -88,6 +91,8 @@ export class Daemon {
     this.providers.set(local.name, local);
     const sprites = new SpritesProvider(opts.sprites);
     this.providers.set(sprites.name, sprites);
+    const flyMachines = new FlyMachinesProvider(opts.flyMachines);
+    this.providers.set(flyMachines.name, flyMachines);
   }
 
   start(): void {
