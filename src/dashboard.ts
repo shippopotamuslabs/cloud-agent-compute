@@ -38,7 +38,15 @@ import type { McpServer } from "./mcp.js";
 import { handleMcpHttpRequest } from "./mcp-http.js";
 import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
 import { verifyPassword } from "./password.js";
-import { formatDuration, formatLocalTime, formatRelativeTime, formatTimestamp, sortSessionsByActivity } from "./dashboard-format.js";
+import {
+  dedupeEnvironments,
+  formatDuration,
+  formatLocalTime,
+  formatRelativeTime,
+  formatTimestamp,
+  resolveDashboardRoute,
+  sortSessionsByActivity,
+} from "./dashboard-format.js";
 import type { SessionEvent, SessionState } from "./types.js";
 
 export interface DashboardOptions {
@@ -359,6 +367,10 @@ function requestToken(req: IncomingMessage, url: URL): string | null {
   return null;
 }
 
+function isDashboardHtmlPath(path: string): boolean {
+  return path === "/" || path === "/environments" || path === "/system" || path.startsWith("/sessions/");
+}
+
 function sessionSummary(s: SessionState): Record<string, unknown> {
   return {
     session_id: s.session_id,
@@ -550,7 +562,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         );
         await sleep(throttle.recordFailure(clientKey(req, "dashboard")));
         // Browsers get sent to the login form; API clients get the 401.
-        if (hashMode && req.method === "GET" && (path === "/" || path === "/environments" || path.startsWith("/sessions/"))) {
+        if (hashMode && req.method === "GET" && isDashboardHtmlPath(path)) {
           res.writeHead(302, { location: "/login" });
           res.end();
           return;
@@ -561,7 +573,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       throttle.recordSuccess(clientKey(req, "dashboard"));
       // Legacy mode only: a valid ?token= becomes an HttpOnly cookie and
       // the URL is cleaned, so the token does not linger in the address bar.
-      if (!hashMode && url.searchParams.has("token") && (path === "/" || path.startsWith("/sessions/") || path === "/environments")) {
+      if (!hashMode && url.searchParams.has("token") && isDashboardHtmlPath(path)) {
         res.writeHead(302, {
           "set-cookie": `${COOKIE_NAME}=${encodeURIComponent(opts.token!)}; HttpOnly; Secure; Path=/; SameSite=Strict`,
           location: path,
@@ -571,8 +583,8 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       }
 
       try {
-        // ---- HTML shell (list + detail + environments are one page; JS routes by path) ----
-        if (req.method === "GET" && (path === "/" || path === "/environments" || /^\/sessions\/[^/]+$/.test(path))) {
+        // ---- HTML shell (sessions, detail, environments, system share one shell; JS routes by path) ----
+        if (req.method === "GET" && resolveDashboardRoute(path) !== null) {
           res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
           res.end(PAGE);
           return;
@@ -699,7 +711,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         }
 
         // ---- nothing else exists in this surface ----
-        if (path.startsWith("/api/") || path === "/" || path === "/environments" || path.startsWith("/sessions/")) {
+        if (path.startsWith("/api/") || isDashboardHtmlPath(path)) {
           sendJson(res, 405, {
             error:
               "method not allowed: the dashboard is read-only apart from POST /api/sessions/:id/notes, POST /api/environments/:name/(approve|reject), and the hook's POST /api/wake/:id/delivered",
@@ -781,7 +793,7 @@ const PAGE = `<!DOCTYPE html>
     letter-spacing: 0.08em;
   }
   header .sub { color: var(--text-tertiary); font-size: 12px; }
-  header nav { display: flex; gap: 4px; align-items: center; }
+  header nav { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
   header nav a {
     display: inline-flex;
     align-items: center;
@@ -790,11 +802,13 @@ const PAGE = `<!DOCTYPE html>
     border-radius: 9999px;
     font-size: 13px;
     font-weight: 500;
-    color: var(--text-secondary);
+    color: var(--text-tertiary);
     text-decoration: none;
+    transition: border-radius 140ms cubic-bezier(0.2, 0.9, 0.3, 1.15), transform 140ms cubic-bezier(0.2, 0.9, 0.3, 1.15), background-color 120ms ease, color 120ms ease;
   }
   header nav a:hover { background: var(--surface-2); color: var(--text-primary); text-decoration: none; }
-  header nav a.active { background: var(--accent-muted-bg); color: var(--nav-active-text); }
+  header nav a:active { border-radius: 12px; transform: scale(0.96); }
+  header nav a.active { background: var(--accent-muted-bg); color: var(--nav-active-text); font-weight: 600; }
   .skip-link {
     position: absolute;
     left: -9999px;
@@ -838,6 +852,8 @@ const PAGE = `<!DOCTYPE html>
   }
   @media (prefers-reduced-motion: reduce) {
     header .live.on .live-dot { animation: none; }
+    header nav a { transition: none; }
+    header nav a:active { transform: none; }
   }
   main { padding: 16px; max-width: 1100px; margin: 0 auto; }
   .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
@@ -1019,7 +1035,7 @@ const PAGE = `<!DOCTYPE html>
 <header>
   <span class="brand">CAC</span>
   <span class="sub">Read-only session log</span>
-  <nav aria-label="Primary"><a id="nav-sessions" href="/">Sessions</a><a id="nav-envs" href="/environments">Environments</a></nav>
+  <nav aria-label="Primary"><a id="nav-sessions" href="/">Sessions</a><a id="nav-envs" href="/environments">Environments</a><a id="nav-system" href="/system">System</a></nav>
   <span class="live" id="live" aria-live="polite"><span class="live-dot" aria-hidden="true"></span><span id="live-text">Connecting...</span></span>
 </header>
 <main id="main" tabindex="-1"><p class="muted">Loading...</p></main>
@@ -1030,23 +1046,25 @@ const liveEl = document.getElementById("live");
 const liveTextEl = document.getElementById("live-text");
 const navSessions = document.getElementById("nav-sessions");
 const navEnvs = document.getElementById("nav-envs");
+const navSystem = document.getElementById("nav-system");
 ${formatLocalTime.toString()}
 ${formatRelativeTime.toString()}
 ${formatTimestamp.toString()}
 ${formatDuration.toString()}
 ${sortSessionsByActivity.toString()}
-function updateNav() {
-  const isEnv = location.pathname === "/environments";
-  if (navSessions) {
-    navSessions.classList.toggle("active", !isEnv);
-    if (!isEnv) navSessions.setAttribute("aria-current", "page");
-    else navSessions.removeAttribute("aria-current");
-  }
-  if (navEnvs) {
-    navEnvs.classList.toggle("active", isEnv);
-    if (isEnv) navEnvs.setAttribute("aria-current", "page");
-    else navEnvs.removeAttribute("aria-current");
-  }
+${resolveDashboardRoute.toString()}
+${dedupeEnvironments.toString()}
+function setNavState(link, active) {
+  if (!link) return;
+  link.classList.toggle("active", active);
+  if (active) link.setAttribute("aria-current", "page");
+  else link.removeAttribute("aria-current");
+}
+function updateNav(route) {
+  const page = route ? route.page : "sessions";
+  setNavState(navSessions, page === "sessions" || page === "session_detail");
+  setNavState(navEnvs, page === "environments");
+  setNavState(navSystem, page === "system");
 }
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -1099,10 +1117,10 @@ function sectionEl(title) {
   return { s, body };
 }
 
-async function renderList() {
-  document.title = "CAC: Sessions";
+async function renderSessionsPage(seq) {
   const sessions = sortSessionsByActivity(await api("/api/sessions"));
-  main.replaceChildren();
+  if (seq !== renderSeq) return;
+  document.title = "CAC: Sessions";
   const { s, body } = sectionEl("Sessions");
   if (!sessions.length) {
     body.appendChild(el("p", "muted", "No sessions yet. Start a session through MCP and it shows up here."));
@@ -1142,17 +1160,14 @@ async function renderList() {
     wrap.appendChild(table);
     body.appendChild(wrap);
   }
-  main.appendChild(s);
-  main.appendChild(await environmentsSection());
-  main.appendChild(await systemSection());
+  main.replaceChildren(s);
 }
 
-// System section (Phase 4): the broker dead-letter queue, read-only.
+// System view (Phase 4): the broker dead-letter queue, read-only.
 // Dead-lettered events are shown as a system warning (design §7) instead
 // of vanishing: session, seq, type, attempts, and the last error.
-async function systemSection() {
-  const sys = await api("/api/system");
-  const dlq = sys.dlq || [];
+function buildSystemSection(sys) {
+  const dlq = (sys && sys.dlq) || [];
   const { s, body } = sectionEl("System");
   if (!dlq.length) {
     body.appendChild(el("p", "muted", "Dead-letter queue is empty. Every published event landed in the log."));
@@ -1172,13 +1187,19 @@ async function systemSection() {
   return s;
 }
 
+async function renderSystemPage(seq) {
+  const sys = await api("/api/system");
+  if (seq !== renderSeq) return;
+  document.title = "CAC: System";
+  main.replaceChildren(buildSystemSection(sys));
+}
+
 // Environments view (Phase 3): every environment, its folded status, its
 // published version, and its current setup script as text. Approve/Reject
 // buttons appear ONLY for pending_approval environments; each appends
 // exactly one env.approved / env.rejected event and nothing else happens;
 // publishing is still Tensor's explicit env.publish call afterwards.
-async function environmentsSection() {
-  const envs = await api("/api/environments");
+function buildEnvironmentsSection(envs) {
   const { s, body } = sectionEl("Environments");
   if (!envs.length) {
     body.appendChild(el("p", "muted", "No environments yet. Tensor starts them with env.setup_start."));
@@ -1233,16 +1254,18 @@ async function environmentsSection() {
   return s;
 }
 
-async function renderEnvironmentsPage() {
+async function renderEnvironmentsPage(seq) {
+  const envs = dedupeEnvironments(await api("/api/environments"));
+  if (seq !== renderSeq) return;
   document.title = "CAC: Environments";
-  main.replaceChildren();
-  main.appendChild(await environmentsSection());
+  main.replaceChildren(buildEnvironmentsSection(envs));
 }
 
-async function renderDetail(id) {
+async function renderDetail(id, seq) {
   const st = await api("/api/sessions/" + encodeURIComponent(id));
+  if (seq !== renderSeq) return;
   document.title = "CAC: " + (st.project || id.slice(0, 8));
-  main.replaceChildren();
+  const nodes = [];
 
   const head = el("div", "detail-head");
   head.appendChild(badge(st.status));
@@ -1260,7 +1283,7 @@ async function renderDetail(id) {
   head.appendChild(headMeta);
   const back = el("a", "back-link", "All sessions"); back.href = "/";
   head.appendChild(back);
-  main.appendChild(head);
+  nodes.push(head);
 
   // Waiting on Sean (Phase 4): shown prominently, above everything else;
   // this is the question Tensor is blocked on.
@@ -1273,7 +1296,7 @@ async function renderDetail(id) {
     wp.appendChild(timeEl(st.waiting.since, true));
     wp.appendChild(document.createTextNode(". Answer in the Muse or leave a note below."));
     body.appendChild(wp);
-    main.appendChild(s);
+    nodes.push(s);
   }
 
   // Terminal outcome (Phase 4)
@@ -1286,7 +1309,7 @@ async function renderDetail(id) {
     op.appendChild(document.createTextNode(st.completion ? "Completed " : "Failed "));
     op.appendChild(timeEl(info.at, true));
     body.appendChild(op);
-    main.appendChild(s);
+    nodes.push(s);
   }
 
   // Todos
@@ -1309,7 +1332,7 @@ async function renderDetail(id) {
       }
       body.appendChild(ul);
     }
-    main.appendChild(s);
+    nodes.push(s);
   }
 
   // Messages
@@ -1322,7 +1345,7 @@ async function renderDetail(id) {
       d.appendChild(el("span", null, m.text));
       body.appendChild(d);
     }
-    main.appendChild(s);
+    nodes.push(s);
   }
 
   // Tool-call timeline
@@ -1351,7 +1374,7 @@ async function renderDetail(id) {
       if (c.error) d.appendChild(el("div", "err small", c.error));
       body.appendChild(d);
     }
-    main.appendChild(s);
+    nodes.push(s);
   }
 
   // Processes
@@ -1378,7 +1401,7 @@ async function renderDetail(id) {
       d.appendChild(pm);
       body.appendChild(d);
     }
-    main.appendChild(s);
+    nodes.push(s);
   }
 
   // Intent notes (the only input in this UI: appends an event, does nothing else)
@@ -1421,24 +1444,68 @@ async function renderDetail(id) {
     actions.appendChild(btn);
     actions.appendChild(status);
     body.appendChild(actions);
-    main.appendChild(s);
+    nodes.push(s);
+  }
+  main.replaceChildren(...nodes);
+}
+
+let renderSeq = 0;
+let renderedRouteKey = "";
+
+async function refresh() {
+  const seq = ++renderSeq;
+  const route = resolveDashboardRoute(location.pathname) || { page: "sessions", sessionId: null };
+  updateNav(route);
+  const routeKey = route.page + ":" + (route.sessionId || "");
+  if (routeKey !== renderedRouteKey) {
+    renderedRouteKey = routeKey;
+    main.replaceChildren(el("p", "muted", "Loading..."));
+  }
+  try {
+    if (route.page === "session_detail" && route.sessionId) await renderDetail(route.sessionId, seq);
+    else if (route.page === "environments") await renderEnvironmentsPage(seq);
+    else if (route.page === "system") await renderSystemPage(seq);
+    else await renderSessionsPage(seq);
+  } catch (e) {
+    if (seq !== renderSeq) return;
+    main.replaceChildren(el("p", "err", "Load failed (" + e.message + "). Reload to try again."));
   }
 }
 
-function currentDetailId() {
-  const m = location.pathname.match(/^\\/sessions\\/([^/]+)$/);
-  return m ? decodeURIComponent(m[1]) : null;
-}
-async function refresh() {
-  updateNav();
-  try {
-    const id = currentDetailId();
-    if (id) await renderDetail(id);
-    else if (location.pathname === "/environments") await renderEnvironmentsPage();
-    else await renderList();
-  } catch (e) {
-    main.replaceChildren(el("p", "err", "Load failed (" + e.message + "). Reload to try again."));
+function navigate(pathname) {
+  if (pathname === location.pathname) return;
+  if (typeof history !== "undefined" && typeof history.pushState === "function") {
+    history.pushState(null, "", pathname);
+    refresh();
   }
+}
+
+if (typeof document.addEventListener === "function") {
+  document.addEventListener("click", (e) => {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    if (typeof history === "undefined" || typeof history.pushState !== "function") return;
+    let node = e.target;
+    while (node && (node.tagName || node.tag) !== "A") node = node.parentElement;
+    if (!node || typeof node.getAttribute !== "function") return;
+    const href = node.getAttribute("href");
+    if (!href || href.startsWith("#") || node.target || (typeof node.hasAttribute === "function" && node.hasAttribute("download"))) return;
+    let targetUrl;
+    try {
+      targetUrl = new URL(href, location.href || "http://localhost");
+    } catch {
+      return;
+    }
+    if (location.origin && targetUrl.origin !== location.origin) return;
+    if (!resolveDashboardRoute(targetUrl.pathname)) return;
+    e.preventDefault();
+    navigate(targetUrl.pathname);
+  });
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("popstate", () => {
+    refresh();
+  });
 }
 refresh();
 setInterval(refreshRelativeTimes, 60_000);

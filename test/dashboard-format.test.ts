@@ -6,7 +6,15 @@ import { join } from "node:path";
 import vm from "node:vm";
 import { Daemon } from "../src/daemon.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
-import { formatDuration, formatLocalTime, formatRelativeTime, formatTimestamp, sortSessionsByActivity } from "../src/dashboard-format.js";
+import {
+  dedupeEnvironments,
+  formatDuration,
+  formatLocalTime,
+  formatRelativeTime,
+  formatTimestamp,
+  resolveDashboardRoute,
+  sortSessionsByActivity,
+} from "../src/dashboard-format.js";
 
 test("formatLocalTime formats ISO UTC timestamps in the requested timezone and handles empty/invalid input", () => {
   const iso = "2026-12-06T01:45:23.283Z";
@@ -104,6 +112,45 @@ test("sortSessionsByActivity sorts descending by last_activity_at with created_a
     tied.map((s) => s.session_id),
     ["a", "z"],
   );
+});
+
+test("resolveDashboardRoute resolves /, /environments, /system, and /sessions/:id", () => {
+  assert.deepEqual(resolveDashboardRoute("/"), { page: "sessions", sessionId: null });
+  assert.deepEqual(resolveDashboardRoute("/environments"), { page: "environments", sessionId: null });
+  assert.deepEqual(resolveDashboardRoute("/system"), { page: "system", sessionId: null });
+  assert.deepEqual(resolveDashboardRoute("/sessions/abc-123"), { page: "session_detail", sessionId: "abc-123" });
+  assert.deepEqual(resolveDashboardRoute("/sessions/id%20with%20space"), {
+    page: "session_detail",
+    sessionId: "id with space",
+  });
+  assert.equal(resolveDashboardRoute("/sessions/"), null);
+  assert.equal(resolveDashboardRoute("/sessions/a/b"), null);
+  assert.equal(resolveDashboardRoute("/api/sessions"), null);
+  assert.equal(resolveDashboardRoute("/unknown"), null);
+  assert.equal(resolveDashboardRoute(null), null);
+});
+
+test("dedupeEnvironments removes duplicates by name and prefers fresher/higher version without mutating input", () => {
+  const input = [
+    { name: "default", status: "published", version: 0, script_revision: 0, created_at: "2026-12-06T01:00:00Z" },
+    { name: "android", status: "draft", version: 0, script_revision: 1, updated_at: "2026-12-06T01:10:00Z" },
+    { name: "default", status: "published", version: 0, script_revision: 0, created_at: "2026-12-06T01:05:00Z" },
+    { name: "android", status: "published", version: 2, script_revision: 1, updated_at: "2026-12-06T01:05:00Z" },
+    { name: "ios", status: "draft", version: 0, script_revision: 1, updated_at: "2026-12-06T01:00:00Z" },
+    { name: "ios", status: "pending_approval", version: 0, script_revision: 3, updated_at: "2026-12-06T01:01:00Z" },
+    { name: "", status: "draft" },
+  ];
+  const snapshot = JSON.stringify(input);
+  const out = dedupeEnvironments(input);
+  assert.equal(JSON.stringify(input), snapshot, "must not mutate input");
+  assert.deepEqual(
+    out.map((e) => e.name),
+    ["default", "android", "ios"],
+  );
+  assert.equal(out[0].created_at, "2026-12-06T01:05:00Z", "newer timestamp kept for default");
+  assert.equal(out[1].version, 2, "higher published version kept for android");
+  assert.equal(out[2].script_revision, 3, "higher script_revision kept for ios");
+  assert.deepEqual(dedupeEnvironments([]), []);
 });
 
 test("dashboard HTML embeds valid JS time formatting without innerHTML", { timeout: 30_000 }, async () => {
