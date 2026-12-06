@@ -6,6 +6,7 @@
 // cloud provider: no directory snapshots, no workspace divergence.
 
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { LocalExecChannel } from "../channel.js";
 import type { BootstrapFile, ComputeProvider, OrphanVerifyVm, ProviderSession, SessionSpec } from "./index.js";
@@ -72,6 +73,18 @@ export class LocalProvider implements ComputeProvider {
     const safeName = basename(file.path);
     if (!safeName || safeName === "." || safeName === "..") {
       throw new Error(`local provider: invalid bootstrap file name: ${file.path}`);
+    }
+    // Vault bootstrap files (basename prefix ".cac-vault-") live outside
+    // the session dir: in the requested directory when the host has it
+    // (/dev/shm, tmpfs on Linux), else the OS temp dir. The token never
+    // sits in the session workspace tree, and the replay cleanup that
+    // sweeps the session dir never races it.
+    if (safeName.startsWith(".cac-vault-")) {
+      const dir = existsSync(dirname(file.path)) ? dirname(file.path) : tmpdir();
+      const vaultDest = join(dir, safeName);
+      const mode = file.mode ? Number.parseInt(file.mode, 8) : 0o700;
+      writeFileSync(vaultDest, file.content, { encoding: "utf8", mode: Number.isNaN(mode) ? 0o700 : mode });
+      return vaultDest;
     }
     const sessionDir = dirname(session.provider_ref);
     mkdirSync(sessionDir, { recursive: true });

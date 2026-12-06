@@ -6,6 +6,7 @@ import {
   EnvManagementControls,
   EnvScripts,
   EnvStatusBanners,
+  EnvVaultBindings,
   shortSha,
 } from "../components/EnvCardParts.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
@@ -174,6 +175,13 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
               />
             )}
           </div>
+        </div>
+      </section>
+
+      <section>
+        <h2>Vault secrets</h2>
+        <div className="body">
+          <EnvVaultBindings env={env} />
         </div>
       </section>
 

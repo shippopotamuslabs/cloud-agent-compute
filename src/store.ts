@@ -103,6 +103,17 @@ export class EventStore {
         payload     TEXT NOT NULL,
         PRIMARY KEY (tenant_id, session_id, seq)
       );
+      CREATE TABLE IF NOT EXISTS session_vault_credentials (
+        tenant_id   TEXT NOT NULL,
+        session_id  TEXT NOT NULL,
+        environment TEXT,
+        bootstrap_hash TEXT,
+        credential_hash TEXT,
+        created_at  TEXT NOT NULL,
+        bootstrap_expires_at TEXT NOT NULL,
+        exchanged_at TEXT,
+        PRIMARY KEY (tenant_id, session_id)
+      );
       CREATE TABLE IF NOT EXISTS wake_records (
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
         tenant_id   TEXT NOT NULL,
@@ -211,21 +222,116 @@ export class EventStore {
   getSessionRecord(
     tenantId: string,
     sessionId: string,
-  ): { session_id: string; environment: string | null; kind: SessionKind; provider: string } | null {
+  ): { session_id: string; environment: string | null; project: string | null; kind: SessionKind; provider: string } | null {
     const row = this.db
       .prepare(
-        `SELECT session_id, environment, kind, provider FROM sessions WHERE tenant_id = ? AND session_id = ?`,
+        `SELECT session_id, environment, project, kind, provider FROM sessions WHERE tenant_id = ? AND session_id = ?`,
       )
       .get(tenantId, sessionId) as
-      | { session_id: string; environment: string | null; kind: string; provider: string }
+      | { session_id: string; environment: string | null; project: string | null; kind: string; provider: string }
       | undefined;
     if (!row) return null;
     return {
       session_id: row.session_id,
       environment: row.environment,
+      project: row.project,
       kind: row.kind === "setup" ? "setup" : "run",
       provider: row.provider,
     };
+  }
+
+  // ---- vault session credentials (GitHub App auth plan, 2026-12-06) ----
+  // Digests only: bootstrap tokens and session credentials are 256-bit
+  // random values, stored as SHA-256 hashes. The vault secret VALUES are
+  // never stored here (or anywhere in this database); they live in the
+  // daemon's environment and are read at pull time.
+
+  /** Record a freshly issued bootstrap token digest for a session (replaces any prior row). */
+  putVaultBootstrap(row: {
+    tenant_id: string;
+    session_id: string;
+    environment: string | null;
+    bootstrap_hash: string;
+    expires_at: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO session_vault_credentials
+           (tenant_id, session_id, environment, bootstrap_hash, credential_hash, created_at, bootstrap_expires_at, exchanged_at)
+         VALUES (?, ?, ?, ?, NULL, ?, ?, NULL)
+         ON CONFLICT (tenant_id, session_id) DO UPDATE SET
+           environment = excluded.environment,
+           bootstrap_hash = excluded.bootstrap_hash,
+           credential_hash = NULL,
+           created_at = excluded.created_at,
+           bootstrap_expires_at = excluded.bootstrap_expires_at,
+           exchanged_at = NULL`,
+      )
+      .run(row.tenant_id, row.session_id, row.environment, row.bootstrap_hash, new Date().toISOString(), row.expires_at);
+  }
+
+  /**
+   * One-time exchange: verify the bootstrap digest (unexchanged, unexpired)
+   * and swap it for the session credential digest. Returns the session's
+   * environment on success, null on any mismatch. Synchronous select +
+   * update: the store is single-process, so the check and the swap are
+   * atomic in practice, and the bootstrap digest is cleared either way it
+   * is consumed.
+   */
+  exchangeVaultBootstrap(
+    tenantId: string,
+    sessionId: string,
+    bootstrapHash: string,
+    credentialHash: string,
+  ): { environment: string | null } | null {
+    const row = this.db
+      .prepare(
+        `SELECT environment, bootstrap_hash, bootstrap_expires_at, exchanged_at
+         FROM session_vault_credentials WHERE tenant_id = ? AND session_id = ?`,
+      )
+      .get(tenantId, sessionId) as
+      | { environment: string | null; bootstrap_hash: string | null; bootstrap_expires_at: string; exchanged_at: string | null }
+      | undefined;
+    if (!row) return null;
+    const now = new Date().toISOString();
+    if (
+      row.bootstrap_hash === null ||
+      row.bootstrap_hash !== bootstrapHash ||
+      row.exchanged_at !== null ||
+      row.bootstrap_expires_at <= now
+    ) {
+      return null;
+    }
+    const res = this.db
+      .prepare(
+        `UPDATE session_vault_credentials
+         SET bootstrap_hash = NULL, credential_hash = ?, exchanged_at = ?
+         WHERE tenant_id = ? AND session_id = ? AND bootstrap_hash = ? AND exchanged_at IS NULL`,
+      )
+      .run(credentialHash, now, tenantId, sessionId, bootstrapHash);
+    if (Number(res.changes) !== 1) return null;
+    return { environment: row.environment };
+  }
+
+  /** Resolve a presented session credential digest to its session. */
+  getVaultCredential(
+    tenantId: string,
+    credentialHash: string,
+  ): { session_id: string; environment: string | null } | null {
+    const row = this.db
+      .prepare(
+        `SELECT session_id, environment FROM session_vault_credentials
+         WHERE tenant_id = ? AND credential_hash = ?`,
+      )
+      .get(tenantId, credentialHash) as { session_id: string; environment: string | null } | undefined;
+    return row ?? null;
+  }
+
+  /** Drop a session's vault credentials (delivery failure, session stop). */
+  revokeVaultCredentials(tenantId: string, sessionId: string): void {
+    this.db
+      .prepare(`DELETE FROM session_vault_credentials WHERE tenant_id = ? AND session_id = ?`)
+      .run(tenantId, sessionId);
   }
 
   listSessions(tenantId: string): string[] {
@@ -637,6 +743,8 @@ export class EventStore {
       last_publish_error: null,
       publishing: null,
       script_history: [],
+      vault_secrets: [],
+      vault_secret_names: [],
       setup_session_id: null,
       archived: false,
       archived_at: null,
@@ -792,6 +900,19 @@ export class EventStore {
           state.archived = false;
           state.archived_at = null;
           break;
+        case "env.secret_bound": {
+          if (typeof p.secret_name === "string" && !state.vault_secrets.includes(p.secret_name)) {
+            state.vault_secrets.push(p.secret_name);
+            state.vault_secrets.sort();
+          }
+          break;
+        }
+        case "env.secret_unbound": {
+          if (typeof p.secret_name === "string") {
+            state.vault_secrets = state.vault_secrets.filter((n) => n !== p.secret_name);
+          }
+          break;
+        }
         default:
           break;
       }

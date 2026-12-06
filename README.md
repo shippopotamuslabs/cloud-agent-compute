@@ -352,7 +352,7 @@ store, or returned by any tool.
 
 The daemon loads configuration from a JSON file (`./cac.json` if present, or
 the path in `CAC_CONFIG`) with sections for `broker`, `providers`, `http`,
-and `wake`. Environment variables override values from the file. Every
+`wake`, and `github`. Environment variables override values from the file. Every
 env-only deployment continues to work identically when no config file is
 present.
 
@@ -387,6 +387,13 @@ present.
   "wake": {
     "webhookUrl": "https://example.com/cac-wake",
     "webhookTimeoutMs": 5000
+  },
+  "github": {
+    "appId": "<github-app-id>",
+    "installationId": "<installation-id>",
+    "environmentRepos": {
+      "stratum": "shippopotamuslabs/stratum"
+    }
   }
 }
 ```
@@ -437,6 +444,11 @@ runtime.
 | `CAC_WAKE_WEBHOOK_URL` | `wake.webhookUrl` | URL to POST new wake records to as JSON | unset |
 | `CAC_WAKE_WEBHOOK_SECRET` | `wake.webhookSecret` | HMAC-SHA256 secret for `X-CAC-Signature` webhook header | unset |
 | `CAC_WAKE_WEBHOOK_TIMEOUT_MS` | `wake.webhookTimeoutMs` | wake webhook request timeout (ms) | `5000` |
+| `CAC_VAULT_*` | — | vault secret values (any name with this prefix); the daemon lists names, the dashboard binds names to environments, sessions pull scoped values | unset |
+| `CAC_GITHUB_APP_ID` | `github.appId` | GitHub App id for vault token minting | unset |
+| `CAC_GITHUB_APP_INSTALLATION_ID` | `github.installationId` | GitHub App installation id for vault token minting | unset |
+| `CAC_GITHUB_API_URL` | `github.apiUrl` | GitHub API base URL (tests) | `https://api.github.com` |
+| `CAC_GITHUB_ENV_REPOS` | `github.environmentRepos` | JSON object mapping environment or project names to `owner/repo` slugs for minted tokens | `{}` |
 | `CAC_DASHBOARD_URL` | — | `cac-hook` / `cac-doctor`: dashboard base URL | `http://127.0.0.1:8734` |
 | `CAC_HOOK_INTERVAL_S` | — | `cac-hook`: long-poll interval, seconds | `60` |
 
@@ -470,10 +482,29 @@ Dashboard routes: `GET /`, `GET /sessions/<id>`, `GET /environments`,
 `GET /api/sessions/<id>`, `GET /api/sessions/<id>/events`,
 `GET /api/environments`, `GET /api/environments/<name>`,
 `GET /api/system` (overview, providers, wakes, DLQ), `GET /api/events` (SSE),
-management writes `POST /api/sessions/<id>/notes|stop|archive|unarchive` and
+`GET /api/vault/secrets` (vault secret names),
+management writes `POST /api/sessions/<id>/notes|stop|archive|unarchive`,
 `POST /api/environments/<name>/approve|reject|publish|archive|unarchive`, and
-the machine-only hook feed `GET /api/wake`, `POST /api/wake/<id>/delivered`.
-Every other write returns 405.
+`POST /api/environments/<name>/vault-secrets/bind|unbind` (vault scoping),
+the machine-only hook feed `GET /api/wake`, `POST /api/wake/<id>/delivered`,
+and the vault machine endpoints `POST /api/vault/exchange`,
+`POST /api/vault/pull`. Every other write returns 405.
+
+Vault: daemon environment variables named `CAC_VAULT_*` are vault
+secrets. Fly holds the values (`fly secrets set`); the dashboard holds
+names and environment bindings as `env.secret_bound` /
+`env.secret_unbound` events. At `session.create` the daemon writes a
+one-time bootstrap token through the provider file channel to a tmpfs
+path inside the guest (`/dev/shm/.cac-vault-<session-id>`, mode 0400);
+the session exchanges it once at `POST /api/vault/exchange` for a
+session credential, the daemon shreds the file, and pulls at
+`POST /api/vault/pull` with the credential as a Bearer value return
+the secrets bound to the session's environment. The GitHub App key
+(`CAC_VAULT_GITHUB_APP_KEY`) takes a dedicated path: the daemon mints
+a repository-scoped installation token (contents + pull-requests, one
+hour) with the GitHub API and returns the token; the key itself stays
+on the daemon. Bootstrap tokens and credentials are stored as SHA-256
+digests; vault requests and responses stay out of every log.
 
 ## Design invariants
 

@@ -42,6 +42,11 @@ export const EVENT_TYPES = [
   "env.publish_failed",
   "env.archived",
   "env.unarchived",
+  // Vault scoping (GitHub App auth plan, 2026-12-06): the dashboard binds
+  // a vault secret NAME to an environment, or removes the binding. The
+  // payload carries the name only; values never enter the event log.
+  "env.secret_bound",
+  "env.secret_unbound",
 ] as const;
 
 export type EventType = (typeof EVENT_TYPES)[number];
@@ -282,6 +287,14 @@ export interface EnvironmentState {
   publishing: EnvironmentPublishingInfo | null;
   /** Every recorded script revision, oldest first. */
   script_history: EnvScriptVersion[];
+  /** Vault secret names bound to this environment by env.secret_bound events (names only, sorted). */
+  vault_secrets: string[];
+  /**
+   * Every vault secret name present on the daemon (CAC_VAULT_ prefix),
+   * attached by the daemon at read time; the fold leaves it empty. Names
+   * only, so the dashboard can offer bind choices.
+   */
+  vault_secret_names: string[];
   /** Session id of the most recent setup session for this environment. */
   setup_session_id: string | null;
   archived: boolean;
