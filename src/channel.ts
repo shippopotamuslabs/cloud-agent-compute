@@ -21,7 +21,16 @@ export class LocalExecChannel implements ExecChannel {
 
   run(command: string, opts: { input?: string; timeout_ms?: number } = {}): Promise<ExecResult> {
     return new Promise((resolve) => {
-      const child = spawn("bash", ["-lc", command], { cwd: this.workdir });
+      // Scrubbed environment: a local session must never inherit the
+      // daemon's own env, which carries every provider/dashboard
+      // credential. Only the handful of vars a shell session needs.
+      const env: Record<string, string> = {
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+        HOME: this.workdir,
+        TERM: process.env.TERM ?? "xterm",
+        LANG: process.env.LANG ?? "C.UTF-8",
+      };
+      const child = spawn("bash", ["-lc", command], { cwd: this.workdir, env });
       let stdout = "";
       let stderr = "";
       let settled = false;

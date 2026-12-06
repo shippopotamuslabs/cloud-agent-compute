@@ -26,6 +26,20 @@ export function shq(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * Redact credential-shaped substrings from text that will be PERSISTED
+ * (audit F6): a command like `curl -H "Authorization: Bearer xyz"` must not
+ * write the credential into the durable event log, the queue in transit,
+ * or the dashboard timeline. Conservative patterns only — the goal is to
+ * catch pasted credentials, not to sanitize arbitrary text.
+ */
+export function redactSecrets(text: string): string {
+  return text
+    .replace(/(authorization\s*:\s*bearer\s+)[^\s"']+/gi, "$1<redacted>")
+    .replace(/((?:api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret)\s*[=:]\s*)[^\s"']+/gi, "$1<redacted>")
+    .replace(/(bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1<redacted>");
+}
+
 interface TrackedProcess {
   process_id: string;
   command: string;
@@ -78,7 +92,11 @@ export class SessionAgent {
   ): Promise<T> {
     const call_id = randomUUID();
     const started = Date.now();
-    this.outbox.emit("tool_call.started", { call_id, tool, ...(target !== undefined ? { target } : {}) });
+    // The target (for exec: the full command line) is persisted in the
+    // event log, so redact credential-shaped substrings from the STORED
+    // copy. The command itself executes exactly as given.
+    const storedTarget = target !== undefined ? redactSecrets(target) : undefined;
+    this.outbox.emit("tool_call.started", { call_id, tool, ...(storedTarget !== undefined ? { target: storedTarget } : {}) });
     try {
       const { result, exit_status } = await fn();
       this.outbox.emit("tool_call.finished", {

@@ -29,6 +29,14 @@ export interface DaemonOptions {
   broker?: Broker;
   /** Sprites provider options (e.g. loaded from cac.json). */
   sprites?: SpritesOptions;
+  /**
+   * Whether the local provider may create sessions. A local session is a
+   * shell on the daemon host itself, so this must be off wherever the
+   * daemon is network-exposed; the entrypoint enables it only outside
+   * service mode (or on explicit opt-in). Defaults to true for direct
+   * library/test use.
+   */
+  localProviderEnabled?: boolean;
 }
 
 interface LiveSession {
@@ -70,7 +78,11 @@ export class Daemon {
     // follows newly persisted events, writing durable wake records.
     this.wake = new WakeEngine(this.store, this.tenantId);
     this.wake.start();
-    const local = new LocalProvider(join(opts.dataDir, "workspaces"), join(opts.dataDir, "checkpoints"));
+    const local = new LocalProvider(
+      join(opts.dataDir, "workspaces"),
+      join(opts.dataDir, "checkpoints"),
+      opts.localProviderEnabled ?? true,
+    );
     this.providers.set(local.name, local);
     const sprites = new SpritesProvider(opts.sprites);
     this.providers.set(sprites.name, sprites);
