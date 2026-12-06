@@ -506,6 +506,120 @@ hour) with the GitHub API and returns the token; the key itself stays
 on the daemon. Bootstrap tokens and credentials are stored as SHA-256
 digests; vault requests and responses stay out of every log.
 
+## Vault secrets and GitHub access: setting up a new repository
+
+The vault exists so a session can work in a private repository without
+any credential living inside the guest. The model, briefly:
+
+- **Fly is the only secret store.** Values are set with
+  `fly secrets set` on the daemon app and reach the daemon as
+  environment variables. Any variable named `CAC_VAULT_*` is
+  vault-eligible; the daemon's own working credentials (the Sprites
+  token, the dashboard and MCP passwords) live outside the prefix and
+  can never be scoped into a session.
+- **The dashboard manages scoping, never values.** It lists vault
+  secret *names* and records which names are bound to which
+  environment (`env.secret_bound` / `env.secret_unbound` events). It
+  never sees or stores a value.
+- **Sessions pull at runtime.** A session exchanges a one-time
+  bootstrap token for a session credential, then pulls the values
+  bound to its environment. Ordinary secrets come back as values. The
+  GitHub App key is special: the daemon uses it to mint a
+  repository-scoped installation token (contents + pull-requests
+  write, one-hour life) and returns only the token. The key itself
+  never enters a sprite.
+
+### One-time GitHub App setup
+
+Done once for the daemon; every repository after the first reuses it.
+
+1. **Create the app.** In the GitHub organization (or account) that
+   owns the repositories: Settings → Developer settings → GitHub Apps
+   → New GitHub App. Repository permissions: **Contents: Read and
+   write**, **Pull requests: Read and write**, **Metadata: Read-only**
+   (mandatory). The webhook can stay disabled; CAC never receives one.
+   Under "Where can this GitHub App be installed?", restrict it to the
+   owning account. Note the **App ID** from the app's settings page.
+2. **Generate the private key.** On the same settings page, generate a
+   private key and download the `.pem`. GitHub offers the download
+   exactly once — treat the file as the secret it is and delete local
+   copies once step 3 is done.
+3. **Install the app on the first repository.** App settings →
+   Install App → select the account → "Only select repositories" →
+   pick the repository. Note the **installation ID** (the number in
+   the installation settings URL).
+4. **Set the daemon's secrets:**
+
+   ```bash
+   fly secrets set \
+     CAC_VAULT_GITHUB_APP_KEY="$(cat cac-worker.private-key.pem)" \
+     CAC_GITHUB_APP_ID=<app-id> \
+     CAC_GITHUB_APP_INSTALLATION_ID=<installation-id> \
+     CAC_GITHUB_ENV_REPOS='{"<environment>": "<owner>/<repo>"}' \
+     -a <your-daemon-app>
+   ```
+
+   `CAC_GITHUB_ENV_REPOS` maps an environment (or project) name to the
+   repository its sessions may receive tokens for. Setting secrets
+   restarts the daemon.
+5. **Bind the key to the environment.** In the dashboard, open the
+   environment and bind `CAC_VAULT_GITHUB_APP_KEY` from its vault
+   secrets list. Binding a name the daemon does not actually hold is
+   rejected, so a missing entry means step 4 did not land.
+
+### Adding another repository later
+
+No new secrets, no new key, no deploy keys:
+
+1. Install the same app on the new repository (app settings →
+   Install App → add it to the selected repositories).
+2. Add the mapping to `CAC_GITHUB_ENV_REPOS` with `fly secrets set`,
+   e.g. `'{"stratum": "shippopotamuslabs/stratum", "docs": "shippopotamuslabs/docs"}'`
+   (set the full JSON object; it replaces the previous value).
+3. Bind `CAC_VAULT_GITHUB_APP_KEY` to the new repository's environment
+   in the dashboard.
+
+That is the whole procedure. Sessions created under that environment
+can mint tokens for the new repository immediately.
+
+### How a session uses it
+
+1. At `session.create`, the daemon writes a one-time bootstrap token
+   through the provider's file channel to a tmpfs path inside the
+   guest, `/dev/shm/.cac-vault-<session-id>` (mode 0400) — never as
+   part of an exec command. The token lives for ten minutes and is
+   stored daemon-side only as a SHA-256 digest.
+2. The guest reads the file and exchanges it once at
+   `POST /api/vault/exchange` for a session credential; the daemon
+   then shreds the guest file. A second exchange with the same token
+   fails.
+3. The guest pulls at `POST /api/vault/pull` with the credential in
+   the `Authorization: Bearer` header. The response carries the
+   environment's bound values plus, for the GitHub key, a
+   `github_installation_token` (the token, its expiry, and the
+   repository it is scoped to).
+4. The guest uses the minted token as an HTTPS password with the
+   conventional username, entirely in memory:
+
+   ```bash
+   git clone https://x-access-token:<token>@github.com/<owner>/<repo>.git
+   ```
+
+   The token expires after one hour; pull again for a fresh one.
+
+Security invariants the flow relies on:
+
+- The app key never leaves the daemon; guests only ever hold
+  repository-scoped tokens with a one-hour life.
+- Vault tokens and secret values never appear in exec command strings
+  or the event log. Keep them out of anything a session writes to
+  disk or prints: exec traffic and tool output are recorded.
+- Guests need no deploy keys, no stored git credentials, and no SSH
+  keys for GitHub — a fresh guest with nothing but the bootstrap file
+  can clone, push a branch, and open a pull request.
+- Unbinding a secret takes effect on the next pull, and a session's
+  credential is revoked when the session stops.
+
 ## Design invariants
 
 - **Events are the record.** Session and environment state is folded
