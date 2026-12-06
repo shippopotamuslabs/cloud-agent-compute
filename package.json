@@ -21,8 +21,9 @@
     "hook": "node dist/src/hook-cli.js",
     "setup": "node dist/src/setup-cli.js",
     "start": "node dist/src/index.js",
-    "test": "npm run build && node --test dist/test/*.test.js"
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "passwd": "node dist/src/passwd-cli.js"
   },
   "type": "module",
-  "version": "0.6.1"
+  "version": "0.7.0"
 }
