@@ -382,7 +382,8 @@ export class McpServer {
     }
   }
 
-  private async handle(req: JsonRpcRequest): Promise<Record<string, unknown> | null> {
+  /** Handle one JSON-RPC request; null means "notification, no reply". Shared by the stdio and HTTP transports. */
+  async handleJsonRpc(req: JsonRpcRequest): Promise<Record<string, unknown> | null> {
     const { id, method, params } = req;
     if (id === undefined) return null; // notification: nothing to answer
     switch (method) {
@@ -423,7 +424,7 @@ export class McpServer {
       } catch {
         continue;
       }
-      const res = await this.handle(req);
+      const res = await this.handleJsonRpc(req);
       if (res) process.stdout.write(JSON.stringify(res) + "\n");
     }
   }

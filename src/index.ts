@@ -25,6 +25,8 @@ for (const p of daemon.providerStatus()) {
 }
 process.stderr.write(`[cac] data dir: ${dataDir}\n`);
 
+const mcpServer = new McpServer(daemon);
+
 let dashboard: RunningDashboard | null = null;
 const dashboardToken = process.env.CAC_DASHBOARD_TOKEN;
 if (dashboardToken) {
@@ -34,8 +36,21 @@ if (dashboardToken) {
   // (Fly Machines): the proxy is then the only public door, and the token
   // gate still applies to every request.
   const host = process.env.CAC_DASHBOARD_HOST;
-  dashboard = await startDashboard(daemon, { token: dashboardToken, port, host });
+  // MCP-over-HTTP mounts on the same HTTP server when CAC_MCP_TOKEN is set;
+  // it carries its own bearer credential, separate from the dashboard's.
+  const mcpToken = process.env.CAC_MCP_TOKEN;
+  dashboard = await startDashboard(daemon, {
+    token: dashboardToken,
+    port,
+    host,
+    mcp: mcpToken ? { server: mcpServer, token: mcpToken } : undefined,
+  });
   process.stderr.write(`[cac] dashboard: http://${host ?? "127.0.0.1"}:${dashboard.port}/ (token auth, read-only)\n`);
+  process.stderr.write(
+    mcpToken
+      ? `[cac] mcp http: http://${host ?? "127.0.0.1"}:${dashboard.port}/mcp (bearer auth)\n`
+      : "[cac] mcp http: disabled (CAC_MCP_TOKEN not set)\n",
+  );
 } else {
   process.stderr.write("[cac] dashboard: disabled (CAC_DASHBOARD_TOKEN not set)\n");
 }
@@ -49,8 +64,7 @@ if (process.env.CAC_NO_STDIO === "1") {
   process.stderr.write("[cac] stdio MCP: disabled (CAC_NO_STDIO=1, service mode)\n");
   await new Promise(() => {});
 } else {
-  const server = new McpServer(daemon);
-  await server.serveStdio();
+  await mcpServer.serveStdio();
 }
 if (dashboard) await dashboard.close();
 await daemon.shutdown();

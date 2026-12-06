@@ -34,12 +34,16 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { Daemon } from "./daemon.js";
+import type { McpServer } from "./mcp.js";
+import { handleMcpHttpRequest } from "./mcp-http.js";
 import type { SessionEvent, SessionState } from "./types.js";
 
 export interface DashboardOptions {
   token: string;
   port: number;
   host?: string;
+  /** MCP-over-HTTP mount on /mcp, gated by its OWN bearer credential (never the dashboard password). */
+  mcp?: { server: McpServer; token: string };
 }
 
 export interface RunningDashboard {
@@ -128,6 +132,18 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     void (async () => {
       const url = new URL(req.url ?? "/", "http://localhost");
       const path = url.pathname;
+
+      // ---- MCP transport: its own credential domain, checked before the
+      // dashboard gate. The dashboard password must not drive, and the MCP
+      // credential must not unlock the dashboard. ----
+      if (path === "/mcp") {
+        if (!opts.mcp) {
+          sendJson(res, 404, { error: "not found" });
+          return;
+        }
+        await handleMcpHttpRequest(opts.mcp.server, opts.mcp.token, req, res);
+        return;
+      }
 
       // ---- auth: every route, no exceptions ----
       if (!tokenMatches(requestToken(req, url), opts.token)) {
