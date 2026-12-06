@@ -16,7 +16,7 @@
 //
 // Configuration (flags override env, env overrides defaults):
 //   --url <url>        dashboard base URL   [CAC_DASHBOARD_URL, default http://127.0.0.1:8734]
-//   --token <token>    dashboard token      [CAC_DASHBOARD_TOKEN, required]
+//   --password <pw>    dashboard password   [CAC_DASHBOARD_PASSWORD, required; --token also accepted]
 //   --interval <sec>   poll interval        [CAC_HOOK_INTERVAL_S, default 60]
 //   --once             single poll and exit (exit 1 on fetch failure)
 //
@@ -24,10 +24,12 @@
 // hook into Sean's Muse runtime happens at deploy time, with his
 // go-ahead; nothing here registers anything):
 //   A hook that fires on session start / on a timer runs
-//     CAC_DASHBOARD_TOKEN=<token> node /path/to/dist/src/hook-cli.js --once
+//     CAC_DASHBOARD_PASSWORD=<pw> node /path/to/dist/src/hook-cli.js --once
 //   and feeds the printed JSON lines to Tensor as wake notifications.
 //   Alternatively a supervisor keeps the long-poll mode running and
 //   forwards its stdout lines the same way.
+
+import { resolveEnvWithDeprecation } from "./env.js";
 
 interface WakeRecordJson {
   id: number;
@@ -42,17 +44,17 @@ function parseArgs(argv: string[]): { once: boolean; intervalS: number; url: str
   let once = false;
   let intervalS = Number.parseInt(process.env.CAC_HOOK_INTERVAL_S ?? "60", 10);
   let url = process.env.CAC_DASHBOARD_URL ?? "http://127.0.0.1:8734";
-  let token: string | null = process.env.CAC_DASHBOARD_TOKEN ?? null;
+  let cliPassword: string | null = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--once") once = true;
     else if (a === "--interval") intervalS = Number.parseInt(argv[++i] ?? "", 10);
     else if (a === "--url") url = argv[++i] ?? url;
-    else if (a === "--token") token = argv[++i] ?? token;
+    else if (a === "--password" || a === "--token") cliPassword = argv[++i] ?? cliPassword;
     else if (a === "--help" || a === "-h") {
       process.stdout.write(
-        "usage: cac-hook [--once] [--interval <sec>] [--url <url>] [--token <token>]\n" +
-          "env: CAC_DASHBOARD_URL, CAC_DASHBOARD_TOKEN, CAC_HOOK_INTERVAL_S\n",
+        "usage: cac-hook [--once] [--interval <sec>] [--url <url>] [--password <pw>]\n" +
+          "env: CAC_DASHBOARD_URL, CAC_DASHBOARD_PASSWORD (or deprecated CAC_DASHBOARD_TOKEN), CAC_HOOK_INTERVAL_S\n",
       );
       process.exit(0);
     } else {
@@ -60,6 +62,8 @@ function parseArgs(argv: string[]): { once: boolean; intervalS: number; url: str
       process.exit(2);
     }
   }
+  const token =
+    cliPassword ?? resolveEnvWithDeprecation(process.env, "CAC_DASHBOARD_PASSWORD", "CAC_DASHBOARD_TOKEN") ?? null;
   if (!Number.isFinite(intervalS) || intervalS < 1) intervalS = 60;
   return { once, intervalS, url: url.replace(/\/+$/, ""), token };
 }
@@ -87,7 +91,7 @@ async function pollOnce(url: string, token: string): Promise<number> {
 async function main(): Promise<void> {
   const { once, intervalS, url, token } = parseArgs(process.argv.slice(2));
   if (!token) {
-    process.stderr.write("[cac-hook] CAC_DASHBOARD_TOKEN is not set (or pass --token)\n");
+    process.stderr.write("[cac-hook] CAC_DASHBOARD_PASSWORD is not set (or pass --password)\n");
     process.exit(2);
   }
   if (once) {
