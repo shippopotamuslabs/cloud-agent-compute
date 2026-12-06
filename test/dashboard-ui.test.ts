@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import vm from "node:vm";
 import { Daemon } from "../src/daemon.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { hashPassword } from "../src/password.js";
@@ -93,6 +94,410 @@ test("dashboard and login page apply dark/light gospel palette, glass header, an
     assert.match(dashHtml, /@media\s*\(\s*max-width:\s*640px\s*\)/, "phone-width responsive rules");
     assert.ok(dashHtml.includes('class="skip-link"'), "skip to content link");
     assert.ok(dashHtml.includes("aria-current"), "nav aria-current support");
+    assert.ok(dashHtml.includes('id="nav-sessions" href="/"'), "nav links to Sessions");
+    assert.ok(dashHtml.includes('id="nav-envs" href="/environments"'), "nav links to Environments");
+    assert.ok(dashHtml.includes('id="nav-system" href="/system"'), "nav links to System");
+
+    // Hash-mode auth redirects /environments and /system to /login, while /api/* returns 401
+    for (const pagePath of ["/environments", "/system"]) {
+      const redir = await fetch(`${base}${pagePath}`, { redirect: "manual" });
+      assert.equal(redir.status, 302, `unauthenticated GET ${pagePath} -> 302 /login`);
+      assert.equal(redir.headers.get("location"), "/login");
+      await redir.text();
+    }
+    for (const apiPath of ["/api/environments", "/api/system"]) {
+      const unauth = await fetch(`${base}${apiPath}`);
+      assert.equal(unauth.status, 401, `unauthenticated GET ${apiPath} -> 401`);
+      await unauth.text();
+    }
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("dashboard client routes isolate pages, support back navigation, dedupe environments, and guard concurrent refreshes", { timeout: 30_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-routes-"));
+  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
+  daemon.start();
+  let dash: RunningDashboard | null = null;
+  try {
+    dash = await startDashboard(daemon, { token: "routes-token", port: 0 });
+    const res = await fetch(`http://127.0.0.1:${dash.port}/`, {
+      headers: { authorization: "Bearer routes-token" },
+    });
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch, "expected inline <script>");
+
+    const makeStubEl = (tag: string, id = "") => {
+      const attrs = new Map<string, string>();
+      const classes = new Set<string>();
+      const node: any = {
+        tag,
+        tagName: tag.toUpperCase(),
+        id,
+        dataset: {},
+        children: [],
+        parentElement: null,
+        _textContent: "",
+        get textContent() {
+          return this._textContent;
+        },
+        set textContent(v: string) {
+          this._textContent = v;
+        },
+        set className(v: string) {
+          classes.clear();
+          for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c);
+        },
+        get className() {
+          return [...classes].join(" ");
+        },
+        classList: {
+          toggle(c: string, force?: boolean) {
+            if (force === undefined) {
+              if (classes.has(c)) classes.delete(c);
+              else classes.add(c);
+            } else if (force) classes.add(c);
+            else classes.delete(c);
+          },
+          add(c: string) {
+            classes.add(c);
+          },
+          contains(c: string) {
+            return classes.has(c);
+          },
+        },
+        appendChild(c: any) {
+          if (c && typeof c === "object") c.parentElement = this;
+          this.children.push(c);
+          return c;
+        },
+        replaceChildren(...args: any[]) {
+          this.children = [];
+          for (const a of args) this.appendChild(a);
+        },
+        addEventListener() {},
+        setAttribute(k: string, v: string) {
+          attrs.set(k, String(v));
+        },
+        removeAttribute(k: string) {
+          attrs.delete(k);
+        },
+        getAttribute(k: string) {
+          if (k === "href") return this.href ?? attrs.get(k) ?? null;
+          return k === "datetime" ? this.dateTime : attrs.get(k) ?? null;
+        },
+        hasAttribute(k: string) {
+          return attrs.has(k);
+        },
+      };
+      return node;
+    };
+
+    const collectText = (node: any): string => {
+      if (!node) return "";
+      if (typeof node.text === "string") return node.text;
+      const parts = [node.textContent || ""];
+      for (const ch of node.children || []) parts.push(collectText(ch));
+      return parts.join(" ");
+    };
+
+    const sectionTitles = (mainNode: any): string[] =>
+      (mainNode.children || [])
+        .filter((c: any) => c.tag === "section")
+        .map((s: any) => s.children?.[0]?.textContent || "");
+
+    const mainNode = makeStubEl("main", "main");
+    const liveNode = makeStubEl("span", "live");
+    const liveTextNode = makeStubEl("span", "live-text");
+    const navSessions = makeStubEl("a", "nav-sessions");
+    navSessions.href = "/";
+    const navEnvs = makeStubEl("a", "nav-envs");
+    navEnvs.href = "/environments";
+    const navSystem = makeStubEl("a", "nav-system");
+    navSystem.href = "/system";
+    const elementsById: Record<string, any> = {
+      main: mainNode,
+      live: liveNode,
+      "live-text": liveTextNode,
+      "nav-sessions": navSessions,
+      "nav-envs": navEnvs,
+      "nav-system": navSystem,
+    };
+
+    const docListeners: Record<string, Array<(e: any) => void>> = {};
+    const winListeners: Record<string, Array<(e: any) => void>> = {};
+    const historyStack: string[] = ["/"];
+    let historyIdx = 0;
+
+    const locationObj: any = {
+      origin: "http://localhost",
+      get pathname() {
+        return historyStack[historyIdx];
+      },
+      get href() {
+        return "http://localhost" + historyStack[historyIdx];
+      },
+    };
+    const historyObj: any = {
+      pushState(_state: unknown, _title: string, nextPath: string) {
+        historyStack.splice(historyIdx + 1);
+        historyStack.push(nextPath);
+        historyIdx = historyStack.length - 1;
+      },
+    };
+
+    const fetchedPaths: string[] = [];
+    let pendingResponses: Array<{ path: string; resolve: (val: unknown) => void }> = [];
+    let deferFetch = false;
+
+    const dataForPath = (path: string) => {
+      if (path === "/api/sessions") {
+        return [
+          {
+            session_id: "sess-11112222",
+            status: "running",
+            environment: "default",
+            project: "cac",
+            provider: "sprites",
+            last_activity_at: "2026-12-06T12:00:00Z",
+            event_count: 3,
+          },
+        ];
+      }
+      if (path === "/api/environments") {
+        return [
+          {
+            name: "default",
+            provider: "local",
+            status: "published",
+            version: 0,
+            current_script: null,
+            script_revision: 0,
+            script_history: [],
+            created_at: "2026-12-06T01:00:00Z",
+            updated_at: null,
+          },
+          {
+            name: "default",
+            provider: "local",
+            status: "published",
+            version: 0,
+            current_script: null,
+            script_revision: 0,
+            script_history: [],
+            created_at: "2026-12-06T01:00:00Z",
+            updated_at: null,
+          },
+          {
+            name: "android",
+            provider: "sprites",
+            status: "draft",
+            version: 0,
+            current_script: "#!/bin/sh\necho hi\n",
+            script_revision: 1,
+            script_history: [{ script_revision: 1, script: "#!/bin/sh\necho hi\n", ts: "2026-12-06T02:00:00Z", published_as_version: null }],
+            created_at: "2026-12-06T02:00:00Z",
+            updated_at: "2026-12-06T02:05:00Z",
+          },
+          {
+            name: "android",
+            provider: "sprites",
+            status: "published",
+            version: 1,
+            current_script: "#!/bin/sh\necho v1\n",
+            script_revision: 2,
+            script_history: [{ script_revision: 2, script: "#!/bin/sh\necho v1\n", ts: "2026-12-06T02:10:00Z", published_as_version: 1 }],
+            created_at: "2026-12-06T02:00:00Z",
+            updated_at: "2026-12-06T02:10:00Z",
+          },
+        ];
+      }
+      if (path === "/api/system") {
+        return { dlq_count: 0, dlq: [] };
+      }
+      if (path === "/api/sessions/sess-11112222") {
+        return {
+          session_id: "sess-11112222",
+          status: "running",
+          environment: "default",
+          project: "cac",
+          provider: "sprites",
+          created_at: "2026-12-06T11:50:00Z",
+          last_activity_at: "2026-12-06T12:00:00Z",
+          event_count: 3,
+          todos: [],
+          messages: [],
+          tool_calls: [],
+          processes: [],
+          intent_notes: [],
+        };
+      }
+      throw new Error("unexpected fetch: " + path);
+    };
+
+    const documentStub: any = {
+      title: "",
+      getElementById: (id: string) => elementsById[id] || makeStubEl("div", id),
+      createElement: (tag: string) => makeStubEl(tag),
+      createTextNode: (text: string) => ({ text }),
+      querySelectorAll: () => [],
+      addEventListener: (type: string, fn: (e: any) => void) => {
+        (docListeners[type] ||= []).push(fn);
+      },
+    };
+    const windowStub: any = {
+      addEventListener: (type: string, fn: (e: any) => void) => {
+        (winListeners[type] ||= []).push(fn);
+      },
+    };
+
+    const ctx: Record<string, unknown> = {
+      Intl,
+      Date,
+      Math,
+      Number,
+      String,
+      Array,
+      Map,
+      Set,
+      URL,
+      Error,
+      document: documentStub,
+      window: windowStub,
+      location: locationObj,
+      history: historyObj,
+      fetch: (path: string) => {
+        fetchedPaths.push(path);
+        if (deferFetch) {
+          return new Promise((resolve) => {
+            pendingResponses.push({
+              path,
+              resolve: (val: unknown) => resolve({ ok: true, json: async () => val }),
+            });
+          });
+        }
+        return Promise.resolve({ ok: true, json: async () => dataForPath(path) });
+      },
+      EventSource: class {
+        onopen() {}
+        onerror() {}
+        onmessage() {}
+      },
+      setInterval: () => 0,
+      setTimeout: () => 0,
+      encodeURIComponent,
+      decodeURIComponent,
+    };
+
+    vm.runInNewContext(scriptMatch[1], ctx);
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    };
+    await flushMicrotasks();
+
+    // 1. Initial route "/" renders ONLY Sessions
+    assert.deepEqual(fetchedPaths, ["/api/sessions"]);
+    assert.deepEqual(sectionTitles(mainNode), ["Sessions"]);
+    assert.equal(navSessions.classList.contains("active"), true);
+    assert.equal(navSessions.getAttribute("aria-current"), "page");
+    assert.equal(navEnvs.classList.contains("active"), false);
+    assert.equal(navSystem.classList.contains("active"), false);
+
+    // 2. Click "Environments" nav link -> client-side route to /environments, deduped cards
+    fetchedPaths.length = 0;
+    const clickEnv = { defaultPrevented: false, button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, target: navEnvs, preventDefault() { this.defaultPrevented = true; } };
+    for (const fn of docListeners.click || []) fn(clickEnv);
+    await flushMicrotasks();
+    assert.equal(clickEnv.defaultPrevented, true);
+    assert.equal(locationObj.pathname, "/environments");
+    assert.deepEqual(fetchedPaths, ["/api/environments"]);
+    assert.deepEqual(sectionTitles(mainNode), ["Environments"]);
+    assert.equal(navEnvs.classList.contains("active"), true);
+    assert.equal(navEnvs.getAttribute("aria-current"), "page");
+    assert.equal(navSessions.classList.contains("active"), false);
+
+    // Verify dedupe: "default" appears once, "android" appears once (v1 published version kept)
+    const envSection = mainNode.children[0];
+    const envBody = envSection.children[1];
+    assert.equal(envBody.children.length, 2, "two unique environments rendered once each");
+    const renderedNames = envBody.children.map((card: any) => card.children[0].children[0].textContent);
+    assert.deepEqual(renderedNames, ["default", "android"]);
+    assert.ok(collectText(envBody.children[1]).includes("v1 published"), "dedupe picks higher version");
+
+    // 3. Click "System" nav link -> client-side route to /system, renders ONLY System
+    fetchedPaths.length = 0;
+    const clickSys = { defaultPrevented: false, button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, target: navSystem, preventDefault() { this.defaultPrevented = true; } };
+    for (const fn of docListeners.click || []) fn(clickSys);
+    await flushMicrotasks();
+    assert.equal(locationObj.pathname, "/system");
+    assert.deepEqual(fetchedPaths, ["/api/system"]);
+    assert.deepEqual(sectionTitles(mainNode), ["System"]);
+    assert.equal(navSystem.classList.contains("active"), true);
+    assert.equal(navSystem.getAttribute("aria-current"), "page");
+
+    // Ctrl+click is NOT intercepted
+    const ctrlClick = { defaultPrevented: false, button: 0, metaKey: false, ctrlKey: true, shiftKey: false, altKey: false, target: navSessions, preventDefault() { this.defaultPrevented = true; } };
+    for (const fn of docListeners.click || []) fn(ctrlClick);
+    assert.equal(ctrlClick.defaultPrevented, false);
+
+    // 4. Browser back button (popstate) returns to /environments, then /
+    historyIdx -= 1;
+    for (const fn of winListeners.popstate || []) fn({});
+    await flushMicrotasks();
+    assert.equal(locationObj.pathname, "/environments");
+    assert.deepEqual(sectionTitles(mainNode), ["Environments"]);
+    assert.equal(navEnvs.classList.contains("active"), true);
+
+    historyIdx -= 1;
+    for (const fn of winListeners.popstate || []) fn({});
+    await flushMicrotasks();
+    assert.equal(locationObj.pathname, "/");
+    assert.deepEqual(sectionTitles(mainNode), ["Sessions"]);
+    assert.equal(navSessions.classList.contains("active"), true);
+
+    // 5. Session detail route /sessions/<id> renders detail and keeps Sessions nav active
+    fetchedPaths.length = 0;
+    (ctx as any).navigate("/sessions/sess-11112222");
+    await flushMicrotasks();
+    assert.deepEqual(fetchedPaths, ["/api/sessions/sess-11112222"]);
+    assert.equal(navSessions.classList.contains("active"), true);
+    assert.equal(sectionTitles(mainNode).includes("Environments"), false);
+    assert.equal(sectionTitles(mainNode).includes("System"), false);
+
+    // 6. Overlapping refresh() race on /environments renders only ONE Environments section
+    deferFetch = true;
+    pendingResponses = [];
+    (ctx as any).navigate("/environments");
+    const p1 = (ctx as any).refresh();
+    const p2 = (ctx as any).refresh();
+    assert.equal(pendingResponses.length, 3);
+    // Resolve newest first, then stale calls
+    pendingResponses[2].resolve(dataForPath("/api/environments"));
+    await flushMicrotasks();
+    pendingResponses[0].resolve(dataForPath("/api/environments"));
+    pendingResponses[1].resolve(dataForPath("/api/environments"));
+    await Promise.all([p1, p2]);
+    assert.deepEqual(sectionTitles(mainNode), ["Environments"]);
+    assert.equal(mainNode.children[0].children[1].children.length, 2);
+
+    // 7. Stale cross-route fetch does not overwrite new route
+    pendingResponses = [];
+    const slowSessions = (ctx as any).navigate("/");
+    void slowSessions;
+    const fastSystem = (ctx as any).navigate("/system");
+    void fastSystem;
+    assert.equal(pendingResponses.length, 2);
+    pendingResponses[1].resolve(dataForPath("/api/system"));
+    await flushMicrotasks();
+    pendingResponses[0].resolve(dataForPath("/api/sessions"));
+    await flushMicrotasks();
+    assert.equal(locationObj.pathname, "/system");
+    assert.deepEqual(sectionTitles(mainNode), ["System"]);
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();

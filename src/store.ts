@@ -650,7 +650,10 @@ export class EventStore {
   /** Folded state for every registered environment of the tenant. */
   listEnvironmentStates(tenantId: string): EnvironmentState[] {
     const out: EnvironmentState[] = [];
+    const seen = new Set<string>();
     for (const row of this.listEnvironments(tenantId)) {
+      if (seen.has(row.name)) continue;
+      seen.add(row.name);
       const s = this.foldEnvironmentState(tenantId, row.name);
       if (s) out.push(s);
     }

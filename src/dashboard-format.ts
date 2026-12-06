@@ -112,3 +112,79 @@ export function sortSessionsByActivity<T extends ActivitySortable>(sessions: rea
     return sa < sb ? -1 : sa > sb ? 1 : 0;
   });
 }
+
+export interface DashboardRoute {
+  page: "sessions" | "session_detail" | "environments" | "system";
+  sessionId: string | null;
+}
+
+/**
+ * Resolve a dashboard URL pathname to a distinct page route.
+ * Returns null for non-page paths (API routes, assets, unknown paths).
+ */
+export function resolveDashboardRoute(pathname: string | null | undefined): DashboardRoute | null {
+  const path = typeof pathname === "string" ? pathname : "";
+  if (path === "/") return { page: "sessions", sessionId: null };
+  if (path === "/environments") return { page: "environments", sessionId: null };
+  if (path === "/system") return { page: "system", sessionId: null };
+  const m = path.match(/^\/sessions\/([^/]+)$/);
+  if (m) {
+    let sessionId = m[1];
+    try {
+      sessionId = decodeURIComponent(m[1]);
+    } catch {
+      sessionId = m[1];
+    }
+    return { page: "session_detail", sessionId };
+  }
+  return null;
+}
+
+export interface DedupeableEnvironment {
+  name?: string | null;
+  version?: number | null;
+  script_revision?: number | null;
+  updated_at?: string | null;
+  created_at?: string | null;
+}
+
+/**
+ * Return a new array containing at most one entry per environment name,
+ * preserving first-seen slot order. When duplicate names appear, prefer
+ * higher published version, then higher script revision, then newer timestamp.
+ */
+export function dedupeEnvironments<T extends DedupeableEnvironment>(envs: readonly T[]): T[] {
+  if (!Array.isArray(envs)) return [];
+  const out: T[] = [];
+  const indexByName = new Map<string, number>();
+  for (const env of envs) {
+    if (!env || typeof env.name !== "string") continue;
+    const key = env.name.trim();
+    if (!key) continue;
+    const existingIdx = indexByName.get(key);
+    if (existingIdx === undefined) {
+      indexByName.set(key, out.length);
+      out.push(env);
+      continue;
+    }
+    const prev = out[existingIdx];
+    const prevVer = typeof prev.version === "number" && Number.isFinite(prev.version) ? prev.version : 0;
+    const nextVer = typeof env.version === "number" && Number.isFinite(env.version) ? env.version : 0;
+    if (nextVer !== prevVer) {
+      if (nextVer > prevVer) out[existingIdx] = env;
+      continue;
+    }
+    const prevRev = typeof prev.script_revision === "number" && Number.isFinite(prev.script_revision) ? prev.script_revision : 0;
+    const nextRev = typeof env.script_revision === "number" && Number.isFinite(env.script_revision) ? env.script_revision : 0;
+    if (nextRev !== prevRev) {
+      if (nextRev > prevRev) out[existingIdx] = env;
+      continue;
+    }
+    const prevTsRaw = Date.parse((prev.updated_at || prev.created_at) || "");
+    const nextTsRaw = Date.parse((env.updated_at || env.created_at) || "");
+    const prevTs = Number.isNaN(prevTsRaw) ? -Infinity : prevTsRaw;
+    const nextTs = Number.isNaN(nextTsRaw) ? -Infinity : nextTsRaw;
+    if (nextTs > prevTs) out[existingIdx] = env;
+  }
+  return out;
+}

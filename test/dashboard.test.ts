@@ -183,3 +183,43 @@ test("dashboard: token auth, folds served, intent note appends exactly one event
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("dashboard: /environments and /system routes serve HTML behind auth and stay read-only", { timeout: 30_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-pages-"));
+  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
+  daemon.start();
+  let dash: RunningDashboard | null = null;
+  try {
+    dash = await startDashboard(daemon, { token: TOKEN, port: 0 });
+    const base = `http://127.0.0.1:${dash.port}`;
+    const authed = { authorization: `Bearer ${TOKEN}` };
+
+    for (const pagePath of ["/environments", "/system"]) {
+      const noTok = await fetch(base + pagePath);
+      assert.equal(noTok.status, 401, `${pagePath} without token -> 401`);
+      await noTok.text();
+
+      const pageRes = await fetch(base + pagePath, { headers: authed });
+      assert.equal(pageRes.status, 200, `GET ${pagePath} -> 200`);
+      const pageHtml = await pageRes.text();
+      assert.ok(pageHtml.includes('id="nav-sessions" href="/"'));
+      assert.ok(pageHtml.includes('id="nav-envs" href="/environments"'));
+      assert.ok(pageHtml.includes('id="nav-system" href="/system"'));
+
+      const cleanRedir = await fetch(`${base}${pagePath}?token=${TOKEN}`, { redirect: "manual" });
+      assert.equal(cleanRedir.status, 302, `${pagePath}?token= redirects cleanly`);
+      assert.equal(cleanRedir.headers.get("location"), pagePath);
+      await cleanRedir.text();
+
+      for (const method of ["POST", "DELETE"] as const) {
+        const r = await fetch(base + pagePath, { method, headers: authed });
+        assert.equal(r.status, 405, `${method} ${pagePath} -> 405 (read-only)`);
+        await r.text();
+      }
+    }
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
