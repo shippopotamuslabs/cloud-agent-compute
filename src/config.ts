@@ -50,6 +50,13 @@ export interface CacConfigFile {
     webhookTimeoutMs?: number;
     token?: string;
   };
+  github?: {
+    appId?: string;
+    installationId?: string;
+    apiUrl?: string;
+    /** Repository slug ("owner/repo") bound to an environment or project name. */
+    environmentRepos?: Record<string, string>;
+  };
 }
 
 export interface CacConfig {
@@ -95,6 +102,17 @@ export interface CacConfig {
     webhookSecret?: string;
     webhookTimeoutMs: number;
     token?: string;
+  };
+  /**
+   * GitHub App minting (vault). Identifiers only: the app private key is
+   * a vault secret (CAC_VAULT_GITHUB_APP_KEY) read from the daemon's
+   * environment at mint time, never a config value.
+   */
+  github: {
+    appId?: string;
+    installationId?: string;
+    apiUrl: string;
+    environmentRepos: Record<string, string>;
   };
 }
 
@@ -219,6 +237,30 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
     };
   }
 
+  if (raw.github !== undefined) {
+    if (!isRecord(raw.github)) throw new Error("config error: github must be an object");
+    const g = raw.github;
+    let environmentRepos: Record<string, string> | undefined;
+    if (g.environmentRepos !== undefined) {
+      if (!isRecord(g.environmentRepos)) {
+        throw new Error("config error: github.environmentRepos must be an object mapping names to owner/repo slugs");
+      }
+      environmentRepos = {};
+      for (const [k, v] of Object.entries(g.environmentRepos)) {
+        if (typeof v !== "string" || v === "") {
+          throw new Error(`config error: github.environmentRepos.${k} must be a non-empty owner/repo string`);
+        }
+        environmentRepos[k] = v;
+      }
+    }
+    out.github = {
+      appId: optionalString(g, "appId", "github"),
+      installationId: optionalString(g, "installationId", "github"),
+      apiUrl: optionalString(g, "apiUrl", "github"),
+      environmentRepos,
+    };
+  }
+
   return out;
 }
 
@@ -330,6 +372,27 @@ export function loadConfig(opts?: {
       ? parseTimeoutMs(env.CAC_ENV_BOOTSTRAP_TIMEOUT_MS, "CAC_ENV_BOOTSTRAP_TIMEOUT_MS")
       : (file.bootstrapTimeoutMs ?? DEFAULT_BOOTSTRAP_TIMEOUT_MS);
 
+  let envReposOverride: Record<string, string> | undefined;
+  const envReposRaw = nonEmpty(env.CAC_GITHUB_ENV_REPOS);
+  if (envReposRaw !== undefined) {
+    let parsedRepos: unknown;
+    try {
+      parsedRepos = JSON.parse(envReposRaw);
+    } catch {
+      throw new Error("config error: CAC_GITHUB_ENV_REPOS must be a JSON object mapping names to owner/repo slugs");
+    }
+    if (!isRecord(parsedRepos)) {
+      throw new Error("config error: CAC_GITHUB_ENV_REPOS must be a JSON object mapping names to owner/repo slugs");
+    }
+    envReposOverride = {};
+    for (const [k, v] of Object.entries(parsedRepos)) {
+      if (typeof v !== "string" || v === "") {
+        throw new Error(`config error: CAC_GITHUB_ENV_REPOS.${k} must be a non-empty owner/repo string`);
+      }
+      envReposOverride[k] = v;
+    }
+  }
+
   return {
     configFile,
     dataDir: nonEmpty(env.CAC_DATA_DIR) ?? file.dataDir ?? join(cwd, ".data"),
@@ -380,6 +443,12 @@ export function loadConfig(opts?: {
       webhookSecret: nonEmpty(env.CAC_WAKE_WEBHOOK_SECRET) ?? file.wake?.webhookSecret,
       webhookTimeoutMs,
       token: nonEmpty(env.CAC_WAKE_TOKEN) ?? file.wake?.token,
+    },
+    github: {
+      appId: nonEmpty(env.CAC_GITHUB_APP_ID) ?? file.github?.appId,
+      installationId: nonEmpty(env.CAC_GITHUB_APP_INSTALLATION_ID) ?? file.github?.installationId,
+      apiUrl: (nonEmpty(env.CAC_GITHUB_API_URL) ?? file.github?.apiUrl ?? "https://api.github.com").replace(/\/$/, ""),
+      environmentRepos: envReposOverride ?? file.github?.environmentRepos ?? {},
     },
   };
 }
@@ -433,6 +502,12 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
       webhookSecret: maskSecret(cfg.wake.webhookSecret),
       token: maskSecret(cfg.wake.token),
       webhookTimeoutMs: cfg.wake.webhookTimeoutMs,
+    },
+    github: {
+      appId: cfg.github.appId ?? null,
+      installationId: cfg.github.installationId ?? null,
+      apiUrl: cfg.github.apiUrl,
+      environmentRepos: cfg.github.environmentRepos,
     },
   };
 }

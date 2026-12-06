@@ -82,6 +82,12 @@ const daemon = new Daemon({
         timeoutMs: cfg.wake.webhookTimeoutMs,
       }
     : undefined,
+  github: {
+    appId: cfg.github.appId,
+    installationId: cfg.github.installationId,
+    apiUrl: cfg.github.apiUrl,
+    environmentRepos: cfg.github.environmentRepos,
+  },
 });
 daemon.start();
 const sweep = await daemon.waitForBootSweep();

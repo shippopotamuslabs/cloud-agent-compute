@@ -2,8 +2,8 @@
 // served by the daemon over HTTP on its own port (MCP stays on stdio).
 //
 // Hard rules (design doc §2 principle 1, §5, §8):
-//  - Read-only, with exactly TWO permitted inputs, both of which append a
-//    single event and perform no action themselves:
+//  - Read-only, with exactly THREE permitted dashboard inputs, each of
+//    which appends a single event and performs no action itself:
 //    (1) the intent-note form (Phase 2): POST appends one
 //        `intent.note_left` event to a session's log;
 //    (2) environment Approve/Reject (Phase 3): POST appends one
@@ -11,7 +11,21 @@
 //        gate in the system (the supply-chain gate, design §5 step 4) —
 //        Tensor proposes a setup script, Sean gates it here, and even an
 //        approval does nothing until Tensor explicitly calls env.publish.
-//    There is no dispatch, kill, steer, or any other mutating control.
+//    (3) vault scoping (GitHub App auth plan, 2026-12-06; the owner's
+//        commissioned addition): POST appends one `env.secret_bound` /
+//        `env.secret_unbound` event binding a vault secret NAME to an
+//        environment. Names and bindings only; values never pass through
+//        this surface.
+//    Session stop/archive and environment publish/archive are separate
+//    management routes below. There is no dispatch, kill, steer, or any
+//    other mutating control.
+//  - The vault machine endpoints (POST /api/vault/exchange,
+//    POST /api/vault/pull) form their own credential domain, checked
+//    before the dashboard gate like the wake feed: a session presents
+//    its own vault credential, and the dashboard password is never
+//    accepted there (nor a vault credential here). The pull response is
+//    the one place secret values leave the daemon; neither vault
+//    request nor response is ever logged.
 //  - Everything rendered here is folded from the same persisted event log
 //    the hook reads (design §7). The dashboard never touches the
 //    providers; its only broker contact is READING the DLQ for the
@@ -45,6 +59,7 @@ import type { McpServer } from "./mcp.js";
 import { handleMcpHttpRequest } from "./mcp-http.js";
 import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
 import { verifyPassword } from "./password.js";
+import { VaultAuthError, VaultValidationError } from "./vault.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
@@ -350,6 +365,57 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       const bearer = authz?.startsWith("Bearer ") ? authz.slice("Bearer ".length) : null;
       const wakeAuthed = isWakeRoute && !!opts.wakeToken && tokenMatches(bearer, opts.wakeToken);
 
+      // ---- vault: the session credential domain ----
+      // Checked before the dashboard gate, like the wake feed. Exchange
+      // takes the one-time bootstrap token in the JSON body; pull takes
+      // the session credential as a Bearer value. Nothing in this block
+      // logs: requests carry tokens and responses carry secret values.
+      const isVaultRoute = path === "/api/vault/exchange" || path === "/api/vault/pull";
+      if (isVaultRoute) {
+        if (req.method !== "POST") {
+          sendJson(res, 405, { error: "method not allowed: vault endpoints accept POST" });
+          return;
+        }
+        const body = await readRequestBody(req, res, "vault body too large");
+        if (body === null) return;
+        try {
+          if (path === "/api/vault/exchange") {
+            let parsed: { session_id?: unknown; bootstrap_token?: unknown } = {};
+            try {
+              const raw = JSON.parse(body) as unknown;
+              if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not an object");
+              parsed = raw as { session_id?: unknown; bootstrap_token?: unknown };
+            } catch {
+              sendJson(res, 400, { error: "body must be JSON: {\"session_id\": \"...\", \"bootstrap_token\": \"...\"}" });
+              return;
+            }
+            const out = await daemon.exchangeVaultBootstrap(
+              typeof parsed.session_id === "string" ? parsed.session_id : "",
+              typeof parsed.bootstrap_token === "string" ? parsed.bootstrap_token : "",
+            );
+            throttle.recordSuccess(clientKey(req, "vault"));
+            sendJson(res, 200, out);
+            return;
+          }
+          const out = await daemon.pullVaultSecrets(bearer ?? "");
+          throttle.recordSuccess(clientKey(req, "vault"));
+          sendJson(res, 200, out);
+          return;
+        } catch (err) {
+          await sleep(throttle.recordFailure(clientKey(req, "vault")));
+          if (err instanceof VaultAuthError) {
+            sendJson(res, 401, { error: err.message });
+            return;
+          }
+          if (err instanceof VaultValidationError) {
+            sendJson(res, 400, { error: err.message });
+            return;
+          }
+          sendJson(res, 500, { error: "vault request failed" });
+          return;
+        }
+      }
+
       // ---- auth: every other route, no exceptions ----
       if (!wakeAuthed && !(await checkAuth(req, url))) {
         // Diagnostic (kept deliberately): never log credential values, only
@@ -411,6 +477,11 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         }
 
         // ---- JSON API (folds of the persisted log) ----
+        if (req.method === "GET" && path === "/api/vault/secrets") {
+          // Vault secret names present on the daemon (names only).
+          sendJson(res, 200, { names: daemon.listVaultSecretNames() });
+          return;
+        }
         if (req.method === "GET" && path === "/api/sessions") {
           sendJson(res, 200, daemon.listSessionStates().map((s) => sessionSummary(s, daemon)));
           return;
@@ -676,11 +747,58 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
 
+        // ---- vault scoping: permitted dashboard input #3 ----
+        // POST /api/environments/:name/vault-secrets/(bind|unbind) with
+        // {"secret_name": "CAC_VAULT_..."} appends exactly one
+        // env.secret_bound / env.secret_unbound event. Names only.
+        const vaultBind = path.match(/^\/api\/environments\/([^/]+)\/vault-secrets\/(bind|unbind)$/);
+        if (req.method === "POST" && vaultBind) {
+          const envName = decodeURIComponent(vaultBind[1]);
+          const bound = vaultBind[2] === "bind";
+          const body = await readRequestBody(req, res, "vault binding body too large");
+          if (body === null) return;
+          let parsed: { secret_name?: unknown } = {};
+          try {
+            const raw = JSON.parse(body) as unknown;
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not an object");
+            parsed = raw as { secret_name?: unknown };
+          } catch {
+            sendJson(res, 400, { error: "body must be JSON: {\"secret_name\": \"CAC_VAULT_...\"}" });
+            return;
+          }
+          if (typeof parsed.secret_name !== "string" || parsed.secret_name === "") {
+            sendJson(res, 400, { error: "secret_name is required" });
+            return;
+          }
+          try {
+            const out = await daemon.setVaultBinding(envName, parsed.secret_name, bound);
+            sendJson(res, 201, {
+              ok: true,
+              type: bound ? "env.secret_bound" : "env.secret_unbound",
+              environment: out.environment,
+              secret_name: out.secret_name,
+              bound: out.bound,
+              changed: out.changed,
+            });
+          } catch (err) {
+            if (err instanceof VaultValidationError) {
+              sendJson(res, 400, { error: err.message });
+              return;
+            }
+            if (err instanceof Error && err.message.startsWith("unknown environment")) {
+              sendJson(res, 404, { error: err.message });
+              return;
+            }
+            sendJson(res, 400, { error: err instanceof Error ? err.message : "vault binding failed" });
+          }
+          return;
+        }
+
         // ---- nothing else exists in this surface ----
         if (path.startsWith("/api/") || isDashboardHtmlPath(path)) {
           sendJson(res, 405, {
             error:
-              "method not allowed: permitted writes are POST /api/sessions/:id/(notes|stop|archive|unarchive), POST /api/environments/:name/(approve|reject|publish|archive|unarchive), and POST /api/wake/:id/delivered",
+              "method not allowed: permitted writes are POST /api/sessions/:id/(notes|stop|archive|unarchive), POST /api/environments/:name/(approve|reject|publish|archive|unarchive), POST /api/environments/:name/vault-secrets/(bind|unbind), and POST /api/wake/:id/delivered",
           });
           return;
         }

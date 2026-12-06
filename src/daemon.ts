@@ -22,6 +22,20 @@ import {
   type SessionStatus,
   type WakeRecord,
 } from "./types.js";
+import {
+  GITHUB_APP_KEY_SECRET,
+  GitHubAppMinter,
+  VAULT_BOOTSTRAP_TTL_MS,
+  VaultAuthError,
+  VaultValidationError,
+  hashVaultToken,
+  isRepositorySlug,
+  isVaultSecretName,
+  listVaultSecretNames,
+  newVaultToken,
+  vaultBootstrapPath,
+  type VaultPullResult,
+} from "./vault.js";
 import type { BootstrapFile, ComputeProvider, ProviderSession } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
 import { SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
@@ -50,6 +64,26 @@ export interface DaemonOptions {
   bootstrapTimeoutMs?: number;
   /** Optional override for clean-room bootstrap poll interval (ms). */
   bootstrapPollIntervalMs?: number;
+  /**
+   * Environment map the vault reads secret values from (defaults to
+   * process.env). Fly injects the daemon's secrets here in production;
+   * tests inject a fake map. Values are read at pull time only.
+   */
+  vaultEnv?: NodeJS.ProcessEnv;
+  /**
+   * GitHub App minting configuration (identifiers only). The app private
+   * key is a vault secret (CAC_VAULT_GITHUB_APP_KEY) read from vaultEnv
+   * at mint time; it is never part of this options object.
+   */
+  github?: {
+    appId?: string;
+    installationId?: string;
+    apiUrl?: string;
+    /** Repository slug ("owner/repo") bound to an environment or project name. */
+    environmentRepos?: Record<string, string>;
+    /** Fetch override for tests. */
+    fetchFn?: typeof fetch;
+  };
 }
 
 interface LiveSession {
@@ -103,11 +137,17 @@ export class Daemon {
   private bootSweepPromise: Promise<{ reapedVms: number; failedEnvs: string[] }> | null = null;
   private bootstrapTimeoutMs?: number;
   private bootstrapPollIntervalMs?: number;
+  private vaultEnv: NodeJS.ProcessEnv;
+  private githubOpts: NonNullable<DaemonOptions["github"]>;
+  /** Delivered bootstrap-file path per session (shred target at exchange). */
+  private vaultDeliveredPaths = new Map<string, string>();
 
   constructor(opts: DaemonOptions) {
     this.tenantId = opts.tenantId ?? DEFAULT_TENANT;
     this.bootstrapTimeoutMs = opts.bootstrapTimeoutMs;
     this.bootstrapPollIntervalMs = opts.bootstrapPollIntervalMs;
+    this.vaultEnv = opts.vaultEnv ?? process.env;
+    this.githubOpts = opts.github ?? {};
     this.store = new EventStore(join(opts.dataDir, "events.db"));
     this.broker = opts.broker ?? new LocalBroker(join(opts.dataDir, "broker.db"));
     this.pump = new EventPump(this.broker, this.store);
@@ -193,6 +233,8 @@ export class Daemon {
     provider: string;
     workdir: string;
     status: "provisioning" | "running";
+    /** Guest path of the vault bootstrap token file (path only, never the token), or null when delivery failed. */
+    vault_bootstrap_file: string | null;
   }> {
     const environment = args.environment ?? "default";
     const project = args.project ?? "default";
@@ -281,6 +323,19 @@ export class Daemon {
       await provider.destroySession(providerSession).catch(() => undefined);
       throw err;
     }
+    // Vault bootstrap: issue the session's one-time bootstrap token and
+    // deliver it through the provider's file channel (see vault.ts for
+    // the mechanism and its limits). Best-effort: a delivery failure
+    // leaves the session fully usable, simply without vault access.
+    // Sessions replaying an environment script issue at the running
+    // transition instead (runSessionBootstrap): the replay writes and
+    // cleans up its own temp script first, and tool calls stay refused
+    // until provisioning completes, so the token lands before the
+    // session can act. The return value carries the canonical path in
+    // that case; delivery completes with provisioning.
+    const vaultBootstrapFile = isAsyncBootstrap
+      ? vaultBootstrapPath(session_id)
+      : await this.issueVaultBootstrap({ session_id, environment, provider, providerSession });
     const outbox = new Outbox(this.broker, this.tenantId, session_id);
     const agent = new SessionAgent(providerSession.channel, outbox, session_id, {
       keepaliveForBackground: Boolean(provider.requiresBackgroundKeepalive),
@@ -332,7 +387,48 @@ export class Daemon {
       provider: providerName,
       workdir: providerSession.channel.workdir,
       status: isAsyncBootstrap ? "provisioning" : "running",
+      vault_bootstrap_file: vaultBootstrapFile,
     };
+  }
+
+  /**
+   * Issue a one-time vault bootstrap token for a new session: store its
+   * digest, then write the token itself through the provider's file
+   * channel to the tmpfs path inside the guest. Returns the guest path,
+   * or null when delivery failed (the stored digest is dropped, so a
+   * token that never arrived can never be exchanged). The token value is
+   * never logged, never placed in an event, and never returned here.
+   */
+  private async issueVaultBootstrap(args: {
+    session_id: string;
+    environment: string;
+    provider: ComputeProvider;
+    providerSession: ProviderSession;
+  }): Promise<string | null> {
+    const token = newVaultToken();
+    this.store.putVaultBootstrap({
+      tenant_id: this.tenantId,
+      session_id: args.session_id,
+      environment: args.environment,
+      bootstrap_hash: hashVaultToken(token),
+      expires_at: new Date(Date.now() + VAULT_BOOTSTRAP_TTL_MS).toISOString(),
+    });
+    try {
+      const delivered = await args.provider.writeBootstrapFile(args.providerSession, {
+        path: vaultBootstrapPath(args.session_id),
+        content: token,
+        mode: "0400",
+      });
+      // Remember where the file actually landed (providers may map the
+      // canonical tmpfs path, e.g. local) so the exchange can shred
+      // that exact file. In-memory only; after a daemon restart the
+      // exchange falls back to the canonical path.
+      this.vaultDeliveredPaths.set(args.session_id, delivered);
+      return delivered;
+    } catch {
+      this.store.revokeVaultCredentials(this.tenantId, args.session_id);
+      return null;
+    }
   }
 
   private async runSessionBootstrap(args: {
@@ -362,6 +458,17 @@ export class Daemon {
       if (signal.aborted || result.aborted) return;
 
       if (result.ok) {
+        if (this.live.get(sessionId) !== live) return;
+        // Deferred vault issuance (see createSession): the replay has
+        // written and cleaned up its temp script, and the session is
+        // still marked provisioning, so the token lands before any
+        // tool call can run.
+        await this.issueVaultBootstrap({
+          session_id: sessionId,
+          environment,
+          provider: live.provider,
+          providerSession: live.providerSession,
+        });
         if (this.live.get(sessionId) !== live) return;
         live.provisioning = false;
         live.agent.emitEvent("session.state_changed", {
@@ -1119,11 +1226,226 @@ export class Daemon {
   }
 
   getEnvironmentState(name: string): EnvironmentState | null {
-    return this.store.foldEnvironmentState(this.tenantId, name);
+    const state = this.store.foldEnvironmentState(this.tenantId, name);
+    if (state) state.vault_secret_names = this.listVaultSecretNames();
+    return state;
   }
 
   listEnvironmentStates(): EnvironmentState[] {
-    return this.store.listEnvironmentStates(this.tenantId);
+    const names = this.listVaultSecretNames();
+    return this.store.listEnvironmentStates(this.tenantId).map((s) => {
+      s.vault_secret_names = names;
+      return s;
+    });
+  }
+
+  // ---- vault (GitHub App auth plan, 2026-12-06) ----
+
+  /** Names of the vault secrets present on the daemon (CAC_VAULT_ prefix). Names only, always safe to display. */
+  listVaultSecretNames(): string[] {
+    return listVaultSecretNames(this.vaultEnv);
+  }
+
+  /**
+   * Bind a vault secret name to an environment, or remove the binding
+   * (dashboard scoping input). Appends exactly one env.secret_bound /
+   * env.secret_unbound event to the environment's setup-session log,
+   * verified persisted. The payload carries the name only. Binding
+   * requires the secret to be set on the daemon: a binding for a name
+   * with no value could never be pulled, so it is rejected here.
+   * Re-applying the current state is a no-op and appends nothing.
+   */
+  async setVaultBinding(
+    environment: string,
+    secretName: string,
+    bound: boolean,
+  ): Promise<{ environment: string; secret_name: string; bound: boolean; changed: boolean }> {
+    const envState = this.store.foldEnvironmentState(this.tenantId, environment);
+    if (!envState) throw new Error(`unknown environment ${environment}`);
+    if (!isVaultSecretName(secretName)) {
+      throw new VaultValidationError(
+        `invalid vault secret name: ${secretName} (vault names carry the CAC_VAULT_ prefix, uppercase letters, digits, underscores)`,
+      );
+    }
+    if (bound) {
+      const value = this.vaultEnv[secretName];
+      if (typeof value !== "string" || value === "") {
+        throw new VaultValidationError(`secret ${secretName} is not set on the daemon; set it first, then bind it`);
+      }
+    }
+    const already = envState.vault_secrets.includes(secretName);
+    if (already === bound) {
+      return { environment, secret_name: secretName, bound, changed: false };
+    }
+    const setupSessionId = envState.setup_session_id;
+    if (!setupSessionId) {
+      throw new Error(`environment ${environment} has no setup session to carry the binding event`);
+    }
+    const type = bound ? ("env.secret_bound" as const) : ("env.secret_unbound" as const);
+    await this.appendEnvCarrierEvent(setupSessionId, type, {
+      environment,
+      secret_name: secretName,
+      source: "dashboard",
+    });
+    return { environment, secret_name: secretName, bound, changed: true };
+  }
+
+  /**
+   * Append one env.* event through the environment's setup-session log:
+   * through the live agent when the setup session is running, otherwise
+   * directly through the broker with the next seq. Verified persisted
+   * before returning. Same shape as appendEnvDecision's append step.
+   */
+  private async appendEnvCarrierEvent(
+    setupSessionId: string,
+    type: EventType,
+    payload: Record<string, unknown>,
+  ): Promise<SessionEvent> {
+    let ev: SessionEvent;
+    const live = this.live.get(setupSessionId);
+    if (live) {
+      ev = live.agent.emitEvent(type, payload);
+      await live.agent.flushEvents();
+    } else {
+      ev = {
+        tenant_id: this.tenantId,
+        session_id: setupSessionId,
+        seq: this.store.lastSeq(this.tenantId, setupSessionId) + 1,
+        type,
+        ts: new Date().toISOString(),
+        payload,
+      };
+      await this.broker.publish(ev);
+    }
+    await this.pump.drain();
+    const persisted = this.store
+      .getEvents(this.tenantId, setupSessionId)
+      .some((e) => e.seq === ev.seq && e.type === type);
+    if (!persisted) throw new Error("environment event was not persisted (broker delivery failed)");
+    return ev;
+  }
+
+  /**
+   * Exchange a session's one-time bootstrap token for its session
+   * credential. The bootstrap digest is consumed by the exchange, so a
+   * second presentation always fails. On success the daemon shreds the
+   * bootstrap file inside the guest on a best-effort basis (a direct
+   * provider-channel call carrying the file path only; the token never
+   * appears in it). The credential is returned exactly once, here.
+   */
+  async exchangeVaultBootstrap(
+    sessionId: string,
+    bootstrapToken: string,
+  ): Promise<{ session_id: string; environment: string; credential: string }> {
+    if (typeof sessionId !== "string" || sessionId === "") {
+      throw new VaultValidationError("session_id is required");
+    }
+    if (typeof bootstrapToken !== "string" || bootstrapToken === "") {
+      throw new VaultValidationError("bootstrap token is required");
+    }
+    const credential = newVaultToken();
+    const exchanged = this.store.exchangeVaultBootstrap(
+      this.tenantId,
+      sessionId,
+      hashVaultToken(bootstrapToken),
+      hashVaultToken(credential),
+    );
+    if (!exchanged) {
+      throw new VaultAuthError("bootstrap token is invalid, expired, or already exchanged");
+    }
+    const record = this.store.getSessionRecord(this.tenantId, sessionId);
+    const live = this.live.get(sessionId);
+    const deliveredPath = this.vaultDeliveredPaths.get(sessionId) ?? vaultBootstrapPath(sessionId);
+    this.vaultDeliveredPaths.delete(sessionId);
+    if (live) {
+      await live.providerSession.channel
+        .run(`rm -f -- ${deliveredPath}`)
+        .catch(() => undefined);
+    }
+    return {
+      session_id: sessionId,
+      environment: exchanged.environment ?? record?.environment ?? "default",
+      credential,
+    };
+  }
+
+  /**
+   * Serve one pull: resolve the session credential, read the bindings
+   * folded for the session's environment, and return the scoped values.
+   * The GitHub app key is never returned: when it is bound, the daemon
+   * mints a repository-scoped installation token and returns that
+   * instead. Values are read from the daemon's environment at pull time
+   * and are never logged or persisted by this path.
+   */
+  async pullVaultSecrets(credential: string): Promise<VaultPullResult> {
+    if (typeof credential !== "string" || credential === "") {
+      throw new VaultAuthError("session credential is required");
+    }
+    const resolved = this.store.getVaultCredential(this.tenantId, hashVaultToken(credential));
+    if (!resolved) throw new VaultAuthError("session credential is invalid or revoked");
+    const record = this.store.getSessionRecord(this.tenantId, resolved.session_id);
+    if (!record) throw new VaultAuthError("session credential is invalid or revoked");
+    const environment = record.environment ?? "default";
+    const envState = this.store.foldEnvironmentState(this.tenantId, environment);
+    const bound = envState?.vault_secrets ?? [];
+
+    const result: VaultPullResult = {
+      session_id: resolved.session_id,
+      environment,
+      secrets: {},
+      github_installation_token: null,
+      unavailable: [],
+    };
+    for (const name of bound) {
+      if (name === GITHUB_APP_KEY_SECRET) {
+        result.github_installation_token = await this.mintGitHubTokenFor(environment, record.project, result);
+        continue;
+      }
+      const value = this.vaultEnv[name];
+      if (typeof value !== "string" || value === "") {
+        result.unavailable.push({ name, reason: "secret is not set on the daemon" });
+        continue;
+      }
+      result.secrets[name] = value;
+    }
+    return result;
+  }
+
+  /** Repository bound to an environment or project: explicit config binding wins, then an owner/repo-shaped project name. */
+  private resolveVaultRepository(environment: string, project: string | null): string | null {
+    const repos = this.githubOpts.environmentRepos ?? {};
+    for (const key of [environment, project ?? ""]) {
+      const slug = repos[key];
+      if (isRepositorySlug(slug)) return slug;
+    }
+    if (isRepositorySlug(project)) return project;
+    return null;
+  }
+
+  private async mintGitHubTokenFor(
+    environment: string,
+    project: string | null,
+    result: VaultPullResult,
+  ): Promise<VaultPullResult["github_installation_token"]> {
+    const { appId, installationId, apiUrl, fetchFn } = this.githubOpts;
+    const key = this.vaultEnv[GITHUB_APP_KEY_SECRET];
+    if (!appId || !installationId || typeof key !== "string" || key === "") {
+      result.unavailable.push({
+        name: GITHUB_APP_KEY_SECRET,
+        reason: "github app minting is not configured on the daemon",
+      });
+      return null;
+    }
+    const repository = this.resolveVaultRepository(environment, project);
+    if (!repository) {
+      result.unavailable.push({
+        name: GITHUB_APP_KEY_SECRET,
+        reason: "no repository is bound to this environment",
+      });
+      return null;
+    }
+    const minter = new GitHubAppMinter({ appId, installationId, privateKeyPem: key, apiUrl, fetchFn });
+    return minter.mintRepoToken(repository);
   }
 
   /** Publish an approved environment from the dashboard, bound to expected revision + sha256. */
@@ -1303,6 +1625,9 @@ export class Daemon {
     await this.pump.drain();
     await live.provider.destroySession(live.providerSession);
     this.live.delete(sessionId);
+    // A stopped session's vault credential dies with it.
+    this.store.revokeVaultCredentials(this.tenantId, sessionId);
+    this.vaultDeliveredPaths.delete(sessionId);
   }
 
   getState(sessionId: string): SessionState | null {

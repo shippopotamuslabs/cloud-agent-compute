@@ -286,3 +286,98 @@ export function EnvManagementControls({
     </>
   );
 }
+
+/**
+ * Vault scoping controls: bind/unbind vault secret NAMES to this
+ * environment. Names and bindings only; values stay on the daemon and
+ * reach sessions through the vault pull.
+ */
+export function EnvVaultBindings({ env }: { env: EnvironmentView }) {
+  const { showToast, triggerRefresh } = useDashboardActions();
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  const [selected, setSelected] = useState("");
+
+  const bound = env.vault_secrets ?? [];
+  const available = (env.vault_secret_names ?? []).filter((n) => !bound.includes(n));
+  const selectedName = available.includes(selected) ? selected : (available[0] ?? "");
+
+  const postVault = async (action: "bind" | "unbind", secretName: string) => {
+    setBusy(true);
+    try {
+      await api(
+        `/api/environments/${encodeURIComponent(env.name)}/vault-secrets/${action}`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ secret_name: secretName }),
+        },
+      );
+      const msg =
+        action === "bind"
+          ? "Binding saved. Event appended to the log."
+          : "Binding removed. Event appended to the log.";
+      setStatus(msg);
+      showToast(msg, "ok");
+      triggerRefresh();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setStatus(`Save failed (${msg}). Try again.`);
+      setBusy(false);
+    }
+  };
+
+  if (!bound.length && !available.length) {
+    return <p className="muted">No vault secrets on the daemon.</p>;
+  }
+
+  return (
+    <>
+      <p className="muted small">
+        Bound secrets reach sessions in this environment through the vault pull. Names and
+        bindings live here; values stay on the daemon.
+      </p>
+      {bound.map((name) => (
+        <div key={name} className="env-actions">
+          <span className="mono small">{name}</span>
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            disabled={busy}
+            onClick={() => {
+              void postVault("unbind", name);
+            }}
+          >
+            Unbind
+          </button>
+        </div>
+      ))}
+      {available.length > 0 && (
+        <div className="env-actions">
+          <select
+            value={selectedName}
+            onChange={(e) => setSelected(e.target.value)}
+            aria-label="Vault secret to bind"
+          >
+            {available.map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            disabled={busy || !selectedName}
+            onClick={() => {
+              void postVault("bind", selectedName);
+            }}
+          >
+            Bind
+          </button>
+        </div>
+      )}
+      {status && <span className="muted small">{status}</span>}
+    </>
+  );
+}
