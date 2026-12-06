@@ -18,6 +18,10 @@ primary_region = "iad"
   CAC_DASHBOARD_HOST = "0.0.0.0"
   CAC_DASHBOARD_PORT = "8734"
   CAC_DATA_DIR = "/data"
+  # Production data (sessions, environments, wakes) is keyed to this
+  # tenant; the code default is "default" since WS1, so pin it here or
+  # the existing history becomes invisible to the daemon.
+  CAC_TENANT_ID = "sean"
 
 [[mounts]]
   source = "cac_data"

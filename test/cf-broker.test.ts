@@ -22,7 +22,7 @@ const MAX_RETRIES = 3;
 
 interface FakeMsg {
   id: string;
-  body: string;
+  body: unknown;
   attempts: number;
   leasedUntil: number;
   leaseId: string | null;
@@ -38,7 +38,7 @@ class FakeQueues {
     this.queues.set(dlqId, []);
   }
 
-  push(queueId: string, body: string): void {
+  push(queueId: string, body: unknown): void {
     this.queues.get(queueId)!.push({
       id: `m${++this.n}`,
       body,
@@ -111,7 +111,28 @@ async function startFake(): Promise<{ server: Server; base: string; fake: FakeQu
         res.end(JSON.stringify({ success: true, errors: [], messages: [], result }));
       };
       if (req.method === "POST" && tail === "messages") {
-        fake.push(queueId, String(body.body));
+        // Fidelity with the real API (verified live 2026-12-05): a string
+        // body is rejected with error 10207; only object/array bodies are
+        // accepted. The pre-fix mock stringified anything, which is why
+        // the publish-shape regression shipped.
+        if (typeof body.body !== "object" || body.body === null) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              success: false,
+              errors: [
+                {
+                  code: 10207,
+                  message: `Validation error: Expected object, received ${typeof body.body} at "body", or Expected array, received ${typeof body.body} at "body"`,
+                },
+              ],
+              messages: [],
+              result: null,
+            }),
+          );
+          return;
+        }
+        fake.push(queueId, body.body);
         reply({});
       } else if (req.method === "POST" && tail === "messages/pull") {
         const { messages, backlog } = fake.pull(
@@ -264,6 +285,21 @@ test("cf broker: base64-encoded bodies are decoded on receive", async () => {
     assert.equal(deliveries[0].message.payload.text, "encoded");
     await broker.ack(deliveries[0].delivery_id);
     assert.equal(await broker.pendingCount(), 0);
+  } finally {
+    server.close();
+  }
+});
+
+test("cf broker: legacy JSON-string bodies still parse on receive", async () => {
+  const { server, base, fake } = await startFake();
+  const broker = makeBroker(base);
+  try {
+    const event = ev(1, "message.posted", { text: "legacy string body" });
+    fake.push("q-main", JSON.stringify(event));
+    const deliveries = await broker.receive(10);
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0].message.payload.text, "legacy string body");
+    await broker.ack(deliveries[0].delivery_id);
   } finally {
     server.close();
   }
