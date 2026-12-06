@@ -7,13 +7,14 @@ CAC is a small daemon that exposes a coding-harness tool surface
 (`session.create`, `session.exec`, file read/write/edit, background
 processes, todos, messages) over the Model Context Protocol. When an agent
 creates a session, the daemon rents a disposable micro-VM (a Fly.io
-[Sprite](https://sprites.dev)), runs the agent's commands inside it, and
-records everything the session does — every tool call, todo, message, and
-outcome — as an append-only event log. Events travel over Cloudflare Queues
-with guaranteed delivery, so the session record survives crashes and
-restarts. A web dashboard renders the record live, and a wake hook can
-notify the agent when a session finishes, fails, or parks itself waiting
-for a human decision.
+[Sprite](https://sprites.dev) or a [Fly Machine](https://fly.io/docs/machines/)),
+runs the agent's commands inside it, and records everything the session does —
+every tool call, todo, message, and outcome — as an append-only event log.
+Events travel over Cloudflare Queues with guaranteed delivery, so the session
+record survives crashes and restarts. A web dashboard renders the record live,
+and wake notifications (both a polling CLI and an HMAC-signed webhook) notify
+the agent when a session finishes, fails, or parks itself waiting for a human
+decision.
 
 The agent is the only driver. The dashboard never dispatches work; its only
 inputs are intent notes for the agent and approve/reject decisions on
@@ -21,7 +22,7 @@ environment setup scripts.
 
 ```
             MCP (stdio or HTTPS + bearer)
-  agent  ───────────────────────────────►  daemon  ──►  Sprite (micro-VM)
+  agent  ───────────────────────────────►  daemon  ──►  Sprite / Fly Machine
                                              │            session workspace
                                              │ publish
                                              ▼
@@ -30,20 +31,23 @@ environment setup scripts.
                                              ▼
                                     SQLite event store ──► dashboard (you)
                                              │
-                                             └──────────► wake hook (agent)
+                                             ├──► wake webhook (HMAC-SHA256 POST)
+                                             └──► cac-hook CLI (polling)
 ```
 
 **Status:** working proof of concept, single-user. The full loop — daemon
-on a Fly Machine, Sprites sessions, Queues event bus, dashboard, wake
-hook — runs in production for its author. The dashboard UI is one
-dependency-free HTML page, the in-session agent drives Sprites through
-their exec API from the daemon side, and auth is static bearer tokens.
-See [Known limitations](#known-limitations).
+on a Fly Machine, Sprites and Fly Machines session providers, Cloudflare
+Queues event bus, dashboard, wake webhook + hook CLI — runs with zero
+runtime dependencies. The dashboard UI is one dependency-free HTML page, the
+in-session agent drives compute providers through their exec APIs from the
+daemon side, and auth uses static bearer passwords. See
+[Known limitations](#known-limitations).
 
 **Cost shape:** the daemon is a 1 vCPU / 1 GB Fly Machine that runs 24/7
 (a few dollars a month). Sprites bill only while active and sleep when
-idle. Queues are effectively free at this volume. Expect roughly
-$10–35/month depending on how much session time you burn.
+idle; Fly Machines bill only while running. Queues are effectively free at
+this volume. Expect roughly $10–35/month depending on how much session time
+you burn.
 
 ## Prerequisites
 
@@ -51,8 +55,8 @@ Accounts (all yours — CAC runs entirely on infrastructure you own):
 
 | Service | Used for | Where |
 |---|---|---|
-| Fly.io | hosts the daemon (Fly Machine) and the session VMs (Sprites) | https://fly.io |
-| Sprites | the session micro-VMs; a feature of Fly.io with its **own** token (see below) | https://sprites.dev |
+| Fly.io | hosts the daemon (Fly Machine) and optional `fly-machines` session VMs | https://fly.io |
+| Sprites | the primary session micro-VMs; a feature of Fly.io with its **own** token (see below) | https://sprites.dev |
 | Cloudflare | the event bus (Queues) | https://cloudflare.com |
 
 On your machine:
@@ -64,148 +68,152 @@ On your machine:
 
 ## Setup, totally cold
 
-### 1. Cloudflare: a token, two queues, one consumer
+### 1. Gather your Cloudflare, Fly.io, and Sprites tokens
 
-1. In the Cloudflare dashboard, create an API token with the permission
-   **Account → Cloudflare Queues → Edit**, scoped to your account.
-   (My Profile → API Tokens → Create Token → Custom token.) Save the
-   token value somewhere safe for step 4; it is shown once.
-2. Note your **account ID** (dashboard home, right-hand column, or the
-   URL of any zone: `dash.cloudflare.com/<account-id>/...`).
-3. Create two queues and attach a pull consumer to the first. In the
-   dashboard: Workers & Pages → Queues → Create queue, twice. Or with
-   the API (replace `<account-id>` and `<token>`):
+1. **Cloudflare:**
+   - In the Cloudflare dashboard, create an API token with the permission
+     **Account → Cloudflare Queues → Edit**, scoped to your account.
+     (My Profile → API Tokens → Create Token → Custom token.)
+   - Note your **account ID** (dashboard home, right-hand column, or the
+     URL of any zone: `dash.cloudflare.com/<account-id>/...`).
+2. **Fly.io:**
+   - Create a Fly.io account, install `flyctl`, and run `fly auth login`.
+3. **Sprites:**
+   - Go to **https://sprites.dev/account** and create a Sprites token.
+     **This is not a Fly.io API token.** Sprites has its own token (a
+     four-part string: org slug / org id / token id / token value). A
+     Fly.io API token will be rejected by the Sprites API with a 401.
 
-   ```bash
-   CF=https://api.cloudflare.com/client/v4/accounts/<account-id>/queues
-   AUTH="Authorization: Bearer <token>"
-
-   # the dead-letter queue first, then the main queue
-   curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
-     $CF -d '{"queue_name":"cac-events-dlq"}'
-   curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
-     $CF -d '{"queue_name":"cac-events"}'
-
-   # list to get the queue_id of each
-   curl -s -H "$AUTH" $CF
-
-   # attach the HTTP pull consumer to cac-events
-   curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
-     $CF/<cac-events-queue-id>/consumers -d '{
-       "type": "http_pull",
-       "dead_letter_queue": "cac-events-dlq",
-       "settings": {"batch_size": 100, "max_retries": 3,
-                    "retry_delay": 0, "visibility_timeout_ms": 30000}
-     }'
-   ```
-
-   Write down three values: your account ID, the `cac-events` queue ID,
-   and the `cac-events-dlq` queue ID. The consumer settings matter:
-   `max_retries: 3` plus the dead-letter queue are what make poison
-   events land in the DLQ instead of looping forever.
-
-### 2. Fly.io and Sprites: two different tokens
-
-- Create a Fly.io account and install `flyctl`; run `fly auth login`.
-- Go to **https://sprites.dev/account** and create a Sprites token.
-  **This is not a Fly.io API token.** Sprites has its own token (a
-  four-part string: org slug / org id / token id / token value). A
-  Fly.io dashboard token will be rejected by the Sprites API with a 401.
-  Save the Sprites token for step 4.
-
-### 3. Build
+### 2. Build and run `cac setup`
 
 ```bash
 git clone https://github.com/shippopotamuslabs/cloud-agent-compute
 cd cloud-agent-compute
 npm install
 npm run build
-npm test        # 19 tests, all should pass
+npm test        # 44 tests, all should pass
 ```
 
-### 4. Deploy the daemon to a Fly Machine
+Run `cac setup` (`npm run setup` or `cac-setup`) to provision the
+Cloudflare queues (`cac-events-dlq`, `cac-events`, and the `http_pull`
+consumer with `max_retries: 3`), generate CSPRNG `CAC_DASHBOARD_PASSWORD`
+and `CAC_MCP_PASSWORD` credentials, render a Fly config from
+`fly.toml.template`, and print the exact `fly` commands for you to run:
 
-The daemon is the always-on control plane, so it gets its own tiny Fly
-Machine with a persistent volume for the event store.
+```bash
+CAC_CF_ACCOUNT_ID=<your-account-id> \
+CAC_CF_API_TOKEN=<cloudflare-token> \
+SPRITES_TOKEN=<sprites-token> \
+  npm run setup -- --app <your-app-name> --region iad --out fly.my-cac.toml
+```
 
-1. Pick an app name and region, and edit `fly.toml`: set `app` and
-   `primary_region`, and replace the Cloudflare IDs with yours from
-   step 1 (the file ships carrying the reference deployment's values):
+(Omit the env vars when running in an interactive terminal to be prompted
+instead. Passing `--out fly.my-cac.toml` avoids touching the repository's
+committed `fly.toml`; `cac setup` refuses to overwrite an existing file
+unless `--force` is passed. Never commit secrets — `cac setup` writes no
+tokens or passwords into any file, holds no Fly credentials, and prints
+the two generated passwords **once** in a **SAVE IT NOW** block.)
 
-   ```toml
-   [env]
-     CAC_BROKER = "cloudflare"
-     CAC_CF_ACCOUNT_ID = "<your-account-id>"
-     CAC_CF_QUEUE_ID = "<cac-events-queue-id>"
-     CAC_CF_DLQ_ID = "<cac-events-dlq-queue-id>"
-   ```
+If you prefer to provision Cloudflare Queues manually instead of using
+`cac setup`, create `cac-events-dlq`, create `cac-events`, and attach an
+`http_pull` consumer (`batch_size: 100`, `max_retries: 3`,
+`retry_delay: 0`, `visibility_timeout_ms: 30000`,
+`dead_letter_queue: "cac-events-dlq"`).
 
-   (The other `[env]` entries ship set correctly; leave them.)
+### 3. Deploy the daemon from the prebuilt container image
 
-2. Create the app and its volume:
+Run the four commands printed by `cac setup`:
+
+1. Create the Fly app and its persistent volume:
 
    ```bash
    fly apps create <your-app-name>
-   fly volumes create cac_data --size 1 --region <your-region> -a <your-app-name>
+   fly volumes create cac_data --size 1 --region iad -a <your-app-name>
    ```
 
-3. Choose two passwords — one for the dashboard, one for the MCP
-   endpoint. They are different credentials on purpose: the dashboard
-   password can approve environment scripts, the MCP credential cannot
-   open the dashboard, and vice versa. Generate them however you like
-   (`openssl rand -hex 24` works). Then set all four secrets. Secrets
-   are write-only on Fly — the daemon receives them as environment
-   variables at boot and they are never readable back through the API:
+2. Set all four secrets (copy the exact command from `cac setup`'s
+   **SAVE IT NOW** output; secrets are write-only on Fly):
 
    ```bash
    fly secrets set -a <your-app-name> \
-     SPRITES_TOKEN=<sprites-token-from-step-2> \
-     CAC_CF_API_TOKEN=<cloudflare-token-from-step-1> \
-     CAC_DASHBOARD_TOKEN=<dashboard-password-you-chose> \
-     CAC_MCP_TOKEN=<mcp-password-you-chose>
+     SPRITES_TOKEN=<sprites-token> \
+     CAC_CF_API_TOKEN=<cloudflare-token> \
+     CAC_DASHBOARD_PASSWORD=<generated-dashboard-password> \
+     CAC_MCP_PASSWORD=<generated-mcp-password>
    ```
 
-4. Deploy, and watch the boot log:
+3. Deploy from the prebuilt GHCR container image (no local Docker build or
+   tarball upload required; `.github/workflows/publish-image.yml` publishes
+   `ghcr.io/shippopotamuslabs/cloud-agent-compute:<tag>` and `:latest` on
+   every `v*` tag):
 
    ```bash
-   fly deploy -a <your-app-name>
-   fly logs -a <your-app-name>
+   fly deploy -a <your-app-name> -c fly.my-cac.toml \
+     --image ghcr.io/shippopotamuslabs/cloud-agent-compute:<tag>
    ```
 
-   A healthy boot prints lines like:
+   > **One-time GHCR step:** After the first `v*` tag push publishes the
+   > image, a `shippopotamuslabs` org admin must flip the
+   > `cloud-agent-compute` package visibility to **Public** in GitHub's
+   > package settings so Fly.io can pull it without registry credentials.
+   > (To build from source instead, use `fly deploy -a <your-app-name>`
+   > with `[build] dockerfile = "Dockerfile"`.)
+
+4. Watch the boot log (`fly logs -a <your-app-name>`):
 
    ```
    [cac] broker: cloudflare-queues
-   [cac] provider local: available
+   [cac] provider local: unavailable (local provider is disabled in service mode...)
    [cac] provider sprites: available
+   [cac] provider fly-machines: unavailable (...)
    [cac] data dir: /data
-   [cac] dashboard: http://0.0.0.0:8734/ (token auth, read-only)
+   [cac] dashboard: http://0.0.0.0:8734/ (password auth, read-only)
    [cac] mcp http: http://0.0.0.0:8734/mcp (bearer auth)
    ```
 
-   If the broker line says the config is missing, one of the
-   `CAC_CF_*` values or the token secret is wrong — the daemon refuses
-   to boot rather than fall back silently.
+   If the broker line says config is missing, one of `CAC_CF_*` or
+   `CAC_CF_API_TOKEN` is wrong — the daemon refuses to boot rather than fall
+   back silently.
 
-5. Open the dashboard: `https://<your-app-name>.fly.dev/?token=<dashboard-password>`.
-   The token is exchanged for an HttpOnly cookie and stripped from the
-   URL. You should see an empty session list.
+5. Open the dashboard:
+   `https://<your-app-name>.fly.dev/?token=<CAC_DASHBOARD_PASSWORD>`.
+   The password is exchanged for an `HttpOnly; Secure; SameSite=Strict`
+   cookie and stripped from the URL. You should see an empty session list.
+
+### 4. Verify with `cac doctor`
+
+Run the read-only preflight/health check (`npm run doctor` or `cac-doctor`)
+to verify your Sprites token, Cloudflare token and `http_pull`/DLQ wiring,
+daemon reachability, dashboard password (`GET /api/sessions`), MCP password
+(`POST /mcp` `tools/list`), and `/api/system`:
+
+```bash
+CAC_DASHBOARD_URL=https://<your-app-name>.fly.dev \
+CAC_DASHBOARD_PASSWORD=<dashboard-password> \
+CAC_MCP_PASSWORD=<mcp-password> \
+CAC_CF_ACCOUNT_ID=<your-account-id> \
+CAC_CF_API_TOKEN=<cloudflare-token> \
+SPRITES_TOKEN=<sprites-token> \
+  npm run doctor
+```
+
+Every check prints `PASS` or `FAIL` with a plain-language fix hint, and the
+command exits nonzero if any check fails.
 
 **Running locally instead:** the daemon also runs on any machine with
-Node >= 22.5. Set the same variables in your shell (plus
-`CAC_DATA_DIR=/path/to/data`) and run `npm start`. Without
-`CAC_NO_STDIO=1` it serves MCP on stdio; the Sprites provider activates
-whenever `SPRITES_TOKEN` is present, and `CAC_BROKER` unset keeps the
-local SQLite broker, so a laptop run needs no Cloudflare at all.
+Node >= 22.5. Create a `cac.json` (or set env vars) and run `npm start`.
+Without `CAC_NO_STDIO=1` it serves MCP on stdio (with the `local` provider
+enabled); `CAC_BROKER` unset keeps the local SQLite broker, so a laptop
+run needs no Cloudflare at all.
 
 ### 5. Connect your agent (the MCP step)
 
 The daemon speaks MCP two ways:
 
 - **stdio** (local runs): point any MCP client at
-  `node dist/src/index.js` with the env vars it needs.
+  `node dist/src/index.js` with your `cac.json` or env vars.
 - **HTTPS** (the Fly deployment): `POST https://<your-app-name>.fly.dev/mcp`
-  with header `Authorization: Bearer <CAC_MCP_TOKEN value>`. It is the
+  with header `Authorization: Bearer <CAC_MCP_PASSWORD>`. It is the
   standard MCP Streamable HTTP transport, stateless, JSON-RPC in and out.
 
 Generic remote-MCP client configuration, for clients that support it:
@@ -215,14 +223,14 @@ Generic remote-MCP client configuration, for clients that support it:
   "mcpServers": {
     "cac": {
       "url": "https://<your-app-name>.fly.dev/mcp",
-      "headers": { "Authorization": "Bearer <CAC_MCP_TOKEN value>" }
+      "headers": { "Authorization": "Bearer <CAC_MCP_PASSWORD>" }
     }
   }
 }
 ```
 
 **Where the credential lives depends on your client** — that is the one
-step this repo cannot do for you. The rule: the MCP credential is stored
+step this repo cannot do for you. The rule: the MCP password is stored
 in your agent client's own credential store (its connector settings, its
 config file, its secret vault), never in this repo and never in the
 dashboard. If your client supports custom connectors with a secure
@@ -232,25 +240,28 @@ config file.
 Verify the connection by calling `session.list` — an empty list means
 you are connected and authenticated.
 
-### 6. First session
+### 6. First session (`sprites` or `fly-machines`)
 
 From your agent, or any MCP client:
 
 1. `session.create {"provider": "sprites", "project": "hello"}`
-   → returns a `session_id`; the daemon creates a Sprite.
+   (or `"provider": "fly-machines"` when `CAC_FLY_API_TOKEN` and
+   `CAC_FLY_MACHINES_APP` are configured) → returns a `session_id` and
+   provisions a micro-VM.
 2. `session.exec {"session_id": "...", "command": "uname -a && whoami"}`
-   → you are `sprite` in a fresh micro-VM.
+   → runs inside the session workspace (`$HOME/cac-workspace` on Sprites,
+   `/workspace/cac-workspace` on Fly Machines).
 3. `session.set_todos`, `session.post_message`, `session.write`,
    `session.read` — watch them appear in the dashboard in real time.
 4. `session.complete {"session_id": "...", "summary": "..."}` then
-   `session.stop {"session_id": "..."}` — the Sprite is destroyed; the
+   `session.stop {"session_id": "..."}` — destroys the remote VM; the
    session record stays in the dashboard forever.
 
-### 7. Environments (optional, recommended)
+### 7. Environments (local provider)
 
 A run session starts from a naked machine and **may not install
-anything**. Reusable setups are built once, approved by you, and
-snapshotted:
+anything**. On the `local` provider, reusable setups are built once,
+approved by you, and snapshotted:
 
 1. The agent calls `env.setup_start` and drives a setup session with the
    normal `session.*` tools, converging on a setup script
@@ -263,36 +274,53 @@ snapshotted:
    Creating against an unpublished environment fails loudly.
 
 The `default` environment is implicitly published (empty workspace), so
-none of this is required to start.
+none of this is required to start. See [Known limitations](#known-limitations)
+for cloud providers.
 
-### 8. Wake hook (optional)
+### 8. Wake notifications: webhook or `cac-hook` (optional)
 
-The daemon records a wake whenever a session completes, fails, enters
-the waiting state, receives a dashboard intent note, or a background
-process exits nonzero in a live session. The `cac-hook` CLI polls the
-feed, prints each record as a JSON line, and marks it delivered only
-after printing:
+The daemon records a durable wake whenever a session completes, fails,
+enters the waiting state, receives a dashboard intent note, or a
+background process exits nonzero in a live session.
+
+**Option A — Push webhook:** set `CAC_WAKE_WEBHOOK_URL` (or
+`wake.webhookUrl` in `cac.json`) and `CAC_WAKE_WEBHOOK_SECRET` (or
+`wake.webhookSecret`). Whenever a new wake record is written, the daemon
+fires a non-blocking POST with the JSON `WakeRecord` body and an
+HMAC-SHA256 signature header:
+
+```
+X-CAC-Signature: sha256=<hex-hmac-sha256-of-raw-body>
+```
+
+Deliveries use a short timeout (`wake.webhookTimeoutMs`, default 5000 ms).
+A failing or slow webhook never blocks or loses the durable wake record;
+failures are logged to stderr.
+
+**Option B — Polling CLI (`cac-hook`):** polls the feed, prints each
+record as a JSON line, and marks it delivered only after printing:
 
 ```bash
 CAC_DASHBOARD_URL=https://<your-app-name>.fly.dev \
-CAC_DASHBOARD_TOKEN=<dashboard-password> \
+CAC_DASHBOARD_PASSWORD=<dashboard-password> \
   npm run hook -- --once
 ```
 
-Run it on a timer, from a supervisor, or from your agent runtime's hook
-mechanism, and feed its stdout to the agent as notifications. Long-poll
+Run it on a timer or from your agent runtime's hook mechanism. Long-poll
 mode (no `--once`) polls every 60s by default (`CAC_HOOK_INTERVAL_S`).
 
 ## Where every credential goes
 
 | Credential | Get it from | Put it | Read by |
 |---|---|---|---|
-| Sprites token | sprites.dev/account | `fly secrets set SPRITES_TOKEN=...` (or shell env locally) | daemon's sprites provider |
-| Cloudflare API token (Queues Edit) | Cloudflare dashboard → API Tokens | `fly secrets set CAC_CF_API_TOKEN=...` (or shell env / `CAC_CF_TOKEN_FILE`) | daemon's queues broker |
-| Cloudflare account + queue IDs | Cloudflare dashboard / queue list call | `fly.toml` `[env]` (not secret) | daemon's queues broker |
-| Dashboard password (you choose it) | your password generator | `fly secrets set CAC_DASHBOARD_TOKEN=...` | daemon; you type it into the dashboard URL once |
-| MCP password (you choose it) | your password generator | `fly secrets set CAC_MCP_TOKEN=...`, and the same value in your MCP client's credential store | daemon; your agent client |
-| Dashboard URL | `https://<your-app-name>.fly.dev` | your hook config (`CAC_DASHBOARD_URL`) and your browser | `cac-hook`, you |
+| Sprites token | `sprites.dev/account` | `fly secrets set SPRITES_TOKEN=...` (or `CAC_SPRITES_TOKEN_FILE` / shell env) | daemon's `sprites` provider |
+| Fly Machines API token + app (optional) | `fly tokens create ...` + Fly app name | `fly secrets set CAC_FLY_API_TOKEN=...` + `CAC_FLY_MACHINES_APP=...` | daemon's `fly-machines` provider |
+| Cloudflare API token (Queues Edit) | Cloudflare dashboard → API Tokens | `fly secrets set CAC_CF_API_TOKEN=...` (or `CAC_CF_TOKEN_FILE` / shell env) | daemon's queues broker |
+| Cloudflare account + queue IDs | `cac setup` / Cloudflare dashboard | generated `fly.toml` `[env]` or `cac.json` (not secret) | daemon's queues broker |
+| Dashboard password | generated by `cac setup` | `fly secrets set CAC_DASHBOARD_PASSWORD=...` | daemon; you type it into the dashboard URL once |
+| MCP password | generated by `cac setup` | `fly secrets set CAC_MCP_PASSWORD=...`, and in your MCP client's credential store | daemon; your agent client |
+| Wake webhook secret (optional) | your secret generator | `fly secrets set CAC_WAKE_WEBHOOK_SECRET=...` and your webhook receiver | daemon's wake engine |
+| Dashboard URL | `https://<your-app-name>.fly.dev` | `CAC_DASHBOARD_URL` and your browser | `cac-hook`, `cac-doctor`, you |
 
 Nothing secret is ever committed to this repo, written to the event
 store, or returned by any tool.
@@ -300,9 +328,10 @@ store, or returned by any tool.
 ## Configuration reference
 
 The daemon loads configuration from a JSON file (`./cac.json` if present, or
-the path in `CAC_CONFIG`) with sections for `broker`, `providers`, and `http`.
-Environment variables override values from the file. Every env-only deployment
-continues to work identically when no config file is present.
+the path in `CAC_CONFIG`) with sections for `broker`, `providers`, `http`,
+and `wake`. Environment variables override values from the file. Every
+env-only deployment continues to work identically when no config file is
+present.
 
 ```json
 {
@@ -320,25 +349,36 @@ continues to work identically when no config file is present.
   "providers": {
     "sprites": {
       "apiUrl": "https://api.sprites.dev"
+    },
+    "flyMachines": {
+      "app": "<your-worker-app>",
+      "region": "iad",
+      "image": "debian:bookworm-slim",
+      "apiUrl": "https://api.machines.dev"
     }
   },
   "http": {
     "host": "127.0.0.1",
     "port": 8734
+  },
+  "wake": {
+    "webhookUrl": "https://example.com/cac-wake",
+    "webhookTimeoutMs": 5000
   }
 }
 ```
 
-Inspect the effective merged configuration (with every secret masked) before
-booting:
+Inspect the effective merged configuration (with every secret masked as
+`"***"`) before booting:
 
 ```bash
 npm run config:print        # or: node dist/src/index.js --print-config
 ```
 
-Keep secrets (`apiToken`, `token`, `dashboardPassword`, `mcpPassword`) out of
-committed files — supply them via environment variables (or `fly secrets set`)
-so they override the config file at runtime.
+Keep secrets (`apiToken`, `token`, `dashboardPassword`, `mcpPassword`,
+`webhookSecret`) out of committed files — supply them via environment
+variables (or `fly secrets set`) so they override the config file at
+runtime.
 
 ### Environment variable overrides
 
@@ -347,27 +387,41 @@ so they override the config file at runtime.
 | `CAC_CONFIG` | — | path to config JSON file | `./cac.json` if present |
 | `CAC_DATA_DIR` | `dataDir` | event store, broker DB (local mode), workspaces, checkpoints | `./.data` |
 | `CAC_TENANT_ID` | `tenantId` | tenant id stamped on every entity | `default` |
+| `CAC_NO_STDIO` | `noStdio` | `1` = service mode (no stdio MCP; disables `local` provider unless opted in) | `false` |
+| `CAC_ENABLE_LOCAL_PROVIDER` | — | `1` = allow the `local` provider in service mode (`CAC_NO_STDIO=1`) | unset |
 | `CAC_BROKER` | `broker.type` | `cloudflare` for Cloudflare Queues; anything else = local SQLite broker | `local` |
-| `CAC_CF_API_TOKEN` | `broker.cloudflare.apiToken` | Cloudflare token (see above) | unset |
+| `CAC_CF_API_TOKEN` | `broker.cloudflare.apiToken` | Cloudflare token (Queues Edit) | unset |
 | `CAC_CF_TOKEN_FILE` | `broker.cloudflare.tokenFile` | file to read the Cloudflare token from instead | unset |
 | `CAC_CF_ACCOUNT_ID` | `broker.cloudflare.accountId` | Cloudflare account ID (required with `CAC_BROKER=cloudflare`) | unset |
-| `CAC_CF_QUEUE_ID` | `broker.cloudflare.queueId` | the main queue's ID (required with `CAC_BROKER=cloudflare`) | unset |
-| `CAC_CF_DLQ_ID` | `broker.cloudflare.dlqId` | the dead-letter queue's ID (enables the dashboard DLQ view) | unset |
-| `SPRITES_TOKEN` | `providers.sprites.token` | Sprites token; gates the sprites provider | unset (provider unavailable) |
-| `CAC_SPRITES_TOKEN` | `providers.sprites.token` | alternate name for the same token | unset |
+| `CAC_CF_QUEUE_ID` | `broker.cloudflare.queueId` | main queue ID (required with `CAC_BROKER=cloudflare`) | unset |
+| `CAC_CF_DLQ_ID` | `broker.cloudflare.dlqId` | dead-letter queue ID (enables the dashboard DLQ view) | unset |
+| `SPRITES_TOKEN` | `providers.sprites.token` | Sprites token; gates the `sprites` provider | unset (provider unavailable) |
+| `CAC_SPRITES_TOKEN` | `providers.sprites.token` | alternate name for the Sprites token | unset |
 | `CAC_SPRITES_TOKEN_FILE` | `providers.sprites.tokenFile` | file to read the Sprites token from instead | unset |
 | `CAC_SPRITES_API_URL` | `providers.sprites.apiUrl` | Sprites API base URL override (tests) | `https://api.sprites.dev` |
-| `CAC_DASHBOARD_PASSWORD` | `http.dashboardPassword` | dashboard password; unset = no HTTP listener at all (deprecated alias: `CAC_DASHBOARD_TOKEN`) | unset |
+| `CAC_FLY_API_TOKEN` | `providers.flyMachines.token` | Fly Machines token (`FLY_API_TOKEN` also accepted); gates `fly-machines` | unset (provider unavailable) |
+| `FLY_API_TOKEN` | `providers.flyMachines.token` | fallback Fly token name | unset |
+| `CAC_FLY_TOKEN_FILE` | `providers.flyMachines.tokenFile` | file to read the Fly token from instead | unset |
+| `CAC_FLY_MACHINES_APP` | `providers.flyMachines.app` | Fly app hosting `fly-machines` session VMs (required for `fly-machines`) | unset |
+| `CAC_FLY_MACHINES_REGION` | `providers.flyMachines.region` | Fly region for new session Machines | Fly default |
+| `CAC_FLY_MACHINES_IMAGE` | `providers.flyMachines.image` | OCI image for `fly-machines` session VMs | `debian:bookworm-slim` |
+| `CAC_FLY_MACHINES_API_URL` | `providers.flyMachines.apiUrl` | Fly Machines API base URL override (tests) | `https://api.machines.dev` |
+| `CAC_DASHBOARD_PASSWORD` | `http.dashboardPassword` | dashboard password; unset = no HTTP listener (deprecated alias: `CAC_DASHBOARD_TOKEN`) | unset |
 | `CAC_DASHBOARD_PORT` | `http.port` | dashboard/MCP HTTP port | `8734` |
 | `CAC_DASHBOARD_HOST` | `http.host` | bind address; `0.0.0.0` on Fly, loopback otherwise | loopback |
 | `CAC_MCP_PASSWORD` | `http.mcpPassword` | MCP endpoint password; unset = no `/mcp` route (deprecated alias: `CAC_MCP_TOKEN`) | unset |
-| `CAC_NO_STDIO` | `noStdio` | `1` = service mode (no stdio MCP; used on Fly) | `false` |
-| `CAC_DASHBOARD_URL` | — | hook CLI only: dashboard base URL to poll | `http://127.0.0.1:8734` |
-| `CAC_HOOK_INTERVAL_S` | — | hook CLI only: long-poll interval, seconds | `60` |
+| `CAC_WAKE_WEBHOOK_URL` | `wake.webhookUrl` | URL to POST new wake records to as JSON | unset |
+| `CAC_WAKE_WEBHOOK_SECRET` | `wake.webhookSecret` | HMAC-SHA256 secret for `X-CAC-Signature` webhook header | unset |
+| `CAC_WAKE_WEBHOOK_TIMEOUT_MS` | `wake.webhookTimeoutMs` | wake webhook request timeout (ms) | `5000` |
+| `CAC_DASHBOARD_URL` | — | `cac-hook` / `cac-doctor`: dashboard base URL | `http://127.0.0.1:8734` |
+| `CAC_HOOK_INTERVAL_S` | — | `cac-hook`: long-poll interval, seconds | `60` |
 
 Note: the HTTP listener (dashboard + `/mcp`) exists only when
 `CAC_DASHBOARD_PASSWORD` (`http.dashboardPassword`) is set, and `/mcp`
-additionally requires `CAC_MCP_PASSWORD` (`http.mcpPassword`).
+additionally requires `CAC_MCP_PASSWORD` (`http.mcpPassword`). When both
+the new `*_PASSWORD` var and its deprecated `*_TOKEN` alias are set, the
+new name wins; using only the deprecated name logs a one-line deprecation
+warning.
 
 ## Tools
 
@@ -426,14 +480,22 @@ write returns 405.
   event carrying a larger payload (a huge exec output) fails loudly at
   publish instead of being truncated or dropped. Chunking is future
   work.
-- **Sprites environment checkpoints are unsupported.** The local
-  provider snapshots directories; on Sprites, `env.publish` fails loudly
-  until the Sprites checkpoint API is wired and verified. Sprites run
-  sessions use the `default` environment.
+- **Cloud environment checkpoints are unsupported (`sprites` and `fly-machines`).**
+  The `local` provider snapshots directories; on `sprites` and
+  `fly-machines`, `env.publish` and non-`default` environment restores
+  fail loudly. Live verification of the Sprites checkpoint API showed
+  that `POST /v1/sprites/{name}/checkpoint`,
+  `GET /v1/sprites/{name}/checkpoints`, and
+  `POST /v1/sprites/{name}/checkpoints/{id}/restore` only roll back the
+  originating sprite in place — restoring a checkpoint onto a different
+  sprite fails with `SBD checkpoint not found`, and `POST /v1/sprites`
+  has no checkpoint-source or clone parameter — so it cannot satisfy
+  CAC's cross-session `env.publish` → destroy setup VM → `session.create`
+  contract. Cloud run sessions use the `default` environment.
 - **The outbox retry buffer is in memory** (flushed at every tool-call
   boundary). A hard kill mid-call can lose the in-flight event.
-- **The in-session agent runs daemon-side** and drives the Sprite
-  through its exec API; it does not yet live inside the Sprite.
+- **The in-session agent runs daemon-side** and drives the remote VM
+  through its exec API; it does not yet live inside the VM.
 - **Static bearer auth** on both HTTP surfaces (dashboard, MCP), with
   separate passwords per surface. No OAuth, no per-user accounts.
 - **Single tenant**, despite the schema carrying `tenant_id`.
@@ -441,17 +503,27 @@ write returns 405.
 ## Development
 
 ```bash
-npm run build   # tsc -> dist/
-npm test        # build + node --test (19 tests)
-npm start       # node dist/src/index.js
+npm run build         # tsc -> dist/
+npm test              # build + node --test (44 tests)
+npm start             # node dist/src/index.js
+npm run config:print  # effective merged config with secrets masked
+npm run setup         # cac-setup CLI (Cloudflare Queues + fly.toml.template)
+npm run doctor        # cac-doctor CLI (read-only health checks)
+npm run hook          # cac-hook CLI (wake feed poller)
 ```
 
-Layout: `src/daemon.ts` is the control plane; `src/store.ts` the event
-store and fold; `src/broker.ts` / `src/cf-broker.ts` the local and
-Cloudflare brokers behind one async contract; `src/pump.ts` the
-consumer; `src/outbox.ts` the agent-side publisher; `src/agent.ts` the
-in-session agent; `src/providers/` the compute providers (`local`,
-`sprites`); `src/mcp.ts` + `src/mcp-http.ts` the MCP transports;
-`src/dashboard.ts` the HTTP dashboard; `src/wake.ts` the wake engine;
-`src/hook-cli.ts` the `cac-hook` CLI. `DEPLOY.md` is the author's deploy
-runbook for the reference deployment.
+Layout: `src/daemon.ts` is the control plane; `src/config.ts` and
+`src/env.ts` load configuration and deprecation-aliased env vars;
+`src/store.ts` the event store and fold; `src/broker.ts` /
+`src/cf-broker.ts` the local and Cloudflare brokers behind one async
+contract; `src/pump.ts` the consumer; `src/outbox.ts` the agent-side
+publisher; `src/agent.ts` the in-session agent; `src/providers/` the
+compute providers (`local`, `sprites`, `fly-machines`); `src/mcp.ts` +
+`src/mcp-http.ts` the MCP transports; `src/dashboard.ts` and
+`src/auth-throttle.ts` the HTTP dashboard and auth throttling;
+`src/wake.ts` the wake engine + webhook dispatcher; `src/setup.ts` /
+`src/setup-cli.ts` the `cac setup` command; `src/doctor.ts` /
+`src/doctor-cli.ts` the `cac doctor` command; `src/hook-cli.ts` the
+`cac-hook` CLI. `fly.toml.template` and
+`.github/workflows/publish-image.yml` support container-image deploys;
+`DEPLOY.md` is the author's deploy runbook for the reference deployment.
