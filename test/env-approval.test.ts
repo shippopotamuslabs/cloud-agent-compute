@@ -12,11 +12,13 @@ import { createServer, type Server } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import vm from "node:vm";
+import React from "react";
 import { Daemon } from "../src/daemon.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { sha256Hex } from "../src/store.js";
+import { App } from "../src/web/App.js";
+import { setupReactDomEnv } from "./helpers/react-dom-env.js";
 
 const TOKEN = "approval-test-token";
 
@@ -185,84 +187,18 @@ test("env.publish_failed keeps environment approved and exposes last_publish_err
     assert.equal(st.last_publish_error?.exit_code, 100);
     assert.equal(st.last_publish_error?.duration_ms, 1450);
 
-    // Dashboard HTML + client render check for published vs draft, error box, and Approve payload
-    const html = await (await fetch(`${base}/`, { headers: { authorization: `Bearer ${TOKEN}` } })).text();
-    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
-    assert.ok(scriptMatch);
-
-    const makeStubEl = (tag: string, id = "") => {
-      const attrs = new Map<string, string>();
-      const classes = new Set<string>();
-      const listeners: Record<string, Array<() => Promise<void> | void>> = {};
-      const node: any = {
-        tag,
-        tagName: tag.toUpperCase(),
-        id,
-        dataset: {},
-        children: [],
-        parentElement: null,
-        _textContent: "",
-        get textContent() { return this._textContent; },
-        set textContent(v: string) { this._textContent = v; },
-        set className(v: string) {
-          classes.clear();
-          for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c);
-        },
-        get className() { return [...classes].join(" "); },
-        classList: {
-          toggle(c: string, force?: boolean) {
-            if (force === undefined) classes.has(c) ? classes.delete(c) : classes.add(c);
-            else if (force) classes.add(c);
-            else classes.delete(c);
-          },
-          add(c: string) { classes.add(c); },
-          contains(c: string) { return classes.has(c); },
-        },
-        appendChild(c: any) { if (c && typeof c === "object") c.parentElement = this; this.children.push(c); return c; },
-        replaceChildren(...args: any[]) { this.children = []; for (const a of args) this.appendChild(a); },
-        addEventListener(type: string, fn: () => Promise<void> | void) { (listeners[type] ||= []).push(fn); },
-        listeners,
-        setAttribute(k: string, v: string) { attrs.set(k, String(v)); },
-        removeAttribute(k: string) { attrs.delete(k); },
-        getAttribute(k: string) { return k === "href" ? this.href ?? null : k === "datetime" ? this.dateTime : attrs.get(k) ?? null; },
-        hasAttribute(k: string) { return attrs.has(k); },
-      };
-      return node;
-    };
-    const collectText = (n: any): string =>
-      !n ? "" : typeof n.text === "string" ? n.text : [n.textContent || "", ...(n.children || []).map(collectText)].join(" ");
-    const findButtons = (n: any): any[] =>
-      !n || typeof n !== "object" ? [] : [...(n.tag === "button" ? [n] : []), ...(n.children || []).flatMap(findButtons)];
-
-    const mainNode = makeStubEl("main", "main");
-    const elementsById: Record<string, any> = {
-      main: mainNode,
-      live: makeStubEl("span", "live"),
-      "live-text": makeStubEl("span", "live-text"),
-      "nav-sessions": makeStubEl("a", "nav-sessions"),
-      "nav-envs": makeStubEl("a", "nav-envs"),
-      "nav-system": makeStubEl("a", "nav-system"),
-    };
+    // Dashboard React UI render check for published vs draft, error box, and Approve payload + 409 conflict reload
     const postedApprovals: Array<{ url: string; body: unknown }> = [];
-    const ctx: Record<string, unknown> = {
-      Intl, Date, Math, Number, String, Array, Map, Set, URL, Error, JSON,
-      document: {
-        title: "",
-        getElementById: (id: string) => elementsById[id] || makeStubEl("div", id),
-        createElement: (tag: string) => makeStubEl(tag),
-        createTextNode: (text: string) => ({ text }),
-        querySelectorAll: () => [],
-        addEventListener: () => {},
-      },
-      window: { addEventListener: () => {} },
-      location: { origin: "http://localhost", pathname: "/environments", href: "http://localhost/environments" },
-      history: { pushState() {} },
-      fetch: (url: string, opts?: any) => {
+    let envFetches = 0;
+    const dom = await setupReactDomEnv({
+      initialUrl: "http://localhost/environments",
+      fetchImpl: async (url: string, opts?: any) => {
         if (opts?.method === "POST") {
-          postedApprovals.push({ url, body: JSON.parse(opts.body) });
-          return Promise.resolve({ ok: false, status: 409, json: async () => ({ error: "conflict" }) });
+          postedApprovals.push({ url, body: JSON.parse(String(opts.body)) });
+          return { ok: false, status: 409, json: async () => ({ error: "conflict" }) };
         }
-        return Promise.resolve({
+        envFetches += 1;
+        return {
           ok: true,
           json: async () => [
             {
@@ -287,31 +223,35 @@ test("env.publish_failed keeps environment approved and exposes last_publish_err
               updated_at: "2026-12-06T02:00:00Z",
             },
           ],
-        });
+        };
       },
-      EventSource: class { onopen() {} onerror() {} onmessage() {} },
-      setInterval: () => 0,
-      setTimeout: () => 0,
-      encodeURIComponent,
-      decodeURIComponent,
-    };
-    vm.runInNewContext(scriptMatch[1], ctx);
-    for (let i = 0; i < 10; i++) await Promise.resolve();
-
-    const rendered = collectText(mainNode);
-    assert.ok(rendered.includes("Published script (v1"), "renders published script label");
-    assert.ok(rendered.includes("Pending approval script"), "renders pending draft script label");
-    assert.ok(rendered.includes("apt-get update exited 100"), "renders last_publish_error");
-
-    const approveBtn = findButtons(mainNode).find((b) => b.textContent === "Approve");
-    assert.ok(approveBtn);
-    await approveBtn.listeners.click[0]();
-    for (let i = 0; i < 10; i++) await Promise.resolve();
-    assert.equal(postedApprovals.length, 1);
-    assert.deepEqual(postedApprovals[0].body, {
-      script_revision: 2,
-      script_sha256: "b".repeat(64),
     });
+    try {
+      const view = dom.render(React.createElement(App, { hashMode: false }));
+      await dom.flush(30);
+
+      const rendered = view.container.textContent || "";
+      assert.ok(rendered.includes("Published script (v1"), "renders published script label");
+      assert.ok(rendered.includes("Pending approval script"), "renders pending draft script label");
+      assert.ok(rendered.includes("apt-get update exited 100"), "renders last_publish_error");
+
+      const approveBtn = await view.findByRole("button", { name: "Approve" });
+      dom.fireEvent.click(approveBtn);
+      await dom.flush(30);
+
+      assert.equal(postedApprovals.length, 1);
+      assert.deepEqual(postedApprovals[0].body, {
+        script_revision: 2,
+        script_sha256: "b".repeat(64),
+      });
+      assert.ok(
+        (view.container.textContent || "").includes("Script changed before approval saved. Reloading the latest revision."),
+        "renders 409 conflict reload message",
+      );
+      assert.ok(envFetches >= 2, "reloads environments after 409 conflict");
+    } finally {
+      await dom.cleanup();
+    }
 
     await mcp.callTool("session.stop", { session_id: sid });
   } finally {

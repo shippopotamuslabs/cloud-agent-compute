@@ -1,11 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
+import React from "react";
 import { Daemon } from "../src/daemon.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
+import { TimeDisplay } from "../src/web/components/TimeDisplay.js";
+import { NowContext } from "../src/web/context.js";
+import { setupReactDomEnv } from "./helpers/react-dom-env.js";
 import {
   computeEnvironmentCounts,
   computeSessionCounts,
@@ -313,7 +317,17 @@ test("filterEnvironments and computeEnvironmentCounts filter and count purely", 
   );
 });
 
-test("dashboard HTML embeds valid JS time formatting without innerHTML", { timeout: 30_000 }, async () => {
+function collectWebSources(dir: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) files.push(...collectWebSources(full));
+    else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) files.push(full);
+  }
+  return files;
+}
+
+test("dashboard serves valid React bundle JS and TimeDisplay renders formatTimestamp without innerHTML", { timeout: 30_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-fmt-"));
   const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
   daemon.start();
@@ -325,93 +339,48 @@ test("dashboard HTML embeds valid JS time formatting without innerHTML", { timeo
     });
     assert.equal(res.status, 200);
     const html = await res.text();
-    assert.equal(html.includes("innerHTML"), false, "dashboard must never use innerHTML");
+    assert.equal(html.includes("innerHTML"), false, "dashboard HTML must never use innerHTML");
+    assert.match(html, /<script src="\/assets\/dashboard\.js\?v=[0-9a-f]{12}" defer><\/script>/);
 
-    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
-    assert.ok(scriptMatch, "expected inline <script>");
-    const script = scriptMatch[1];
-    // Syntax check via vm.Script
-    new vm.Script(script);
-
-    // Execute the script in a minimal stub DOM/browser context and verify formatTimestamp + timeEl
-    const createdNodes: Array<{ tag: string; className?: string; textContent?: string; dateTime?: string; title?: string; dataset: Record<string, string> }> = [];
-    const makeStubEl = (tag: string) => {
-      const node: any = {
-        tag,
-        dataset: {},
-        children: [],
-        classList: { toggle() {}, add() {} },
-        appendChild(c: any) {
-          this.children.push(c);
-          return c;
-        },
-        replaceChildren(...args: any[]) {
-          this.children = args;
-        },
-        addEventListener() {},
-        setAttribute() {},
-        removeAttribute() {},
-        getAttribute(name: string) {
-          return name === "datetime" ? this.dateTime : undefined;
-        },
-      };
-      createdNodes.push(node);
-      return node;
-    };
-    const ctx: Record<string, unknown> = {
-      Intl,
-      Date,
-      Math,
-      Number,
-      String,
-      document: {
-        title: "",
-        getElementById: () => makeStubEl("div"),
-        createElement: (tag: string) => makeStubEl(tag),
-        createTextNode: (text: string) => ({ text }),
-        querySelectorAll: () => [],
-      },
-      location: { pathname: "/" },
-      fetch: async () => ({ ok: true, json: async () => [] }),
-      EventSource: class {
-        onopen() {}
-        onerror() {}
-        onmessage() {}
-      },
-      setInterval: () => 0,
-      setTimeout: () => 0,
-      encodeURIComponent,
-      decodeURIComponent,
-    };
-    vm.runInNewContext(script, ctx);
-
-    const fmt = (ctx as any).formatTimestamp("2026-12-06T01:45:23.283Z", {
-      locale: "en-US",
-      timeZone: "UTC",
-      now: Date.parse("2026-12-06T01:50:23.283Z"),
-      includeRelative: true,
+    const jsRes = await fetch(`http://127.0.0.1:${dash.port}/assets/dashboard.js`, {
+      headers: { authorization: "Bearer fmt-token" },
     });
-    assert.equal(fmt.text, "Dec 6, 2026, 1:45 AM (5m ago)");
-    assert.equal(fmt.title, "2026-12-06T01:45:23.283Z");
+    assert.equal(jsRes.status, 200);
+    assert.match(jsRes.headers.get("content-type") ?? "", /application\/javascript/);
+    const bundleCode = await jsRes.text();
+    new vm.Script(bundleCode);
 
-    const timeNode = (ctx as any).timeEl("2026-12-06T01:45:23.283Z", true, "ts");
-    assert.equal(timeNode.tag, "time");
-    assert.equal(timeNode.title, "2026-12-06T01:45:23.283Z");
-    assert.equal(timeNode.dateTime, "2026-12-06T01:45:23.283Z");
-    assert.equal(timeNode.dataset.rel, "1");
-    assert.ok(timeNode.textContent.includes("(") && timeNode.textContent.includes("ago)") || timeNode.textContent.length > 0);
-    assert.equal((ctx as any).formatDuration(92_000), "1m 32s");
-    assert.deepEqual(
-      Array.from(
-        (ctx as any)
-          .sortSessionsByActivity([
-            { session_id: "old", last_activity_at: "2026-12-06T01:00:00Z" },
-            { session_id: "new", last_activity_at: "2026-12-06T02:00:00Z" },
-          ])
-          .map((s: any) => s.session_id),
-      ),
-      ["new", "old"],
-    );
+    const webRoot = new URL("../../src/web", import.meta.url).pathname;
+    for (const file of collectWebSources(webRoot)) {
+      const src = readFileSync(file, "utf8");
+      assert.equal(src.includes("innerHTML"), false, `${file} must not use innerHTML`);
+      assert.equal(src.includes("dangerouslySetInnerHTML"), false, `${file} must not use dangerouslySetInnerHTML`);
+    }
+
+    const dom = await setupReactDomEnv({
+      fetchImpl: async () => ({ ok: true, json: async () => [] }),
+    });
+    try {
+      const iso = "2026-12-06T01:45:23.283Z";
+      const nowMs = Date.parse("2026-12-06T01:50:23.283Z");
+      const expected = formatTimestamp(iso, { includeRelative: true, now: nowMs });
+      const view = dom.render(
+        React.createElement(
+          NowContext.Provider,
+          { value: nowMs },
+          React.createElement(TimeDisplay, { iso, includeRelative: true, className: "ts" }),
+        ),
+      );
+      const timeEl = view.container.querySelector("time");
+      assert.ok(timeEl, "expected <time> element");
+      assert.equal(timeEl.getAttribute("datetime"), iso);
+      assert.equal(timeEl.getAttribute("title"), expected.title);
+      assert.equal(timeEl.getAttribute("data-rel"), "1");
+      assert.equal(timeEl.className, "ts");
+      assert.equal(timeEl.textContent, expected.text);
+    } finally {
+      await dom.cleanup();
+    }
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();
