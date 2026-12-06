@@ -332,6 +332,8 @@ export class EventStore {
       waiting: null,
       completion: null,
       failure: null,
+      archived: false,
+      archived_at: null,
       last_seq: 0,
       event_count: 0,
     };
@@ -342,7 +344,9 @@ export class EventStore {
     for (const ev of this.getEvents(tenantId, sessionId)) {
       state.last_seq = ev.seq;
       state.event_count += 1;
-      state.last_activity_at = ev.ts;
+      if (ev.type !== "session.archived" && ev.type !== "session.unarchived") {
+        state.last_activity_at = ev.ts;
+      }
       const p = ev.payload;
       switch (ev.type) {
         case "session.created":
@@ -439,6 +443,14 @@ export class EventStore {
         }
         case "intent.note_left":
           if (typeof p.text === "string") state.intent_notes.push({ ts: ev.ts, text: p.text });
+          break;
+        case "session.archived":
+          state.archived = true;
+          state.archived_at = ev.ts;
+          break;
+        case "session.unarchived":
+          state.archived = false;
+          state.archived_at = null;
           break;
         default:
           break; // checkpoint.created, session.heartbeat: recorded, no state change
@@ -626,6 +638,8 @@ export class EventStore {
       publishing: null,
       script_history: [],
       setup_session_id: null,
+      archived: false,
+      archived_at: null,
       created_at: reg.created_at,
       updated_at: null,
     };
@@ -770,6 +784,14 @@ export class EventStore {
           if (entry && typeof p.version === "number") entry.published_as_version = p.version;
           break;
         }
+        case "env.archived":
+          state.archived = true;
+          state.archived_at = ev.ts;
+          break;
+        case "env.unarchived":
+          state.archived = false;
+          state.archived_at = null;
+          break;
         default:
           break;
       }
@@ -777,7 +799,11 @@ export class EventStore {
     // The Phase 1 "default" environment is implicitly published: it has no
     // setup flow and no checkpoint, and sessions start from an empty
     // workspace on it (see daemon.createSession).
-    if (name === "default") state.status = "published";
+    if (name === "default") {
+      state.status = "published";
+      state.archived = false;
+      state.archived_at = null;
+    }
     return state;
   }
 

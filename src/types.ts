@@ -27,6 +27,8 @@ export const EVENT_TYPES = [
   "session.resumed",
   "session.completed",
   "session.failed",
+  "session.archived",
+  "session.unarchived",
   // Phase 3: environment setup lifecycle. These events are carried by the
   // environment's setup session (same broker/store pipeline, same tenant),
   // and environment state is folded from them — see store.foldEnvironmentState.
@@ -38,6 +40,8 @@ export const EVENT_TYPES = [
   "env.publish_started",
   "env.published",
   "env.publish_failed",
+  "env.archived",
+  "env.unarchived",
 ] as const;
 
 export type EventType = (typeof EVENT_TYPES)[number];
@@ -182,6 +186,8 @@ export interface SessionState {
   completion: CompletionInfo | null;
   /** Set by session.failed; survives a later teardown stop. */
   failure: FailureInfo | null;
+  archived: boolean;
+  archived_at: string | null;
   last_seq: number;
   event_count: number;
 }
@@ -278,6 +284,8 @@ export interface EnvironmentState {
   script_history: EnvScriptVersion[];
   /** Session id of the most recent setup session for this environment. */
   setup_session_id: string | null;
+  archived: boolean;
+  archived_at: string | null;
   created_at: string;
   /** Timestamp of the newest env.* event (null if none yet). */
   updated_at: string | null;

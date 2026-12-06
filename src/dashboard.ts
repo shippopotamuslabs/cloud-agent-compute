@@ -36,6 +36,9 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   EnvDecisionConflictError,
   EnvDecisionValidationError,
+  EnvManagementConflictError,
+  EnvManagementValidationError,
+  SessionManagementConflictError,
   type Daemon,
 } from "./daemon.js";
 import type { McpServer } from "./mcp.js";
@@ -51,7 +54,7 @@ import {
   resolveDashboardRoute,
   sortSessionsByActivity,
 } from "./dashboard-format.js";
-import type { SessionEvent, SessionState } from "./types.js";
+import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
 
 export interface DashboardOptions {
   /** Legacy plaintext password (Bearer / ?token= / cookie). Ignored for browser auth when passwordHash is set. */
@@ -77,6 +80,10 @@ export interface DashboardOptions {
   host?: string;
   /** MCP-over-HTTP mount on /mcp, gated by its OWN bearer credential (never the dashboard password). */
   mcp?: { server: McpServer; token: string };
+  /** Broker label shown on the System page (e.g. "cloudflare-queues" or "local"). */
+  brokerLabel?: string;
+  /** Daemon version shown on the System page. */
+  version?: string;
 }
 
 export interface RunningDashboard {
@@ -372,19 +379,49 @@ function requestToken(req: IncomingMessage, url: URL): string | null {
 }
 
 function isDashboardHtmlPath(path: string): boolean {
-  return path === "/" || path === "/environments" || path === "/system" || path.startsWith("/sessions/");
+  return resolveDashboardRoute(path) !== null;
 }
 
-function sessionSummary(s: SessionState): Record<string, unknown> {
+function sessionSummary(s: SessionState, daemon: Daemon): Record<string, unknown> {
+  const doneTodos = s.todos.filter((t) => t.status === "done").length;
   return {
     session_id: s.session_id,
+    kind: s.kind,
     status: s.status,
+    live: daemon.isSessionLive(s.session_id),
+    archived: s.archived,
+    archived_at: s.archived_at,
     environment: s.environment,
     project: s.project,
     provider: s.provider,
     created_at: s.created_at,
     last_activity_at: s.last_activity_at,
     event_count: s.event_count,
+    waiting_question: s.waiting ? s.waiting.question : null,
+    todo_progress: { done: doneTodos, total: s.todos.length },
+    last_error: s.failure ? s.failure.error : null,
+    completion_summary: s.completion ? s.completion.summary : null,
+  };
+}
+
+function enrichEnvironment(
+  env: EnvironmentState,
+  sessions: readonly SessionState[],
+  daemon: Daemon,
+): Record<string, unknown> {
+  let sessionCount = 0;
+  let liveSessionCount = 0;
+  for (const s of sessions) {
+    if (s.environment !== env.name) continue;
+    sessionCount += 1;
+    if (daemon.isSessionLive(s.session_id)) liveSessionCount += 1;
+  }
+  const setupSessionLive = env.setup_session_id ? daemon.isSessionLive(env.setup_session_id) : false;
+  return {
+    ...env,
+    session_count: sessionCount,
+    live_session_count: liveSessionCount,
+    setup_session_live: setupSessionLive,
   };
 }
 
@@ -462,6 +499,36 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     const body = JSON.stringify(value);
     res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(body);
+  };
+
+  const readRequestBody = async (req: IncomingMessage, res: ServerResponse, tooLargeMsg: string): Promise<string | null> => {
+    let body = "";
+    for await (const chunk of req) {
+      body += chunk;
+      if (body.length > 16_384) {
+        sendJson(res, 413, { error: tooLargeMsg });
+        return null;
+      }
+    }
+    return body;
+  };
+
+  const parseOptionalJsonObject = (
+    body: string,
+    res: ServerResponse,
+  ): Record<string, unknown> | null => {
+    if (body.trim().length === 0) return {};
+    try {
+      const raw = JSON.parse(body);
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        sendJson(res, 400, { error: "body must be a JSON object" });
+        return null;
+      }
+      return raw as Record<string, unknown>;
+    } catch {
+      sendJson(res, 400, { error: "body must be valid JSON" });
+      return null;
+    }
   };
 
   const server = createServer((req, res) => {
@@ -594,13 +661,18 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
 
-        // ---- JSON API (read-only folds of the persisted log) ----
+        // ---- JSON API (folds of the persisted log) ----
         if (req.method === "GET" && path === "/api/sessions") {
-          sendJson(res, 200, daemon.listSessionStates().map(sessionSummary));
+          sendJson(res, 200, daemon.listSessionStates().map((s) => sessionSummary(s, daemon)));
           return;
         }
         if (req.method === "GET" && path === "/api/environments") {
-          sendJson(res, 200, daemon.listEnvironmentStates());
+          const sessions = daemon.listSessionStates();
+          sendJson(
+            res,
+            200,
+            daemon.listEnvironmentStates().map((e) => enrichEnvironment(e, sessions, daemon)),
+          );
           return;
         }
         const apiEnv = path.match(/^\/api\/environments\/([^/]+)$/);
@@ -610,17 +682,32 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             sendJson(res, 404, { error: "unknown environment" });
             return;
           }
-          sendJson(res, 200, state);
+          sendJson(res, 200, enrichEnvironment(state, daemon.listSessionStates(), daemon));
+          return;
+        }
+        const apiSessionEvents = path.match(/^\/api\/sessions\/([^/]+)\/events$/);
+        if (req.method === "GET" && apiSessionEvents) {
+          const sessionId = decodeURIComponent(apiSessionEvents[1]);
+          const events = daemon.getSessionEvents(sessionId);
+          if (!events) {
+            sendJson(res, 404, { error: "unknown session" });
+            return;
+          }
+          sendJson(res, 200, {
+            session_id: sessionId,
+            events: events.map((e) => ({ seq: e.seq, type: e.type, ts: e.ts, payload: e.payload })),
+          });
           return;
         }
         const apiSession = path.match(/^\/api\/sessions\/([^/]+)$/);
         if (req.method === "GET" && apiSession) {
-          const state = daemon.getState(decodeURIComponent(apiSession[1]));
+          const sessionId = decodeURIComponent(apiSession[1]);
+          const state = daemon.getState(sessionId);
           if (!state) {
             sendJson(res, 404, { error: "unknown session" });
             return;
           }
-          sendJson(res, 200, state);
+          sendJson(res, 200, { ...state, live: daemon.isSessionLive(sessionId) });
           return;
         }
 
@@ -641,10 +728,40 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
 
-        // ---- Phase 4: system section data (broker DLQ, read-only) ----
+        // ---- Phase 4: system section data (broker DLQ, providers, wakes) ----
         if (req.method === "GET" && path === "/api/system") {
           const dlq = await daemon.listDlq();
-          sendJson(res, 200, { dlq_count: dlq.length, dlq });
+          const sessions = daemon.listSessionStates();
+          const envs = daemon.listEnvironmentStates();
+          const wakes = daemon.listAllWakeRecords();
+          const pendingWakes = wakes.filter((w) => !w.delivered).length;
+          const recentWakes = wakes.slice(-25).reverse();
+          sendJson(res, 200, {
+            dlq_count: dlq.length,
+            dlq,
+            version: opts.version ?? "0.0.0",
+            tenant_id: daemon.tenantId,
+            started_at: daemon.startedAt,
+            uptime_ms: Math.max(0, Date.now() - Date.parse(daemon.startedAt)),
+            broker: opts.brokerLabel ?? "local",
+            sse_clients: sseClients.size,
+            providers: daemon.providerStatus(),
+            counts: {
+              sessions_total: sessions.length,
+              sessions_live: daemon.liveSessionCount(),
+              sessions_waiting: sessions.filter((s) => !s.archived && s.status === "waiting").length,
+              sessions_archived: sessions.filter((s) => s.archived).length,
+              environments_total: envs.length,
+              environments_pending_approval: envs.filter((e) => !e.archived && e.status === "pending_approval").length,
+              environments_publishing: envs.filter((e) => e.status === "publishing").length,
+              environments_archived: envs.filter((e) => e.archived).length,
+            },
+            wakes: {
+              pending: pendingWakes,
+              total: wakes.length,
+              recent: recentWakes,
+            },
+          });
           return;
         }
 
@@ -668,14 +785,8 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         const notePost = path.match(/^\/api\/sessions\/([^/]+)\/notes$/);
         if (req.method === "POST" && notePost) {
           const sessionId = decodeURIComponent(notePost[1]);
-          let body = "";
-          for await (const chunk of req) {
-            body += chunk;
-            if (body.length > 16_384) {
-              sendJson(res, 413, { error: "note body too large" });
-              return;
-            }
-          }
+          const body = await readRequestBody(req, res, "note body too large");
+          if (body === null) return;
           let text: unknown;
           try {
             text = (JSON.parse(body) as { text?: unknown }).text;
@@ -697,6 +808,41 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
 
+        // ---- session management: stop, archive, unarchive ----
+        const sessionStop = path.match(/^\/api\/sessions\/([^/]+)\/stop$/);
+        if (req.method === "POST" && sessionStop) {
+          const sessionId = decodeURIComponent(sessionStop[1]);
+          try {
+            const result = await daemon.stopSessionFromDashboard(sessionId);
+            sendJson(res, 200, { ok: true, session_id: sessionId, ...result });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const status =
+              err instanceof SessionManagementConflictError ? 409
+              : msg.startsWith("unknown session") ? 404
+              : 400;
+            sendJson(res, status, { error: msg });
+          }
+          return;
+        }
+        const sessionArchive = path.match(/^\/api\/sessions\/([^/]+)\/(archive|unarchive)$/);
+        if (req.method === "POST" && sessionArchive) {
+          const sessionId = decodeURIComponent(sessionArchive[1]);
+          const archived = sessionArchive[2] === "archive";
+          try {
+            const ev = await daemon.setSessionArchived(sessionId, archived);
+            sendJson(res, 201, { ok: true, session_id: sessionId, archived, seq: ev.seq, type: ev.type });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const status =
+              err instanceof SessionManagementConflictError ? 409
+              : msg.startsWith("unknown session") ? 404
+              : 400;
+            sendJson(res, status, { error: msg });
+          }
+          return;
+        }
+
         // ---- permitted input #2: environment approval decision ----
         // Appends exactly one env.approved / env.rejected event (via the
         // daemon, verified persisted) and performs no other action.
@@ -706,28 +852,10 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         if (req.method === "POST" && envDecision) {
           const name = decodeURIComponent(envDecision[1]);
           const decision = envDecision[2] === "approve" ? "approved" : "rejected";
-          let body = "";
-          for await (const chunk of req) {
-            body += chunk;
-            if (body.length > 16_384) {
-              sendJson(res, 413, { error: "decision body too large" });
-              return;
-            }
-          }
-          let parsed: { script_revision?: unknown; script_sha256?: unknown } = {};
-          if (body.trim().length > 0) {
-            try {
-              const raw = JSON.parse(body);
-              if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-                sendJson(res, 400, { error: "body must be a JSON object" });
-                return;
-              }
-              parsed = raw as { script_revision?: unknown; script_sha256?: unknown };
-            } catch {
-              sendJson(res, 400, { error: "body must be valid JSON" });
-              return;
-            }
-          }
+          const body = await readRequestBody(req, res, "decision body too large");
+          if (body === null) return;
+          const parsed = parseOptionalJsonObject(body, res);
+          if (!parsed) return;
           try {
             const expected = {
               script_revision: typeof parsed.script_revision === "number" ? parsed.script_revision : undefined,
@@ -753,11 +881,57 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
 
+        // ---- environment management: publish, archive, unarchive ----
+        const envPublish = path.match(/^\/api\/environments\/([^/]+)\/publish$/);
+        if (req.method === "POST" && envPublish) {
+          const name = decodeURIComponent(envPublish[1]);
+          const body = await readRequestBody(req, res, "publish body too large");
+          if (body === null) return;
+          const parsed = parseOptionalJsonObject(body, res);
+          if (!parsed) return;
+          try {
+            const expected = {
+              script_revision: typeof parsed.script_revision === "number" ? parsed.script_revision : undefined,
+              script_sha256: typeof parsed.script_sha256 === "string" ? parsed.script_sha256 : undefined,
+            };
+            const result = await daemon.publishEnvironmentFromDashboard(name, expected);
+            sendJson(res, 202, { ok: true, ...result });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const status =
+              err instanceof EnvDecisionConflictError || err instanceof EnvManagementConflictError ? 409
+              : err instanceof EnvDecisionValidationError || err instanceof EnvManagementValidationError ? 400
+              : msg.startsWith("unknown environment") ? 404
+              : 400;
+            sendJson(res, status, { error: msg });
+          }
+          return;
+        }
+
+        const envArchive = path.match(/^\/api\/environments\/([^/]+)\/(archive|unarchive)$/);
+        if (req.method === "POST" && envArchive) {
+          const name = decodeURIComponent(envArchive[1]);
+          const archived = envArchive[2] === "archive";
+          try {
+            const ev = await daemon.setEnvironmentArchived(name, archived);
+            sendJson(res, 201, { ok: true, environment: name, archived, seq: ev.seq, type: ev.type });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const status =
+              err instanceof EnvManagementConflictError ? 409
+              : err instanceof EnvManagementValidationError ? 400
+              : msg.startsWith("unknown environment") ? 404
+              : 400;
+            sendJson(res, status, { error: msg });
+          }
+          return;
+        }
+
         // ---- nothing else exists in this surface ----
         if (path.startsWith("/api/") || isDashboardHtmlPath(path)) {
           sendJson(res, 405, {
             error:
-              "method not allowed: the dashboard is read-only apart from POST /api/sessions/:id/notes, POST /api/environments/:name/(approve|reject), and the hook's POST /api/wake/:id/delivered",
+              "method not allowed: permitted writes are POST /api/sessions/:id/(notes|stop|archive|unarchive), POST /api/environments/:name/(approve|reject|publish|archive|unarchive), and POST /api/wake/:id/delivered",
           });
           return;
         }
