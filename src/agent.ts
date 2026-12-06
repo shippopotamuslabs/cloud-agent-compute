@@ -37,15 +37,64 @@ interface TrackedProcess {
 }
 
 const RUNTIME_DIR = ".cac-runtime/proc";
+const DEFAULT_KEEPALIVE_SLICE_MS = 240_000;
+const DEFAULT_KEEPALIVE_POLL_SECONDS = 2;
+
+export interface SessionAgentOptions {
+  /** Hold a daemon-side keepalive exec open while detached background processes are alive (Sprites). */
+  keepaliveForBackground?: boolean;
+  /** Max duration (ms) of one keepalive exec slice before renewing (default: 240_000). */
+  keepaliveSliceMs?: number;
+  /** Poll interval (seconds) inside the keepalive exec loop (default: 2). */
+  keepalivePollSeconds?: number;
+  /** Optional callback invoked after background keepalive flushes newly exited processes. */
+  onBackgroundProcessesUpdated?: () => void;
+}
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export class SessionAgent {
   private processes = new Map<string, TrackedProcess>();
+  private refreshInFlight: Promise<TrackedProcess[]> | null = null;
+  private keepaliveForBackground: boolean;
+  private keepaliveSliceMs: number;
+  private keepalivePollSeconds: number;
+  private onBackgroundProcessesUpdated?: () => void;
+  private keepaliveCtrl: AbortController | null = null;
+  private keepalivePromise: Promise<void> | null = null;
+  private closed = false;
 
   constructor(
     private channel: ExecChannel,
     private outbox: Outbox,
     readonly sessionId: string,
-  ) {}
+    opts: SessionAgentOptions = {},
+  ) {
+    this.keepaliveForBackground = Boolean(opts.keepaliveForBackground);
+    this.keepaliveSliceMs = Math.max(1_000, opts.keepaliveSliceMs ?? DEFAULT_KEEPALIVE_SLICE_MS);
+    this.keepalivePollSeconds = Math.max(1, Math.floor(opts.keepalivePollSeconds ?? DEFAULT_KEEPALIVE_POLL_SECONDS));
+    this.onBackgroundProcessesUpdated = opts.onBackgroundProcessesUpdated;
+  }
+
+  /** Stop any active background keepalive loop (called on session.stop or daemon shutdown). */
+  async close(): Promise<void> {
+    this.closed = true;
+    this.keepaliveCtrl?.abort();
+    await this.keepalivePromise?.catch(() => undefined);
+  }
 
   // ---- lifecycle events (called by the daemon) ----
 
@@ -158,6 +207,9 @@ export class SessionAgent {
         const pid = Number.parseInt(res.stdout.trim(), 10);
         this.processes.set(process_id, { process_id, command, pid, exitEmitted: false });
         this.outbox.emit("process.started", { process_id, command, pid });
+        if (this.keepaliveForBackground && !this.closed) {
+          this.ensureBackgroundKeepalive();
+        }
         return { result: { stdout: "", stderr: "", exit_code: 0, process_id, pid }, exit_status: 0 };
       });
     }
@@ -212,10 +264,105 @@ export class SessionAgent {
     });
   }
 
-  /** Refresh exit state for tracked processes; emits process.exited once per process. */
-  private async refreshProcesses(): Promise<TrackedProcess[]> {
-    const out: TrackedProcess[] = [];
+  private hasLiveProcesses(): boolean {
     for (const proc of this.processes.values()) {
+      if (!proc.exitEmitted) return true;
+    }
+    return false;
+  }
+
+  private ensureBackgroundKeepalive(): void {
+    if (this.keepalivePromise || this.closed) return;
+    const ctrl = new AbortController();
+    this.keepaliveCtrl = ctrl;
+    const promise = this.runBackgroundKeepaliveLoop(ctrl.signal).finally(() => {
+      if (this.keepalivePromise === promise) this.keepalivePromise = null;
+      if (this.keepaliveCtrl === ctrl) this.keepaliveCtrl = null;
+      // Handle any process started right as the previous loop was exiting.
+      if (!this.closed && this.hasLiveProcesses()) {
+        this.ensureBackgroundKeepalive();
+      }
+    });
+    this.keepalivePromise = promise;
+  }
+
+  private async runBackgroundKeepaliveLoop(signal: AbortSignal): Promise<void> {
+    const pollSec = this.keepalivePollSeconds;
+    const maxIterations = Math.max(1, Math.floor(this.keepaliveSliceMs / (pollSec * 1000)));
+    const keepaliveCmd =
+      `for _cac_i in $(seq 1 ${maxIterations}); do ` +
+      `_cac_alive=0; ` +
+      `for _cac_p in ${shq(RUNTIME_DIR)}/*.pid; do ` +
+      `[ -e "$_cac_p" ] || continue; ` +
+      `_cac_id="\${_cac_p%.pid}"; ` +
+      `if [ ! -f "\${_cac_id}.exit" ]; then ` +
+      `_cac_pid=$(cat "$_cac_p" 2>/dev/null || true); ` +
+      `if [ -n "$_cac_pid" ] && kill -0 "$_cac_pid" 2>/dev/null; then _cac_alive=1; break; fi; ` +
+      `fi; done; ` +
+      `[ "$_cac_alive" -eq 0 ] && break; ` +
+      `printf '.\\n'; ` +
+      `sleep ${pollSec} >/dev/null 2>&1; ` +
+      `done`;
+
+    let consecutiveErrors = 0;
+    while (!signal.aborted && !this.closed && this.hasLiveProcesses()) {
+      const sliceStarted = Date.now();
+      let sliceOk = false;
+      try {
+        const res = await this.channel.run(keepaliveCmd, {
+          timeout_ms: this.keepaliveSliceMs + 30_000,
+          signal,
+        });
+        sliceOk = res.exit_code === 0;
+      } catch {
+        if (signal.aborted || this.closed) break;
+        sliceOk = false;
+      }
+
+      if (signal.aborted || this.closed) break;
+
+      if (sliceOk) {
+        consecutiveErrors = 0;
+      } else {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) break;
+      }
+
+      const prevExited = new Set(
+        [...this.processes.values()].filter((p) => p.exitEmitted).map((p) => p.process_id),
+      );
+      await this.refreshProcesses().catch(() => undefined);
+      const newlyExited = [...this.processes.values()].some(
+        (p) => p.exitEmitted && !prevExited.has(p.process_id),
+      );
+      if (newlyExited) {
+        await this.outbox.flush().catch(() => undefined);
+        this.onBackgroundProcessesUpdated?.();
+      }
+
+      if (signal.aborted || this.closed || !this.hasLiveProcesses()) break;
+
+      // Guard against tight loops if the channel returns immediately (e.g. transient error or mock).
+      const elapsed = Date.now() - sliceStarted;
+      if (!sliceOk || elapsed < 500) {
+        await abortableSleep(Math.min(1_000, pollSec * 1_000), signal);
+      }
+    }
+  }
+
+  /** Refresh exit state for tracked processes; emits process.exited once per process. */
+  private refreshProcesses(): Promise<TrackedProcess[]> {
+    if (this.refreshInFlight) return this.refreshInFlight;
+    const p = this.doRefreshProcesses().finally(() => {
+      if (this.refreshInFlight === p) this.refreshInFlight = null;
+    });
+    this.refreshInFlight = p;
+    return p;
+  }
+
+  private async doRefreshProcesses(): Promise<TrackedProcess[]> {
+    const out: TrackedProcess[] = [];
+    for (const proc of [...this.processes.values()]) {
       if (!proc.exitEmitted) {
         const exitFile = `${RUNTIME_DIR}/${proc.process_id}.exit`;
         const res = await this.channel.run(
@@ -223,21 +370,23 @@ export class SessionAgent {
             `elif kill -0 ${proc.pid} 2>/dev/null; then echo RUNNING; else echo GONE; fi`,
         );
         const txt = res.stdout.trim();
-        if (txt.startsWith("EXIT")) {
-          proc.exitEmitted = true;
-          this.outbox.emit("process.exited", {
-            process_id: proc.process_id,
-            exit_code: Number.parseInt(txt.slice(5).trim(), 10),
-          });
-        } else if (txt === "GONE") {
-          // No exit file and the pid is gone: the wrapper died without
-          // recording a code (hard kill / crash). Converge the state anyway.
-          proc.exitEmitted = true;
-          this.outbox.emit("process.exited", {
-            process_id: proc.process_id,
-            exit_code: null,
-            note: "process vanished without recording an exit code",
-          });
+        if (!proc.exitEmitted) {
+          if (txt.startsWith("EXIT")) {
+            proc.exitEmitted = true;
+            this.outbox.emit("process.exited", {
+              process_id: proc.process_id,
+              exit_code: Number.parseInt(txt.slice(5).trim(), 10),
+            });
+          } else if (txt === "GONE") {
+            // No exit file and the pid is gone: the wrapper died without
+            // recording a code (hard kill / crash). Converge the state anyway.
+            proc.exitEmitted = true;
+            this.outbox.emit("process.exited", {
+              process_id: proc.process_id,
+              exit_code: null,
+              note: "process vanished without recording an exit code",
+            });
+          }
         }
       }
       out.push(proc);

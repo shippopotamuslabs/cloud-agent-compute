@@ -36,8 +36,14 @@ export interface ProviderSession {
   bootstrapFilesDelivered?: boolean;
 }
 
+export type BootstrapExecutionStrategy = "detached" | "attached";
+
 export interface ComputeProvider {
   readonly name: string;
+  /** How clean-room bootstrap scripts execute on this provider (default: "detached"). */
+  readonly bootstrapStrategy?: BootstrapExecutionStrategy;
+  /** True when detached background processes need a daemon-held keepalive exec to receive CPU. */
+  readonly requiresBackgroundKeepalive?: boolean;
   /** False when the provider cannot be used right now (e.g. no credentials). */
   available(): boolean;
   /** Human-readable reason when unavailable. */
