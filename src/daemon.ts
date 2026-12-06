@@ -8,7 +8,8 @@ import { SessionAgent } from "./agent.js";
 import { LocalBroker, type Broker, type DlqEntry } from "./broker.js";
 import { Outbox } from "./outbox.js";
 import { EventPump } from "./pump.js";
-import { assertScriptHasNoSecrets, validateSetupScriptSize } from "./script-safety.js";
+import { makeBootstrapFile, PUBLISH_STRATEGY, runBootstrapScript } from "./env-bootstrap.js";
+import { assertScriptHasNoSecrets, redactSecrets, validateSetupScriptSize } from "./script-safety.js";
 import { EventStore, sha256Hex } from "./store.js";
 import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
@@ -43,6 +44,10 @@ export interface DaemonOptions {
   localProviderEnabled?: boolean;
   /** Optional wake webhook target (fire-and-forget POST on new wake records). */
   wakeWebhook?: WakeWebhookOptions;
+  /** Optional override for clean-room bootstrap script timeout (ms). */
+  bootstrapTimeoutMs?: number;
+  /** Optional override for clean-room bootstrap poll interval (ms). */
+  bootstrapPollIntervalMs?: number;
 }
 
 interface LiveSession {
@@ -75,9 +80,13 @@ export class Daemon {
   readonly tenantId: string;
   private providers = new Map<string, ComputeProvider>();
   private live = new Map<string, LiveSession>();
+  private bootstrapTimeoutMs?: number;
+  private bootstrapPollIntervalMs?: number;
 
   constructor(opts: DaemonOptions) {
     this.tenantId = opts.tenantId ?? DEFAULT_TENANT;
+    this.bootstrapTimeoutMs = opts.bootstrapTimeoutMs;
+    this.bootstrapPollIntervalMs = opts.bootstrapPollIntervalMs;
     this.store = new EventStore(join(opts.dataDir, "events.db"));
     this.broker = opts.broker ?? new LocalBroker(join(opts.dataDir, "broker.db"));
     this.pump = new EventPump(this.broker, this.store);
@@ -87,7 +96,6 @@ export class Daemon {
     this.wake.start();
     const local = new LocalProvider(
       join(opts.dataDir, "workspaces"),
-      join(opts.dataDir, "checkpoints"),
       opts.localProviderEnabled ?? true,
     );
     this.providers.set(local.name, local);
@@ -144,7 +152,8 @@ export class Daemon {
     // before the session starts. The Phase 1 "default" environment stays
     // implicitly published with no checkpoint (empty workspace), so the
     // skeleton loop keeps working with zero setup.
-    let checkpointRef: string | null = null;
+    let publishedScript: string | null = null;
+    let publishedSha: string | null = null;
     let env = this.store.getEnvironment(this.tenantId, environment);
     let providerName: string;
     if (environment === "default") {
@@ -156,13 +165,30 @@ export class Daemon {
         );
       }
       const envState = this.store.foldEnvironmentState(this.tenantId, environment);
-      if (!envState || envState.version < 1 || !envState.checkpoint_ref) {
+      if (
+        !envState ||
+        envState.version < 1 ||
+        envState.published_script === null ||
+        envState.published_script_sha256 === null ||
+        envState.published_script_revision === null
+      ) {
         throw new Error(
           `environment ${environment} is not published (status: ${envState?.status ?? "unknown"}); sessions can only start from a published environment`,
         );
       }
-      checkpointRef = envState.checkpoint_ref;
-      providerName = args.provider ?? env.provider;
+      const publishedProvider = envState.published_provider ?? envState.provider;
+      if (args.provider && args.provider !== publishedProvider) {
+        throw new Error(
+          `environment ${environment} was published for provider ${publishedProvider}, not ${args.provider}`,
+        );
+      }
+      const actualSha = sha256Hex(envState.published_script);
+      if (actualSha !== envState.published_script_sha256) {
+        throw new Error(`environment ${environment} published script sha256 mismatch`);
+      }
+      publishedScript = envState.published_script;
+      publishedSha = envState.published_script_sha256;
+      providerName = publishedProvider;
     }
     const provider = this.providers.get(providerName);
     if (!provider) throw new Error(`unknown provider: ${providerName}`);
@@ -174,17 +200,32 @@ export class Daemon {
     }
 
     const session_id = randomUUID();
+    const bootstrapNonce = randomUUID().replace(/-/g, "").slice(0, 12);
+    const bootstrapFile =
+      publishedScript !== null ? makeBootstrapFile(publishedScript, bootstrapNonce) : null;
     const providerSession = await provider.createSession({
       tenant_id: this.tenantId,
       session_id,
       environment,
       project,
+      ...(bootstrapFile ? { bootstrapFiles: [bootstrapFile] } : {}),
     });
     try {
-      // Restore BEFORE registering/starting the session: if the provider
-      // cannot restore (e.g. sprites checkpoints unsupported until live),
-      // the create fails cleanly and nothing half-exists.
-      if (checkpointRef) await provider.restoreWorkspace(providerSession, checkpointRef);
+      if (publishedScript !== null && publishedSha !== null && bootstrapFile) {
+        const res = await runBootstrapScript({
+          provider,
+          providerSession,
+          script: publishedScript,
+          expectedSha256: publishedSha,
+          bootstrapFile,
+          nonce: bootstrapNonce,
+          timeoutMs: this.bootstrapTimeoutMs,
+          pollIntervalMs: this.bootstrapPollIntervalMs,
+        });
+        if (!res.ok) {
+          throw new Error(res.error ?? `environment ${environment} bootstrap failed`);
+        }
+      }
     } catch (err) {
       await provider.destroySession(providerSession).catch(() => undefined);
       throw err;
@@ -366,13 +407,24 @@ export class Daemon {
   }
 
   /**
-   * Publish the environment: ONLY from the approved state (approval happens
-   * in the dashboard — see appendEnvDecision). Snapshots the setup session's
-   * workspace as the checkpoint for the new version and emits env.published.
-   * If the provider cannot snapshot (sprites until live), this fails and
-   * the environment stays approved — no fake publish.
+   * Publish the environment via clean-room verification: ONLY from the
+   * approved state. Provisions a fresh disposable VM on the environment's
+   * target provider, delivers the exact approved script (SHA-256 verified),
+   * runs it non-interactively with a scrubbed env (`bash -euo pipefail`,
+   * `DEBIAN_FRONTEND=noninteractive`), and destroys the verification VM in
+   * finally on every outcome. Emits env.published only on exit 0; failures
+   * emit env.publish_failed and keep status approved for retry.
    */
-  async publishEnvironment(sessionId: string): Promise<{ environment: string; version: number; checkpoint_ref: string; status: string }> {
+  async publishEnvironment(sessionId: string): Promise<{
+    environment: string;
+    version: number;
+    status: string;
+    provider: string;
+    strategy: string;
+    script_revision: number;
+    script_sha256: string;
+    verification_duration_ms: number;
+  }> {
     const live = this.setupSessionFor(sessionId);
     const name = live.environment;
     const envState = this.store.foldEnvironmentState(this.tenantId, name);
@@ -386,6 +438,12 @@ export class Daemon {
       throw new Error(`environment ${name} has no setup script to publish`);
     }
     assertScriptHasNoSecrets(envState.current_script);
+    validateSetupScriptSize(envState.current_script, {
+      tenantId: this.tenantId,
+      sessionId,
+      environment: name,
+      provider: envState.provider,
+    });
     const currentSha = sha256Hex(envState.current_script);
     if (
       envState.approved_script_revision !== envState.script_revision ||
@@ -395,22 +453,101 @@ export class Daemon {
         `environment ${name} approved script mismatch (approved rev ${envState.approved_script_revision}, current rev ${envState.script_revision})`,
       );
     }
+    const provider = this.providers.get(envState.provider);
+    if (!provider) throw new Error(`unknown provider: ${envState.provider}`);
+    if (!provider.available()) throw new Error(provider.unavailableReason() ?? `provider ${envState.provider} unavailable`);
+
+    const script = envState.current_script;
+    const scriptRevision = envState.script_revision;
     const version = envState.version + 1;
-    const snapshotId = `tenants/${this.tenantId}/environments/${name}/v${version}`;
-    const checkpointRef = await live.provider.snapshotWorkspace(live.providerSession, snapshotId);
-    live.agent.emitEvent("env.published", {
-      environment: name,
-      version,
-      checkpoint_ref: checkpointRef,
-      script: envState.current_script,
-      script_revision: envState.script_revision,
-      script_sha256: currentSha,
-      provider: envState.provider,
-    });
-    await live.agent.flushEvents();
-    await this.pump.drain();
-    this.store.updateEnvironmentCheckpoint(this.tenantId, name, checkpointRef);
-    return { environment: name, version, checkpoint_ref: checkpointRef, status: "published" };
+    const verifyNonce = randomUUID().replace(/-/g, "").slice(0, 12);
+    const bootstrapFile = makeBootstrapFile(script, verifyNonce);
+
+    let verifySession = null;
+    let failureRecorded = false;
+    try {
+      verifySession = await provider.createSession({
+        tenant_id: this.tenantId,
+        session_id: randomUUID(),
+        environment: name,
+        project: `${name}-verify`,
+        bootstrapFiles: [bootstrapFile],
+      });
+      const result = await runBootstrapScript({
+        provider,
+        providerSession: verifySession,
+        script,
+        expectedSha256: currentSha,
+        bootstrapFile,
+        nonce: verifyNonce,
+        timeoutMs: this.bootstrapTimeoutMs,
+        pollIntervalMs: this.bootstrapPollIntervalMs,
+      });
+      if (!result.ok) {
+        const errMsg = result.error ?? `clean-room publish verification failed (exit ${result.exitCode ?? "unknown"})`;
+        live.agent.emitEvent("env.publish_failed", {
+          environment: name,
+          provider: envState.provider,
+          script_revision: scriptRevision,
+          script_sha256: currentSha,
+          error: errMsg,
+          exit_code: result.exitCode,
+          duration_ms: result.durationMs,
+          timed_out: result.timedOut,
+        });
+        failureRecorded = true;
+        await live.agent.flushEvents();
+        await this.pump.drain();
+        throw new Error(errMsg);
+      }
+
+      live.agent.emitEvent("env.published", {
+        environment: name,
+        version,
+        script,
+        script_revision: scriptRevision,
+        script_sha256: currentSha,
+        provider: envState.provider,
+        strategy: PUBLISH_STRATEGY,
+        verification_duration_ms: result.durationMs,
+      });
+      await live.agent.flushEvents();
+      await this.pump.drain();
+      return {
+        environment: name,
+        version,
+        status: "published",
+        provider: envState.provider,
+        strategy: PUBLISH_STRATEGY,
+        script_revision: scriptRevision,
+        script_sha256: currentSha,
+        verification_duration_ms: result.durationMs,
+      };
+    } catch (err) {
+      // If an error occurred before env.publish_failed was emitted (e.g. VM
+      // provision or file delivery failed), record env.publish_failed so
+      // status stays approved and the dashboard displays the error.
+      if (!failureRecorded) {
+        const errMsg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
+        live.agent.emitEvent("env.publish_failed", {
+          environment: name,
+          provider: envState.provider,
+          script_revision: scriptRevision,
+          script_sha256: currentSha,
+          error: errMsg,
+          exit_code: null,
+          duration_ms: null,
+          timed_out: false,
+        });
+        await live.agent.flushEvents().catch(() => undefined);
+        await this.pump.drain().catch(() => undefined);
+      }
+      throw err;
+    } finally {
+      if (verifySession) {
+        await provider.destroySession(verifySession).catch(() => undefined);
+      }
+    }
   }
 
   /**

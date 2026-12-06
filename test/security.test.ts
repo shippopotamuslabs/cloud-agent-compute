@@ -29,7 +29,7 @@ test("F2: throttle is silent under the threshold, backs off exponentially, caps,
 test("F1: a disabled local provider reports unavailable and refuses to create sessions", async () => {
   const dir = mkdtempSync(join(tmpdir(), "cac-sec-"));
   try {
-    const p = new LocalProvider(join(dir, "ws"), join(dir, "ckpt"), false);
+    const p = new LocalProvider(join(dir, "ws"), false);
     assert.equal(p.available(), false);
     assert.match(p.unavailableReason() ?? "", /disabled/);
     await assert.rejects(

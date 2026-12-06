@@ -30,7 +30,7 @@
 import { readFileSync } from "node:fs";
 import type { ExecChannel } from "../channel.js";
 import type { ExecResult } from "../types.js";
-import type { ComputeProvider, ProviderSession, SessionSpec } from "./index.js";
+import type { BootstrapFile, ComputeProvider, ProviderSession, SessionSpec } from "./index.js";
 
 export interface SpritesOptions {
   token?: string;
@@ -215,6 +215,25 @@ class SpritesApi {
   }
 
   /**
+   * PUT /v1/sprites/{name}/fs/write?path=...&mode=...&mkdir=true
+   * Writes raw file bytes directly onto the Sprite filesystem.
+   */
+  async writeFile(name: string, path: string, content: string, mode = "0700"): Promise<void> {
+    const params = new URLSearchParams({ path, mode, mkdir: "true" });
+    const url = `${this.baseUrl}/v1/sprites/${encodeURIComponent(name)}/fs/write?${params.toString()}`;
+    const res = await this.fetchWithTimeout(url, {
+      method: "PUT",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: content,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`sprites: writeFile ${path} on ${name} failed: HTTP ${res.status}: ${text.slice(0, 300)}`);
+    }
+    await res.text().catch(() => undefined);
+  }
+
+  /**
    * POST /v1/sprites/{name}/exec with the command as repeated `cmd` query
    * parameters — argv is ["bash", "-c", command], matching the verified
    * helper, since this provider's channel runs shell command strings.
@@ -320,21 +339,9 @@ export class SpritesProvider implements ComputeProvider {
     await this.api.deleteSprite(session.provider_ref);
   }
 
-  // Phase 3 checkpoints: the Sprites API has checkpoint endpoints, but
-  // they are UNVERIFIED through this connector (see the connector doc's
-  // Limits section), so workspace snapshots stay UNSUPPORTED here until a
-  // live call proves their shape. These throw on purpose: reporting a
-  // checkpoint_ref that does not exist would fake a successful publish,
-  // which is worse than failing loudly.
-  async snapshotWorkspace(_session: ProviderSession, _snapshotId: string): Promise<string> {
-    throw new Error(
-      "sprites provider: workspace checkpoints unsupported until live-verified — the Sprites checkpoint endpoints are untested, so no checkpoint was taken",
-    );
-  }
-
-  async restoreWorkspace(_session: ProviderSession, _checkpointRef: string): Promise<void> {
-    throw new Error(
-      "sprites provider: workspace checkpoints unsupported until live-verified — the Sprites checkpoint endpoints are untested, so nothing was restored",
-    );
+  async writeBootstrapFile(session: ProviderSession, file: BootstrapFile): Promise<string> {
+    if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
+    await this.api.writeFile(session.provider_ref, file.path, file.content, file.mode ?? "0700");
+    return file.path;
   }
 }

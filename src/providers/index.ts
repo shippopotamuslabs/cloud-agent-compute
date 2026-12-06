@@ -3,17 +3,28 @@
 
 import type { ExecChannel } from "../channel.js";
 
+export interface BootstrapFile {
+  /** Absolute guest path for the bootstrap file (e.g. /tmp/.cac-bootstrap-<nonce>.sh). */
+  path: string;
+  content: string;
+  mode?: string;
+}
+
 export interface SessionSpec {
   tenant_id: string;
   session_id: string;
   environment: string;
   project: string;
+  /** Optional files staged at VM creation (e.g. Fly Machines config.files). */
+  bootstrapFiles?: BootstrapFile[];
 }
 
 export interface ProviderSession {
-  /** Provider-side reference (local: workdir path; sprites: sprite name). */
+  /** Provider-side reference (local: workdir path; sprites: sprite name; fly-machines: machine id). */
   provider_ref: string;
   channel: ExecChannel;
+  /** True when bootstrapFiles from SessionSpec were delivered natively at VM creation. */
+  bootstrapFilesDelivered?: boolean;
 }
 
 export interface ComputeProvider {
@@ -25,17 +36,8 @@ export interface ComputeProvider {
   createSession(spec: SessionSpec): Promise<ProviderSession>;
   destroySession(session: ProviderSession): Promise<void>;
   /**
-   * Phase 3: snapshot a session's workspace as an environment checkpoint,
-   * identified by `snapshotId` (a provider-opaque id chosen by the daemon).
-   * Returns the checkpoint_ref to record in the env.published event.
-   * Providers without a checkpoint capability must throw a clear
-   * "unsupported" error — never fake a checkpoint_ref.
+   * Deliver a bootstrap file (such as an approved environment setup script)
+   * into a provisioned session VM and return the guest path where it was placed.
    */
-  snapshotWorkspace(session: ProviderSession, snapshotId: string): Promise<string>;
-  /**
-   * Phase 3: restore a previously snapshotted checkpoint into a fresh
-   * session's workspace (called before the session starts). Same honesty
-   * rule as snapshotWorkspace: unsupported means throw, not silently skip.
-   */
-  restoreWorkspace(session: ProviderSession, checkpointRef: string): Promise<void>;
+  writeBootstrapFile(session: ProviderSession, file: BootstrapFile): Promise<string>;
 }

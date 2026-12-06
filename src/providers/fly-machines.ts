@@ -21,9 +21,11 @@
 // network calls unless both a token and CAC_FLY_MACHINES_APP are configured.
 
 import { readFileSync } from "node:fs";
+import { posix as pathPosix } from "node:path";
+import { shq } from "../agent.js";
 import type { ExecChannel } from "../channel.js";
 import type { ExecResult } from "../types.js";
-import type { ComputeProvider, ProviderSession, SessionSpec } from "./index.js";
+import type { BootstrapFile, ComputeProvider, ProviderSession, SessionSpec } from "./index.js";
 
 export interface FlyMachinesOptions {
   token?: string;
@@ -80,16 +82,19 @@ class FlyMachinesApi {
     cpuKind: string;
     cpus: number;
     memoryMb: number;
+    files?: Array<{ guest_path: string; raw_value: string }>;
   }): Promise<MachineRecord> {
+    const config: Record<string, unknown> = {
+      image: spec.image,
+      init: { cmd: ["sleep", "infinity"] },
+      guest: { cpu_kind: spec.cpuKind, cpus: spec.cpus, memory_mb: spec.memoryMb },
+      auto_destroy: false,
+      ...(spec.files && spec.files.length > 0 ? { files: spec.files } : {}),
+    };
     const body: Record<string, unknown> = {
       name: spec.name,
       ...(spec.region ? { region: spec.region } : {}),
-      config: {
-        image: spec.image,
-        init: { cmd: ["sleep", "infinity"] },
-        guest: { cpu_kind: spec.cpuKind, cpus: spec.cpus, memory_mb: spec.memoryMb },
-        auto_destroy: false,
-      },
+      config,
     };
     const res = await this.requestJson("POST", "", body);
     if (res.status < 200 || res.status >= 300) {
@@ -233,6 +238,10 @@ export class FlyMachinesProvider implements ComputeProvider {
 
   async createSession(spec: SessionSpec): Promise<ProviderSession> {
     if (!this.api) throw new Error(this.reason ?? "fly-machines provider unavailable");
+    const files = spec.bootstrapFiles?.map((f) => ({
+      guest_path: f.path,
+      raw_value: Buffer.from(f.content, "utf8").toString("base64"),
+    }));
     const machine = await this.api.createMachine({
       name: machineNameFor(spec),
       region: this.region,
@@ -240,6 +249,7 @@ export class FlyMachinesProvider implements ComputeProvider {
       cpuKind: this.cpuKind,
       cpus: this.cpus,
       memoryMb: this.memoryMb,
+      files,
     });
     try {
       await this.api.waitStarted(machine.id, machine.instance_id);
@@ -248,7 +258,11 @@ export class FlyMachinesProvider implements ComputeProvider {
       if (mk.exit_code !== 0) {
         throw new Error(`fly-machines: could not create workspace in ${machine.id}: ${mk.stderr.slice(0, 300)}`);
       }
-      return { provider_ref: machine.id, channel };
+      return {
+        provider_ref: machine.id,
+        channel,
+        bootstrapFilesDelivered: Boolean(files && files.length > 0),
+      };
     } catch (err) {
       await this.api.deleteMachine(machine.id).catch(() => {});
       throw err;
@@ -260,11 +274,16 @@ export class FlyMachinesProvider implements ComputeProvider {
     await this.api.deleteMachine(session.provider_ref);
   }
 
-  async snapshotWorkspace(_session: ProviderSession, _snapshotId: string): Promise<string> {
-    throw new Error("fly-machines provider: workspace checkpoints unsupported");
-  }
-
-  async restoreWorkspace(_session: ProviderSession, _checkpointRef: string): Promise<void> {
-    throw new Error("fly-machines provider: workspace checkpoints unsupported");
+  async writeBootstrapFile(session: ProviderSession, file: BootstrapFile): Promise<string> {
+    const dir = pathPosix.dirname(file.path);
+    const mode = file.mode ?? "0700";
+    const res = await session.channel.run(
+      `mkdir -p ${shq(dir)} && base64 -d > ${shq(file.path)} && chmod ${shq(mode)} ${shq(file.path)}`,
+      { input: Buffer.from(file.content, "utf8").toString("base64") },
+    );
+    if (res.exit_code !== 0) {
+      throw new Error(`fly-machines: writeBootstrapFile ${file.path} failed: ${res.stderr.slice(0, 300)}`);
+    }
+    return file.path;
   }
 }

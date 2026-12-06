@@ -108,9 +108,6 @@ test("fly-machines provider speaks the live-verified API shape (mock server)", {
     const stdinRes = await session.channel.run("cat", { input: "from-stdin\n" });
     assert.equal(stdinRes.stdout, "from-stdin\n");
 
-    await assert.rejects(() => p.snapshotWorkspace(session, "snap-1"), /unsupported/i);
-    await assert.rejects(() => p.restoreWorkspace(session, "snap-1"), /unsupported/i);
-
     await p.destroySession(session);
 
     const createReq = seen.find((r) => r.method === "POST" && r.url === "/v1/apps/cac-app/machines");
@@ -135,6 +132,24 @@ test("fly-machines provider speaks the live-verified API shape (mock server)", {
     const delReq = seen.find((r) => r.method === "DELETE");
     assert.ok(delReq);
     assert.equal(delReq.url, "/v1/apps/cac-app/machines/mach_123?force=true");
+
+    // Bootstrap files passed at createSession go into config.files as base64 raw_value
+    const bsSession = await p.createSession({
+      tenant_id: "default",
+      session_id: "abcdef12-abcd-4abc-8abc-0123456789ab",
+      environment: "my-env",
+      project: "mock",
+      bootstrapFiles: [{ path: "/tmp/.cac-bs.sh", content: "#!/bin/bash\necho ok\n", mode: "0700" }],
+    });
+    assert.equal(bsSession.bootstrapFilesDelivered, true);
+    const bsCreate = seen.filter((r) => r.method === "POST" && r.url === "/v1/apps/cac-app/machines")[1];
+    assert.deepEqual((bsCreate.body as any).config.files, [
+      {
+        guest_path: "/tmp/.cac-bs.sh",
+        raw_value: Buffer.from("#!/bin/bash\necho ok\n", "utf8").toString("base64"),
+      },
+    ]);
+    await p.destroySession(bsSession);
   } finally {
     server.close();
   }

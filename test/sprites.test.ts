@@ -98,6 +98,10 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
         } else {
           res.end(framed({}, 0));
         }
+      } else if (req.method === "PUT" && url.pathname.endsWith("/fs/write")) {
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ ok: true }));
       } else if (req.method === "DELETE" && url.pathname.startsWith("/v1/sprites/")) {
         res.statusCode = 204;
         res.end();
@@ -134,6 +138,13 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
     assert.equal(list.sprites[0].name, "cac-sean-x");
     assert.equal((list.org as { name: string }).name, "test-org");
 
+    const written = await p.writeBootstrapFile(session, {
+      path: "/tmp/.cac-bootstrap-test.sh",
+      content: "#!/bin/bash\necho hi\n",
+      mode: "0700",
+    });
+    assert.equal(written, "/tmp/.cac-bootstrap-test.sh");
+
     await p.destroySession(session);
 
     // Create: POST /v1/sprites with a JSON {"name": ...} body — never PUT.
@@ -142,7 +153,7 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
     assert.equal(create.auth, "Bearer test-token");
     assert.deepEqual(JSON.parse(create.body), { name: session.provider_ref });
     assert.equal(
-      seen.some((r) => r.method === "PUT"),
+      seen.some((r) => r.method === "PUT" && !new URL(r.url, "http://x").pathname.endsWith("/fs/write")),
       false,
       "provider must not use the PUT create shape (404 live)",
     );
@@ -161,6 +172,15 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
     assert.equal(argv[1], "-c");
     assert.match(argv[2], /echo hello/);
     assert.equal(exec.body, "", "exec sends no JSON command body");
+
+    // Write: PUT /v1/sprites/{name}/fs/write?path=...&mode=0700&mkdir=true
+    const fsWrite = seen.find((r) => r.method === "PUT" && new URL(r.url, "http://x").pathname.endsWith("/fs/write"));
+    assert.ok(fsWrite, "bootstrap file delivered via PUT /fs/write");
+    const fsWriteUrl = new URL(fsWrite.url, "http://x");
+    assert.equal(fsWriteUrl.searchParams.get("path"), "/tmp/.cac-bootstrap-test.sh");
+    assert.equal(fsWriteUrl.searchParams.get("mode"), "0700");
+    assert.equal(fsWriteUrl.searchParams.get("mkdir"), "true");
+    assert.equal(fsWrite.body, "#!/bin/bash\necho hi\n");
 
     // Delete: DELETE /v1/sprites/{name}.
     const del = seen.find((r) => r.method === "DELETE");
