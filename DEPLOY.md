@@ -72,3 +72,25 @@ Sprites token.
 
 Once this Machine is verified, the `cac-daemon` Sprite from step 1 is
 dead scaffolding — Tensor deletes it and its `daemon` service.
+
+## Step 4: Cloudflare Queues broker
+
+The daemon's event bus can run through Cloudflare Queues instead of the
+local SQLite broker. Non-secret config lives in fly.toml [env]:
+
+- `CAC_BROKER=cloudflare`
+- `CAC_CF_ACCOUNT_ID` — the Cloudflare account id
+- `CAC_CF_QUEUE_ID` — the `cac-events` queue id
+- `CAC_CF_DLQ_ID` — the `cac-events-dlq` queue id
+
+The API token is a secret (Account > Queues > Edit on the one account):
+
+```
+fly secrets set CAC_CF_API_TOKEN=<value> -a browntown-cac-daemon
+```
+
+Boot logs print `[cac] broker: cloudflare-queues` when active. Removing
+`CAC_BROKER` (or setting it to anything else) falls back to the local
+broker on the next deploy. The two queues and the http_pull consumer
+(max_retries 3, dead_letter_queue cac-events-dlq) are created once via
+the Cloudflare API; see the goal status file for the recorded ids.

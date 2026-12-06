@@ -32,7 +32,7 @@ test("dashboard: token auth, folds served, intent note appends exactly one event
       { text: "ship it", status: "pending" },
     ]);
     agent.postMessage("dashboard test session");
-    agent.flushEvents();
+    await agent.flushEvents();
     await daemon.flushEvents();
     const execRes = await agent.exec("echo from-session");
     assert.equal(execRes.exit_code, 0);

@@ -25,6 +25,8 @@ import { SpritesProvider } from "./providers/sprites.js";
 export interface DaemonOptions {
   dataDir: string;
   tenantId?: string;
+  /** Broker override (step 4: Cloudflare Queues). Defaults to the local SQLite broker. */
+  broker?: Broker;
 }
 
 interface LiveSession {
@@ -60,7 +62,7 @@ export class Daemon {
   constructor(opts: DaemonOptions) {
     this.tenantId = opts.tenantId ?? DEFAULT_TENANT;
     this.store = new EventStore(join(opts.dataDir, "events.db"));
-    this.broker = new LocalBroker(join(opts.dataDir, "broker.db"));
+    this.broker = opts.broker ?? new LocalBroker(join(opts.dataDir, "broker.db"));
     this.pump = new EventPump(this.broker, this.store);
     // Phase 4: the wake engine backfills from the persisted log and then
     // follows newly persisted events, writing durable wake records.
@@ -162,7 +164,7 @@ export class Daemon {
     const agent = new SessionAgent(providerSession.channel, outbox, session_id);
     this.live.set(session_id, { agent, provider, providerSession, kind: "run", environment });
     agent.emitCreated({ environment, project, provider: providerName, kind: "run" });
-    agent.flushEvents();
+    await agent.flushEvents();
     await this.pump.drain();
     return { session_id, environment, project, provider: providerName, workdir: providerSession.channel.workdir };
   }
@@ -240,7 +242,7 @@ export class Daemon {
     this.live.set(session_id, { agent, provider, providerSession, kind: "setup", environment: name });
     agent.emitCreated({ environment: name, project: name, provider: providerName, kind: "setup" });
     agent.emitEvent("env.setup_started", { environment: name, provider: providerName });
-    agent.flushEvents();
+    await agent.flushEvents();
     await this.pump.drain();
     return { session_id, environment: name, provider: providerName };
   }
@@ -256,7 +258,7 @@ export class Daemon {
     const envState = this.store.foldEnvironmentState(this.tenantId, name);
     const revision = (envState?.script_revision ?? 0) + 1;
     live.agent.emitEvent("env.script_updated", { environment: name, script, script_revision: revision });
-    live.agent.flushEvents();
+    await live.agent.flushEvents();
     await this.pump.drain();
     this.store.updateEnvironmentScript(this.tenantId, name, script);
     return { environment: name, script_revision: revision, status: "draft" };
@@ -278,7 +280,7 @@ export class Daemon {
       script: envState.current_script,
       script_revision: envState.script_revision,
     });
-    live.agent.flushEvents();
+    await live.agent.flushEvents();
     await this.pump.drain();
     return { environment: name, status: "pending_approval", script_revision: envState.script_revision };
   }
@@ -310,7 +312,7 @@ export class Daemon {
       script: envState.current_script,
       script_revision: envState.script_revision,
     });
-    live.agent.flushEvents();
+    await live.agent.flushEvents();
     await this.pump.drain();
     this.store.updateEnvironmentCheckpoint(this.tenantId, name, checkpointRef);
     return { environment: name, version, checkpoint_ref: checkpointRef, status: "published" };
@@ -337,7 +339,7 @@ export class Daemon {
     const live = this.live.get(setupSessionId);
     if (live) {
       ev = live.agent.emitEvent(type, { environment: name, source: "dashboard" });
-      live.agent.flushEvents();
+      await live.agent.flushEvents();
     } else {
       ev = {
         tenant_id: this.tenantId,
@@ -347,7 +349,7 @@ export class Daemon {
         ts: new Date().toISOString(),
         payload: { environment: name, source: "dashboard" },
       };
-      this.broker.publish(ev);
+      await this.broker.publish(ev);
     }
     await this.pump.drain();
     const persisted = this.store
@@ -369,7 +371,7 @@ export class Daemon {
     const live = this.live.get(sessionId);
     if (!live) throw new Error(`no live session ${sessionId}`);
     live.agent.emitState("stopped");
-    live.agent.flushEvents();
+    await live.agent.flushEvents();
     await this.pump.drain();
     await live.provider.destroySession(live.providerSession);
     this.live.delete(sessionId);
@@ -408,7 +410,7 @@ export class Daemon {
     const live = this.live.get(sessionId);
     if (live) {
       ev = live.agent.emitIntentNote(trimmed);
-      live.agent.flushEvents();
+      await live.agent.flushEvents();
     } else {
       ev = {
         tenant_id: this.tenantId,
@@ -418,7 +420,7 @@ export class Daemon {
         ts: new Date().toISOString(),
         payload: { text: trimmed, source: "dashboard" },
       };
-      this.broker.publish(ev);
+      await this.broker.publish(ev);
     }
     await this.pump.drain();
     const persisted = this.store
@@ -442,7 +444,7 @@ export class Daemon {
     const live = this.live.get(sessionId);
     if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
     const ev = emit(live.agent);
-    live.agent.flushEvents();
+    await live.agent.flushEvents();
     await this.pump.drain();
     const persisted = this.store
       .getEvents(this.tenantId, sessionId)
@@ -505,7 +507,7 @@ export class Daemon {
   }
 
   /** Dead-lettered broker messages for the tenant (dashboard system section). */
-  listDlq(): DlqEntry[] {
+  async listDlq(): Promise<DlqEntry[]> {
     return this.broker.listDlq(this.tenantId);
   }
 

@@ -10,13 +10,45 @@
 // (the token is exchanged for an HttpOnly cookie and stripped from the URL).
 
 import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { Daemon } from "./daemon.js";
 import { McpServer } from "./mcp.js";
 import { startDashboard, type RunningDashboard } from "./dashboard.js";
+import { CloudflareQueuesBroker } from "./cf-broker.js";
+import type { Broker } from "./broker.js";
+
+// Broker selection (step 4): CAC_BROKER=cloudflare routes the event bus
+// through Cloudflare Queues; anything else keeps the local SQLite broker.
+// Cloudflare config comes from the environment; the token may also be
+// read from a file (CAC_CF_TOKEN_FILE) like the Sprites credential.
+function buildBroker(): { broker: Broker | undefined; label: string } {
+  if (process.env.CAC_BROKER !== "cloudflare") return { broker: undefined, label: "local" };
+  const token =
+    process.env.CAC_CF_API_TOKEN ??
+    (process.env.CAC_CF_TOKEN_FILE ? readFileSync(process.env.CAC_CF_TOKEN_FILE, "utf8").trim() : undefined);
+  const accountId = process.env.CAC_CF_ACCOUNT_ID;
+  const queueId = process.env.CAC_CF_QUEUE_ID;
+  if (!token || !accountId || !queueId) {
+    throw new Error(
+      "CAC_BROKER=cloudflare requires CAC_CF_API_TOKEN (or CAC_CF_TOKEN_FILE), CAC_CF_ACCOUNT_ID and CAC_CF_QUEUE_ID",
+    );
+  }
+  return {
+    broker: new CloudflareQueuesBroker({
+      accountId,
+      queueId,
+      dlqId: process.env.CAC_CF_DLQ_ID,
+      token,
+    }),
+    label: "cloudflare-queues",
+  };
+}
 
 const dataDir = process.env.CAC_DATA_DIR ?? join(process.cwd(), ".data");
-const daemon = new Daemon({ dataDir });
+const { broker, label: brokerLabel } = buildBroker();
+const daemon = new Daemon({ dataDir, broker });
 daemon.start();
+process.stderr.write(`[cac] broker: ${brokerLabel}\n`);
 
 for (const p of daemon.providerStatus()) {
   process.stderr.write(

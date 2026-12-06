@@ -62,7 +62,7 @@ test("wake: waiting/note/complete each wake exactly once; ordinary events never 
     await call("session.post_message", { session_id: sid, text: "narrating" });
     const agent = daemon.agentFor(sid);
     agent.emitEvent("session.heartbeat", {});
-    agent.flushEvents();
+    await agent.flushEvents();
     await daemon.flushEvents();
     assert.equal(wakes().length, 0, "tool calls / todos / messages / heartbeats never wake");
 
@@ -113,7 +113,7 @@ test("wake: waiting/note/complete each wake exactly once; ordinary events never 
     // ---- (a) redelivery of the triggering event: no second record ----
     const completedEvent = daemon.store.getEvents("test-tenant", sid).find((e) => e.type === "session.completed")!;
     const eventCount = daemon.store.countEvents("test-tenant", sid);
-    daemon.broker.publish(completedEvent); // same tenant/session/seq, delivered again
+    await daemon.broker.publish(completedEvent); // same tenant/session/seq, delivered again
     await daemon.pump.drain();
     assert.equal(daemon.store.countEvents("test-tenant", sid), eventCount, "redelivery folds as a duplicate");
     assert.equal(wakes().length, 3, "redelivery produced no second wake record");
@@ -231,9 +231,9 @@ test("hook feed + CLI --once delivers exactly once; DLQ exposed by /api/system b
       ts: new Date().toISOString(),
       payload: { junk: true },
     };
-    daemon.broker.publish(poison);
+    await daemon.broker.publish(poison);
     await daemon.pump.drain();
-    assert.equal(daemon.broker.listDlq("test-tenant").length, 1);
+    assert.equal((await daemon.broker.listDlq("test-tenant")).length, 1);
 
     const sysNoTok = await fetch(`${base}/api/system`);
     assert.equal(sysNoTok.status, 401, "/api/system requires the token");

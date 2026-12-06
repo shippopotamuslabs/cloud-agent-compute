@@ -41,16 +41,16 @@ function ev(seq: number, type: string, payload: Record<string, unknown> = {}): S
 test("poison event lands in the DLQ after max attempts; valid events still persist", async () => {
   const { store, broker, pump } = makeWorld();
   try {
-    broker.publish(ev(1, "session.created", { environment: "default", project: "broker-test", provider: "local" }));
-    broker.publish(ev(2, "bogus.type", { junk: true })); // fails store validation every time
-    broker.publish(ev(3, "message.posted", { text: "still delivered" }));
+    await broker.publish(ev(1, "session.created", { environment: "default", project: "broker-test", provider: "local" }));
+    await broker.publish(ev(2, "bogus.type", { junk: true })); // fails store validation every time
+    await broker.publish(ev(3, "message.posted", { text: "still delivered" }));
     await pump.drain();
 
-    assert.equal(broker.pendingCount(), 0, "queue fully consumed");
+    assert.equal(await broker.pendingCount(), 0, "queue fully consumed");
     const types = store.getEvents(TENANT, SID).map((e) => e.type);
     assert.deepEqual(types, ["session.created", "message.posted"]);
 
-    const dlq = broker.listDlq(TENANT);
+    const dlq = await broker.listDlq(TENANT);
     assert.equal(dlq.length, 1, "exactly one dead-lettered message");
     assert.equal(dlq[0].type, "bogus.type");
     assert.equal(dlq[0].seq, 2);
@@ -65,16 +65,16 @@ test("poison event lands in the DLQ after max attempts; valid events still persi
 test("unacked message is redelivered after its lease expires", async () => {
   const { store, broker, pump } = makeWorld(50); // 50 ms lease
   try {
-    broker.publish(ev(1, "session.created", { environment: "default", project: "broker-test", provider: "local" }));
-    const first = broker.receive(1);
+    await broker.publish(ev(1, "session.created", { environment: "default", project: "broker-test", provider: "local" }));
+    const first = await broker.receive(1);
     assert.equal(first.length, 1);
     // Simulate a consumer crash: no ack, no nack. While leased, nothing to get.
-    assert.equal(broker.receive(1).length, 0);
+    assert.equal((await broker.receive(1)).length, 0);
     // After the lease expires the pump can pick it up, persist it, and ack.
     await new Promise((r) => setTimeout(r, 70));
     await pump.drain();
     assert.equal(store.countEvents(TENANT, SID), 1);
-    assert.equal(broker.pendingCount(), 0);
+    assert.equal(await broker.pendingCount(), 0);
   } finally {
     broker.close();
     store.close();
@@ -85,12 +85,12 @@ test("duplicate delivery folds harmlessly (appendEvent reports duplicate)", asyn
   const { store, broker, pump } = makeWorld();
   try {
     const event = ev(1, "session.created", { environment: "default", project: "broker-test", provider: "local" });
-    broker.publish(event);
-    broker.publish(event); // same tenant/session/seq delivered twice
+    await broker.publish(event);
+    await broker.publish(event); // same tenant/session/seq delivered twice
     await pump.drain();
     assert.equal(store.countEvents(TENANT, SID), 1, "stored exactly once");
-    assert.equal(broker.pendingCount(), 0, "both deliveries acked");
-    assert.equal(broker.listDlq(TENANT).length, 0);
+    assert.equal(await broker.pendingCount(), 0, "both deliveries acked");
+    assert.equal((await broker.listDlq(TENANT)).length, 0);
     assert.equal(store.appendEvent(event), "duplicate");
   } finally {
     broker.close();

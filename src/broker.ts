@@ -1,9 +1,9 @@
 // Broker: the delivery contract from design doc §7, behind an interface so
-// Cloudflare Queues can implement the same contract later without touching
-// the daemon or the agents.
+// Cloudflare Queues can implement the same contract without touching the
+// daemon or the agents.
 //
 // Contract:
-//  - publish() durably enqueues a message before returning.
+//  - publish() durably enqueues a message before resolving.
 //  - receive() leases messages (they become invisible to other consumers
 //    until the lease expires). An unacked message whose lease expires is
 //    redelivered — at-least-once delivery.
@@ -11,6 +11,11 @@
 //    been persisted to the event store.
 //  - nack() records a failed attempt. After maxAttempts failures the message
 //    moves to the dead-letter queue (DLQ) instead of looping forever.
+//
+// Step 4: the interface is async. The local broker is SQLite and resolves
+// immediately; Cloudflare Queues is an HTTP API and cannot. delivery_id is
+// a string: locally it is the queue row id, on Cloudflare it is the pull
+// lease_id.
 
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
@@ -18,7 +23,7 @@ import { dirname } from "node:path";
 import type { SessionEvent } from "./types.js";
 
 export interface Delivery {
-  delivery_id: number;
+  delivery_id: string;
   attempts: number;
   message: SessionEvent;
 }
@@ -35,15 +40,15 @@ export interface DlqEntry {
 }
 
 export interface Broker {
-  publish(msg: SessionEvent): void;
+  publish(msg: SessionEvent): Promise<void>;
   /** Lease up to `max` available messages. Leased messages are not re-delivered until their lease expires. */
-  receive(max: number): Delivery[];
-  ack(deliveryId: number): void;
+  receive(max: number): Promise<Delivery[]>;
+  ack(deliveryId: string): Promise<void>;
   /** Record a processing failure. Returns "redeliver" or "dead_lettered". */
-  nack(deliveryId: number, error: string): "redeliver" | "dead_lettered";
+  nack(deliveryId: string, error: string): Promise<"redeliver" | "dead_lettered">;
   /** Count of messages neither acked nor dead-lettered. */
-  pendingCount(): number;
-  listDlq(tenantId: string): DlqEntry[];
+  pendingCount(): Promise<number>;
+  listDlq(tenantId: string): Promise<DlqEntry[]>;
   close(): void;
 }
 
@@ -90,7 +95,7 @@ export class LocalBroker implements Broker {
     `);
   }
 
-  publish(msg: SessionEvent): void {
+  async publish(msg: SessionEvent): Promise<void> {
     this.db
       .prepare(
         `INSERT INTO queue (tenant_id, session_id, seq, type, ts, payload) VALUES (?, ?, ?, ?, ?, ?)`,
@@ -98,7 +103,7 @@ export class LocalBroker implements Broker {
       .run(msg.tenant_id, msg.session_id, msg.seq, String(msg.type), msg.ts, JSON.stringify(msg.payload ?? {}));
   }
 
-  receive(max: number): Delivery[] {
+  async receive(max: number): Promise<Delivery[]> {
     const now = Date.now();
     const rows = this.db
       .prepare(
@@ -120,7 +125,7 @@ export class LocalBroker implements Broker {
     return rows.map((r) => {
       lease.run(now + this.leaseMs, r.id);
       return {
-        delivery_id: r.id,
+        delivery_id: String(r.id),
         attempts: r.attempts,
         message: {
           tenant_id: r.tenant_id,
@@ -134,14 +139,15 @@ export class LocalBroker implements Broker {
     });
   }
 
-  ack(deliveryId: number): void {
-    this.db.prepare(`DELETE FROM queue WHERE id = ?`).run(deliveryId);
+  async ack(deliveryId: string): Promise<void> {
+    this.db.prepare(`DELETE FROM queue WHERE id = ?`).run(Number(deliveryId));
   }
 
-  nack(deliveryId: number, error: string): "redeliver" | "dead_lettered" {
+  async nack(deliveryId: string, error: string): Promise<"redeliver" | "dead_lettered"> {
+    const id = Number(deliveryId);
     const row = this.db
       .prepare(`SELECT tenant_id, session_id, seq, type, payload, attempts FROM queue WHERE id = ?`)
-      .get(deliveryId) as
+      .get(id) as
       | { tenant_id: string; session_id: string; seq: number; type: string; payload: string; attempts: number }
       | undefined;
     if (!row) return "redeliver"; // already acked/gone; nothing to do
@@ -153,21 +159,21 @@ export class LocalBroker implements Broker {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(row.tenant_id, row.session_id, row.seq, row.type, row.payload, attempts, error, new Date().toISOString());
-      this.db.prepare(`DELETE FROM queue WHERE id = ?`).run(deliveryId);
+      this.db.prepare(`DELETE FROM queue WHERE id = ?`).run(id);
       return "dead_lettered";
     }
     this.db
       .prepare(`UPDATE queue SET attempts = ?, leased_until = NULL, last_error = ? WHERE id = ?`)
-      .run(attempts, error, deliveryId);
+      .run(attempts, error, id);
     return "redeliver";
   }
 
-  pendingCount(): number {
+  async pendingCount(): Promise<number> {
     const row = this.db.prepare(`SELECT COUNT(*) AS n FROM queue`).get() as { n: number };
     return Number(row.n);
   }
 
-  listDlq(tenantId: string): DlqEntry[] {
+  async listDlq(tenantId: string): Promise<DlqEntry[]> {
     const rows = this.db
       .prepare(
         `SELECT tenant_id, session_id, seq, type, payload, attempts, last_error, dead_lettered_at

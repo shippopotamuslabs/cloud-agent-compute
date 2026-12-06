@@ -20,14 +20,14 @@ export class EventPump {
   ) {}
 
   /** Process one batch. Returns the number of deliveries handled. */
-  pumpOnce(max = 100): number {
-    const deliveries = this.broker.receive(max);
+  async pumpOnce(max = 100): Promise<number> {
+    const deliveries = await this.broker.receive(max);
     for (const d of deliveries) {
       try {
         this.store.appendEvent(d.message); // "appended" or "duplicate" — both are success
-        this.broker.ack(d.delivery_id);
+        await this.broker.ack(d.delivery_id);
       } catch (err) {
-        this.broker.nack(d.delivery_id, err instanceof Error ? err.message : String(err));
+        await this.broker.nack(d.delivery_id, err instanceof Error ? err.message : String(err));
       }
     }
     return deliveries.length;
@@ -36,8 +36,8 @@ export class EventPump {
   /** Pump until the queue is empty (bounded, for tests and shutdown). */
   async drain(maxRounds = 200): Promise<void> {
     for (let i = 0; i < maxRounds; i++) {
-      const n = this.pumpOnce();
-      if (n === 0 && this.broker.pendingCount() === 0) return;
+      const n = await this.pumpOnce();
+      if (n === 0 && (await this.broker.pendingCount()) === 0) return;
       if (n === 0) await new Promise((r) => setTimeout(r, 5));
     }
   }
@@ -45,12 +45,9 @@ export class EventPump {
   start(): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      try {
-        this.pumpOnce();
-      } catch {
-        // Consumer loop must not die on a single bad batch; failures are
-        // per-delivery (nack/DLQ), anything escaping here is retried next tick.
-      }
+      // Consumer loop must not die on a single bad batch; failures are
+      // per-delivery (nack/DLQ), anything escaping here is retried next tick.
+      void this.pumpOnce().catch(() => {});
     }, this.intervalMs);
     this.timer.unref();
   }

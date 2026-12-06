@@ -65,8 +65,8 @@ export class SessionAgent {
     return this.outbox.emit(type, payload);
   }
 
-  flushEvents(): void {
-    this.outbox.flush();
+  async flushEvents(): Promise<void> {
+    await this.outbox.flush();
   }
 
   // ---- tool-call wrapper ----

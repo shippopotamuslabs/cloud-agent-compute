@@ -229,7 +229,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
 
         // ---- Phase 4: system section data (broker DLQ, read-only) ----
         if (req.method === "GET" && path === "/api/system") {
-          const dlq = daemon.listDlq();
+          const dlq = await daemon.listDlq();
           sendJson(res, 200, { dlq_count: dlq.length, dlq });
           return;
         }
