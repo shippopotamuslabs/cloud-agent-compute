@@ -20,13 +20,15 @@ import {
 } from "./types.js";
 import type { ComputeProvider, ProviderSession } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
-import { SpritesProvider } from "./providers/sprites.js";
+import { SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
 
 export interface DaemonOptions {
   dataDir: string;
   tenantId?: string;
   /** Broker override (step 4: Cloudflare Queues). Defaults to the local SQLite broker. */
   broker?: Broker;
+  /** Sprites provider options (e.g. loaded from cac.json). */
+  sprites?: SpritesOptions;
 }
 
 interface LiveSession {
@@ -70,7 +72,7 @@ export class Daemon {
     this.wake.start();
     const local = new LocalProvider(join(opts.dataDir, "workspaces"), join(opts.dataDir, "checkpoints"));
     this.providers.set(local.name, local);
-    const sprites = new SpritesProvider();
+    const sprites = new SpritesProvider(opts.sprites);
     this.providers.set(sprites.name, sprites);
   }
 
