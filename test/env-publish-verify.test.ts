@@ -1,0 +1,317 @@
+// Tests for Workstream 3: Clean-room verification at env.publish across
+// local, mock Sprites, and mock Fly Machines providers, plus failure/timeout
+// handling with zero leaked VMs and transient retry.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer, type Server } from "node:http";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Daemon } from "../src/daemon.js";
+import { McpServer } from "../src/mcp.js";
+import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
+import { sha256Hex } from "../src/store.js";
+
+const TOKEN = "pub-verify-token";
+
+function parseTool(result: any): any {
+  const text = result.content?.[0]?.text ?? "";
+  if (result.isError) throw new Error(text);
+  return JSON.parse(text);
+}
+
+function framed(chunks: { stdout?: string; stderr?: string }, exitCode: number): Buffer {
+  const parts: Buffer[] = [];
+  if (chunks.stdout) parts.push(Buffer.from([0x01]), Buffer.from(chunks.stdout, "utf8"));
+  if (chunks.stderr) parts.push(Buffer.from([0x02]), Buffer.from(chunks.stderr, "utf8"));
+  parts.push(Buffer.from([0x03, exitCode]));
+  return Buffer.concat(parts);
+}
+
+test("local clean-room publish verifies in scrubbed fresh session, cleans up VM, and handles transient failure + timeout", { timeout: 60_000 }, async () => {
+  process.env.CAC_VERIFY_HOST_LEAK_GUARD = "must-not-appear-in-verify";
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-pub-local-"));
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "test-tenant",
+    bootstrapTimeoutMs: 1_500,
+    bootstrapPollIntervalMs: 50,
+  });
+  daemon.start();
+  const mcp = new McpServer(daemon);
+  let dash: RunningDashboard | null = null;
+  try {
+    dash = await startDashboard(daemon, { token: TOKEN, port: 0 });
+    const base = `http://127.0.0.1:${dash.port}`;
+    const headers = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
+
+    // 1. Transient failure (nonzero exit + secret in stderr tail) leaves status approved and leaks zero VMs, then retry succeeds
+    const s1 = parseTool(await mcp.callTool("env.setup_start", { environment: "retry-env" }));
+    const flagFile = join(dataDir, "transient-pass-flag");
+    const transientScript = [
+      "#!/bin/bash",
+      `if [ ! -f '${flagFile}' ]; then`,
+      '  printf "fatal: ghp_%s failed\\n" "FakeStderrLeakToken0123456789abcdef" >&2',
+      "  exit 17",
+      "fi",
+      'test "$DEBIAN_FRONTEND" = "noninteractive"',
+      'test -z "${CAC_VERIFY_HOST_LEAK_GUARD:-}"',
+      "echo verified > verified.txt",
+    ].join("\n");
+    const set1 = parseTool(await mcp.callTool("env.set_script", { session_id: s1.session_id, script: transientScript }));
+    await mcp.callTool("env.request_approval", { session_id: s1.session_id });
+    const app1 = await fetch(`${base}/api/environments/retry-env/approve`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ script_revision: set1.script_revision, script_sha256: set1.script_sha256 }),
+    });
+    assert.equal(app1.status, 201);
+    await app1.text();
+
+    const failPub: any = await mcp.callTool("env.publish", { session_id: s1.session_id });
+    assert.equal(failPub.isError, true, "failing verification rejects env.publish");
+    const failText = String(failPub.content[0].text);
+    assert.match(failText, /exited 17/);
+    assert.equal(
+      failText.includes("ghp_FakeStderrLeakToken0123456789abcdef"),
+      false,
+      "stderr tail redacts secret-shaped tokens",
+    );
+
+    const afterFail = parseTool(await mcp.callTool("env.get", { environment: "retry-env" }));
+    assert.equal(afterFail.status, "approved", "status stays approved after transient failure");
+    assert.equal(afterFail.version, 0, "failed verification leaves env unpublished");
+    assert.ok(afterFail.last_publish_error);
+    assert.equal(afterFail.last_publish_error.exit_code, 17);
+    assert.equal(
+      afterFail.last_publish_error.message.includes("ghp_FakeStderrLeakToken0123456789abcdef"),
+      false,
+      "persisted error redacts secrets",
+    );
+
+    // Only the live setup session directory exists under sessions/ (zero leaked verify dirs)
+    const sessionsDir = join(dataDir, "workspaces", "tenants", "test-tenant", "sessions");
+    assert.deepEqual(readdirSync(sessionsDir), [s1.session_id]);
+
+    // Retry succeeds once transient condition clears
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(flagFile, "ok", "utf8");
+    const okPub = parseTool(await mcp.callTool("env.publish", { session_id: s1.session_id }));
+    assert.equal(okPub.version, 1);
+    assert.equal(okPub.status, "published");
+    assert.equal(okPub.strategy, "clean-room-replay");
+    assert.equal(okPub.provider, "local");
+    assert.equal(okPub.script_revision, 1);
+    assert.equal(okPub.script_sha256, sha256Hex(transientScript));
+    assert.ok(okPub.verification_duration_ms >= 0);
+
+    const afterOk = parseTool(await mcp.callTool("env.get", { environment: "retry-env" }));
+    assert.equal(afterOk.status, "published");
+    assert.equal(afterOk.last_publish_error, null);
+    assert.equal(afterOk.published_strategy, "clean-room-replay");
+    assert.deepEqual(readdirSync(sessionsDir), [s1.session_id], "verification VM destroyed after success");
+    await mcp.callTool("session.stop", { session_id: s1.session_id });
+    assert.deepEqual(readdirSync(sessionsDir), []);
+
+    // 2. Timeout failure destroys verification VM and leaves env unpublished
+    const s2 = parseTool(await mcp.callTool("env.setup_start", { environment: "timeout-env" }));
+    const slowScript = "#!/bin/bash\nsleep 10\n";
+    const set2 = parseTool(await mcp.callTool("env.set_script", { session_id: s2.session_id, script: slowScript }));
+    await mcp.callTool("env.request_approval", { session_id: s2.session_id });
+    const app2 = await fetch(`${base}/api/environments/timeout-env/approve`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ script_revision: set2.script_revision, script_sha256: set2.script_sha256 }),
+    });
+    assert.equal(app2.status, 201);
+    await app2.text();
+
+    const timeoutPub: any = await mcp.callTool("env.publish", { session_id: s2.session_id });
+    assert.equal(timeoutPub.isError, true);
+    assert.match(String(timeoutPub.content[0].text), /timed out/i);
+    assert.deepEqual(readdirSync(sessionsDir), [s2.session_id], "timed-out verification VM destroyed");
+    const afterTimeout = parseTool(await mcp.callTool("env.get", { environment: "timeout-env" }));
+    assert.equal(afterTimeout.status, "approved");
+    assert.equal(afterTimeout.version, 0);
+    await mcp.callTool("session.stop", { session_id: s2.session_id });
+    assert.equal(existsSync(join(dataDir, "checkpoints")), false, "no checkpoint directory used");
+  } finally {
+    delete process.env.CAC_VERIFY_HOST_LEAK_GUARD;
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("mock sprites and fly-machines clean-room publish verification delivers script and destroys verification VM", { timeout: 60_000 }, async () => {
+  const liveSprites = new Map<string, { files: Map<string, string>; cleaned: boolean }>();
+  const liveMachines = new Map<string, { files: Map<string, string>; cleaned: boolean }>();
+  let failSpriteVerify = false;
+
+  const spriteServer: Server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c as Buffer));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      const u = new URL(req.url!, "http://127.0.0.1");
+      if (req.method === "POST" && u.pathname === "/v1/sprites") {
+        const name = (JSON.parse(body) as { name: string }).name;
+        liveSprites.set(name, { files: new Map(), cleaned: false });
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ name, status: "running" }));
+      } else if (req.method === "PUT" && u.pathname.endsWith("/fs/write")) {
+        const name = decodeURIComponent(u.pathname.split("/")[3]);
+        const path = u.searchParams.get("path") ?? "";
+        const sprite = liveSprites.get(name);
+        if (sprite) sprite.files.set(path, body);
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ ok: true }));
+      } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
+        const name = decodeURIComponent(u.pathname.split("/")[3]);
+        const shell = u.searchParams.getAll("cmd")[2] ?? "";
+        const sprite = liveSprites.get(name);
+        res.setHeader("Content-Type", "application/octet-stream");
+        if (shell.includes("setsid bash -c")) {
+          res.end(framed({ stdout: "4321\n" }, 0));
+        } else if (shell.includes('echo "EXIT')) {
+          res.end(framed({ stdout: `EXIT ${failSpriteVerify ? 22 : 0}\n` }, 0));
+        } else if (shell.includes("tail -c")) {
+          res.end(framed({ stdout: failSpriteVerify ? "mock sprite stderr failure\n" : "" }, 0));
+        } else if (shell.includes("rm -rf --")) {
+          if (sprite) sprite.cleaned = true;
+          res.end(framed({}, 0));
+        } else {
+          res.end(framed({}, 0));
+        }
+      } else if (req.method === "DELETE" && u.pathname.startsWith("/v1/sprites/")) {
+        const name = decodeURIComponent(u.pathname.split("/")[3]);
+        liveSprites.delete(name);
+        res.statusCode = 204;
+        res.end();
+      } else {
+        res.statusCode = 404;
+        res.end("{}");
+      }
+    });
+  });
+
+  let machineSeq = 0;
+  const flyServer: Server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c as Buffer));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw ? JSON.parse(raw) : undefined;
+      const u = new URL(req.url!, "http://127.0.0.1");
+      res.setHeader("Content-Type", "application/json");
+      if (req.method === "POST" && u.pathname === "/v1/apps/cac-app/machines") {
+        const id = `mach_${++machineSeq}`;
+        const files = new Map<string, string>();
+        for (const f of (body as any).config?.files ?? []) {
+          files.set(f.guest_path, Buffer.from(f.raw_value, "base64").toString("utf8"));
+        }
+        liveMachines.set(id, { files, cleaned: false });
+        res.end(JSON.stringify({ id, instance_id: `inst_${machineSeq}`, state: "created" }));
+      } else if (req.method === "GET" && u.pathname.endsWith("/wait")) {
+        res.end(JSON.stringify({ ok: true, state: "started" }));
+      } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
+        const id = decodeURIComponent(u.pathname.split("/")[4]);
+        const cmd = ((body as any).command ?? [])[2] ?? "";
+        const mach = liveMachines.get(id);
+        if (cmd.includes("setsid bash -c")) {
+          res.end(JSON.stringify({ stdout: "5555\n", stderr: "", exit_code: 0 }));
+        } else if (cmd.includes('echo "EXIT')) {
+          res.end(JSON.stringify({ stdout: "EXIT 0\n", stderr: "", exit_code: 0 }));
+        } else if (cmd.includes("rm -rf --")) {
+          if (mach) mach.cleaned = true;
+          res.end(JSON.stringify({ stdout: "", stderr: "", exit_code: 0 }));
+        } else {
+          res.end(JSON.stringify({ stdout: "", stderr: "", exit_code: 0 }));
+        }
+      } else if (req.method === "DELETE" && u.pathname.startsWith("/v1/apps/cac-app/machines/")) {
+        const id = decodeURIComponent(u.pathname.split("/")[5]);
+        liveMachines.delete(id);
+        res.end(JSON.stringify({ ok: true }));
+      } else {
+        res.statusCode = 404;
+        res.end("{}");
+      }
+    });
+  });
+
+  await new Promise<void>((r) => spriteServer.listen(0, "127.0.0.1", r));
+  await new Promise<void>((r) => flyServer.listen(0, "127.0.0.1", r));
+  const spritePort = (spriteServer.address() as { port: number }).port;
+  const flyPort = (flyServer.address() as { port: number }).port;
+
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-pub-cloud-"));
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "test-tenant",
+    localProviderEnabled: false,
+    sprites: { token: "sp-tok", baseUrl: `http://127.0.0.1:${spritePort}` },
+    flyMachines: { token: "fl-tok", app: "cac-app", baseUrl: `http://127.0.0.1:${flyPort}` },
+    bootstrapPollIntervalMs: 25,
+  });
+  daemon.start();
+  const mcp = new McpServer(daemon);
+  let dash: RunningDashboard | null = null;
+  try {
+    dash = await startDashboard(daemon, { token: TOKEN, port: 0 });
+    const base = `http://127.0.0.1:${dash.port}`;
+    const headers = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
+
+    // Sprites failure + retry success
+    const spSetup = parseTool(await mcp.callTool("env.setup_start", { environment: "sp-env", provider: "sprites" }));
+    const spScript = "#!/bin/bash\napt-get update\n";
+    const spSet = parseTool(await mcp.callTool("env.set_script", { session_id: spSetup.session_id, script: spScript }));
+    await mcp.callTool("env.request_approval", { session_id: spSetup.session_id });
+    const spApp = await fetch(`${base}/api/environments/sp-env/approve`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ script_revision: spSet.script_revision, script_sha256: spSet.script_sha256 }),
+    });
+    assert.equal(spApp.status, 201);
+    await spApp.text();
+
+    failSpriteVerify = true;
+    const spFail: any = await mcp.callTool("env.publish", { session_id: spSetup.session_id });
+    assert.equal(spFail.isError, true);
+    assert.equal(liveSprites.size, 1, "only setup sprite remains; verify sprite destroyed on failure");
+
+    failSpriteVerify = false;
+    const spOk = parseTool(await mcp.callTool("env.publish", { session_id: spSetup.session_id }));
+    assert.equal(spOk.version, 1);
+    assert.equal(spOk.provider, "sprites");
+    assert.equal(liveSprites.size, 1, "verify sprite destroyed after success");
+    await mcp.callTool("session.stop", { session_id: spSetup.session_id });
+    assert.equal(liveSprites.size, 0);
+
+    // Fly Machines success (script delivered via config.files)
+    const flSetup = parseTool(await mcp.callTool("env.setup_start", { environment: "fl-env", provider: "fly-machines" }));
+    const flScript = "#!/bin/bash\necho fly-ok\n";
+    const flSet = parseTool(await mcp.callTool("env.set_script", { session_id: flSetup.session_id, script: flScript }));
+    await mcp.callTool("env.request_approval", { session_id: flSetup.session_id });
+    const flApp = await fetch(`${base}/api/environments/fl-env/approve`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ script_revision: flSet.script_revision, script_sha256: flSet.script_sha256 }),
+    });
+    assert.equal(flApp.status, 201);
+    await flApp.text();
+
+    const flOk = parseTool(await mcp.callTool("env.publish", { session_id: flSetup.session_id }));
+    assert.equal(flOk.version, 1);
+    assert.equal(flOk.provider, "fly-machines");
+    assert.equal(liveMachines.size, 1, "only setup machine remains; verify machine destroyed");
+    await mcp.callTool("session.stop", { session_id: flSetup.session_id });
+    assert.equal(liveMachines.size, 0);
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    spriteServer.close();
+    flyServer.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

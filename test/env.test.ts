@@ -72,17 +72,22 @@ test("phase 3: setup sessions, dashboard approval gate, publish, checkpoint rest
     assert.equal(setupState.kind, "setup", "setup session carries kind=setup");
     assert.equal(setupState.environment, "test-env");
 
-    // Build the environment's content in the naked workspace.
-    await call("session.write", { session_id: setupSid, path: "tool-marker.txt", content: "installed\n" });
-    await call("session.write", { session_id: setupSid, path: "bin/faketool", content: "#!/bin/sh\necho fake-tool\n" });
-    await call("session.exec", { session_id: setupSid, command: "chmod +x bin/faketool" });
-    // Runtime state that must NOT leak into the checkpoint.
-    await call("session.write", { session_id: setupSid, path: ".cac-runtime/junk.txt", content: "junk" });
+    // Write an untracked file in the setup workspace to prove it does NOT
+    // leak into published run sessions (clean-room script replay only).
+    await call("session.write", { session_id: setupSid, path: "setup-only-untracked.txt", content: "untracked\n" });
 
     // Script revisions are versioned.
-    const rev1 = await call("env.set_script", { session_id: setupSid, script: "#!/bin/sh\n# v1: install faketool\n" });
+    const rev1 = await call("env.set_script", { session_id: setupSid, script: "#!/bin/sh\n# v1: placeholder\n" });
     assert.equal(rev1.script_revision, 1);
-    const rev2 = await call("env.set_script", { session_id: setupSid, script: "#!/bin/sh\n# v2: install faketool + marker\n" });
+    const v2Script = [
+      "#!/bin/bash",
+      "printf 'installed\\n' > tool-marker.txt",
+      "mkdir -p bin",
+      "printf '#!/bin/sh\\necho fake-tool\\n' > bin/faketool",
+      "chmod +x bin/faketool",
+      "",
+    ].join("\n");
+    const rev2 = await call("env.set_script", { session_id: setupSid, script: v2Script });
     assert.equal(rev2.script_revision, 2);
 
     // ---- (d) session.create against a draft environment fails ----
@@ -98,12 +103,12 @@ test("phase 3: setup sessions, dashboard approval gate, publish, checkpoint rest
     assert.equal(req.status, "pending_approval");
     const pending = await call("env.get", { environment: "test-env" });
     assert.equal(pending.status, "pending_approval");
-    assert.equal(pending.current_script, "#!/bin/sh\n# v2: install faketool + marker\n");
+    assert.equal(pending.current_script, v2Script);
     assert.equal(pending.script_history.length, 2);
     assert.equal(envEvents("test-env", "env.approval_requested").length, 1);
     assert.equal(
       envEvents("test-env", "env.approval_requested")[0].payload.script,
-      "#!/bin/sh\n# v2: install faketool + marker\n",
+      v2Script,
       "approval request carries the current script",
     );
 
@@ -148,32 +153,37 @@ test("phase 3: setup sessions, dashboard approval gate, publish, checkpoint rest
     const approved = await call("env.get", { environment: "test-env" });
     assert.equal(approved.status, "approved");
 
-    // ---- (b, part 2) publish succeeds after dashboard approval ----
+    // ---- (b, part 2) publish succeeds after dashboard approval via clean-room verification ----
     const pub = await call("env.publish", { session_id: setupSid });
     assert.equal(pub.version, 1);
     assert.equal(pub.status, "published");
-    assert.match(pub.checkpoint_ref, /test-env\/v1$/);
+    assert.equal(pub.strategy, "clean-room-replay");
+    assert.equal(pub.script_revision, 2);
+    assert.equal(pub.script_sha256, req.script_sha256);
+    assert.equal(typeof pub.verification_duration_ms, "number");
     const published = await call("env.get", { environment: "test-env" });
     assert.equal(published.status, "published");
     assert.equal(published.version, 1);
+    assert.equal(published.published_script, v2Script);
+    assert.equal(published.published_script_sha256, req.script_sha256);
     assert.equal(published.script_history[0].published_as_version, null, "rev 1 was never published");
     assert.equal(published.script_history[1].published_as_version, 1, "rev 2 published as v1");
 
-    // Stop the setup session: its workspace is destroyed, the checkpoint must survive.
+    // Stop the setup session: its workspace is destroyed, published script survives in event log.
     await call("session.stop", { session_id: setupSid });
 
-    // ---- (c) a run session from the published environment sees the checkpoint ----
+    // ---- (c) a run session from the published environment replays the exact script ----
     const consumer = await call("session.create", { environment: "test-env", project: "consumer" });
     const marker = await call("session.read", { session_id: consumer.session_id, path: "tool-marker.txt" });
     assert.equal(marker, "installed\n");
     const toolOut = await call("session.exec", { session_id: consumer.session_id, command: "./bin/faketool" });
     assert.equal(toolOut.exit_code, 0);
     assert.match(toolOut.stdout, /fake-tool/);
-    const junkCheck = await call("session.exec", {
+    const leakCheck = await call("session.exec", {
       session_id: consumer.session_id,
-      command: "test ! -e .cac-runtime/junk.txt",
+      command: "test ! -e setup-only-untracked.txt",
     });
-    assert.equal(junkCheck.exit_code, 0, ".cac-runtime is excluded from checkpoints");
+    assert.equal(leakCheck.exit_code, 0, "untracked setup workspace files never leak into run sessions");
     await call("session.stop", { session_id: consumer.session_id });
 
     // ---- reject path: back to draft, publish refused, env events reach SSE ----

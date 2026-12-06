@@ -201,7 +201,7 @@ const TOOLS = [
   {
     name: "env.publish",
     description:
-      "Phase 3 (setup sessions only): publish the environment at a new version. Only callable when the environment is in 'approved' state (dashboard approval). Snapshots the setup session's workspace as the version's checkpoint; run sessions then restore it on session.create.",
+      "Phase 3 (setup sessions only): publish the environment at a new version by verifying the approved setup script on a fresh disposable VM (clean-room replay). Only callable when the environment is in 'approved' state.",
     inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"] },
   },
   {
@@ -211,7 +211,7 @@ const TOOLS = [
   },
   {
     name: "env.get",
-    description: "Phase 3: full folded state of one environment: status, published version, checkpoint ref, current setup script, and the full script history (each revision, and which environment version it was published as).",
+    description: "Phase 3: full folded state of one environment: status, published version, published script, current setup script, last publish error, and script history.",
     inputSchema: {
       type: "object",
       properties: { environment: { type: "string" } },
