@@ -15,6 +15,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { McpServer } from "./mcp.js";
+import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
@@ -37,20 +38,25 @@ export async function handleMcpHttpRequest(
   token: string,
   req: IncomingMessage,
   res: ServerResponse,
+  throttle?: AuthThrottle,
 ): Promise<void> {
   if (req.method !== "POST") {
     sendJson(res, 405, { error: "method not allowed: the MCP endpoint takes POST" });
     return;
   }
   if (!bearerMatches(req, token)) {
+    // Log only the PRESENTED header's shape; the expected credential's
+    // fingerprint would be an offline brute-force oracle (audit F5).
     const fp = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 8);
     const header = req.headers.authorization ?? "";
     process.stderr.write(
-      `[cac] mcp 401: auth=${header ? `present len${header.length} fp${fp(header)}` : "absent"} expected=len${token.length + 7} fp${fp(`Bearer ${token}`)}\n`,
+      `[cac] mcp 401: auth=${header ? `present len${header.length} fp${fp(header)}` : "absent"}\n`,
     );
+    if (throttle) await sleep(throttle.recordFailure(clientKey(req, "mcp")));
     sendJson(res, 401, { error: "unauthorized: mcp token required" });
     return;
   }
+  throttle?.recordSuccess(clientKey(req, "mcp"));
 
   const chunks: Buffer[] = [];
   let size = 0;
