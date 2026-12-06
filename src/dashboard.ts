@@ -23,11 +23,11 @@
 //    delivered after the hook has surfaced it.
 //  - Live updates are server-sent events pushed at the moment an event is
 //    PERSISTED (EventStore.onAppend), not polled from the raw queue.
-//  - Auth: a static bearer token from CAC_DASHBOARD_TOKEN, checked on
-//    every route. No token configured => the dashboard is not started at
-//    all (see index.ts). Browsers get the token once via ?token=... which
-//    sets an HttpOnly cookie (EventSource cannot set headers); API
-//    clients use the Authorization header.
+//  - Auth: a static bearer password from CAC_DASHBOARD_PASSWORD (or deprecated
+//    CAC_DASHBOARD_TOKEN), checked on every route. No password configured =>
+//    the dashboard is not started at all (see index.ts). Browsers get the
+//    password once via ?token=... which sets an HttpOnly cookie (EventSource
+//    cannot set headers); API clients use the Authorization header.
 //
 // Dependency-free: node:http + one inline HTML page (no frameworks).
 

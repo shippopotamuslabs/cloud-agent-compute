@@ -7,10 +7,10 @@
 // the daemon's tool surface (all state lives in the event store, keyed by
 // session_id arguments, not by transport connections).
 //
-// Auth is a dedicated bearer token (CAC_MCP_TOKEN), deliberately separate
-// from the dashboard password: the dashboard credential can only look, the
-// MCP credential can drive. Constant-time comparison, and a rejection logs
-// shapes only, never values.
+// Auth is a dedicated bearer password (CAC_MCP_PASSWORD, or deprecated
+// CAC_MCP_TOKEN), deliberately separate from the dashboard password: the
+// dashboard credential can only look, the MCP credential can drive.
+// Constant-time comparison, and a rejection logs shapes only, never values.
 
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
