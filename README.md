@@ -16,9 +16,10 @@ and wake notifications (both a polling CLI and an HMAC-signed webhook) notify
 the agent when a session finishes, fails, or parks itself waiting for a human
 decision.
 
-The agent is the only driver. The dashboard never dispatches work; its only
-inputs are intent notes for the agent and approve/reject decisions on
-environment setup scripts.
+The agent drives all coding work inside sessions. The dashboard lets you
+inspect sessions, environments, and broker health, leave intent notes,
+approve/reject/publish environments, stop active sessions, and archive or
+restore finished records via append-only events.
 
 ```
             MCP (stdio or HTTPS + bearer)
@@ -464,13 +465,15 @@ File operations are scoped to the session workspace; absolute paths and
 session gets exactly what its environment's published checkpoint
 contains.
 
-Dashboard routes: `GET /` and `GET /sessions/<id>` (UI),
-`GET /api/sessions`, `GET /api/sessions/<id>`, `GET /api/environments`,
-`GET /api/system` (DLQ view), `GET /api/events` (SSE), plus the only two
-inputs — `POST /api/sessions/<id>/notes` (intent note) and
-`POST /api/environments/<name>/approve|reject` — and the machine-only
-hook feed `GET /api/wake`, `POST /api/wake/<id>/delivered`. Every other
-write returns 405.
+Dashboard routes: `GET /`, `GET /sessions/<id>`, `GET /environments`,
+`GET /environments/<name>`, and `GET /system` (UI), `GET /api/sessions`,
+`GET /api/sessions/<id>`, `GET /api/sessions/<id>/events`,
+`GET /api/environments`, `GET /api/environments/<name>`,
+`GET /api/system` (overview, providers, wakes, DLQ), `GET /api/events` (SSE),
+management writes `POST /api/sessions/<id>/notes|stop|archive|unarchive` and
+`POST /api/environments/<name>/approve|reject|publish|archive|unarchive`, and
+the machine-only hook feed `GET /api/wake`, `POST /api/wake/<id>/delivered`.
+Every other write returns 405.
 
 ## Design invariants
 

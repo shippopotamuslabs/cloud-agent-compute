@@ -117,6 +117,7 @@ test("dashboard and login page apply dark/light gospel palette, glass header, an
     assert.ok(dashHtml.includes("bottom-nav") && dashHtml.includes("blur(20px)"), "mobile bottom glass nav bar");
     assert.ok(dashHtml.includes('id="toast-host"'), "toast host container");
     assert.ok(dashHtml.includes('action="/logout"') && dashHtml.includes("Sign out"), "hash mode renders Sign out button");
+    assert.ok(dashHtml.includes('<span class="sub">Session log</span>'), "clean Wumbo subtitle");
 
     // Legacy token mode omits Sign out button
     const legacyDash = await startDashboard(daemon, { token: "legacy-ui-tok", port: 0 });

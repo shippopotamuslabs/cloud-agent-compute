@@ -70,9 +70,12 @@ What binds this repo:
   triggering event. Heartbeats and ordinary tool calls never wake.
 - **tenant_id everywhere.** One tenant today; the column keeps
   multi-tenancy an auth refactor, not a data migration.
-- **The dashboard is read-only** apart from three inputs: the intent
-  note, environment approve/reject, and the wake delivered-marking.
-  Any new mutating route needs the owner's explicit approval first.
+- **The dashboard is event-sourced** with explicit management routes:
+  intent notes (`notes`), session `stop`/`archive`/`unarchive`,
+  environment `approve`/`reject`/`publish`/`archive`/`unarchive`, and
+  the wake delivered-marking. Any new mutating route needs the owner's
+  explicit approval first, and `CAC_WAKE_TOKEN` remains scoped strictly
+  to the wake feed.
 - **Zero runtime dependencies.** Node builtins only (`node:sqlite`,
   `node:http`, `node:crypto`). A change that adds a dependency is
   wrong by definition here.
@@ -113,7 +116,8 @@ What binds this repo:
   Queues implementation.
 - `src/providers/` — one file per compute provider behind the shared
   provider interface (local, sprites, fly-machines).
-- `src/dashboard.ts` — HTTP surface: dashboard, login, wake feed.
+- `src/dashboard.ts`, `src/dashboard-client.ts`, `src/dashboard-styles.ts`,
+  `src/dashboard-format.ts` — HTTP surface, Gospel UI shell, tokens, and pure formatters.
 - `src/mcp.ts`, `src/mcp-http.ts` — the MCP tool surface (stdio + HTTP).
 - `src/agent.ts` — the in-session agent; every tool call becomes events.
 - `src/config.ts` — the one config loader (env over cac.json).

@@ -65,7 +65,7 @@ ${DASHBOARD_CSS}
 <a class="skip-link" href="#main">Skip to content</a>
 <header>
   <span class="brand">CAC</span>
-  <span class="sub">Session harness</span>
+  <span class="sub">Session log</span>
   <nav aria-label="Primary">
     <a id="nav-sessions" href="/">Sessions<span id="nav-badge-sessions" class="nav-badge" hidden></span></a>
     <a id="nav-envs" href="/environments">Environments<span id="nav-badge-envs" class="nav-badge" hidden></span></a>
