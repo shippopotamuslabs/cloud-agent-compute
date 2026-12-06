@@ -19,6 +19,7 @@ import {
   type SessionEvent,
   type SessionKind,
   type SessionState,
+  type SessionStatus,
   type WakeRecord,
 } from "./types.js";
 import type { BootstrapFile, ComputeProvider, ProviderSession } from "./providers/index.js";
@@ -84,6 +85,9 @@ export function validateEnvironmentName(name: unknown): string {
 
 export class EnvDecisionConflictError extends Error {}
 export class EnvDecisionValidationError extends Error {}
+export class SessionManagementConflictError extends Error {}
+export class EnvManagementConflictError extends Error {}
+export class EnvManagementValidationError extends Error {}
 
 export class Daemon {
   readonly store: EventStore;
@@ -91,6 +95,7 @@ export class Daemon {
   readonly pump: EventPump;
   readonly wake: WakeEngine;
   readonly tenantId: string;
+  readonly startedAt = new Date().toISOString();
   private providers = new Map<string, ComputeProvider>();
   private live = new Map<string, LiveSession>();
   private publishingEnvs = new Map<string, ActivePublish>();
@@ -220,6 +225,9 @@ export class Daemon {
         throw new Error(
           `environment ${environment} is not published (status: ${envState?.status ?? "unknown"}); sessions can only start from a published environment`,
         );
+      }
+      if (envState.archived) {
+        throw new Error(`environment ${environment} is archived; unarchive it before starting sessions`);
       }
       const publishedProvider = envState.published_provider ?? envState.provider;
       if (args.provider && args.provider !== publishedProvider) {
@@ -1118,6 +1126,167 @@ export class Daemon {
     return this.store.listEnvironmentStates(this.tenantId);
   }
 
+  /** Publish an approved environment from the dashboard, bound to expected revision + sha256. */
+  async publishEnvironmentFromDashboard(
+    name: string,
+    expected?: { script_revision?: number; script_sha256?: string },
+  ) {
+    const envState = this.store.foldEnvironmentState(this.tenantId, name);
+    if (!envState) throw new Error(`unknown environment ${name}`);
+    if (envState.archived) {
+      throw new EnvManagementConflictError("unarchive this environment before publishing");
+    }
+    if (
+      !expected ||
+      typeof expected.script_revision !== "number" ||
+      !Number.isInteger(expected.script_revision) ||
+      expected.script_revision < 1 ||
+      typeof expected.script_sha256 !== "string" ||
+      !/^[a-f0-9]{64}$/.test(expected.script_sha256)
+    ) {
+      throw new EnvDecisionValidationError("publish requires script_revision and script_sha256");
+    }
+    if (this.publishingEnvs.has(name) || envState.status === "publishing") {
+      throw new EnvDecisionConflictError(`environment ${name} is already publishing`);
+    }
+    if (envState.status !== "approved") {
+      throw new EnvDecisionConflictError(`environment ${name} is not approved (status: ${envState.status})`);
+    }
+    if (
+      envState.approved_script_revision !== expected.script_revision ||
+      envState.approved_script_sha256 !== expected.script_sha256
+    ) {
+      throw new EnvDecisionConflictError(`approved script for ${name} changed; reload before publishing`);
+    }
+    if (!envState.setup_session_id) {
+      throw new Error(`environment ${name} has no setup session`);
+    }
+    return await this.publishEnvironment(envState.setup_session_id);
+  }
+
+  /** Archive or unarchive a named environment via an append-only env.* event. */
+  async setEnvironmentArchived(name: string, archived: boolean): Promise<SessionEvent> {
+    if (name === "default") {
+      throw new EnvManagementValidationError("the default environment cannot be archived");
+    }
+    const envState = this.store.foldEnvironmentState(this.tenantId, name);
+    if (!envState) throw new Error(`unknown environment ${name}`);
+    if (archived) {
+      if (this.publishingEnvs.has(name) || envState.status === "publishing") {
+        throw new EnvManagementConflictError("wait for publish verification to finish before archiving");
+      }
+      for (const l of this.live.values()) {
+        if (l.kind === "setup" && l.environment === name) {
+          throw new EnvManagementConflictError(`stop the active setup session for ${name} before archiving`);
+        }
+      }
+      if (envState.archived) {
+        throw new EnvManagementConflictError(`environment ${name} is already archived`);
+      }
+    } else {
+      if (!envState.archived) {
+        throw new EnvManagementConflictError(`environment ${name} is not archived`);
+      }
+    }
+    if (!envState.setup_session_id) {
+      throw new EnvManagementValidationError(`environment ${name} has no setup session to record archive state`);
+    }
+    return await this.emitEnvEvent(envState.setup_session_id, archived ? "env.archived" : "env.unarchived", {
+      environment: name,
+      source: "dashboard",
+    });
+  }
+
+  isSessionLive(sessionId: string): boolean {
+    return this.live.has(sessionId);
+  }
+
+  liveSessionCount(): number {
+    return this.live.size;
+  }
+
+  getSessionEvents(sessionId: string): SessionEvent[] | null {
+    if (!this.store.sessionExists(this.tenantId, sessionId)) return null;
+    return this.store.getEvents(this.tenantId, sessionId);
+  }
+
+  /** Stop a live session (tearing down its VM) or reconcile a non-live active session to stopped. */
+  async stopSessionFromDashboard(
+    sessionId: string,
+  ): Promise<{ stopped: true; was_live: boolean; status: SessionStatus }> {
+    if (!this.store.sessionExists(this.tenantId, sessionId)) {
+      throw new Error(`unknown session ${sessionId}`);
+    }
+    if (this.live.has(sessionId)) {
+      await this.stopSession(sessionId);
+      const after = this.getState(sessionId);
+      return { stopped: true, was_live: true, status: after?.status ?? "stopped" };
+    }
+    const state = this.getState(sessionId)!;
+    if (state.status === "done" || state.status === "failed" || state.status === "stopped") {
+      throw new SessionManagementConflictError(`session ${sessionId} is already ${state.status}`);
+    }
+    await this.pump.drain();
+    const ev: SessionEvent = {
+      tenant_id: this.tenantId,
+      session_id: sessionId,
+      seq: this.store.lastSeq(this.tenantId, sessionId) + 1,
+      type: "session.state_changed",
+      ts: new Date().toISOString(),
+      payload: { status: "stopped", source: "dashboard", reason: "reconciled after restart" },
+    };
+    await this.broker.publish(ev);
+    await this.pump.drain();
+    const persisted = this.store
+      .getEvents(this.tenantId, sessionId)
+      .some((e) => e.seq === ev.seq && e.type === "session.state_changed");
+    if (!persisted) throw new Error("stop event was not persisted (broker delivery failed)");
+    return { stopped: true, was_live: false, status: "stopped" };
+  }
+
+  /** Archive or unarchive a terminal session via an append-only event. */
+  async setSessionArchived(sessionId: string, archived: boolean): Promise<SessionEvent> {
+    if (!this.store.sessionExists(this.tenantId, sessionId)) {
+      throw new Error(`unknown session ${sessionId}`);
+    }
+    const state = this.getState(sessionId)!;
+    if (archived) {
+      if (
+        this.live.has(sessionId) ||
+        state.status === "provisioning" ||
+        state.status === "running" ||
+        state.status === "idle" ||
+        state.status === "waiting"
+      ) {
+        throw new SessionManagementConflictError("stop this session before archiving it");
+      }
+      if (state.archived) {
+        throw new SessionManagementConflictError(`session ${sessionId} is already archived`);
+      }
+    } else {
+      if (!state.archived) {
+        throw new SessionManagementConflictError(`session ${sessionId} is not archived`);
+      }
+    }
+    await this.pump.drain();
+    const type = archived ? ("session.archived" as const) : ("session.unarchived" as const);
+    const ev: SessionEvent = {
+      tenant_id: this.tenantId,
+      session_id: sessionId,
+      seq: this.store.lastSeq(this.tenantId, sessionId) + 1,
+      type,
+      ts: new Date().toISOString(),
+      payload: { source: "dashboard" },
+    };
+    await this.broker.publish(ev);
+    await this.pump.drain();
+    const persisted = this.store
+      .getEvents(this.tenantId, sessionId)
+      .some((e) => e.seq === ev.seq && e.type === type);
+    if (!persisted) throw new Error(`${type} event was not persisted (broker delivery failed)`);
+    return ev;
+  }
+
   async stopSession(sessionId: string): Promise<void> {
     const live = this.live.get(sessionId);
     if (!live) throw new Error(`no live session ${sessionId}`);
@@ -1258,6 +1427,11 @@ export class Daemon {
   /** Undelivered wake records, oldest first — the hook feed. */
   listPendingWakes(): WakeRecord[] {
     return this.store.listWakeRecords(this.tenantId, { undeliveredOnly: true });
+  }
+
+  /** All wake records for the tenant, oldest first (dashboard system feed). */
+  listAllWakeRecords(): WakeRecord[] {
+    return this.store.listWakeRecords(this.tenantId);
   }
 
   /** Mark one wake record delivered (hook CLI, after surfacing it). */

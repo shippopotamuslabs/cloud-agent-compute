@@ -14,6 +14,7 @@
 //   http://127.0.0.1:8734/?token=<CAC_DASHBOARD_PASSWORD>
 // (the password is exchanged for an HttpOnly cookie and stripped from the URL).
 
+import { readFileSync } from "node:fs";
 import { Daemon } from "./daemon.js";
 import { McpServer } from "./mcp.js";
 import { startDashboard, type RunningDashboard } from "./dashboard.js";
@@ -38,6 +39,14 @@ function buildBroker(cfg: CacConfig): { broker: Broker | undefined; label: strin
     }),
     label: "cloudflare-queues",
   };
+}
+
+let packageVersion = "0.0.0";
+try {
+  const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version?: string };
+  if (typeof pkg.version === "string" && pkg.version) packageVersion = pkg.version;
+} catch {
+  /* package.json unavailable */
 }
 
 const cfg = loadConfig();
@@ -104,6 +113,8 @@ if (dashboardPassword || dashboardPasswordHash) {
     port,
     host,
     mcp: mcpPassword ? { server: mcpServer, token: mcpPassword } : undefined,
+    brokerLabel,
+    version: packageVersion,
   });
   process.stderr.write(
     `[cac] dashboard: http://${host ?? "127.0.0.1"}:${dashboard.port}/ (${dashboardPasswordHash ? "login form (hashed password)" : "password auth"}, read-only)\n`,
