@@ -12,6 +12,8 @@ import type { BootstrapFile, ComputeProvider, OrphanVerifyVm, ProviderSession, S
 
 export class LocalProvider implements ComputeProvider {
   readonly name = "local";
+  readonly bootstrapStrategy = "detached" as const;
+  readonly requiresBackgroundKeepalive = false;
 
   constructor(
     private rootDir: string,

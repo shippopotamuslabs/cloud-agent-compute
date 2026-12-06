@@ -180,7 +180,9 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
         const shell = u.searchParams.getAll("cmd")[2] ?? "";
         const sprite = liveSprites.get(name);
         res.setHeader("Content-Type", "application/octet-stream");
-        if (shell.includes("setsid bash -c")) {
+        if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) {
+          res.end(framed({}, failSpriteVerify ? 22 : 0));
+        } else if (shell.includes("setsid bash -c")) {
           res.end(framed({ stdout: "4321\n" }, 0));
         } else if (shell.includes('echo "EXIT')) {
           res.end(framed({ stdout: `EXIT ${failSpriteVerify ? 22 : 0}\n` }, 0));

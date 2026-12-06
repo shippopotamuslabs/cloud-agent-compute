@@ -54,6 +54,7 @@ const daemon = new Daemon({
   tenantId: cfg.tenantId,
   broker,
   localProviderEnabled,
+  bootstrapTimeoutMs: cfg.bootstrapTimeoutMs,
   sprites: {
     token: cfg.providers.sprites.token,
     baseUrl: cfg.providers.sprites.apiUrl,

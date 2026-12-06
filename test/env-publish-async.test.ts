@@ -200,7 +200,19 @@ test("aborted MCP HTTP request mid-publish still finishes once with zero leaked 
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
         const shell = u.searchParams.getAll("cmd")[2] ?? "";
         res.setHeader("Content-Type", "application/octet-stream");
-        if (shell.includes("setsid bash -c")) {
+        if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) {
+          if (verifyGateReleased) {
+            res.end(framed({}, 0));
+          } else {
+            const iv = setInterval(() => {
+              if (verifyGateReleased) {
+                clearInterval(iv);
+                if (!res.writableEnded) res.end(framed({}, 0));
+              }
+            }, 15);
+            res.on("close", () => clearInterval(iv));
+          }
+        } else if (shell.includes("setsid bash -c")) {
           res.end(framed({ stdout: "8181\n" }, 0));
         } else if (shell.includes('echo "EXIT')) {
           res.end(framed({ stdout: verifyGateReleased ? "EXIT 0\n" : "RUNNING\n" }, 0));
@@ -384,7 +396,8 @@ test("boot-time orphan sweep reaps orphaned verification VMs across providers, f
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
         const shell = u.searchParams.getAll("cmd")[2] ?? "";
         res.setHeader("Content-Type", "application/octet-stream");
-        if (shell.includes("setsid bash -c")) res.end(framed({ stdout: "1234\n" }, 0));
+        if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) res.end(framed({}, 0));
+        else if (shell.includes("setsid bash -c")) res.end(framed({ stdout: "1234\n" }, 0));
         else if (shell.includes('echo "EXIT')) res.end(framed({ stdout: "EXIT 0\n" }, 0));
         else res.end(framed({}, 0));
       } else if (req.method === "DELETE" && u.pathname.startsWith("/v1/sprites/")) {
