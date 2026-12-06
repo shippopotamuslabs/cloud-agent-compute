@@ -1,6 +1,7 @@
 {
   "bin": {
-    "cac-hook": "dist/src/hook-cli.js"
+    "cac-hook": "dist/src/hook-cli.js",
+    "cac-setup": "dist/src/setup-cli.js"
   },
   "description": "Cloud Coding Compute \u2014 MCP daemon giving Tensor rented micro-VM compute with a durable session event log. Phases 1\u20134 (single-user): skeleton, harness surface + dashboard, environment setup flow, wake loop.",
   "devDependencies": {
@@ -16,6 +17,7 @@
     "build": "tsc -p tsconfig.json",
     "config:print": "node dist/src/index.js --print-config",
     "hook": "node dist/src/hook-cli.js",
+    "setup": "node dist/src/setup-cli.js",
     "start": "node dist/src/index.js",
     "test": "npm run build && node --test dist/test/*.test.js"
   },
