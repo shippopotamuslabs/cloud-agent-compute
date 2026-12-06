@@ -117,7 +117,7 @@ if (dashboardPassword || dashboardPasswordHash) {
     version: packageVersion,
   });
   process.stderr.write(
-    `[cac] dashboard: http://${host ?? "127.0.0.1"}:${dashboard.port}/ (${dashboardPasswordHash ? "login form (hashed password)" : "password auth"}, read-only)\n`,
+    `[cac] dashboard: http://${host ?? "127.0.0.1"}:${dashboard.port}/ (${dashboardPasswordHash ? "login form (hashed password)" : "password auth"}, session & environment management)\n`,
   );
   process.stderr.write(
     mcpPassword
