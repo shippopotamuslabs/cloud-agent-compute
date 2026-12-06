@@ -67,7 +67,22 @@ function fakeGitHub(calls: RecordedCall[]): typeof fetch {
     if (typeof init?.body === "string") body = JSON.parse(init.body);
     calls.push({ url: u, method: init?.method ?? "GET", authorization: headers.authorization ?? null, body });
     if (u.endsWith("/repos/shippopotamuslabs/stratum")) {
+      // Repository resources reject app JWTs, exactly like real GitHub:
+      // only the broad installation token from step 1 may read them.
+      if (headers.authorization !== "Bearer " + "fake-broad-token") {
+        return new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401 });
+      }
       return new Response(JSON.stringify({ id: 4242 }), { status: 200 });
+    }
+    if (u.includes("/access_tokens")) {
+      const restricted = (body as { repository_ids?: unknown } | null)?.repository_ids !== undefined;
+      return new Response(
+        JSON.stringify({
+          token: restricted ? "fake-minted-token" : "fake-broad-token",
+          expires_at: "2026-12-06T18:00:00Z",
+        }),
+        { status: 201 },
+      );
     }
     if (u.includes("/access_tokens")) {
       return new Response(
@@ -118,7 +133,7 @@ test("prefix filtering: only CAC_VAULT_ names are vault secrets", () => {
   assert.equal(isVaultSecretName(42), false);
 });
 
-test("minting request shape: RS256 app JWT, repository_ids, contents + pull_requests", async () => {
+test("minting request shape: broad token, lookup, narrowed token (contents + pull_requests)", async () => {
   const { privatePem, publicPem } = makeKeypair();
   const calls: RecordedCall[] = [];
   const minter = new GitHubAppMinter({
@@ -129,26 +144,34 @@ test("minting request shape: RS256 app JWT, repository_ids, contents + pull_requ
     fetchFn: fakeGitHub(calls),
   });
   const out = await minter.mintRepoToken("shippopotamuslabs/stratum");
-  assert.equal(out.token, "ghs_fake_installation_token");
+  assert.equal(out.token, "fake-minted-token");
   assert.equal(out.repository, "shippopotamuslabs/stratum");
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
 
-  // Call 1: repository lookup carrying a verifiable app JWT.
-  assert.equal(calls[0].url, "https://github.fake/repos/shippopotamuslabs/stratum");
-  const jwt = (calls[0].authorization ?? "").replace(/^Bearer /, "");
+  // Call 1: broad installation token carrying a verifiable app JWT.
+  assert.equal(calls[0].url, "https://github.fake/app/installations/987/access_tokens");
+  assert.equal(calls[0].method, "POST");
+  assert.deepEqual(calls[0].body, {
+    permissions: { contents: "write", pull_requests: "write" },
+  });
+  const jwt = (calls[0].authorization ?? "").slice(7);
   const [h, p, sig] = jwt.split(".");
   const header = JSON.parse(Buffer.from(h, "base64url").toString("utf8"));
   const payload = JSON.parse(Buffer.from(p, "base64url").toString("utf8"));
   assert.equal(header.alg, "RS256");
   assert.equal(payload.iss, "123456");
-  assert.ok(payload.exp - payload.iat <= 660, "JWT lifetime within GitHub's 10 minute cap");
+  assert.ok(payload.exp - payload.iat <= 600, "JWT lifetime within GitHub's 10 minute cap");
   const ok = createVerify("RSA-SHA256").update(`${h}.${p}`).verify(publicPem, Buffer.from(sig, "base64url"));
   assert.equal(ok, true, "JWT signature verifies against the app public key");
 
-  // Call 2: installation token restricted to the resolved repository id.
-  assert.equal(calls[1].url, "https://github.fake/app/installations/987/access_tokens");
-  assert.equal(calls[1].method, "POST");
-  assert.deepEqual(calls[1].body, {
+  // Call 2: repository lookup with the broad installation token.
+  assert.equal(calls[1].url, "https://github.fake/repos/shippopotamuslabs/stratum");
+  assert.equal(calls[1].authorization, "Bearer " + "fake-broad-token");
+
+  // Call 3: installation token restricted to the resolved repository id.
+  assert.equal(calls[2].url, "https://github.fake/app/installations/987/access_tokens");
+  assert.equal(calls[2].method, "POST");
+  assert.deepEqual(calls[2].body, {
     repository_ids: [4242],
     permissions: { contents: "write", pull_requests: "write" },
   });
@@ -330,12 +353,12 @@ test("end to end: create, exchange once, pull, mint, HTTP surface", { timeout: 1
     // ---- pull: scoped values plus a minted token, key stays home ----
     const pull = await daemon.pullVaultSecrets(exchanged.credential);
     assert.deepEqual(pull.secrets, { CAC_VAULT_ALPHA: "alpha-value" });
-    assert.equal(pull.github_installation_token?.token, "ghs_fake_installation_token");
+    assert.equal(pull.github_installation_token?.token, "fake-minted-token");
     assert.equal(pull.github_installation_token?.repository, "shippopotamuslabs/stratum");
     const pullJson = JSON.stringify(pull);
     assert.ok(!pullJson.includes("PRIVATE KEY"), "app key never appears in a pull result");
     assert.ok(!pullJson.includes(privatePem.slice(40, 80)), "no key material in a pull result");
-    assert.equal(ghCalls.length, 2, "one mint performs the lookup and the token create");
+    assert.equal(ghCalls.length, 3, "one mint performs the broad create, the lookup, and the narrowed create");
 
     // Neither the bootstrap token nor the credential is anywhere in the
     // persisted store file.
