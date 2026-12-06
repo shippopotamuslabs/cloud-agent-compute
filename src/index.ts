@@ -87,22 +87,26 @@ const mcpServer = new McpServer(daemon);
 
 let dashboard: RunningDashboard | null = null;
 const dashboardPassword = cfg.http.dashboardPassword;
-if (dashboardPassword) {
+const dashboardPasswordHash = cfg.http.dashboardPasswordHash;
+if (dashboardPassword || dashboardPasswordHash) {
   const { port, host, mcpPassword } = cfg.http;
   dashboard = await startDashboard(daemon, {
     token: dashboardPassword,
+    passwordHash: dashboardPasswordHash,
     port,
     host,
     mcp: mcpPassword ? { server: mcpServer, token: mcpPassword } : undefined,
   });
-  process.stderr.write(`[cac] dashboard: http://${host ?? "127.0.0.1"}:${dashboard.port}/ (password auth, read-only)\n`);
+  process.stderr.write(
+    `[cac] dashboard: http://${host ?? "127.0.0.1"}:${dashboard.port}/ (${dashboardPasswordHash ? "login form (hashed password)" : "password auth"}, read-only)\n`,
+  );
   process.stderr.write(
     mcpPassword
       ? `[cac] mcp http: http://${host ?? "127.0.0.1"}:${dashboard.port}/mcp (bearer auth)\n`
       : "[cac] mcp http: disabled (CAC_MCP_PASSWORD not set)\n",
   );
 } else {
-  process.stderr.write("[cac] dashboard: disabled (CAC_DASHBOARD_PASSWORD not set)\n");
+  process.stderr.write("[cac] dashboard: disabled (neither CAC_DASHBOARD_PASSWORD nor CAC_DASHBOARD_PASSWORD_HASH set)\n");
 }
 
 if (cfg.noStdio) {

@@ -32,15 +32,26 @@
 // Dependency-free: node:http + one inline HTML page (no frameworks).
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Daemon } from "./daemon.js";
 import type { McpServer } from "./mcp.js";
 import { handleMcpHttpRequest } from "./mcp-http.js";
 import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
+import { verifyPassword } from "./password.js";
 import type { SessionEvent, SessionState } from "./types.js";
 
 export interface DashboardOptions {
-  token: string;
+  /** Legacy plaintext password (Bearer / ?token= / cookie). Ignored for browser auth when passwordHash is set. */
+  token?: string;
+  /**
+   * scrypt hash of the dashboard password (CAC_DASHBOARD_PASSWORD_HASH,
+   * minted by `cac passwd`). Enables the login form + server-side session
+   * cookies; the password itself also works as a Bearer credential
+   * (hash-verified) for scripts and the wake hook. The ?token= link flow
+   * is disabled in this mode — it was the flaky path that kept locking
+   * the owner out.
+   */
+  passwordHash?: string;
   port: number;
   host?: string;
   /** MCP-over-HTTP mount on /mcp, gated by its OWN bearer credential (never the dashboard password). */
@@ -54,6 +65,24 @@ export interface RunningDashboard {
 }
 
 const COOKIE_NAME = "cac_token";
+const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
+
+function loginPage(error?: string): string {
+  return (
+    `<!doctype html><html><head><meta charset="utf-8">` +
+    `<meta name="viewport" content="width=device-width, initial-scale=1">` +
+    `<meta name="color-scheme" content="light dark"><title>CAC dashboard — log in</title></head>` +
+    `<body style="font-family: system-ui, sans-serif; display: grid; place-items: center; min-height: 100vh; margin: 0;">` +
+    `<form method="post" action="/login" style="display: grid; gap: 0.75rem; min-width: 260px;">` +
+    `<h1 style="font-size: 1.1rem; margin: 0;">CAC dashboard</h1>` +
+    (error ? `<p role="alert" style="color: #c0392b; margin: 0;">${error}</p>` : "") +
+    `<label style="display: grid; gap: 0.25rem;">Password` +
+    `<input type="password" name="password" autocomplete="current-password" required autofocus ` +
+    `style="padding: 0.5rem; font-size: 1rem;"></label>` +
+    `<button type="submit" style="padding: 0.5rem; font-size: 1rem;">Log in</button>` +
+    `</form></body></html>`
+  );
+}
 
 function tokenMatches(provided: string | null, expected: string): boolean {
   if (!provided) return false;
@@ -97,7 +126,45 @@ function sessionSummary(s: SessionState): Record<string, unknown> {
 const MAX_SSE_CLIENTS = 32;
 
 export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Promise<RunningDashboard> {
+  if (!opts.token && !opts.passwordHash) {
+    throw new Error("dashboard requires a credential (legacy token or passwordHash)");
+  }
   const throttle = new AuthThrottle();
+  const hashMode = !!opts.passwordHash;
+  /** Login sessions (hash mode): session id -> expiry epoch ms. In-memory: a daemon restart asks for one fresh login. */
+  const loginSessions = new Map<string, number>();
+
+  const cookieValue = (req: IncomingMessage): string | null => {
+    const cookie = req.headers.cookie;
+    if (!cookie) return null;
+    for (const part of cookie.split(";")) {
+      const [k, ...rest] = part.trim().split("=");
+      if (k === COOKIE_NAME) {
+        try {
+          return decodeURIComponent(rest.join("="));
+        } catch {
+          return rest.join("=");
+        }
+      }
+    }
+    return null;
+  };
+
+  const checkAuth = async (req: IncomingMessage, url: URL): Promise<boolean> => {
+    if (hashMode) {
+      const sid = cookieValue(req);
+      if (sid) {
+        const exp = loginSessions.get(sid);
+        if (exp !== undefined && exp > Date.now()) return true;
+        if (exp !== undefined) loginSessions.delete(sid);
+      }
+      const auth = req.headers.authorization;
+      if (auth?.startsWith("Bearer ")) return verifyPassword(auth.slice("Bearer ".length), opts.passwordHash!);
+      return false;
+    }
+    return tokenMatches(requestToken(req, url), opts.token!);
+  };
+
   const sseClients = new Set<ServerResponse>();
   const unsubscribe = daemon.store.onAppend((ev: SessionEvent) => {
     if (ev.tenant_id !== daemon.tenantId) return;
@@ -149,8 +216,65 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         return;
       }
 
-      // ---- auth: every route, no exceptions ----
-      if (!tokenMatches(requestToken(req, url), opts.token)) {
+      // ---- login / logout (hash mode): the only unauthenticated routes ----
+      if (hashMode && path === "/login" && req.method === "GET") {
+        if (await checkAuth(req, url)) {
+          res.writeHead(302, { location: "/" });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        res.end(loginPage());
+        return;
+      }
+      if (hashMode && path === "/login" && req.method === "POST") {
+        let body = "";
+        for await (const chunk of req) {
+          body += chunk;
+          if (body.length > 16_384) {
+            sendJson(res, 413, { error: "login body too large" });
+            return;
+          }
+        }
+        let password = "";
+        try {
+          if ((req.headers["content-type"] ?? "").includes("application/json")) {
+            password = String((JSON.parse(body) as { password?: unknown }).password ?? "");
+          } else {
+            password = new URLSearchParams(body).get("password") ?? "";
+          }
+        } catch {
+          password = "";
+        }
+        if (password && (await verifyPassword(password, opts.passwordHash!))) {
+          throttle.recordSuccess(clientKey(req, "login"));
+          const sid = randomBytes(32).toString("hex");
+          loginSessions.set(sid, Date.now() + SESSION_TTL_MS);
+          res.writeHead(302, {
+            "set-cookie": `${COOKIE_NAME}=${sid}; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}`,
+            location: "/",
+          });
+          res.end();
+          return;
+        }
+        await sleep(throttle.recordFailure(clientKey(req, "login")));
+        res.writeHead(401, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        res.end(loginPage("Incorrect password."));
+        return;
+      }
+      if (hashMode && path === "/logout" && req.method === "POST") {
+        const sid = cookieValue(req);
+        if (sid) loginSessions.delete(sid);
+        res.writeHead(302, {
+          "set-cookie": `${COOKIE_NAME}=; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=0`,
+          location: "/login",
+        });
+        res.end();
+        return;
+      }
+
+      // ---- auth: every other route, no exceptions ----
+      if (!(await checkAuth(req, url))) {
         // Diagnostic (kept deliberately): never log credential values, only
         // the shape of what was PRESENTED — which channels carried something
         // and how long it was. The expected credential's shape is never
@@ -167,15 +291,21 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             `bearer=${req.headers.authorization ? "present" : "absent"} cookies=[${cookieNames.join(",")}]\n`,
         );
         await sleep(throttle.recordFailure(clientKey(req, "dashboard")));
-        sendJson(res, 401, { error: "unauthorized: dashboard token required" });
+        // Browsers get sent to the login form; API clients get the 401.
+        if (hashMode && req.method === "GET" && (path === "/" || path === "/environments" || path.startsWith("/sessions/"))) {
+          res.writeHead(302, { location: "/login" });
+          res.end();
+          return;
+        }
+        sendJson(res, 401, { error: "unauthorized: dashboard auth required" });
         return;
       }
       throttle.recordSuccess(clientKey(req, "dashboard"));
-      // Browser convenience: a valid ?token= becomes an HttpOnly cookie and
+      // Legacy mode only: a valid ?token= becomes an HttpOnly cookie and
       // the URL is cleaned, so the token does not linger in the address bar.
-      if (url.searchParams.has("token") && (path === "/" || path.startsWith("/sessions/") || path === "/environments")) {
+      if (!hashMode && url.searchParams.has("token") && (path === "/" || path.startsWith("/sessions/") || path === "/environments")) {
         res.writeHead(302, {
-          "set-cookie": `${COOKIE_NAME}=${encodeURIComponent(opts.token)}; HttpOnly; Secure; Path=/; SameSite=Strict`,
+          "set-cookie": `${COOKIE_NAME}=${encodeURIComponent(opts.token!)}; HttpOnly; Secure; Path=/; SameSite=Strict`,
           location: path,
         });
         res.end();
