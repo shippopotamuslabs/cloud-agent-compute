@@ -3,11 +3,12 @@
 // Providers: local is always available; sprites activates only when
 // SPRITES_TOKEN is present in the environment.
 //
-// Dashboard (Phase 2): if CAC_DASHBOARD_TOKEN is set, a read-only HTTP
-// dashboard is served on CAC_DASHBOARD_PORT (default 8734, loopback only).
-// No token => no dashboard listener at all. Open it in a browser via
-//   http://127.0.0.1:8734/?token=<CAC_DASHBOARD_TOKEN>
-// (the token is exchanged for an HttpOnly cookie and stripped from the URL).
+// Dashboard (Phase 2): if CAC_DASHBOARD_PASSWORD (or deprecated
+// CAC_DASHBOARD_TOKEN) is set, a read-only HTTP dashboard is served on
+// CAC_DASHBOARD_PORT (default 8734, loopback only). No password => no
+// dashboard listener at all. Open it in a browser via
+//   http://127.0.0.1:8734/?token=<CAC_DASHBOARD_PASSWORD>
+// (the password is exchanged for an HttpOnly cookie and stripped from the URL).
 
 import { join } from "node:path";
 import { readFileSync } from "node:fs";
@@ -15,6 +16,7 @@ import { Daemon } from "./daemon.js";
 import { McpServer } from "./mcp.js";
 import { startDashboard, type RunningDashboard } from "./dashboard.js";
 import { CloudflareQueuesBroker } from "./cf-broker.js";
+import { resolveEnvWithDeprecation } from "./env.js";
 import type { Broker } from "./broker.js";
 
 // Broker selection (step 4): CAC_BROKER=cloudflare routes the event bus
@@ -60,31 +62,35 @@ process.stderr.write(`[cac] data dir: ${dataDir}\n`);
 const mcpServer = new McpServer(daemon);
 
 let dashboard: RunningDashboard | null = null;
-const dashboardToken = process.env.CAC_DASHBOARD_TOKEN;
-if (dashboardToken) {
+const dashboardPassword = resolveEnvWithDeprecation(
+  process.env,
+  "CAC_DASHBOARD_PASSWORD",
+  "CAC_DASHBOARD_TOKEN",
+);
+if (dashboardPassword) {
   const port = Number.parseInt(process.env.CAC_DASHBOARD_PORT ?? "8734", 10);
   // Default bind stays loopback. CAC_DASHBOARD_HOST=0.0.0.0 is for hosts
   // whose ingress proxy reaches the process over a private interface
   // (Fly Machines): the proxy is then the only public door, and the token
   // gate still applies to every request.
   const host = process.env.CAC_DASHBOARD_HOST;
-  // MCP-over-HTTP mounts on the same HTTP server when CAC_MCP_TOKEN is set;
+  // MCP-over-HTTP mounts on the same HTTP server when CAC_MCP_PASSWORD is set;
   // it carries its own bearer credential, separate from the dashboard's.
-  const mcpToken = process.env.CAC_MCP_TOKEN;
+  const mcpPassword = resolveEnvWithDeprecation(process.env, "CAC_MCP_PASSWORD", "CAC_MCP_TOKEN");
   dashboard = await startDashboard(daemon, {
-    token: dashboardToken,
+    token: dashboardPassword,
     port,
     host,
-    mcp: mcpToken ? { server: mcpServer, token: mcpToken } : undefined,
+    mcp: mcpPassword ? { server: mcpServer, token: mcpPassword } : undefined,
   });
-  process.stderr.write(`[cac] dashboard: http://${host ?? "127.0.0.1"}:${dashboard.port}/ (token auth, read-only)\n`);
+  process.stderr.write(`[cac] dashboard: http://${host ?? "127.0.0.1"}:${dashboard.port}/ (password auth, read-only)\n`);
   process.stderr.write(
-    mcpToken
+    mcpPassword
       ? `[cac] mcp http: http://${host ?? "127.0.0.1"}:${dashboard.port}/mcp (bearer auth)\n`
-      : "[cac] mcp http: disabled (CAC_MCP_TOKEN not set)\n",
+      : "[cac] mcp http: disabled (CAC_MCP_PASSWORD not set)\n",
   );
 } else {
-  process.stderr.write("[cac] dashboard: disabled (CAC_DASHBOARD_TOKEN not set)\n");
+  process.stderr.write("[cac] dashboard: disabled (CAC_DASHBOARD_PASSWORD not set)\n");
 }
 
 if (process.env.CAC_NO_STDIO === "1") {

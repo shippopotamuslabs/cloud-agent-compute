@@ -4,7 +4,7 @@
 // (DEFAULT_TENANT), but the tenant dimension is in the schema from day one
 // so a multi-tenant future stays a refactor of auth/billing, not of data.
 
-export const DEFAULT_TENANT = process.env.CAC_TENANT_ID ?? "sean";
+export const DEFAULT_TENANT = process.env.CAC_TENANT_ID ?? "default";
 
 export const EVENT_TYPES = [
   "session.created",
