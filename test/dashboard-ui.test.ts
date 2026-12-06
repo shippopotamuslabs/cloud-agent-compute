@@ -58,6 +58,29 @@ test("dashboard and login page apply dark/light gospel palette, glass header, an
     assert.match(dashHtml, /position:\s*sticky/);
     assert.match(dashHtml, /backdrop-filter:\s*blur\(24px\)/);
     assert.match(dashHtml, /min-height:\s*64px/);
+
+    // WUMBO-GOSPEL.md: no em dashes, no emojis, no banned hype words, positive copy
+    const wrongLoginRes = await fetch(`${base}/login`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: "password=wrong",
+    });
+    assert.equal(wrongLoginRes.status, 401);
+    const wrongLoginHtml = await wrongLoginRes.text();
+    assert.ok(wrongLoginHtml.includes("Wrong password. Try again."));
+
+    const banned = /\b(delve|tapestry|seamless|robust|leverage|empower|streamline|holistic|synergy|paradigm|plethora|myriad)\b/i;
+    for (const [name, html] of [
+      ["login", loginHtml],
+      ["login-error", wrongLoginHtml],
+      ["dashboard", dashHtml],
+    ] as const) {
+      assert.equal(html.includes("\u2014"), false, `${name}: no em dashes`);
+      assert.equal(html.includes("⏸"), false, `${name}: no emoji`);
+      assert.equal(banned.test(html), false, `${name}: no Wumbo banned words`);
+    }
+    assert.equal(dashHtml.includes("cannot start, stop, or steer"), false, "no negation pivot");
+    assert.ok(dashHtml.includes("Appends a note to this session's event log for Tensor to read on its next turn."));
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();
