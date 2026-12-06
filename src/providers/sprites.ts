@@ -113,7 +113,12 @@ export class SpritesExecChannel implements ExecChannel {
   ) {}
 
   async run(command: string, opts: { input?: string; timeout_ms?: number } = {}): Promise<ExecResult> {
-    let full = `cd "${this.workdir}" && ${command}`;
+    // mkdir -p first, always: on a fresh sprite the workspace does not
+    // exist yet, so a bare `cd` prefix deadlocks the bootstrap (learned
+    // live 2026-12-05 — createSession's own mkdir call cd'd into the
+    // directory it was about to create). The mkdir is idempotent, so
+    // paying it on every exec is the simple correct shape.
+    let full = `mkdir -p "${this.workdir}" && cd "${this.workdir}" && ${command}`;
     if (opts.input !== undefined) {
       // The exec shape has no stdin field, so deliver stdin as a base64
       // temp file redirected into the command.
@@ -301,6 +306,10 @@ export class SpritesProvider implements ComputeProvider {
     const channel = new SpritesExecChannel(name, this.api);
     const mk = await channel.run(`mkdir -p "${channel.workdir}"`);
     if (mk.exit_code !== 0) {
+      // Bootstrap failed: destroy the sprite we just made so a failed
+      // create never leaks a billed resource (learned live 2026-12-05,
+      // the first failed bootstrap left an orphan behind).
+      await this.api.deleteSprite(name).catch(() => {});
       throw new Error(`sprites: could not create workspace in ${name}: ${mk.stderr.slice(0, 300)}`);
     }
     return { provider_ref: name, channel };
