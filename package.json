@@ -1,5 +1,6 @@
 {
   "bin": {
+    "cac-doctor": "dist/src/doctor-cli.js",
     "cac-hook": "dist/src/hook-cli.js",
     "cac-setup": "dist/src/setup-cli.js"
   },
@@ -16,6 +17,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "config:print": "node dist/src/index.js --print-config",
+    "doctor": "node dist/src/doctor-cli.js",
     "hook": "node dist/src/hook-cli.js",
     "setup": "node dist/src/setup-cli.js",
     "start": "node dist/src/index.js",
