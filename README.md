@@ -1,391 +1,413 @@
-# Cloud Coding Compute (CAC) — Phases 1–4 (complete)
+# Cloud Agent Compute (CAC)
 
-An MCP daemon that gives Tensor rented compute with a durable, centralized
-session record — built for Sean, single-user. It implements the design in
-`~/workspace/your_files/cloud-coding-compute-design.md`.
+Give an AI agent real, rented compute it can drive over MCP — without giving
+it your machine.
 
-**Phase 1 (skeleton):** MCP daemon, session registry, SQLite event store,
-provider interface with `local` and `sprites` providers, in-session agent
-with automatic tool-call event capture, and a local durable broker
-implementing the guaranteed-delivery contract.
+CAC is a small daemon that exposes a coding-harness tool surface
+(`session.create`, `session.exec`, file read/write/edit, background
+processes, todos, messages) over the Model Context Protocol. When an agent
+creates a session, the daemon rents a disposable micro-VM (a Fly.io
+[Sprite](https://sprites.dev)), runs the agent's commands inside it, and
+records everything the session does — every tool call, todo, message, and
+outcome — as an append-only event log. Events travel over Cloudflare Queues
+with guaranteed delivery, so the session record survives crashes and
+restarts. A web dashboard renders the record live, and a wake hook can
+notify the agent when a session finishes, fails, or parks itself waiting
+for a human decision.
 
-**Phase 2 (harness surface):** the read side — the folded session state
-exposes todos (normalized, per-item status), the message feed, the
-tool-call timeline, processes, intent notes, and last activity;
-`session.get_state` / `session.list` MCP tools serve it; and a read-only
-dashboard web UI renders it live, with intent notes as its one input.
-
-**Phase 3 (setup flow):** the environment lifecycle from design §5 —
-setup sessions (`kind: "setup"`) that build an environment on a naked
-workspace, a versioned setup script, dashboard approval as the human gate,
-checkpoint publishing, and run sessions that restore the published
-checkpoint.
-
-**Phase 4 (wake loop, this code):** the waiting state
-(`session.set_waiting` / `session.clear_waiting`), explicit terminal
-outcomes (`session.complete` / `session.fail`), a wake-condition engine
-that turns persisted events into durable wake records, a hook feed on the
-dashboard server plus a `cac-hook` CLI a Muse hook can run, and DLQ
-visibility in the dashboard's system section. All four build phases are
-now complete; what remains is deployment (see the status file).
-
-## Layout
+The agent is the only driver. The dashboard never dispatches work; its only
+inputs are intent notes for the agent and approve/reject decisions on
+environment setup scripts.
 
 ```
-src/
-  types.ts              event types, session state shapes, DEFAULT_TENANT
-  store.ts              SQLite event store + registry; session state = fold of events
-  broker.ts             Broker interface + LocalBroker (SQLite queue, leases, DLQ)
-  pump.ts               consumer: persist first, ack after; nack -> redeliver -> DLQ
-  outbox.ts             agent-side publisher: per-session seq numbers, store-and-forward buffer
-  channel.ts            ExecChannel primitive ("run a shell command in the workspace")
-  agent.ts              in-session agent: exec/read/write/edit/process tools on ExecChannel,
-                        emits tool_call.started/finished + process events automatically
-  providers/
-    index.ts            ComputeProvider interface (+ Phase 3 snapshot/restore)
-    local.ts            sessions = working directories + child processes on this machine;
-                        checkpoints = directory snapshots under $CAC_DATA_DIR/checkpoints
-    sprites.ts          Fly.io Sprites REST client (activates only with credentials, see below)
-  daemon.ts             control plane wiring store + broker + pump + providers + agents;
-                        addIntentNote() (dashboard notes) and appendEnvDecision()
-                        (dashboard approval) both go broker -> persisted log;
-                        Phase 3: startSetupSession / setEnvScript / requestEnvApproval /
-                        publishEnvironment, kind-gated to setup sessions
-  mcp.ts                MCP over stdio (JSON-RPC), tools/list + tools/call
-  dashboard.ts          read-only HTTP dashboard (own port) + SSE live updates;
-                        Phase 3 adds the environments view + approve/reject input;
-                        Phase 4 adds the waiting banner, the system (DLQ) section,
-                        and the hook feed endpoints (machine-only, no UI control)
-  wake.ts               Phase 4 wake-condition engine: persisted events -> wake records
-  hook-cli.ts           Phase 4 hook client (bin: cac-hook): polls /api/wake, prints
-                        pending wake records as JSON lines, marks them delivered
-  index.ts              entrypoint (stdio MCP + optional dashboard)
-test/
-  e2e.test.ts           spawns the real daemon, drives it over MCP stdio, verifies the store + fold
-  broker.test.ts        poison event -> DLQ; unacked -> redelivery; duplicates fold harmlessly
-  sprites.test.ts       credential gate + live-verified API shapes against a mock HTTP server + exec frame parser
-  harness.test.ts       Phase 2 fold: todos/messages/timeline, get_state + list tools, intent notes
-  dashboard.test.ts     Phase 2 dashboard: token auth, folds over HTTP, note POST, read-only surface, SSE
-  env.test.ts           Phase 3: kind gating, approval gate, publish, checkpoint restore, dashboard decisions
-  wake.test.ts          Phase 4: wake conditions + dedupe, waiting fold, fail/process triggers, hook CLI, DLQ API
+            MCP (stdio or HTTPS + bearer)
+  agent  ───────────────────────────────►  daemon  ──►  Sprite (micro-VM)
+                                             │            session workspace
+                                             │ publish
+                                             ▼
+                                    Cloudflare Queues
+                                             │ pull, persist, ack
+                                             ▼
+                                    SQLite event store ──► dashboard (you)
+                                             │
+                                             └──────────► wake hook (agent)
 ```
 
-## Invariants worth knowing
+**Status:** working proof of concept, single-user. The full loop — daemon
+on a Fly Machine, Sprites sessions, Queues event bus, dashboard, wake
+hook — runs in production for its author. The dashboard UI is one
+dependency-free HTML page, the in-session agent drives Sprites through
+their exec API from the daemon side, and auth is static bearer tokens.
+See [Known limitations](#known-limitations).
 
-- **tenant_id everywhere.** Every table (`environments`, `sessions`,
-  `events`, broker `queue`/`dlq`) carries `tenant_id`. Today there is one
-  tenant (`CAC_TENANT_ID`, default `sean`); the column exists so a future
-  multi-tenant version is an auth/billing refactor, not a data migration.
-- **Events are the record.** Session state is never a mutable row; it is
-  folded from the append-only event log (`store.foldSessionState`).
-  `(tenant_id, session_id, seq)` is the events primary key, so redelivered
-  events are duplicates that fold harmlessly.
-- **Ack only after persist.** The pump writes to the store first and acks
-  second. A crash between them means redelivery, not loss. Events that fail
-  validation repeatedly (poison) land in the broker's DLQ after 3 attempts.
-- **The agent narrates nothing.** Every tool call is wrapped in
-  `tool_call.started`/`tool_call.finished` (tool, target, duration, exit
-  status) by the in-session agent itself. `session.set_todos` and
-  `session.post_message` emit only their own events, per the design.
-- **Environments are folded too (Phase 3).** An environment's status
-  (draft → pending_approval → approved → published) is derived from its
-  `env.*` events, carried by its setup session — never a mutable row.
-  A rejection returns it to draft, and so does any setup-script change:
-  what gets approved is a specific script. Published versions and their
-  checkpoints survive later setup passes; `session.create` always restores
-  the latest published version.
-- **Wakes derive from the persisted log only (Phase 4).** The wake engine
-  reads `onAppend` (persisted events), never raw queue traffic, and writes
-  at most one wake record per event — dedupe key
-  `(tenant_id, session_id, event_seq)`. Wake conditions are completions,
-  failures, waiting-state entries, intent notes, and nonzero background
-  exits in live sessions; heartbeats and tool calls never wake.
+**Cost shape:** the daemon is a 1 vCPU / 1 GB Fly Machine that runs 24/7
+(a few dollars a month). Sprites bill only while active and sleep when
+idle. Queues are effectively free at this volume. Expect roughly
+$10–35/month depending on how much session time you burn.
 
-## Run it
+## Prerequisites
 
-Requires Node >= 22.5 (uses the built-in `node:sqlite`). Zero runtime
-dependencies; TypeScript is a dev dependency only.
+Accounts (all yours — CAC runs entirely on infrastructure you own):
+
+| Service | Used for | Where |
+|---|---|---|
+| Fly.io | hosts the daemon (Fly Machine) and the session VMs (Sprites) | https://fly.io |
+| Sprites | the session micro-VMs; a feature of Fly.io with its **own** token (see below) | https://sprites.dev |
+| Cloudflare | the event bus (Queues) | https://cloudflare.com |
+
+On your machine:
+
+- Node.js **>= 22.5** (the daemon uses the built-in `node:sqlite`; there
+  are zero runtime dependencies)
+- `flyctl`, the Fly.io CLI — https://fly.io/docs/flyctl/install/
+- git
+
+## Setup, totally cold
+
+### 1. Cloudflare: a token, two queues, one consumer
+
+1. In the Cloudflare dashboard, create an API token with the permission
+   **Account → Cloudflare Queues → Edit**, scoped to your account.
+   (My Profile → API Tokens → Create Token → Custom token.) Save the
+   token value somewhere safe for step 4; it is shown once.
+2. Note your **account ID** (dashboard home, right-hand column, or the
+   URL of any zone: `dash.cloudflare.com/<account-id>/...`).
+3. Create two queues and attach a pull consumer to the first. In the
+   dashboard: Workers & Pages → Queues → Create queue, twice. Or with
+   the API (replace `<account-id>` and `<token>`):
+
+   ```bash
+   CF=https://api.cloudflare.com/client/v4/accounts/<account-id>/queues
+   AUTH="Authorization: Bearer <token>"
+
+   # the dead-letter queue first, then the main queue
+   curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+     $CF -d '{"queue_name":"cac-events-dlq"}'
+   curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+     $CF -d '{"queue_name":"cac-events"}'
+
+   # list to get the queue_id of each
+   curl -s -H "$AUTH" $CF
+
+   # attach the HTTP pull consumer to cac-events
+   curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+     $CF/<cac-events-queue-id>/consumers -d '{
+       "type": "http_pull",
+       "dead_letter_queue": "cac-events-dlq",
+       "settings": {"batch_size": 100, "max_retries": 3,
+                    "retry_delay": 0, "visibility_timeout_ms": 30000}
+     }'
+   ```
+
+   Write down three values: your account ID, the `cac-events` queue ID,
+   and the `cac-events-dlq` queue ID. The consumer settings matter:
+   `max_retries: 3` plus the dead-letter queue are what make poison
+   events land in the DLQ instead of looping forever.
+
+### 2. Fly.io and Sprites: two different tokens
+
+- Create a Fly.io account and install `flyctl`; run `fly auth login`.
+- Go to **https://sprites.dev/account** and create a Sprites token.
+  **This is not a Fly.io API token.** Sprites has its own token (a
+  four-part string: org slug / org id / token id / token value). A
+  Fly.io dashboard token will be rejected by the Sprites API with a 401.
+  Save the Sprites token for step 4.
+
+### 3. Build
 
 ```bash
-export PATH=~/workspace/tools/node-22/bin:$PATH   # this machine's Node 22
+git clone https://github.com/shippopotamuslabs/cloud-agent-compute
+cd cloud-agent-compute
 npm install
 npm run build
-
-CAC_DATA_DIR=./.data node dist/src/index.js      # serves MCP on stdio
+npm test        # 19 tests, all should pass
 ```
 
-## Dashboard (Phase 2)
+### 4. Deploy the daemon to a Fly Machine
 
-The dashboard is a separate HTTP listener on the same process (MCP stays on
-stdio). It is **disabled unless `CAC_DASHBOARD_TOKEN` is set**:
+The daemon is the always-on control plane, so it gets its own tiny Fly
+Machine with a persistent volume for the event store.
+
+1. Pick an app name and region, and edit `fly.toml`: set `app` and
+   `primary_region`, and replace the Cloudflare IDs with yours from
+   step 1 (the file ships carrying the reference deployment's values):
+
+   ```toml
+   [env]
+     CAC_BROKER = "cloudflare"
+     CAC_CF_ACCOUNT_ID = "<your-account-id>"
+     CAC_CF_QUEUE_ID = "<cac-events-queue-id>"
+     CAC_CF_DLQ_ID = "<cac-events-dlq-queue-id>"
+   ```
+
+   (The other `[env]` entries ship set correctly; leave them.)
+
+2. Create the app and its volume:
+
+   ```bash
+   fly apps create <your-app-name>
+   fly volumes create cac_data --size 1 --region <your-region> -a <your-app-name>
+   ```
+
+3. Choose two passwords — one for the dashboard, one for the MCP
+   endpoint. They are different credentials on purpose: the dashboard
+   password can approve environment scripts, the MCP credential cannot
+   open the dashboard, and vice versa. Generate them however you like
+   (`openssl rand -hex 24` works). Then set all four secrets. Secrets
+   are write-only on Fly — the daemon receives them as environment
+   variables at boot and they are never readable back through the API:
+
+   ```bash
+   fly secrets set -a <your-app-name> \
+     SPRITES_TOKEN=<sprites-token-from-step-2> \
+     CAC_CF_API_TOKEN=<cloudflare-token-from-step-1> \
+     CAC_DASHBOARD_TOKEN=<dashboard-password-you-chose> \
+     CAC_MCP_TOKEN=<mcp-password-you-chose>
+   ```
+
+4. Deploy, and watch the boot log:
+
+   ```bash
+   fly deploy -a <your-app-name>
+   fly logs -a <your-app-name>
+   ```
+
+   A healthy boot prints lines like:
+
+   ```
+   [cac] broker: cloudflare-queues
+   [cac] provider local: available
+   [cac] provider sprites: available
+   [cac] data dir: /data
+   [cac] dashboard: http://0.0.0.0:8734/ (token auth, read-only)
+   [cac] mcp http: http://0.0.0.0:8734/mcp (bearer auth)
+   ```
+
+   If the broker line says the config is missing, one of the
+   `CAC_CF_*` values or the token secret is wrong — the daemon refuses
+   to boot rather than fall back silently.
+
+5. Open the dashboard: `https://<your-app-name>.fly.dev/?token=<dashboard-password>`.
+   The token is exchanged for an HttpOnly cookie and stripped from the
+   URL. You should see an empty session list.
+
+**Running locally instead:** the daemon also runs on any machine with
+Node >= 22.5. Set the same variables in your shell (plus
+`CAC_DATA_DIR=/path/to/data`) and run `npm start`. Without
+`CAC_NO_STDIO=1` it serves MCP on stdio; the Sprites provider activates
+whenever `SPRITES_TOKEN` is present, and `CAC_BROKER` unset keeps the
+local SQLite broker, so a laptop run needs no Cloudflare at all.
+
+### 5. Connect your agent (the MCP step)
+
+The daemon speaks MCP two ways:
+
+- **stdio** (local runs): point any MCP client at
+  `node dist/src/index.js` with the env vars it needs.
+- **HTTPS** (the Fly deployment): `POST https://<your-app-name>.fly.dev/mcp`
+  with header `Authorization: Bearer <CAC_MCP_TOKEN value>`. It is the
+  standard MCP Streamable HTTP transport, stateless, JSON-RPC in and out.
+
+Generic remote-MCP client configuration, for clients that support it:
+
+```json
+{
+  "mcpServers": {
+    "cac": {
+      "url": "https://<your-app-name>.fly.dev/mcp",
+      "headers": { "Authorization": "Bearer <CAC_MCP_TOKEN value>" }
+    }
+  }
+}
+```
+
+**Where the credential lives depends on your client** — that is the one
+step this repo cannot do for you. The rule: the MCP credential is stored
+in your agent client's own credential store (its connector settings, its
+config file, its secret vault), never in this repo and never in the
+dashboard. If your client supports custom connectors with a secure
+credential prompt, prefer that over pasting the value into a plaintext
+config file.
+
+Verify the connection by calling `session.list` — an empty list means
+you are connected and authenticated.
+
+### 6. First session
+
+From your agent, or any MCP client:
+
+1. `session.create {"provider": "sprites", "project": "hello"}`
+   → returns a `session_id`; the daemon creates a Sprite.
+2. `session.exec {"session_id": "...", "command": "uname -a && whoami"}`
+   → you are `sprite` in a fresh micro-VM.
+3. `session.set_todos`, `session.post_message`, `session.write`,
+   `session.read` — watch them appear in the dashboard in real time.
+4. `session.complete {"session_id": "...", "summary": "..."}` then
+   `session.stop {"session_id": "..."}` — the Sprite is destroyed; the
+   session record stays in the dashboard forever.
+
+### 7. Environments (optional, recommended)
+
+A run session starts from a naked machine and **may not install
+anything**. Reusable setups are built once, approved by you, and
+snapshotted:
+
+1. The agent calls `env.setup_start` and drives a setup session with the
+   normal `session.*` tools, converging on a setup script
+   (`env.set_script`).
+2. `env.request_approval` marks it pending. You review the exact script
+   in the dashboard and click Approve or Reject. Approval binds to that
+   script revision — any later edit sends it back to draft.
+3. The agent calls `env.publish`; the workspace is checkpointed.
+4. `session.create {"environment": "<name>"}` restores the checkpoint.
+   Creating against an unpublished environment fails loudly.
+
+The `default` environment is implicitly published (empty workspace), so
+none of this is required to start.
+
+### 8. Wake hook (optional)
+
+The daemon records a wake whenever a session completes, fails, enters
+the waiting state, receives a dashboard intent note, or a background
+process exits nonzero in a live session. The `cac-hook` CLI polls the
+feed, prints each record as a JSON line, and marks it delivered only
+after printing:
 
 ```bash
-CAC_DASHBOARD_TOKEN=<a-secret> CAC_DATA_DIR=./.data node dist/src/index.js
-# -> [cac] dashboard: http://127.0.0.1:8734/ (token auth, read-only)
+CAC_DASHBOARD_URL=https://<your-app-name>.fly.dev \
+CAC_DASHBOARD_TOKEN=<dashboard-password> \
+  npm run hook -- --once
 ```
 
-Open `http://127.0.0.1:8734/?token=<CAC_DASHBOARD_TOKEN>` in a browser —
-the token is exchanged for an HttpOnly cookie and stripped from the URL.
-API clients send `Authorization: Bearer <token>` instead. Every route
-requires the token; no token configured means no listener at all. Port via
-`CAC_DASHBOARD_PORT` (default 8734, loopback only). This is a local v1
-auth model; it will sit behind the real site auth later.
+Run it on a timer, from a supervisor, or from your agent runtime's hook
+mechanism, and feed its stdout to the agent as notifications. Long-poll
+mode (no `--once`) polls every 60s by default (`CAC_HOOK_INTERVAL_S`).
 
-Routes:
+## Where every credential goes
 
-| Route | What |
-|---|---|
-| `GET /` | session list UI (status, environment, project, last activity) + environments section |
-| `GET /sessions/<id>` | session detail UI: todos, message feed, tool-call timeline, processes, intent notes |
-| `GET /environments` | environments UI: status, published version, current setup script, approval buttons |
-| `GET /api/sessions` | JSON: folded summaries for all sessions |
-| `GET /api/sessions/<id>` | JSON: full folded state for one session |
-| `GET /api/environments` | JSON: folded state for all environments (status, version, script + history) |
-| `GET /api/environments/<name>` | JSON: full folded state for one environment |
-| `GET /api/events` | SSE stream, pushed when an event is **persisted** (the same log the Phase 4 hook will read) |
-| `POST /api/sessions/<id>/notes` | input #1: appends one `intent.note_left` event (`{"text": "..."}`) |
-| `POST /api/environments/<name>/approve` | input #2 (Phase 3): appends one `env.approved` event |
-| `POST /api/environments/<name>/reject` | input #2 (Phase 3): appends one `env.rejected` event |
-| `GET /api/system` | JSON (Phase 4): broker DLQ count + dead-lettered messages (session, seq, type, attempts, last error); rendered as the home page's System section |
-| `GET /api/wake` | hook feed (Phase 4, machine-only): undelivered wake records as JSON |
-| `POST /api/wake/<id>/delivered` | hook feed (Phase 4, machine-only): mark one wake record delivered; 404 if unknown/already delivered. No UI control calls this |
+| Credential | Get it from | Put it | Read by |
+|---|---|---|---|
+| Sprites token | sprites.dev/account | `fly secrets set SPRITES_TOKEN=...` (or shell env locally) | daemon's sprites provider |
+| Cloudflare API token (Queues Edit) | Cloudflare dashboard → API Tokens | `fly secrets set CAC_CF_API_TOKEN=...` (or shell env / `CAC_CF_TOKEN_FILE`) | daemon's queues broker |
+| Cloudflare account + queue IDs | Cloudflare dashboard / queue list call | `fly.toml` `[env]` (not secret) | daemon's queues broker |
+| Dashboard password (you choose it) | your password generator | `fly secrets set CAC_DASHBOARD_TOKEN=...` | daemon; you type it into the dashboard URL once |
+| MCP password (you choose it) | your password generator | `fly secrets set CAC_MCP_TOKEN=...`, and the same value in your MCP client's credential store | daemon; your agent client |
+| Dashboard URL | `https://<your-app-name>.fly.dev` | your hook config (`CAC_DASHBOARD_URL`) and your browser | `cac-hook`, you |
 
-The surface is strictly read-only apart from those two inputs — any other
-write method returns 405. Neither input performs an action: a note is an
-event Tensor sees later, and an approval decision only flips the
-environment's folded state — Tensor still has to call `env.publish`
-explicitly afterwards. Approve/Reject buttons render **only** for
-`pending_approval` environments, and the endpoints refuse (400) when the
-environment is not pending. The session detail view shows a waiting
-session's question in a prominent banner above everything else (Phase 4),
-and the home page carries a System section with the broker DLQ (empty is
-the healthy state; entries show session, seq, attempts, and last error).
-The `/api/wake*` endpoints are machine endpoints for the hook — the page
-never calls them. Detail view deliberately omits git diff stats:
-the dashboard reads only the persisted event log, and a stopped local
-session's workspace is deleted, so a diff would not be reliable. Plain
-dependency-free HTML/CSS/JS, rendered with `textContent` throughout.
+Nothing secret is ever committed to this repo, written to the event
+store, or returned by any tool.
 
-Environment variables:
+## Configuration reference
 
 | Var | Meaning | Default |
 |---|---|---|
-| `CAC_DATA_DIR` | where `events.db`, `broker.db`, session workspaces, and environment checkpoints live | `./.data` |
-| `CAC_TENANT_ID` | the single tenant id stamped on every entity | `sean` |
-| `CAC_DASHBOARD_TOKEN` | bearer token enabling the dashboard; unset = dashboard disabled | unset |
-| `CAC_DASHBOARD_PORT` | dashboard HTTP port (loopback) | `8734` |
-| `SPRITES_TOKEN` | Fly/Sprites API token — **gates the sprites provider** | unset (provider unavailable) |
+| `CAC_DATA_DIR` | event store, broker DB (local mode), workspaces, checkpoints | `./.data` |
+| `CAC_TENANT_ID` | tenant id stamped on every entity (single-user today; set it to your own name) | `sean` |
+| `CAC_BROKER` | `cloudflare` for Cloudflare Queues; anything else = local SQLite broker | local |
+| `CAC_CF_API_TOKEN` | Cloudflare token (see above) | unset |
+| `CAC_CF_TOKEN_FILE` | file to read the Cloudflare token from instead | unset |
+| `CAC_CF_ACCOUNT_ID` | Cloudflare account ID (required with `CAC_BROKER=cloudflare`) | unset |
+| `CAC_CF_QUEUE_ID` | the main queue's ID (required with `CAC_BROKER=cloudflare`) | unset |
+| `CAC_CF_DLQ_ID` | the dead-letter queue's ID (enables the dashboard DLQ view) | unset |
+| `SPRITES_TOKEN` | Sprites token; gates the sprites provider | unset (provider unavailable) |
+| `CAC_SPRITES_TOKEN` | alternate name for the same token | unset |
+| `CAC_SPRITES_TOKEN_FILE` | file to read the Sprites token from instead | unset |
 | `CAC_SPRITES_API_URL` | Sprites API base URL override (tests) | `https://api.sprites.dev` |
-| `CAC_DASHBOARD_URL` | hook CLI only: dashboard base URL to poll for wakes | `http://127.0.0.1:8734` |
-| `CAC_HOOK_INTERVAL_S` | hook CLI only: poll interval in seconds (long-poll mode) | `60` |
+| `CAC_DASHBOARD_TOKEN` | dashboard password; unset = no HTTP listener at all | unset |
+| `CAC_DASHBOARD_PORT` | dashboard/MCP HTTP port | `8734` |
+| `CAC_DASHBOARD_HOST` | bind address; `0.0.0.0` on Fly, loopback otherwise | loopback |
+| `CAC_MCP_TOKEN` | MCP endpoint password; unset = no `/mcp` route | unset |
+| `CAC_NO_STDIO` | `1` = service mode (no stdio MCP; used on Fly) | unset |
+| `CAC_DASHBOARD_URL` | hook CLI only: dashboard base URL to poll | `http://127.0.0.1:8734` |
+| `CAC_HOOK_INTERVAL_S` | hook CLI only: long-poll interval, seconds | `60` |
 
-Point any MCP client at the daemon as a stdio server, e.g.:
-
-```json
-{ "command": "node", "args": ["dist/src/index.js"], "env": { "CAC_DATA_DIR": "/path/to/.data" } }
-```
-
-(The final Muse connector connect step is a separate, credential-gated
-step — see the build status file.)
+Note: the HTTP listener (dashboard + `/mcp`) exists only when
+`CAC_DASHBOARD_TOKEN` is set, and `/mcp` additionally requires
+`CAC_MCP_TOKEN`.
 
 ## Tools
 
-`session.create`, `session.exec` (with `background: true` for detached
-processes), `session.read`, `session.write`, `session.edit`,
+Sessions: `session.create`, `session.exec` (`background: true` for
+detached processes), `session.read`, `session.write`, `session.edit`,
 `session.process_list`, `session.process_log`, `session.process_kill`,
-`session.stop`, `session.set_todos`, `session.post_message`, plus the
-Phase 2 read tools: `session.get_state` (one session's folded state from
-the persisted log — works for stopped sessions too) and `session.list`
-(all sessions with folded status and last activity).
+`session.stop`, `session.set_todos`, `session.post_message`,
+`session.get_state`, `session.list`, `session.set_waiting`,
+`session.clear_waiting`, `session.complete`, `session.fail`.
 
-Phase 4 adds the wake-loop tools:
+Environments (setup sessions only, enforced by session kind):
+`env.setup_start`, `env.set_script`, `env.request_approval`,
+`env.publish`, `env.list`, `env.get`.
 
-| Tool | What |
-|---|---|
-| `session.set_waiting` | enter the **waiting** state with a question for Sean (decision/approval). Emits `session.waiting`; the fold exposes `waiting: {question, since}`; records a wake |
-| `session.clear_waiting` | leave the waiting state (emits `session.resumed`). Resume is **explicit by design** — no other tool call clears waiting implicitly, so the log shows exactly when Tensor picked the session back up |
-| `session.complete` | mark the work **complete** (emits `session.completed`, folded status `done`, optional summary). The terminal-outcome marker that distinguishes finished work from an abandoned session — `session.stop` alone only records `stopped`. Does not tear down; call `session.stop` after |
-| `session.fail` | mark the work **failed** (emits `session.failed`, folded status `failed`, optional error text). Does not tear down |
+File operations are scoped to the session workspace; absolute paths and
+`..` escapes are rejected. There is deliberately no install tool — a run
+session gets exactly what its environment's published checkpoint
+contains.
 
-Terminal outcomes are sticky in the fold: a teardown `session.stop` after
-`session.complete` / `session.fail` leaves the status at `done` / `failed`.
+Dashboard routes: `GET /` and `GET /sessions/<id>` (UI),
+`GET /api/sessions`, `GET /api/sessions/<id>`, `GET /api/environments`,
+`GET /api/system` (DLQ view), `GET /api/events` (SSE), plus the only two
+inputs — `POST /api/sessions/<id>/notes` (intent note) and
+`POST /api/environments/<name>/approve|reject` — and the machine-only
+hook feed `GET /api/wake`, `POST /api/wake/<id>/delivered`. Every other
+write returns 405.
 
-Phase 3 adds the environment setup surface (design §5):
+## Design invariants
 
-| Tool | What |
-|---|---|
-| `env.setup_start` | start a **setup session** for a named environment-to-be, on a naked workspace; returns its session_id |
-| `env.set_script` | setup sessions only: record/replace the setup script (each call is a new numbered revision; history kept) |
-| `env.request_approval` | setup sessions only: mark the environment `pending_approval` with the current script attached |
-| `env.publish` | setup sessions only, and only from `approved`: snapshot the setup workspace as the new version's checkpoint |
-| `env.list` / `env.get` | environments with folded status, published version, current script, and full script history |
+- **Events are the record.** Session and environment state is folded
+  from an append-only event log, never stored as mutable rows.
+  `(tenant_id, session_id, seq)` is the events primary key, so a
+  redelivered event folds as a harmless duplicate.
+- **Ack only after persist.** The consumer writes to the event store
+  first and acks the queue message second. A crash between the two means
+  redelivery, not loss. A message that fails validation three times
+  lands in the dead-letter queue, visible in the dashboard's System
+  section.
+- **The agent narrates nothing.** Every tool call is wrapped in
+  `tool_call.started` / `tool_call.finished` events (tool, target,
+  duration, exit status) by the session agent itself, so the timeline in
+  the dashboard is complete by construction.
+- **Approval binds to a script.** An environment can only be published
+  from the approved state, and approval attaches to one exact setup
+  script revision.
+- **Wakes derive from the persisted log only** — never from raw queue
+  traffic — and at most one wake record exists per triggering event.
+  Heartbeats and ordinary tool calls never wake.
+- **tenant_id everywhere.** Every table carries it. Today there is one
+  tenant; the column exists so multi-tenancy is an auth refactor, not a
+  data migration.
 
-The setup tools are gated by **session kind**: calling them with a run
-session's id fails. There is deliberately **no install tool** anywhere in
-the surface — a run session gets exactly what the published checkpoint
-contains, and that is the point (design §6, install freeze). The flow:
+## Known limitations
 
-1. `env.setup_start {environment: "stratum-android"}` → setup session.
-2. Drive it with the normal `session.*` tools until the project's checks
-   run; converge on the setup script; `env.set_script`.
-3. `env.request_approval` → Sean reviews the script in the dashboard and
-   clicks Approve (or Reject → back to draft).
-4. `env.publish` → version 1, checkpoint stored.
-5. `session.create {environment: "stratum-android"}` → the checkpoint is
-   restored into the new session's workspace before it starts. Creating
-   against a draft/pending/approved-but-unpublished environment fails.
-   The Phase 1 `default` environment stays implicitly published (no
-   checkpoint, empty workspace) so the skeleton loop needs zero setup.
+- **128 KB queue messages.** Cloudflare Queues caps message size; an
+  event carrying a larger payload (a huge exec output) fails loudly at
+  publish instead of being truncated or dropped. Chunking is future
+  work.
+- **Sprites environment checkpoints are unsupported.** The local
+  provider snapshots directories; on Sprites, `env.publish` fails loudly
+  until the Sprites checkpoint API is wired and verified. Sprites run
+  sessions use the `default` environment.
+- **The outbox retry buffer is in memory** (flushed at every tool-call
+  boundary). A hard kill mid-call can lose the in-flight event.
+- **The in-session agent runs daemon-side** and drives the Sprite
+  through its exec API; it does not yet live inside the Sprite.
+- **Static bearer auth** on both HTTP surfaces (dashboard, MCP), with
+  separate passwords per surface. No OAuth, no per-user accounts.
+- **Single tenant**, despite the schema carrying `tenant_id`.
 
-File operations are scoped to the session workspace — absolute paths and
-`..` escapes are rejected. Background processes are `setsid`-detached with
-pid/log/exit files under `.cac-runtime/proc/` in the workspace, so they
-belong to the session, not to any connection.
-
-## Wake loop (Phase 4)
-
-The hook half of the design (§3, §8): Tensor should be *woken* when a
-session needs or finishes with Sean, without Sean watching the dashboard.
-
-**Wake conditions** (design §11 open question 3, resolved): a wake record
-is written when — and only when — a persisted event shows
-
-- `session.completed` → condition `session.completed`
-- `session.failed` → condition `session.failed`
-- `session.waiting` (session entered the waiting state) → `session.waiting`
-- `intent.note_left` (Sean left a note) → `intent.note_left`
-- `process.exited` with a **nonzero** exit code while the session is still
-  live (folded status running/idle/waiting) → `process.failed`. This
-  trigger is deliberately simple: exits are usually *discovered* by a
-  refresh during a later `process_list`/`process_log` call, so the rule
-  does not guess whether Tensor was actively driving — any nonzero
-  background exit in a live session wakes, exactly once. Exits in sessions
-  that already completed/failed/stopped do not wake (the terminal event
-  already told the story).
-
-Heartbeats and ordinary tool calls **never** produce wake records.
-
-**Mechanics.** `WakeEngine` (`src/wake.ts`) subscribes to the store's
-`onAppend` hook, so it evaluates **persisted events only** — never raw
-queue traffic. On daemon start it backfills from the persisted log, so
-events persisted while the daemon was down still wake. Each fired
-condition writes one row to the `wake_records` table (tenant_id,
-session_id, condition, triggering event seq, detail, created_at,
-delivered flag), deduped on `(tenant_id, session_id, event_seq)`:
-re-evaluating an event — broker redelivery or a restart backfill — can
-never create a second record.
-
-**The hook feed + CLI.** The dashboard server exposes the feed
-(`GET /api/wake`, `POST /api/wake/<id>/delivered`, same token auth as
-every dashboard route). The client is `cac-hook` (`src/hook-cli.ts`):
+## Development
 
 ```bash
-npm run build
-CAC_DASHBOARD_TOKEN=<token> node dist/src/hook-cli.js --once   # one poll, print, mark delivered, exit
-CAC_DASHBOARD_TOKEN=<token> node dist/src/hook-cli.js          # poll forever (default every 60s)
+npm run build   # tsc -> dist/
+npm test        # build + node --test (19 tests)
+npm start       # node dist/src/index.js
 ```
 
-Each undelivered record is printed to stdout as one JSON line, then
-marked delivered — printing happens *before* the mark, so a failed mark
-means the record prints again next poll (at-least-once surfacing, never
-silent loss). Flags: `--once`, `--interval <sec>` (or
-`CAC_HOOK_INTERVAL_S`), `--url <url>` (or `CAC_DASHBOARD_URL`, default
-`http://127.0.0.1:8734`), `--token <token>` (or `CAC_DASHBOARD_TOKEN`).
-
-**How a Muse hook would invoke it** (documentation only — registering a
-real hook in Sean's Muse runtime is a deploy-time step that needs his
-go-ahead; nothing in this repo registers anything): a hook firing on
-session start or on a timer runs the `--once` form and feeds the printed
-JSON lines to Tensor as wake notifications; or a supervisor runs the
-long-poll form and forwards its stdout lines the same way.
-
-**DLQ visibility.** The home page's System section (backed by
-`GET /api/system`) shows the broker dead-letter count and, when non-zero,
-each dead-lettered message — session, seq, type, attempts, last error —
-read from the broker store. Read-only, like the rest of the UI.
-
-## Providers
-
-- **local** — always available. A session is a directory under
-  `$CAC_DATA_DIR/workspaces/tenants/<tenant>/sessions/<id>/workspace` plus
-  child processes. `session.stop` deletes the workspace. Environment
-  checkpoints are directory snapshots under
-  `$CAC_DATA_DIR/checkpoints/tenants/<tenant>/environments/<name>/v<n>/`,
-  copied out of the setup workspace **excluding `.cac-runtime/`**, and
-  copied back in on `session.create`.
-- **sprites** — real client code against the Sprites REST API using the
-  shapes **verified live on 2026-12-05** through the custom.sprites
-  connector helper (see
-  `~/workspace/custom-connectors/custom.sprites/CONNECTOR.md`):
-  `POST /v1/sprites` with a JSON `{"name": ...}` body to create (the
-  product page's `PUT /v1/sprites/{name}` returns 404 live),
-  `GET /v1/sprites` to list, `POST /v1/sprites/{name}/exec` with the
-  command as repeated `cmd` query parameters (`bash -c <command>`, no JSON
-  body) returning an `application/octet-stream` framed with one-byte
-  markers (0x01 stdout, 0x02 stderr, 0x03 + exit-code byte), and
-  `DELETE /v1/sprites/{name}` (204). Auth is
-  `Authorization: Bearer <token>`. It reports itself **unavailable** and
-  makes no network calls unless `SPRITES_TOKEN` (or `CAC_SPRITES_TOKEN`)
-  is present. The live calls themselves were made through the connector
-  helper, not the daemon; the daemon's client is verified against a mock
-  server in `test/sprites.test.ts`, which asserts the verified shapes.
-  Note: for Phase 1 the in-session agent runs daemon-side and drives the
-  Sprite through the exec API; deploying the agent inside the Sprite is a
-  later refinement.
-  **Checkpoints on sprites are unsupported until live-verified:** the
-  Sprites checkpoint endpoints exist but are untested, so
-  `snapshotWorkspace`/`restoreWorkspace` throw a clear error rather than
-  recording a checkpoint that does not exist — `env.publish` on a sprites
-  setup session fails loudly and the environment stays `approved`.
-
-## Tests
-
-```bash
-npm test    # builds, then runs node --test over dist/test/*.test.js
-```
-
-Expected: 14 tests, all passing — broker contract (3), MCP end-to-end (1),
-sprites gate + mock API + frame parser (4), Phase 2 harness fold + tools (1), Phase 2
-dashboard HTTP (1), Phase 3 setup flow (1), Phase 4 wake loop (3). The e2e test spawns the real
-daemon subprocess, creates a session on the local provider,
-writes/reads/edits a file, runs foreground and background exec, kills the
-background process, stops the session, then opens the event store and
-asserts the persisted events and the folded state (status, todos,
-messages, tool calls with durations, process exit). The harness test
-scripts a session in-process and asserts the folded todos/messages/
-timeline, `session.get_state` / `session.list`, and intent notes on live
-and stopped sessions. The dashboard test drives the real HTTP surface:
-token auth (401s), folds served from persisted events, the note POST
-appending exactly one event and changing nothing else, 405s for every
-other write, and an SSE frame on a newly persisted event. The env test
-drives the whole Phase 3 loop over MCP + dashboard: run sessions refused
-the setup tools by kind, publish refused before approval, approval via the
-dashboard endpoints (token-gated, exactly one event), publish at v1, a run
-session restored from the checkpoint (files present, `.cac-runtime`
-absent, checkpoint surviving the setup session's destruction), the reject
-path back to draft, and env events reaching the SSE stream. The wake tests
-prove: completing a session yields exactly one wake record and a broker
-redelivery of the triggering event yields no second one; entering waiting
-(fold exposes `waiting.question`/`since`) and leaving an intent note each
-yield one record with the right condition, while `session.clear_waiting`
-resumes without waking; ordinary tool calls, todos, messages, and
-heartbeats yield zero records; `session.fail` and a nonzero background
-exit each wake once (a clean exit does not); the hook CLI in `--once`
-mode prints the pending records, marks them delivered, and prints nothing
-on a second run; and `/api/system` exposes the DLQ only behind the token.
-
-## Known simplifications
-
-- The outbox retry buffer is in memory (flushed at every tool-call
-  boundary). A production in-Sprite agent should spill it to disk.
-- The `session.checkpoint` tool (snapshotting a *run* session mid-flight,
-  design §4) is still not built; Phase 3 checkpoints are environment
-  checkpoints taken at `env.publish`. The `default` environment is
-  auto-created on the local provider and stays implicitly published.
-- Sprites environment checkpoints are unsupported until the provider is
-  live (see Providers) — publish on sprites fails loudly by design.
-- Exit codes for signal-killed background processes are backstopped by an
-  EXIT trap plus a liveness check; a hard-killed wrapper can yield
-  `exit_code: null` with a note rather than a numeric code.
-- The MCP layer implements the stdio JSON-RPC protocol directly (no SDK),
-  covering `initialize`, `tools/list`, `tools/call`, and `ping`.
+Layout: `src/daemon.ts` is the control plane; `src/store.ts` the event
+store and fold; `src/broker.ts` / `src/cf-broker.ts` the local and
+Cloudflare brokers behind one async contract; `src/pump.ts` the
+consumer; `src/outbox.ts` the agent-side publisher; `src/agent.ts` the
+in-session agent; `src/providers/` the compute providers (`local`,
+`sprites`); `src/mcp.ts` + `src/mcp-http.ts` the MCP transports;
+`src/dashboard.ts` the HTTP dashboard; `src/wake.ts` the wake engine;
+`src/hook-cli.ts` the `cac-hook` CLI. `DEPLOY.md` is the author's deploy
+runbook for the reference deployment.
