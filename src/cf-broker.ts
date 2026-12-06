@@ -48,7 +48,7 @@ interface CfMessage {
   timestamp_ms?: number;
 }
 
-const MAX_MESSAGE_BYTES = 128 * 1024;
+export const MAX_MESSAGE_BYTES = 128 * 1024;
 
 export class CloudflareQueuesBroker implements Broker {
   private base: string;

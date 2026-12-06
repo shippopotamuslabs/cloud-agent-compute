@@ -19,25 +19,14 @@ import { randomUUID } from "node:crypto";
 import { posix as pathPosix } from "node:path";
 import type { ExecChannel } from "./channel.js";
 import type { Outbox } from "./outbox.js";
+import { redactSecrets } from "./script-safety.js";
 import type { EventType, ExecResult, SessionEvent } from "./types.js";
+
+export { redactSecrets };
 
 /** Single-quote a string for safe embedding in a bash command. */
 export function shq(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
-}
-
-/**
- * Redact credential-shaped substrings from text that will be PERSISTED
- * (audit F6): a command like `curl -H "Authorization: Bearer xyz"` must not
- * write the credential into the durable event log, the queue in transit,
- * or the dashboard timeline. Conservative patterns only — the goal is to
- * catch pasted credentials, not to sanitize arbitrary text.
- */
-export function redactSecrets(text: string): string {
-  return text
-    .replace(/(authorization\s*:\s*bearer\s+)[^\s"']+/gi, "$1<redacted>")
-    .replace(/((?:api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret)\s*[=:]\s*)[^\s"']+/gi, "$1<redacted>")
-    .replace(/(bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1<redacted>");
 }
 
 interface TrackedProcess {

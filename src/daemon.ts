@@ -8,6 +8,7 @@ import { SessionAgent } from "./agent.js";
 import { LocalBroker, type Broker, type DlqEntry } from "./broker.js";
 import { Outbox } from "./outbox.js";
 import { EventPump } from "./pump.js";
+import { assertScriptHasNoSecrets, validateSetupScriptSize } from "./script-safety.js";
 import { EventStore, sha256Hex } from "./store.js";
 import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
@@ -62,8 +63,6 @@ export function validateEnvironmentName(name: unknown): string {
   }
   return name;
 }
-
-const MAX_SETUP_SCRIPT_CHARS = 65_536;
 
 export class EnvDecisionConflictError extends Error {}
 export class EnvDecisionValidationError extends Error {}
@@ -306,10 +305,14 @@ export class Daemon {
   ): Promise<{ environment: string; script_revision: number; script_sha256: string; status: string }> {
     const live = this.setupSessionFor(sessionId);
     if (typeof script !== "string" || script.trim().length === 0) throw new Error("setup script is required");
-    if (script.length > MAX_SETUP_SCRIPT_CHARS) {
-      throw new Error(`setup script too long (max ${MAX_SETUP_SCRIPT_CHARS} chars)`);
-    }
     const name = live.environment;
+    assertScriptHasNoSecrets(script);
+    validateSetupScriptSize(script, {
+      tenantId: this.tenantId,
+      sessionId,
+      environment: name,
+      provider: live.provider.name,
+    });
     const envState = this.store.foldEnvironmentState(this.tenantId, name);
     const revision = (envState?.script_revision ?? 0) + 1;
     const script_sha256 = sha256Hex(script);
@@ -338,6 +341,13 @@ export class Daemon {
     if (envState.status !== "draft") {
       throw new Error(`environment ${name} cannot request approval from status ${envState.status}`);
     }
+    assertScriptHasNoSecrets(envState.current_script);
+    validateSetupScriptSize(envState.current_script, {
+      tenantId: this.tenantId,
+      sessionId,
+      environment: name,
+      provider: live.provider.name,
+    });
     const script_sha256 = sha256Hex(envState.current_script);
     live.agent.emitEvent("env.approval_requested", {
       environment: name,
@@ -375,6 +385,7 @@ export class Daemon {
     if (envState.current_script === null) {
       throw new Error(`environment ${name} has no setup script to publish`);
     }
+    assertScriptHasNoSecrets(envState.current_script);
     const currentSha = sha256Hex(envState.current_script);
     if (
       envState.approved_script_revision !== envState.script_revision ||

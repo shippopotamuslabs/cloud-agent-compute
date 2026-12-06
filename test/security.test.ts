@@ -80,4 +80,13 @@ test("F6: redactSecrets strips credential shapes and leaves ordinary text alone"
   assert.equal(redactSecrets("password: hunter2"), "password: <redacted>");
   assert.equal(redactSecrets("npm run build && git log --oneline"), "npm run build && git log --oneline");
   assert.equal(redactSecrets("the bearer of this note"), "the bearer of this note");
+  assert.equal(redactSecrets("tok=ghp_FakeGitHubToken0123456789abcdef"), "tok=<redacted>");
+  assert.equal(redactSecrets("sk-proj-FakeOpenAIKey0123456789abcdef"), "<redacted>");
+  assert.equal(redactSecrets("FlyV1 fakeFlyTokenPayload123456789"), "<redacted>");
+  assert.equal(redactSecrets("FM2_FakeFlyMachineToken0123456789abcdef"), "<redacted>");
+  assert.equal(
+    redactSecrets("-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"),
+    "<redacted-private-key>",
+  );
+  assert.equal(redactSecrets('export SPRITES_TOKEN="$OTHER_VAR"'), 'export SPRITES_TOKEN="$OTHER_VAR"');
 });
