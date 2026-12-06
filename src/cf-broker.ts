@@ -42,7 +42,7 @@ export interface CloudflareBrokerOptions {
 interface CfMessage {
   id?: string;
   attempts?: number;
-  body?: string;
+  body?: string | Record<string, unknown>;
   lease_id?: string;
   ref?: string;
   timestamp_ms?: number;
@@ -114,18 +114,23 @@ export class CloudflareQueuesBroker implements Broker {
   }
 
   async publish(msg: SessionEvent): Promise<void> {
-    const body = JSON.stringify(msg);
-    const bytes = Buffer.byteLength(body, "utf8");
+    const bytes = Buffer.byteLength(JSON.stringify(msg), "utf8");
     if (bytes > MAX_MESSAGE_BYTES) {
       throw new Error(
         `cloudflare broker: event ${msg.type} seq ${msg.seq} is ${bytes} bytes, over the Queues 128 KB message cap`,
       );
     }
-    await this.api(`${this.queueBase}/messages`, { body });
+    // The event goes as a JSON OBJECT in the body field. The Queues API
+    // rejects a string body ("Expected object, received string at body",
+    // error 10207) — verified live 2026-12-05 after the v0.6.0 deploy,
+    // when every publish started failing with exactly that error.
+    await this.api(`${this.queueBase}/messages`, { body: msg });
   }
 
-  private parseBody(raw: string | undefined): SessionEvent {
+  private parseBody(raw: string | Record<string, unknown> | undefined): SessionEvent {
     if (raw === undefined) throw new Error("cloudflare broker: message with no body");
+    // Object-published messages may come back as objects already.
+    if (typeof raw === "object") return raw as unknown as SessionEvent;
     try {
       return JSON.parse(raw) as SessionEvent;
     } catch {
