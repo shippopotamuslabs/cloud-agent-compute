@@ -36,6 +36,7 @@ export const EVENT_TYPES = [
   "env.approved",
   "env.rejected",
   "env.published",
+  "env.publish_failed",
 ] as const;
 
 export type EventType = (typeof EVENT_TYPES)[number];
@@ -197,10 +198,21 @@ export interface EnvScriptVersion {
   /** 1-based revision number, incremented on every env.set_script. */
   script_revision: number;
   script: string;
+  script_sha256: string;
   /** Timestamp of the env.script_updated event that recorded this revision. */
   ts: string;
   /** Environment version this script was published as, once published. */
   published_as_version: number | null;
+}
+
+/** Most recent verification failure recorded by env.publish_failed. */
+export interface EnvironmentPublishError {
+  message: string;
+  script_revision: number | null;
+  script_sha256: string | null;
+  exit_code: number | null;
+  duration_ms: number | null;
+  at: string;
 }
 
 /**
@@ -223,6 +235,30 @@ export interface EnvironmentState {
   current_script: string | null;
   /** Revision number of the current script (0 = none recorded). */
   script_revision: number;
+  /** SHA-256 hex digest of the current script (null before env.set_script). */
+  script_sha256: string | null;
+  /** Revision currently pending dashboard approval (null unless pending_approval). */
+  pending_script_revision: number | null;
+  /** SHA-256 hex digest of the script pending approval (null unless pending_approval). */
+  pending_script_sha256: string | null;
+  /** Revision approved in dashboard (null unless approved). */
+  approved_script_revision: number | null;
+  /** SHA-256 hex digest of the approved script (null unless approved). */
+  approved_script_sha256: string | null;
+  /** Script of the latest published version, strictly isolated from later drafts. */
+  published_script: string | null;
+  /** Script revision of the latest published version. */
+  published_script_revision: number | null;
+  /** SHA-256 hex digest of the latest published script. */
+  published_script_sha256: string | null;
+  /** Provider that verified and published the latest version. */
+  published_provider: string | null;
+  /** Publish verification strategy recorded by env.published. */
+  published_strategy: string | null;
+  /** Duration of clean-room publish verification in milliseconds. */
+  published_verification_duration_ms: number | null;
+  /** Last publish verification failure (cleared when a subsequent publish or script update occurs). */
+  last_publish_error: EnvironmentPublishError | null;
   /** Every recorded script revision, oldest first. */
   script_history: EnvScriptVersion[];
   /** Session id of the most recent setup session for this environment. */

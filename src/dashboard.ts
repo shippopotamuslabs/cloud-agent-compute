@@ -33,7 +33,11 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import type { Daemon } from "./daemon.js";
+import {
+  EnvDecisionConflictError,
+  EnvDecisionValidationError,
+  type Daemon,
+} from "./daemon.js";
 import type { McpServer } from "./mcp.js";
 import { handleMcpHttpRequest } from "./mcp-http.js";
 import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
@@ -696,16 +700,55 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         // ---- permitted input #2: environment approval decision ----
         // Appends exactly one env.approved / env.rejected event (via the
         // daemon, verified persisted) and performs no other action.
+        // Approval binds to the exact script_revision + script_sha256
+        // displayed in the dashboard and rejects stale approvals with 409.
         const envDecision = path.match(/^\/api\/environments\/([^/]+)\/(approve|reject)$/);
         if (req.method === "POST" && envDecision) {
           const name = decodeURIComponent(envDecision[1]);
           const decision = envDecision[2] === "approve" ? "approved" : "rejected";
+          let body = "";
+          for await (const chunk of req) {
+            body += chunk;
+            if (body.length > 16_384) {
+              sendJson(res, 413, { error: "decision body too large" });
+              return;
+            }
+          }
+          let parsed: { script_revision?: unknown; script_sha256?: unknown } = {};
+          if (body.trim().length > 0) {
+            try {
+              const raw = JSON.parse(body);
+              if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+                sendJson(res, 400, { error: "body must be a JSON object" });
+                return;
+              }
+              parsed = raw as { script_revision?: unknown; script_sha256?: unknown };
+            } catch {
+              sendJson(res, 400, { error: "body must be valid JSON" });
+              return;
+            }
+          }
           try {
-            const ev = await daemon.appendEnvDecision(name, decision as "approved" | "rejected");
-            sendJson(res, 201, { ok: true, type: ev.type, environment: name });
+            const expected = {
+              script_revision: typeof parsed.script_revision === "number" ? parsed.script_revision : undefined,
+              script_sha256: typeof parsed.script_sha256 === "string" ? parsed.script_sha256 : undefined,
+            };
+            const ev = await daemon.appendEnvDecision(name, decision, expected);
+            sendJson(res, 201, {
+              ok: true,
+              type: ev.type,
+              environment: name,
+              script_revision: ev.payload.script_revision ?? null,
+              script_sha256: ev.payload.script_sha256 ?? null,
+            });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            sendJson(res, msg.startsWith("unknown environment") ? 404 : 400, { error: msg });
+            const status =
+              err instanceof EnvDecisionConflictError ? 409
+              : err instanceof EnvDecisionValidationError ? 400
+              : msg.startsWith("unknown environment") ? 404
+              : 400;
+            sendJson(res, status, { error: msg });
           }
           return;
         }
@@ -915,6 +958,19 @@ const PAGE = `<!DOCTYPE html>
     line-height: 1.5;
   }
   .env-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+  .env-script-block { margin-top: 8px; }
+  .env-script-label { font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 4px; }
+  .env-error {
+    margin: 8px 0;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--danger-border);
+    background: var(--danger-bg);
+    color: var(--danger);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
   .note-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
   .detail-head {
     display: flex;
@@ -1089,7 +1145,16 @@ function refreshRelativeTimes() {
 }
 async function api(path, opts) {
   const r = await fetch(path, opts);
-  if (!r.ok) throw new Error(path + " -> " + r.status);
+  if (!r.ok) {
+    let msg = path + " -> " + r.status;
+    try {
+      const errBody = await r.json();
+      if (errBody && errBody.error) msg = errBody.error;
+    } catch {}
+    const err = new Error(msg);
+    err.status = r.status;
+    throw err;
+  }
   return r.json();
 }
 function badge(status) {
@@ -1199,6 +1264,9 @@ async function renderSystemPage(seq) {
 // buttons appear ONLY for pending_approval environments; each appends
 // exactly one env.approved / env.rejected event and nothing else happens;
 // publishing is still Tensor's explicit env.publish call afterwards.
+function shortSha(sha) {
+  return sha ? String(sha).slice(0, 12) : "";
+}
 function buildEnvironmentsSection(envs) {
   const { s, body } = sectionEl("Environments");
   if (!envs.length) {
@@ -1223,22 +1291,86 @@ function buildEnvironmentsSection(envs) {
     }
     head.appendChild(metaEl);
     wrap.appendChild(head);
-    const pre = el("pre", "script", env.current_script != null ? env.current_script : "No setup script recorded yet.");
-    wrap.appendChild(pre);
+
+    if (env.last_publish_error) {
+      const pe = env.last_publish_error;
+      const errBox = el("div", "env-error");
+      const errHead = ["Publish verification failed"];
+      if (pe.script_revision != null) errHead.push("rev " + pe.script_revision);
+      if (pe.exit_code != null) errHead.push("exit " + pe.exit_code);
+      if (pe.duration_ms != null) errHead.push(formatDuration(pe.duration_ms));
+      const headLine = el("div", null, errHead.join(" · ") + (pe.at ? " · " : ""));
+      if (pe.at) headLine.appendChild(timeEl(pe.at, true));
+      errBox.appendChild(headLine);
+      if (pe.message) errBox.appendChild(el("div", "mono", pe.message));
+      wrap.appendChild(errBox);
+    }
+
+    const hasPublishedScript = env.version > 0 && env.published_script != null;
+    const draftDiffersFromPublished =
+      hasPublishedScript &&
+      (env.status !== "published" ||
+        (env.published_script_revision != null && env.script_revision !== env.published_script_revision) ||
+        (env.published_script_sha256 && env.script_sha256 && env.script_sha256 !== env.published_script_sha256));
+
+    if (hasPublishedScript) {
+      const pubBlock = el("div", "env-script-block");
+      const pubParts = ["Published script (v" + env.version];
+      if (env.published_script_revision != null) pubParts.push("rev " + env.published_script_revision);
+      if (env.published_script_sha256) pubParts.push("sha256 " + shortSha(env.published_script_sha256));
+      const pubLabel = el("div", "env-script-label", pubParts.join(" · ") + ")");
+      if (env.published_script_sha256) pubLabel.title = env.published_script_sha256;
+      pubBlock.appendChild(pubLabel);
+      pubBlock.appendChild(el("pre", "script", env.published_script));
+      wrap.appendChild(pubBlock);
+    }
+
+    if (!hasPublishedScript || draftDiffersFromPublished) {
+      const curBlock = el("div", "env-script-block");
+      const curSha = env.pending_script_sha256 || env.approved_script_sha256 || env.script_sha256;
+      const curRev = env.pending_script_revision || env.approved_script_revision || env.script_revision;
+      const roleLabel =
+        env.status === "pending_approval" ? "Pending approval script"
+        : env.status === "approved" ? "Approved script"
+        : hasPublishedScript ? "Draft script (unpublished)"
+        : "Setup script";
+      if (env.current_script != null) {
+        const curParts = [roleLabel];
+        if (curRev) curParts.push("rev " + curRev);
+        if (curSha) curParts.push("sha256 " + shortSha(curSha));
+        const curLabel = el("div", "env-script-label", curParts.join(" · "));
+        if (curSha) curLabel.title = curSha;
+        curBlock.appendChild(curLabel);
+      }
+      curBlock.appendChild(el("pre", "script", env.current_script != null ? env.current_script : "No setup script recorded yet."));
+      wrap.appendChild(curBlock);
+    }
+
     if (env.status === "pending_approval") {
       const actions = el("div", "env-actions");
       const status = el("span", "muted small", "");
+      const pendingRev = env.pending_script_revision != null ? env.pending_script_revision : env.script_revision;
+      const pendingSha = env.pending_script_sha256 || env.script_sha256;
       const mkBtn = (label, cls, action) => {
         const b = el("button", cls, label);
         b.addEventListener("click", async () => {
           b.disabled = true;
           try {
-            await api("/api/environments/" + encodeURIComponent(env.name) + "/" + action, { method: "POST" });
+            await api("/api/environments/" + encodeURIComponent(env.name) + "/" + action, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ script_revision: pendingRev, script_sha256: pendingSha }),
+            });
             status.textContent = action === "approve" ? "Approved. Event appended to the log." : "Rejected. Event appended to the log.";
             refresh();
           } catch (e) {
-            status.textContent = "Save failed (" + e.message + "). Try again.";
-            b.disabled = false;
+            if (e && e.status === 409) {
+              status.textContent = "Script changed before approval saved. Reloading the latest revision.";
+              refresh();
+            } else {
+              status.textContent = "Save failed (" + e.message + "). Try again.";
+              b.disabled = false;
+            }
           }
         });
         return b;
@@ -1246,7 +1378,7 @@ function buildEnvironmentsSection(envs) {
       actions.appendChild(mkBtn("Approve", "btn-approve", "approve"));
       actions.appendChild(mkBtn("Reject", "btn-reject", "reject"));
       actions.appendChild(status);
-      actions.appendChild(el("span", "muted small", "Appends one decision event. Tensor publishes the image separately."));
+      actions.appendChild(el("span", "muted small", "Appends one decision event. Tensor publishes the verified environment separately."));
       wrap.appendChild(actions);
     }
     body.appendChild(wrap);

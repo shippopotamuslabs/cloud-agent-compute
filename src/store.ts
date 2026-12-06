@@ -8,6 +8,7 @@
 //   events (see foldSessionState).
 // - Every table carries tenant_id (hard requirement, design doc §10 note).
 
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -25,6 +26,10 @@ import {
   type WakeCondition,
   type WakeRecord,
 } from "./types.js";
+
+export function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
 
 /** Normalize one raw todo entry (as passed to session.set_todos) into a TodoItem. */
 export function normalizeTodo(raw: unknown): TodoItem {
@@ -585,6 +590,18 @@ export class EventStore {
       checkpoint_ref: reg.checkpoint_ref,
       current_script: null,
       script_revision: 0,
+      script_sha256: null,
+      pending_script_revision: null,
+      pending_script_sha256: null,
+      approved_script_revision: null,
+      approved_script_sha256: null,
+      published_script: null,
+      published_script_revision: null,
+      published_script_sha256: null,
+      published_provider: null,
+      published_strategy: null,
+      published_verification_duration_ms: null,
+      last_publish_error: null,
       script_history: [],
       setup_session_id: null,
       created_at: reg.created_at,
@@ -599,41 +616,112 @@ export class EventStore {
         case "env.setup_started":
           state.setup_session_id = ev.session_id;
           state.status = "draft";
+          state.pending_script_revision = null;
+          state.pending_script_sha256 = null;
+          state.approved_script_revision = null;
+          state.approved_script_sha256 = null;
           break;
         case "env.script_updated": {
           if (typeof p.script === "string") {
             const revision =
               typeof p.script_revision === "number" ? p.script_revision : state.script_history.length + 1;
+            const sha = typeof p.script_sha256 === "string" ? p.script_sha256 : sha256Hex(p.script);
             const entry: EnvScriptVersion = {
               script_revision: revision,
               script: p.script,
+              script_sha256: sha,
               ts: ev.ts,
               published_as_version: null,
             };
             state.script_history.push(entry);
             state.current_script = p.script;
             state.script_revision = revision;
+            state.script_sha256 = sha;
           }
           state.status = "draft";
+          state.pending_script_revision = null;
+          state.pending_script_sha256 = null;
+          state.approved_script_revision = null;
+          state.approved_script_sha256 = null;
+          state.last_publish_error = null;
           break;
         }
-        case "env.approval_requested":
+        case "env.approval_requested": {
           state.status = "pending_approval";
+          state.pending_script_revision =
+            typeof p.script_revision === "number" ? p.script_revision : state.script_revision;
+          state.pending_script_sha256 =
+            typeof p.script_sha256 === "string"
+              ? p.script_sha256
+              : typeof p.script === "string"
+                ? sha256Hex(p.script)
+                : state.script_sha256;
+          state.approved_script_revision = null;
+          state.approved_script_sha256 = null;
           break;
-        case "env.approved":
-          if (state.status === "pending_approval") state.status = "approved";
+        }
+        case "env.approved": {
+          if (state.status !== "pending_approval") break;
+          const revMatches =
+            typeof p.script_revision !== "number" || p.script_revision === state.pending_script_revision;
+          const shaMatches =
+            typeof p.script_sha256 !== "string" || p.script_sha256 === state.pending_script_sha256;
+          if (revMatches && shaMatches) {
+            state.status = "approved";
+            state.approved_script_revision =
+              typeof p.script_revision === "number" ? p.script_revision : state.pending_script_revision;
+            state.approved_script_sha256 =
+              typeof p.script_sha256 === "string" ? p.script_sha256 : state.pending_script_sha256;
+            state.pending_script_revision = null;
+            state.pending_script_sha256 = null;
+          }
           break;
+        }
         case "env.rejected":
-          if (state.status === "pending_approval") state.status = "draft";
+          if (state.status === "pending_approval") {
+            state.status = "draft";
+            state.pending_script_revision = null;
+            state.pending_script_sha256 = null;
+          }
+          break;
+        case "env.publish_failed":
+          state.last_publish_error = {
+            message: typeof p.error === "string" ? p.error : "publish verification failed",
+            script_revision: typeof p.script_revision === "number" ? p.script_revision : null,
+            script_sha256: typeof p.script_sha256 === "string" ? p.script_sha256 : null,
+            exit_code: typeof p.exit_code === "number" ? p.exit_code : null,
+            duration_ms: typeof p.duration_ms === "number" ? p.duration_ms : null,
+            at: ev.ts,
+          };
           break;
         case "env.published": {
           state.status = "published";
           if (typeof p.version === "number") state.version = p.version;
           if (typeof p.checkpoint_ref === "string") state.checkpoint_ref = p.checkpoint_ref;
-          if (typeof p.script_revision === "number") {
-            const entry = state.script_history.find((h) => h.script_revision === p.script_revision);
-            if (entry && typeof p.version === "number") entry.published_as_version = p.version;
+          const pubRev = typeof p.script_revision === "number" ? p.script_revision : state.approved_script_revision;
+          const entry =
+            pubRev !== null ? state.script_history.find((h) => h.script_revision === pubRev) : undefined;
+          const pubScript =
+            typeof p.script === "string" ? p.script : entry ? entry.script : state.published_script;
+          if (pubScript !== null) {
+            state.published_script = pubScript;
+            state.published_script_sha256 =
+              typeof p.script_sha256 === "string" ? p.script_sha256 : sha256Hex(pubScript);
+          } else if (typeof p.script_sha256 === "string") {
+            state.published_script_sha256 = p.script_sha256;
           }
+          if (pubRev !== null) state.published_script_revision = pubRev;
+          state.published_provider = typeof p.provider === "string" ? p.provider : reg.provider;
+          if (typeof p.strategy === "string") state.published_strategy = p.strategy;
+          if (typeof p.verification_duration_ms === "number") {
+            state.published_verification_duration_ms = p.verification_duration_ms;
+          }
+          state.last_publish_error = null;
+          state.pending_script_revision = null;
+          state.pending_script_sha256 = null;
+          state.approved_script_revision = null;
+          state.approved_script_sha256 = null;
+          if (entry && typeof p.version === "number") entry.published_as_version = p.version;
           break;
         }
         default:

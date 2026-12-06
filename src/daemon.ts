@@ -8,7 +8,7 @@ import { SessionAgent } from "./agent.js";
 import { LocalBroker, type Broker, type DlqEntry } from "./broker.js";
 import { Outbox } from "./outbox.js";
 import { EventPump } from "./pump.js";
-import { EventStore } from "./store.js";
+import { EventStore, sha256Hex } from "./store.js";
 import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
   DEFAULT_TENANT,
@@ -65,6 +65,9 @@ export function validateEnvironmentName(name: unknown): string {
 
 const MAX_SETUP_SCRIPT_CHARS = 65_536;
 
+export class EnvDecisionConflictError extends Error {}
+export class EnvDecisionValidationError extends Error {}
+
 export class Daemon {
   readonly store: EventStore;
   readonly broker: Broker;
@@ -115,6 +118,19 @@ export class Daemon {
     }));
   }
 
+  private resolveDefaultProvider(): string {
+    const local = this.providers.get("local");
+    if (local?.available()) return "local";
+    const available = [...this.providers.values()].filter((p) => p.available());
+    if (available.length === 1) return available[0].name;
+    if (available.length > 1) {
+      throw new Error(
+        `local provider is disabled and multiple providers are available (${available.map((p) => p.name).join(", ")}); specify provider explicitly`,
+      );
+    }
+    throw new Error("no compute provider is available; configure a provider before creating a session");
+  }
+
   async createSession(args: {
     environment?: string;
     project?: string;
@@ -131,11 +147,9 @@ export class Daemon {
     // skeleton loop keeps working with zero setup.
     let checkpointRef: string | null = null;
     let env = this.store.getEnvironment(this.tenantId, environment);
+    let providerName: string;
     if (environment === "default") {
-      if (!env) {
-        this.store.upsertEnvironment(this.tenantId, environment, args.provider ?? "local");
-        env = this.store.getEnvironment(this.tenantId, environment);
-      }
+      providerName = args.provider ?? env?.provider ?? this.resolveDefaultProvider();
     } else {
       if (!env) {
         throw new Error(
@@ -149,11 +163,16 @@ export class Daemon {
         );
       }
       checkpointRef = envState.checkpoint_ref;
+      providerName = args.provider ?? env.provider;
     }
-    const providerName = args.provider ?? env!.provider;
     const provider = this.providers.get(providerName);
     if (!provider) throw new Error(`unknown provider: ${providerName}`);
     if (!provider.available()) throw new Error(provider.unavailableReason() ?? `provider ${providerName} unavailable`);
+
+    if (environment === "default" && !env) {
+      this.store.upsertEnvironment(this.tenantId, environment, providerName);
+      env = this.store.getEnvironment(this.tenantId, environment);
+    }
 
     const session_id = randomUUID();
     const providerSession = await provider.createSession({
@@ -220,26 +239,30 @@ export class Daemon {
     provider?: string;
   }): Promise<{ session_id: string; environment: string; provider: string }> {
     const name = validateEnvironmentName(args.environment);
-    let env = this.store.getEnvironment(this.tenantId, name);
-    const providerName = args.provider ?? env?.provider ?? "local";
-    if (!env) {
-      this.store.upsertEnvironment(this.tenantId, name, providerName);
-      env = this.store.getEnvironment(this.tenantId, name);
-    }
-    const envState = this.store.foldEnvironmentState(this.tenantId, name);
-    if (envState && (envState.status === "pending_approval" || envState.status === "approved")) {
+    const existingEnv = this.store.getEnvironment(this.tenantId, name);
+    if (existingEnv && args.provider && args.provider !== existingEnv.provider) {
       throw new Error(
-        `environment ${name} is ${envState.status}; it must be published or rejected before a new setup pass starts`,
+        `environment ${name} belongs to provider ${existingEnv.provider}, not ${args.provider}`,
       );
+    }
+    const providerName = args.provider ?? existingEnv?.provider ?? this.resolveDefaultProvider();
+    const provider = this.providers.get(providerName);
+    if (!provider) throw new Error(`unknown provider: ${providerName}`);
+    if (!provider.available()) throw new Error(provider.unavailableReason() ?? `provider ${providerName} unavailable`);
+
+    if (existingEnv) {
+      const envState = this.store.foldEnvironmentState(this.tenantId, name);
+      if (envState && (envState.status === "pending_approval" || envState.status === "approved")) {
+        throw new Error(
+          `environment ${name} is ${envState.status}; it must be published or rejected before a new setup pass starts`,
+        );
+      }
     }
     for (const [sid, l] of this.live) {
       if (l.kind === "setup" && l.environment === name) {
         throw new Error(`a setup session for environment ${name} is already live (${sid}); publish or stop it first`);
       }
     }
-    const provider = this.providers.get(providerName);
-    if (!provider) throw new Error(`unknown provider: ${providerName}`);
-    if (!provider.available()) throw new Error(provider.unavailableReason() ?? `provider ${providerName} unavailable`);
 
     const session_id = randomUUID();
     const providerSession = await provider.createSession({
@@ -248,28 +271,39 @@ export class Daemon {
       environment: name,
       project: name,
     });
-    this.store.registerSession({
-      tenant_id: this.tenantId,
-      session_id,
-      environment: name,
-      project: name,
-      provider: providerName,
-      provider_ref: providerSession.provider_ref,
-      workdir: providerSession.channel.workdir,
-      kind: "setup",
-    });
-    const outbox = new Outbox(this.broker, this.tenantId, session_id);
-    const agent = new SessionAgent(providerSession.channel, outbox, session_id);
-    this.live.set(session_id, { agent, provider, providerSession, kind: "setup", environment: name });
-    agent.emitCreated({ environment: name, project: name, provider: providerName, kind: "setup" });
-    agent.emitEvent("env.setup_started", { environment: name, provider: providerName });
-    await agent.flushEvents();
-    await this.pump.drain();
-    return { session_id, environment: name, provider: providerName };
+    try {
+      if (!existingEnv) {
+        this.store.upsertEnvironment(this.tenantId, name, providerName);
+      }
+      this.store.registerSession({
+        tenant_id: this.tenantId,
+        session_id,
+        environment: name,
+        project: name,
+        provider: providerName,
+        provider_ref: providerSession.provider_ref,
+        workdir: providerSession.channel.workdir,
+        kind: "setup",
+      });
+      const outbox = new Outbox(this.broker, this.tenantId, session_id);
+      const agent = new SessionAgent(providerSession.channel, outbox, session_id);
+      this.live.set(session_id, { agent, provider, providerSession, kind: "setup", environment: name });
+      agent.emitCreated({ environment: name, project: name, provider: providerName, kind: "setup" });
+      agent.emitEvent("env.setup_started", { environment: name, provider: providerName });
+      await agent.flushEvents();
+      await this.pump.drain();
+      return { session_id, environment: name, provider: providerName };
+    } catch (err) {
+      await provider.destroySession(providerSession).catch(() => undefined);
+      throw err;
+    }
   }
 
   /** Record/replace the setup script for the session's environment (versioned by revision). */
-  async setEnvScript(sessionId: string, script: string): Promise<{ environment: string; script_revision: number; status: string }> {
+  async setEnvScript(
+    sessionId: string,
+    script: string,
+  ): Promise<{ environment: string; script_revision: number; script_sha256: string; status: string }> {
     const live = this.setupSessionFor(sessionId);
     if (typeof script !== "string" || script.trim().length === 0) throw new Error("setup script is required");
     if (script.length > MAX_SETUP_SCRIPT_CHARS) {
@@ -278,15 +312,23 @@ export class Daemon {
     const name = live.environment;
     const envState = this.store.foldEnvironmentState(this.tenantId, name);
     const revision = (envState?.script_revision ?? 0) + 1;
-    live.agent.emitEvent("env.script_updated", { environment: name, script, script_revision: revision });
+    const script_sha256 = sha256Hex(script);
+    live.agent.emitEvent("env.script_updated", {
+      environment: name,
+      script,
+      script_revision: revision,
+      script_sha256,
+    });
     await live.agent.flushEvents();
     await this.pump.drain();
     this.store.updateEnvironmentScript(this.tenantId, name, script);
-    return { environment: name, script_revision: revision, status: "draft" };
+    return { environment: name, script_revision: revision, script_sha256, status: "draft" };
   }
 
   /** Mark the environment pending_approval with the current script attached. */
-  async requestEnvApproval(sessionId: string): Promise<{ environment: string; status: string; script_revision: number }> {
+  async requestEnvApproval(
+    sessionId: string,
+  ): Promise<{ environment: string; status: string; script_revision: number; script_sha256: string }> {
     const live = this.setupSessionFor(sessionId);
     const name = live.environment;
     const envState = this.store.foldEnvironmentState(this.tenantId, name);
@@ -296,14 +338,21 @@ export class Daemon {
     if (envState.status !== "draft") {
       throw new Error(`environment ${name} cannot request approval from status ${envState.status}`);
     }
+    const script_sha256 = sha256Hex(envState.current_script);
     live.agent.emitEvent("env.approval_requested", {
       environment: name,
       script: envState.current_script,
       script_revision: envState.script_revision,
+      script_sha256,
     });
     await live.agent.flushEvents();
     await this.pump.drain();
-    return { environment: name, status: "pending_approval", script_revision: envState.script_revision };
+    return {
+      environment: name,
+      status: "pending_approval",
+      script_revision: envState.script_revision,
+      script_sha256,
+    };
   }
 
   /**
@@ -323,6 +372,18 @@ export class Daemon {
         `environment ${name} is not approved (status: ${envState.status}); publish requires dashboard approval first (env.request_approval, then Sean approves)`,
       );
     }
+    if (envState.current_script === null) {
+      throw new Error(`environment ${name} has no setup script to publish`);
+    }
+    const currentSha = sha256Hex(envState.current_script);
+    if (
+      envState.approved_script_revision !== envState.script_revision ||
+      envState.approved_script_sha256 !== currentSha
+    ) {
+      throw new Error(
+        `environment ${name} approved script mismatch (approved rev ${envState.approved_script_revision}, current rev ${envState.script_revision})`,
+      );
+    }
     const version = envState.version + 1;
     const snapshotId = `tenants/${this.tenantId}/environments/${name}/v${version}`;
     const checkpointRef = await live.provider.snapshotWorkspace(live.providerSession, snapshotId);
@@ -332,6 +393,8 @@ export class Daemon {
       checkpoint_ref: checkpointRef,
       script: envState.current_script,
       script_revision: envState.script_revision,
+      script_sha256: currentSha,
+      provider: envState.provider,
     });
     await live.agent.flushEvents();
     await this.pump.drain();
@@ -344,22 +407,92 @@ export class Daemon {
    * Approve/Reject buttons — the dashboard's second permitted input). Each
    * call appends exactly one env.approved / env.rejected event to the
    * environment's setup-session log, through the same broker pipeline as
-   * everything else, and is verified persisted before returning. The event
-   * performs no other action: publishing remains Tensor's explicit call.
+   * everything else, and is verified persisted before returning. Approval
+   * binds to the exact script_revision and script_sha256 displayed in the UI;
+   * a mismatch rejects with EnvDecisionConflictError (HTTP 409).
    */
-  async appendEnvDecision(name: string, decision: "approved" | "rejected"): Promise<SessionEvent> {
+  async appendEnvDecision(
+    name: string,
+    decision: "approved" | "rejected",
+    expected?: { script_revision?: number; script_sha256?: string },
+  ): Promise<SessionEvent> {
     const envState = this.store.foldEnvironmentState(this.tenantId, name);
     if (!envState) throw new Error(`unknown environment ${name}`);
-    if (envState.status !== "pending_approval") {
-      throw new Error(`environment ${name} is not pending approval (status: ${envState.status})`);
+
+    let decisionRev: number | null = envState.pending_script_revision;
+    let decisionSha: string | null = envState.pending_script_sha256;
+
+    if (decision === "approved") {
+      if (
+        !expected ||
+        typeof expected.script_revision !== "number" ||
+        !Number.isInteger(expected.script_revision) ||
+        expected.script_revision < 1 ||
+        typeof expected.script_sha256 !== "string" ||
+        !/^[a-f0-9]{64}$/.test(expected.script_sha256)
+      ) {
+        throw new EnvDecisionValidationError("approve requires script_revision and script_sha256");
+      }
+      if (envState.status !== "pending_approval") {
+        if (
+          envState.script_revision !== expected.script_revision ||
+          envState.script_sha256 !== expected.script_sha256
+        ) {
+          throw new EnvDecisionConflictError(
+            `pending script for ${name} changed (expected rev ${expected.script_revision}, current rev ${envState.script_revision}); reload and review the latest script`,
+          );
+        }
+        throw new Error(`environment ${name} is not pending approval (status: ${envState.status})`);
+      }
+      if (
+        envState.pending_script_revision !== expected.script_revision ||
+        envState.pending_script_sha256 !== expected.script_sha256 ||
+        envState.current_script === null ||
+        sha256Hex(envState.current_script) !== expected.script_sha256
+      ) {
+        throw new EnvDecisionConflictError(
+          `pending script for ${name} changed since it was displayed; reload and review the latest script`,
+        );
+      }
+      decisionRev = expected.script_revision;
+      decisionSha = expected.script_sha256;
+    } else {
+      if (envState.status !== "pending_approval") {
+        if (
+          expected?.script_revision !== undefined &&
+          (envState.script_revision !== expected.script_revision ||
+            (expected.script_sha256 !== undefined && envState.script_sha256 !== expected.script_sha256))
+        ) {
+          throw new EnvDecisionConflictError(
+            `pending script for ${name} changed since it was displayed; reload and review the latest script`,
+          );
+        }
+        throw new Error(`environment ${name} is not pending approval (status: ${envState.status})`);
+      }
+      if (
+        (expected?.script_revision !== undefined &&
+          expected.script_revision !== envState.pending_script_revision) ||
+        (expected?.script_sha256 !== undefined && expected.script_sha256 !== envState.pending_script_sha256)
+      ) {
+        throw new EnvDecisionConflictError(
+          `pending script for ${name} changed since it was displayed; reload and review the latest script`,
+        );
+      }
     }
+
     const setupSessionId = envState.setup_session_id;
     if (!setupSessionId) throw new Error(`environment ${name} has no setup session to carry the decision event`);
     const type = decision === "approved" ? ("env.approved" as const) : ("env.rejected" as const);
+    const payload: Record<string, unknown> = {
+      environment: name,
+      source: "dashboard",
+      ...(decisionRev !== null ? { script_revision: decisionRev } : {}),
+      ...(decisionSha !== null ? { script_sha256: decisionSha } : {}),
+    };
     let ev: SessionEvent;
     const live = this.live.get(setupSessionId);
     if (live) {
-      ev = live.agent.emitEvent(type, { environment: name, source: "dashboard" });
+      ev = live.agent.emitEvent(type, payload);
       await live.agent.flushEvents();
     } else {
       ev = {
@@ -368,7 +501,7 @@ export class Daemon {
         seq: this.store.lastSeq(this.tenantId, setupSessionId) + 1,
         type,
         ts: new Date().toISOString(),
-        payload: { environment: name, source: "dashboard" },
+        payload,
       };
       await this.broker.publish(ev);
     }
