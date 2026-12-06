@@ -2,8 +2,10 @@
 // stdio. Configuration loads from cac.json (or CAC_CONFIG) when present, with
 // environment variables overriding file values. Data lives under dataDir
 // (CAC_DATA_DIR, default ./.data).
-// Providers: local is always available; sprites activates only when a Sprites
-// token is configured.
+// Providers: sprites activates only when a Sprites token is configured.
+// The local provider runs sessions on this host, so in service mode
+// (noStdio, i.e. network-exposed) it is disabled unless
+// CAC_ENABLE_LOCAL_PROVIDER=1 opts back in.
 //
 // Dashboard (Phase 2): if CAC_DASHBOARD_PASSWORD (or deprecated
 // CAC_DASHBOARD_TOKEN, or http.dashboardPassword in cac.json) is set, a
@@ -46,10 +48,12 @@ if (process.argv.includes("--print-config")) {
 }
 
 const { broker, label: brokerLabel } = buildBroker(cfg);
+const localProviderEnabled = !cfg.noStdio || process.env.CAC_ENABLE_LOCAL_PROVIDER === "1";
 const daemon = new Daemon({
   dataDir: cfg.dataDir,
   tenantId: cfg.tenantId,
   broker,
+  localProviderEnabled,
   sprites: {
     token: cfg.providers.sprites.token,
     baseUrl: cfg.providers.sprites.apiUrl,
