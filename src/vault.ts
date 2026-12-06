@@ -125,7 +125,8 @@ export function normalizePem(pem: string): string {
 export function signGitHubAppJwt(appId: string, privateKeyPem: string, nowMs: number = Date.now()): string {
   const nowSec = Math.floor(nowMs / 1000);
   const header = base64urlJson({ alg: "RS256", typ: "JWT" });
-  const payload = base64urlJson({ iat: nowSec - 60, exp: nowSec + 600, iss: appId });
+  const iat = nowSec - 60;
+  const payload = base64urlJson({ iat, exp: iat + 600, iss: appId });
   const data = `${header}.${payload}`;
   const signature = createSign("RSA-SHA256")
     .update(data)
@@ -152,10 +153,17 @@ export interface GitHubMinterOptions {
 
 /**
  * Mints GitHub App installation tokens scoped to a single repository.
- * Each mint performs two GitHub calls with the app JWT: resolve the
- * repository id, then create an installation access token restricted to
- * that id with contents + pull-requests write. GitHub sets the token
- * life (one hour). Error messages carry HTTP status only.
+ * An app JWT identifies the app itself and cannot read repository
+ * resources (GitHub answers 401), and the token-create endpoint takes
+ * repository ids, not slugs, so each mint performs three calls:
+ *   1. app JWT -> installation token with the target permissions and
+ *      no repository restriction (GitHub scopes it to every repository
+ *      the installation covers);
+ *   2. that token -> resolve the repository id from its slug;
+ *   3. app JWT -> a second installation token restricted to that one
+ *      repository id with contents + pull-requests write.
+ * Only the narrowed token from step 3 is returned. GitHub sets the
+ * token life (one hour). Error messages carry HTTP status only.
  */
 export class GitHubAppMinter {
   private appId: string;
@@ -176,15 +184,28 @@ export class GitHubAppMinter {
     if (!isRepositorySlug(repository)) {
       throw new VaultValidationError(`invalid repository slug: ${repository}`);
     }
+    const permissions = { contents: "write", pull_requests: "write" };
     const jwt = signGitHubAppJwt(this.appId, this.privateKeyPem);
-    const headers = {
-      authorization: `Bearer ${jwt}`,
+    const jwtHeaders = {
+      authorization: "Bearer " + jwt,
       accept: "application/vnd.github+json",
       "x-github-api-version": "2022-11-28",
       "content-type": "application/json",
     };
 
-    const repoRes = await this.fetchFn(`${this.apiUrl}/repos/${repository}`, { headers });
+    // Step 1: an installation token without a repository restriction.
+    // The app JWT alone cannot resolve the repository id (step 2 needs
+    // an installation token), and token creation needs the numeric id.
+    const broad = await this.createInstallationToken(jwtHeaders, { permissions });
+
+    // Step 2: resolve the repository id with the broad token.
+    const repoRes = await this.fetchFn(`${this.apiUrl}/repos/${repository}`, {
+      headers: {
+        authorization: "Bearer " + broad.token,
+        accept: "application/vnd.github+json",
+        "x-github-api-version": "2022-11-28",
+      },
+    });
     if (repoRes.status !== 200) {
       throw new Error(`github repository lookup failed: HTTP ${repoRes.status}`);
     }
@@ -193,26 +214,33 @@ export class GitHubAppMinter {
       throw new Error("github repository lookup returned no id");
     }
 
-    const tokenRes = await this.fetchFn(
+    // Step 3: the narrowed token, restricted to the one repository.
+    const narrowed = await this.createInstallationToken(jwtHeaders, {
+      repository_ids: [repoBody.id],
+      permissions,
+    });
+    return { token: narrowed.token, expires_at: narrowed.expires_at, repository };
+  }
+
+  /** POST /app/installations/{id}/access_tokens with the app JWT. Error messages carry HTTP status only. */
+  private async createInstallationToken(
+    jwtHeaders: Record<string, string>,
+    body: Record<string, unknown>,
+  ): Promise<{ token: string; expires_at: string }> {
+    const res = await this.fetchFn(
       `${this.apiUrl}/app/installations/${encodeURIComponent(this.installationId)}/access_tokens`,
-      {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          repository_ids: [repoBody.id],
-          permissions: { contents: "write", pull_requests: "write" },
-        }),
-      },
+      { method: "POST", headers: jwtHeaders, body: JSON.stringify(body) },
     );
-    if (tokenRes.status !== 201) {
-      throw new Error(`github installation token mint failed: HTTP ${tokenRes.status}`);
+    if (res.status !== 201) {
+      throw new Error(`github installation token mint failed: HTTP ${res.status}`);
     }
-    const tokenBody = (await tokenRes.json()) as { token?: unknown; expires_at?: unknown };
-    if (typeof tokenBody.token !== "string" || typeof tokenBody.expires_at !== "string") {
+    const parsed = (await res.json()) as { token?: unknown; expires_at?: unknown };
+    if (typeof parsed.token !== "string" || typeof parsed.expires_at !== "string") {
       throw new Error("github installation token mint returned an unexpected shape");
     }
-    return { token: tokenBody.token, expires_at: tokenBody.expires_at, repository };
+    return { token: parsed.token, expires_at: parsed.expires_at };
   }
+
 }
 
 /** One secret a session asked for that the daemon cannot serve, with the reason (shapes only, never values). */
