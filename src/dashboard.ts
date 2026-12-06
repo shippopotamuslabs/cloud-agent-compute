@@ -76,20 +76,260 @@ export interface RunningDashboard {
 const COOKIE_NAME = "cac_token";
 const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 
+function escapeHtml(s: string): string {
+  return s
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+const THEME_CSS = `
+  :root {
+    color-scheme: dark light;
+    --bg-base: #0D0E11;
+    --bg-subtle: #111216;
+    --surface-1: #181A20;
+    --surface-2: #1F222A;
+    --surface-3: #272A33;
+    --border-subtle: #20222E;
+    --border-default: #2A2E39;
+    --border-strong: #343A48;
+    --text-primary: #EDEEF0;
+    --text-high: #C5C7DD;
+    --text-secondary: #A1A5B0;
+    --text-tertiary: #858994;
+    --text-faint: #6E7280;
+    --accent-base: #7A7CFF;
+    --accent-hover: #8D8FFF;
+    --accent-active: #5F62B9;
+    --accent-border-subtle: #4B4EBF;
+    --accent-deep: #3B3BAA;
+    --accent-muted-bg: rgba(122, 124, 255, 0.15);
+    --focus-ring: rgba(122, 124, 255, 0.40);
+    --focus-outline: #7A7CFF;
+    --on-accent: #0D0E11;
+    --accent-tinted-text: #8D8FFF;
+    --nav-active-text: #EDEEF0;
+    --success: #7DBE8C;
+    --success-bg: rgba(125, 190, 140, 0.14);
+    --success-border: rgba(125, 190, 140, 0.38);
+    --warning: #D9B07A;
+    --warning-bg: rgba(217, 176, 122, 0.14);
+    --warning-border: rgba(217, 176, 122, 0.38);
+    --danger: #E07A7A;
+    --danger-bg: rgba(224, 122, 122, 0.14);
+    --danger-border: rgba(224, 122, 122, 0.40);
+    --info: #7BB5D6;
+    --info-bg: rgba(123, 181, 214, 0.14);
+    --info-border: rgba(123, 181, 214, 0.38);
+    --neutral-bg: rgba(133, 137, 148, 0.14);
+    --neutral-border: rgba(133, 137, 148, 0.32);
+    --card-shadow: none;
+    --code-bg: #111216;
+    --glass-top-bg: rgba(13, 14, 17, 0.65);
+    --glass-top-border: rgba(42, 46, 57, 0.40);
+    --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg-base: #F4F4F8;
+      --bg-subtle: #ECECF1;
+      --surface-1: #FFFFFF;
+      --surface-2: #EFEFF4;
+      --surface-3: #FFFFFF;
+      --border-subtle: #E2E2EA;
+      --border-default: #C6C7D1;
+      --border-strong: #83858F;
+      --text-primary: #1B1C22;
+      --text-high: #2C2E3E;
+      --text-secondary: #494B5C;
+      --text-tertiary: #63667A;
+      --text-faint: #83868F;
+      --accent-base: #5457E8;
+      --accent-hover: #4849D6;
+      --accent-active: #3739B8;
+      --accent-border-subtle: #7A7CFF;
+      --accent-deep: #2F31A0;
+      --accent-muted-bg: rgba(84, 87, 232, 0.12);
+      --focus-ring: rgba(84, 87, 232, 0.60);
+      --focus-outline: #5457E8;
+      --on-accent: #FFFFFF;
+      --accent-tinted-text: #2F31A0;
+      --nav-active-text: #2F31A0;
+      --success: #2E7D43;
+      --success-bg: rgba(46, 125, 67, 0.10);
+      --success-border: rgba(46, 125, 67, 0.34);
+      --warning: #9C6B10;
+      --warning-bg: rgba(156, 107, 16, 0.10);
+      --warning-border: rgba(156, 107, 16, 0.34);
+      --danger: #C02E3A;
+      --danger-bg: rgba(192, 46, 58, 0.10);
+      --danger-border: rgba(192, 46, 58, 0.34);
+      --info: #1F6FB4;
+      --info-bg: rgba(31, 111, 180, 0.10);
+      --info-border: rgba(31, 111, 180, 0.34);
+      --neutral-bg: rgba(99, 102, 122, 0.10);
+      --neutral-border: rgba(99, 102, 122, 0.28);
+      --card-shadow: 0 1px 2px rgba(27, 28, 34, 0.04), 0 4px 12px rgba(27, 28, 34, 0.03);
+      --code-bg: #F4F4F8;
+      --glass-top-bg: rgba(244, 244, 248, 0.72);
+      --glass-top-border: rgba(198, 199, 209, 0.70);
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg-base);
+    color: var(--text-primary);
+    font: 400 14px/1.5 var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent-base); text-decoration: none; }
+  a:hover { color: var(--accent-hover); text-decoration: underline; }
+  a:focus-visible, button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:focus-visible {
+    outline: 2px solid var(--focus-outline);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 4px var(--focus-ring);
+  }
+  button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 40px;
+    padding: 8px 18px;
+    border-radius: 9999px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.25;
+    cursor: pointer;
+    transition: border-radius 140ms cubic-bezier(0.2, 0.9, 0.3, 1.15), transform 140ms cubic-bezier(0.2, 0.9, 0.3, 1.15), background-color 120ms ease, border-color 120ms ease;
+  }
+  button:hover:not(:disabled) {
+    background: var(--surface-3);
+    border-color: var(--accent-base);
+  }
+  button:not(:disabled):active {
+    border-radius: 12px;
+    transform: scale(0.96);
+  }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--accent-base);
+    color: var(--on-accent);
+    border-color: transparent;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: transparent;
+  }
+  .btn-primary:not(:disabled):active {
+    background: var(--accent-active);
+  }
+  .btn-approve {
+    background: var(--success-bg);
+    color: var(--success);
+    border-color: var(--success-border);
+  }
+  .btn-approve:hover:not(:disabled) {
+    background: var(--success-bg);
+    border-color: var(--success);
+  }
+  .btn-reject {
+    background: var(--danger-bg);
+    color: var(--danger);
+    border-color: var(--danger-border);
+  }
+  .btn-reject:hover:not(:disabled) {
+    background: var(--danger-bg);
+    border-color: var(--danger);
+  }
+  @media (pointer: coarse) {
+    button { min-height: 48px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    button { transition: none; }
+    button:not(:disabled):active { transform: none; }
+  }
+  input[type="password"], textarea {
+    width: 100%;
+    background: var(--code-bg);
+    color: var(--text-primary);
+    border: 1px solid var(--border-default);
+    border-radius: 12px;
+    padding: 10px 12px;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  input[type="password"] { font-family: var(--font-sans); min-height: 44px; }
+  textarea { font-family: var(--font-mono); min-height: 76px; resize: vertical; }
+  input[type="password"]:focus, textarea:focus { border-color: var(--accent-base); }
+  .login-shell {
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    padding: 24px 16px;
+  }
+  .login-card {
+    width: 100%;
+    max-width: 380px;
+    background: var(--surface-1);
+    border: 1px solid var(--border-default);
+    border-radius: 16px;
+    padding: 24px;
+    box-shadow: var(--card-shadow);
+    display: grid;
+    gap: 16px;
+  }
+  .login-brand {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent-base);
+  }
+  .login-card h1 {
+    font-size: 22px;
+    line-height: 28px;
+    font-weight: 600;
+    margin: 0;
+    color: var(--text-primary);
+  }
+  .login-form { display: grid; gap: 16px; }
+  .login-field { display: grid; gap: 6px; font-size: 14px; font-weight: 500; color: var(--text-secondary); }
+  .login-error {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--danger-bg);
+    border: 1px solid var(--danger-border);
+    color: var(--danger);
+    font-size: 13px;
+    font-weight: 500;
+  }
+`;
+
 function loginPage(error?: string): string {
   return (
-    `<!doctype html><html><head><meta charset="utf-8">` +
+    `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width, initial-scale=1">` +
-    `<meta name="color-scheme" content="light dark"><title>CAC dashboard — log in</title></head>` +
-    `<body style="font-family: system-ui, sans-serif; display: grid; place-items: center; min-height: 100vh; margin: 0;">` +
-    `<form method="post" action="/login" style="display: grid; gap: 0.75rem; min-width: 260px;">` +
-    `<h1 style="font-size: 1.1rem; margin: 0;">CAC dashboard</h1>` +
-    (error ? `<p role="alert" style="color: #c0392b; margin: 0;">${error}</p>` : "") +
-    `<label style="display: grid; gap: 0.25rem;">Password` +
-    `<input type="password" name="password" autocomplete="current-password" required autofocus ` +
-    `style="padding: 0.5rem; font-size: 1rem;"></label>` +
-    `<button type="submit" style="padding: 0.5rem; font-size: 1rem;">Log in</button>` +
-    `</form></body></html>`
+    `<meta name="color-scheme" content="dark light"><title>CAC dashboard — log in</title>` +
+    `<style>${THEME_CSS}</style></head>` +
+    `<body><main class="login-shell"><div class="login-card">` +
+    `<div><div class="login-brand">CAC</div><h1>CAC dashboard</h1></div>` +
+    `<form method="post" action="/login" class="login-form">` +
+    (error ? `<p role="alert" class="login-error">${escapeHtml(error)}</p>` : "") +
+    `<label class="login-field">Password` +
+    `<input type="password" name="password" autocomplete="current-password" required autofocus></label>` +
+    `<button type="submit" class="btn-primary">Log in</button>` +
+    `</form></div></main></body></html>`
   );
 }
 
@@ -512,71 +752,141 @@ const PAGE = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>CAC — session harness</title>
 <style>
-  :root { color-scheme: dark; }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: #0b0e13; color: #d6dde7; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  header { padding: 12px 16px; border-bottom: 1px solid #232a35; display: flex; gap: 16px; align-items: baseline; }
-  header .brand { color: #6ea8fe; font-weight: 700; letter-spacing: .08em; }
-  header .sub { color: #8b98a9; font-size: 12px; }
-  header .live { margin-left: auto; color: #8b98a9; font-size: 12px; }
-  header .live.on { color: #3fb950; }
+  ${THEME_CSS}
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    min-height: 64px;
+    padding: 12px 16px;
+    border-radius: 0;
+    background: var(--glass-top-bg);
+    backdrop-filter: blur(24px) saturate(140%);
+    -webkit-backdrop-filter: blur(24px) saturate(140%);
+    border-bottom: 1px solid var(--glass-top-border);
+    display: flex;
+    gap: 16px;
+    align-items: center;
+  }
+  @supports not (backdrop-filter: blur(1px)) {
+    header { background: var(--bg-subtle); }
+  }
+  header .brand {
+    color: var(--accent-base);
+    font-weight: 700;
+    font-size: 16px;
+    letter-spacing: 0.08em;
+  }
+  header .sub { color: var(--text-tertiary); font-size: 12px; }
+  header nav { display: flex; gap: 4px; align-items: center; }
+  header nav a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 32px;
+    padding: 4px 12px;
+    border-radius: 9999px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    text-decoration: none;
+  }
+  header nav a:hover { background: var(--surface-2); color: var(--text-primary); text-decoration: none; }
+  header nav a.active { background: var(--accent-muted-bg); color: var(--nav-active-text); }
+  header .live { margin-left: auto; color: var(--text-tertiary); font-size: 12px; font-weight: 500; }
+  header .live.on { color: var(--success); }
   main { padding: 16px; max-width: 1100px; margin: 0 auto; }
-  a { color: #6ea8fe; text-decoration: none; }
-  a:hover { text-decoration: underline; }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
   table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #1b222d; vertical-align: top; }
-  th { color: #8b98a9; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; }
-  .badge { display: inline-block; padding: 0 8px; border: 1px solid #2c3644; border-radius: 999px; font-size: 12px; }
-  .st-running { color: #3fb950; border-color: #3fb95055; }
-  .st-waiting { color: #d29922; border-color: #d2992255; }
-  .st-failed { color: #f85149; border-color: #f8514955; }
-  .st-done { color: #6ea8fe; }
-  .st-idle, .st-stopped { color: #8b98a9; }
-  .st-draft { color: #8b98a9; }
-  .st-pending_approval { color: #d29922; border-color: #d2992255; }
-  .st-approved { color: #3fb950; border-color: #3fb95055; }
-  .st-published { color: #6ea8fe; border-color: #6ea8fe55; }
-  pre.script { margin: 8px 0; padding: 10px; background: #0b0e13; border: 1px solid #1b222d; border-radius: 6px; white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto; font: inherit; font-size: 12px; }
-  .env-actions { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
-  .btn-approve { border-color: #3fb95088; }
-  .btn-reject { border-color: #f8514988; }
-  header nav a { font-size: 12px; }
-  .muted { color: #8b98a9; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border-subtle); vertical-align: middle; }
+  tbody tr:last-child td { border-bottom: none; }
+  th { color: var(--text-tertiary); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 10px;
+    border: 1px solid var(--neutral-border);
+    background: var(--neutral-bg);
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .st-running { color: var(--success); background: var(--success-bg); border-color: var(--success-border); }
+  .st-waiting { color: var(--warning); background: var(--warning-bg); border-color: var(--warning-border); }
+  .st-failed { color: var(--danger); background: var(--danger-bg); border-color: var(--danger-border); }
+  .st-done { color: var(--info); background: var(--info-bg); border-color: var(--info-border); }
+  .st-idle, .st-stopped { color: var(--text-tertiary); background: var(--neutral-bg); border-color: var(--neutral-border); }
+  .st-draft { color: var(--text-tertiary); background: var(--neutral-bg); border-color: var(--neutral-border); }
+  .st-pending_approval { color: var(--warning); background: var(--warning-bg); border-color: var(--warning-border); }
+  .st-approved { color: var(--success); background: var(--success-bg); border-color: var(--success-border); }
+  .st-published { color: var(--info); background: var(--info-bg); border-color: var(--info-border); }
+  pre.script {
+    margin: 8px 0;
+    padding: 12px;
+    background: var(--code-bg);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 320px;
+    overflow: auto;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .env-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+  .note-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+  .muted { color: var(--text-tertiary); }
   .small { font-size: 12px; }
-  section { border: 1px solid #232a35; border-radius: 8px; margin: 0 0 16px; background: #10141b; }
-  section > h2 { margin: 0; padding: 10px 14px; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: #8b98a9; border-bottom: 1px solid #1b222d; }
-  section > .body { padding: 10px 14px; }
+  section {
+    border: 1px solid var(--border-default);
+    border-radius: 14px;
+    margin: 0 0 16px;
+    background: var(--surface-1);
+    box-shadow: var(--card-shadow);
+    overflow: hidden;
+  }
+  section > h2 {
+    margin: 0;
+    padding: 12px 16px;
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  section > .body { padding: 12px 16px; }
   ul { margin: 0; padding-left: 18px; }
-  li { margin: 3px 0; }
-  .todo-done { color: #8b98a9; text-decoration: line-through; }
-  .msg { padding: 6px 0; border-bottom: 1px dashed #1b222d; white-space: pre-wrap; word-break: break-word; }
+  li { margin: 4px 0; }
+  .todo-done { color: var(--text-tertiary); text-decoration: line-through; }
+  .msg { padding: 8px 0; border-bottom: 1px dashed var(--border-subtle); white-space: pre-wrap; word-break: break-word; }
   .msg:last-child { border-bottom: none; }
-  .msg .ts, .call .ts { color: #8b98a9; font-size: 12px; margin-right: 8px; }
-  .call { padding: 5px 0; border-bottom: 1px dashed #1b222d; word-break: break-word; }
+  .msg .ts, .call .ts, td .ts { color: var(--text-tertiary); font-size: 12px; margin-right: 8px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .call { padding: 8px 0; border-bottom: 1px dashed var(--border-subtle); word-break: break-word; }
   .call:last-child { border-bottom: none; }
-  .call .tool { color: #d6dde7; font-weight: 600; }
-  .call .target { color: #9db4d0; }
-  .call .meta { color: #8b98a9; font-size: 12px; }
-  .call .err { color: #f85149; }
-  .note { padding: 6px 0; border-bottom: 1px dashed #1b222d; white-space: pre-wrap; }
-  section.waiting { border-color: #d2992288; }
-  section.waiting > h2 { color: #d29922; border-bottom-color: #d2992233; }
-  .waiting-q { font-size: 15px; white-space: pre-wrap; word-break: break-word; }
-  section.dlq-alert { border-color: #f8514988; }
-  section.dlq-alert > h2 { color: #f85149; border-bottom-color: #f8514933; }
-  textarea { width: 100%; min-height: 64px; background: #0b0e13; color: #d6dde7; border: 1px solid #2c3644; border-radius: 6px; padding: 8px; font: inherit; }
-  button { background: #16202e; color: #d6dde7; border: 1px solid #2c3644; border-radius: 6px; padding: 6px 14px; font: inherit; cursor: pointer; }
-  button:hover { border-color: #6ea8fe; }
-  .err { color: #f85149; }
+  .call .tool { color: var(--text-primary); font-family: var(--font-mono); font-weight: 600; }
+  .call .target { color: var(--info); font-family: var(--font-mono); }
+  .call .meta { color: var(--text-tertiary); font-size: 12px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .call .err { color: var(--danger); }
+  .note { padding: 8px 0; border-bottom: 1px dashed var(--border-subtle); white-space: pre-wrap; }
+  section.waiting { border-color: var(--warning-border); }
+  section.waiting > h2 { color: var(--warning); border-bottom-color: var(--warning-border); background: var(--warning-bg); }
+  .waiting-q { font-size: 16px; font-weight: 500; white-space: pre-wrap; word-break: break-word; color: var(--text-primary); }
+  section.dlq-alert { border-color: var(--danger-border); }
+  section.dlq-alert > h2 { color: var(--danger); border-bottom-color: var(--danger-border); background: var(--danger-bg); }
+  .err { color: var(--danger); }
 </style>
 </head>
 <body>
 <header>
   <span class="brand">CAC</span>
   <span class="sub">cloud coding compute — session harness (read-only)</span>
-  <nav><a href="/">sessions</a> · <a href="/environments">environments</a></nav>
+  <nav><a href="/">sessions</a><a href="/environments">environments</a></nav>
   <span class="live" id="live">connecting…</span>
 </header>
 <main id="main"><p class="muted">loading…</p></main>
@@ -887,7 +1197,7 @@ async function renderDetail(id) {
     body.appendChild(p);
     const ta = el("textarea");
     ta.placeholder = "Note for Tensor…";
-    const btn = el("button", null, "Append note");
+    const btn = el("button", "btn-primary", "Append note");
     const status = el("span", "muted small", "");
     btn.addEventListener("click", async () => {
       const text = ta.value.trim();
@@ -909,8 +1219,10 @@ async function renderDetail(id) {
       }
     });
     body.appendChild(ta);
-    body.appendChild(btn);
-    body.appendChild(status);
+    const actions = el("div", "note-actions");
+    actions.appendChild(btn);
+    actions.appendChild(status);
+    body.appendChild(actions);
     main.appendChild(s);
   }
 }
