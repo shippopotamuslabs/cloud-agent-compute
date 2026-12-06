@@ -363,6 +363,10 @@ export class McpServer {
             version: e.version,
             checkpoint_ref: e.checkpoint_ref,
             script_revision: e.script_revision,
+            script_sha256: e.script_sha256,
+            published_script_revision: e.published_script_revision,
+            published_script_sha256: e.published_script_sha256,
+            last_publish_error: e.last_publish_error,
             setup_session_id: e.setup_session_id,
             updated_at: e.updated_at,
           }));

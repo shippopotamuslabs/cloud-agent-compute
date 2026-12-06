@@ -116,16 +116,28 @@ test("phase 3: setup sessions, dashboard approval gate, publish, checkpoint rest
     assert.equal(envListNoTok.status, 401);
     await envListNoTok.text();
 
-    const approveNoTok = await fetch(`${base}/api/environments/test-env/approve`, { method: "POST" });
+    const approveNoTok = await fetch(`${base}/api/environments/test-env/approve`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ script_revision: req.script_revision, script_sha256: req.script_sha256 }),
+    });
     assert.equal(approveNoTok.status, 401);
     await approveNoTok.text();
     assert.equal(envEvents("test-env", "env.approved").length, 0, "unauthorized approve appended nothing");
 
-    const approveRes = await fetch(`${base}/api/environments/test-env/approve`, { method: "POST", headers: authed });
+    const approveRes = await fetch(`${base}/api/environments/test-env/approve`, {
+      method: "POST",
+      headers: { ...authed, "content-type": "application/json" },
+      body: JSON.stringify({ script_revision: req.script_revision, script_sha256: req.script_sha256 }),
+    });
     assert.equal(approveRes.status, 201);
     const approveBody = (await approveRes.json()) as any;
     assert.equal(approveBody.type, "env.approved");
+    assert.equal(approveBody.script_revision, req.script_revision);
+    assert.equal(approveBody.script_sha256, req.script_sha256);
     assert.equal(envEvents("test-env", "env.approved").length, 1, "approve appended exactly one event");
+    assert.equal(envEvents("test-env", "env.approval_requested")[0].payload.script_sha256, req.script_sha256);
+    assert.equal(envEvents("test-env", "env.approved")[0].payload.script_sha256, req.script_sha256);
 
     // A second decision while not pending is refused and appends nothing.
     const rejectLate = await fetch(`${base}/api/environments/test-env/reject`, { method: "POST", headers: authed });
