@@ -93,6 +93,7 @@ if (dashboardPassword || dashboardPasswordHash) {
   dashboard = await startDashboard(daemon, {
     token: dashboardPassword,
     passwordHash: dashboardPasswordHash,
+    wakeToken: cfg.wake.token,
     port,
     host,
     mcp: mcpPassword ? { server: mcpServer, token: mcpPassword } : undefined,

@@ -52,6 +52,14 @@ export interface DashboardOptions {
    * the owner out.
    */
   passwordHash?: string;
+  /**
+   * Dedicated machine credential for the wake feed ONLY (CAC_WAKE_TOKEN):
+   * as a Bearer value it unlocks GET /api/wake and POST
+   * /api/wake/:id/delivered and nothing else. It exists so the wake hook
+   * never has to hold the owner's human password — password rotations
+   * must not break wake delivery.
+   */
+  wakeToken?: string;
   port: number;
   host?: string;
   /** MCP-over-HTTP mount on /mcp, gated by its OWN bearer credential (never the dashboard password). */
@@ -273,8 +281,17 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         return;
       }
 
+      // ---- wake feed: its own scoped machine credential ----
+      // The wake token is Bearer-only (never a cookie or a query param)
+      // and opens exactly the two hook routes; everything else still
+      // requires full dashboard auth.
+      const isWakeRoute = path === "/api/wake" || /^\/api\/wake\/\d+\/delivered$/.test(path);
+      const authz = req.headers.authorization;
+      const bearer = authz?.startsWith("Bearer ") ? authz.slice("Bearer ".length) : null;
+      const wakeAuthed = isWakeRoute && !!opts.wakeToken && tokenMatches(bearer, opts.wakeToken);
+
       // ---- auth: every other route, no exceptions ----
-      if (!(await checkAuth(req, url))) {
+      if (!wakeAuthed && !(await checkAuth(req, url))) {
         // Diagnostic (kept deliberately): never log credential values, only
         // the shape of what was PRESENTED — which channels carried something
         // and how long it was. The expected credential's shape is never
