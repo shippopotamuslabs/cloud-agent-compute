@@ -53,6 +53,19 @@ test("dashboard: token auth, folds served, intent note appends exactly one event
       await wrong.text();
     }
 
+    // ---- an explicit ?token= outranks a stale/wrong cookie (2026-12-05 lockout) ----
+    const shadowed = await fetch(`${base}/?token=${TOKEN}`, {
+      headers: { cookie: "cac_token=stale-wrong-value" },
+      redirect: "manual",
+    });
+    assert.equal(shadowed.status, 302, "correct ?token= beats a wrong cac_token cookie");
+    await shadowed.text();
+    const cookieOnly = await fetch(`${base}/api/sessions`, {
+      headers: { cookie: "cac_token=stale-wrong-value" },
+    });
+    assert.equal(cookieOnly.status, 401, "wrong cookie alone still -> 401");
+    await cookieOnly.text();
+
     // ---- session list from persisted events ----
     const listRes = await fetch(`${base}/api/sessions`, { headers: authed });
     assert.equal(listRes.status, 200);

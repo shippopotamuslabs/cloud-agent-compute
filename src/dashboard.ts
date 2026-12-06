@@ -60,6 +60,12 @@ function tokenMatches(provided: string | null, expected: string): boolean {
 function requestToken(req: IncomingMessage, url: URL): string | null {
   const auth = req.headers.authorization;
   if (auth?.startsWith("Bearer ")) return auth.slice("Bearer ".length);
+  // An explicit ?token= in the URL outranks the cookie: it is a deliberate
+  // credential presentation (the login link), and a stale or wrong cookie
+  // must not shadow it — that combination locked the owner out of the live
+  // dashboard on 2026-12-05 even with the correct token in the URL.
+  const query = url.searchParams.get("token");
+  if (query) return query;
   const cookie = req.headers.cookie;
   if (cookie) {
     for (const part of cookie.split(";")) {
@@ -67,7 +73,7 @@ function requestToken(req: IncomingMessage, url: URL): string | null {
       if (k === COOKIE_NAME) return rest.join("=");
     }
   }
-  return url.searchParams.get("token");
+  return null;
 }
 
 function sessionSummary(s: SessionState): Record<string, unknown> {
