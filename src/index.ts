@@ -58,6 +58,13 @@ const daemon = new Daemon({
     token: cfg.providers.sprites.token,
     baseUrl: cfg.providers.sprites.apiUrl,
   },
+  flyMachines: {
+    token: cfg.providers.flyMachines.token,
+    app: cfg.providers.flyMachines.app,
+    region: cfg.providers.flyMachines.region,
+    image: cfg.providers.flyMachines.image,
+    baseUrl: cfg.providers.flyMachines.apiUrl,
+  },
   wakeWebhook: cfg.wake.webhookUrl
     ? {
         url: cfg.wake.webhookUrl,

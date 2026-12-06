@@ -1,0 +1,270 @@
+// Fly Machines provider: client for the Fly.io Machines REST API
+// (https://api.machines.dev), using the LIVE-VERIFIED shapes probed on
+// 2026-12-05 against a throwaway app/machine (cleaned up afterward):
+//
+//   POST   /v1/apps/{app}/machines
+//          JSON body: { name?, region?, config: { image, init: { cmd },
+//                       guest: { cpu_kind, cpus, memory_mb }, auto_destroy: false } }
+//          Returns 200 JSON with { id, instance_id, state, region, ... }.
+//   GET    /v1/apps/{app}/machines/{id}/wait?state=started&instance_id={iid}&timeout=60
+//          Returns 200 JSON { ok: true, state: "started", ... }.
+//   POST   /v1/apps/{app}/machines/{id}/exec
+//          JSON body: { command: ["bash", "-c", "<shell>"], timeout: <sec> }
+//          Returns 200 JSON { stdout, stderr, exit_code, exit_signal }.
+//   DELETE /v1/apps/{app}/machines/{id}?force=true
+//          Returns 200 JSON { ok: true }.
+//
+// Auth: `Authorization: Bearer <token>` from CAC_FLY_API_TOKEN, FLY_API_TOKEN,
+// or CAC_FLY_TOKEN_FILE.
+//
+// ACTIVATION GATE: this provider reports itself unavailable and makes zero
+// network calls unless both a token and CAC_FLY_MACHINES_APP are configured.
+
+import { readFileSync } from "node:fs";
+import type { ExecChannel } from "../channel.js";
+import type { ExecResult } from "../types.js";
+import type { ComputeProvider, ProviderSession, SessionSpec } from "./index.js";
+
+export interface FlyMachinesOptions {
+  token?: string;
+  app?: string;
+  region?: string;
+  image?: string;
+  baseUrl?: string;
+  timeoutMs?: number;
+  cpuKind?: string;
+  cpus?: number;
+  memoryMb?: number;
+}
+
+interface MachineRecord {
+  id: string;
+  instance_id?: string;
+  state?: string;
+}
+
+class FlyMachinesApi {
+  private appBase: string;
+
+  constructor(
+    private token: string,
+    private app: string,
+    baseUrl: string,
+    private timeoutMs: number,
+  ) {
+    this.appBase = `${baseUrl}/v1/apps/${encodeURIComponent(app)}/machines`;
+  }
+
+  private async requestJson(
+    method: string,
+    path: string,
+    body?: unknown,
+    timeoutMs?: number,
+  ): Promise<{ status: number; text: string }> {
+    const res = await fetch(`${this.appBase}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs ?? this.timeoutMs),
+    });
+    return { status: res.status, text: await res.text() };
+  }
+
+  async createMachine(spec: {
+    name: string;
+    region?: string;
+    image: string;
+    cpuKind: string;
+    cpus: number;
+    memoryMb: number;
+  }): Promise<MachineRecord> {
+    const body: Record<string, unknown> = {
+      name: spec.name,
+      ...(spec.region ? { region: spec.region } : {}),
+      config: {
+        image: spec.image,
+        init: { cmd: ["sleep", "infinity"] },
+        guest: { cpu_kind: spec.cpuKind, cpus: spec.cpus, memory_mb: spec.memoryMb },
+        auto_destroy: false,
+      },
+    };
+    const res = await this.requestJson("POST", "", body);
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`fly-machines: create in ${this.app} failed: HTTP ${res.status}: ${res.text.slice(0, 300)}`);
+    }
+    const parsed = JSON.parse(res.text) as Record<string, unknown>;
+    if (typeof parsed.id !== "string" || !parsed.id) {
+      throw new Error("fly-machines: create response missing machine id");
+    }
+    return {
+      id: parsed.id,
+      instance_id: typeof parsed.instance_id === "string" ? parsed.instance_id : undefined,
+      state: typeof parsed.state === "string" ? parsed.state : undefined,
+    };
+  }
+
+  async waitStarted(id: string, instanceId?: string): Promise<void> {
+    const params = new URLSearchParams({ state: "started", timeout: "60" });
+    if (instanceId) params.set("instance_id", instanceId);
+    const res = await this.requestJson("GET", `/${encodeURIComponent(id)}/wait?${params.toString()}`, undefined, 65_000);
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`fly-machines: wait started ${id} failed: HTTP ${res.status}: ${res.text.slice(0, 300)}`);
+    }
+  }
+
+  async exec(id: string, command: string, timeoutMs?: number): Promise<ExecResult> {
+    const effectiveMs = timeoutMs ?? 60_000;
+    const timeoutSec = Math.max(1, Math.ceil(effectiveMs / 1000));
+    const res = await this.requestJson(
+      "POST",
+      `/${encodeURIComponent(id)}/exec`,
+      { command: ["bash", "-c", command], timeout: timeoutSec },
+      Math.max(this.timeoutMs, timeoutSec * 1000 + 5_000),
+    );
+    if (res.status < 200 || res.status >= 300) {
+      return {
+        stdout: "",
+        stderr: `fly-machines exec failed: HTTP ${res.status}: ${res.text.slice(0, 300)}`,
+        exit_code: 1,
+      };
+    }
+    const j = JSON.parse(res.text) as { stdout?: unknown; stderr?: unknown; exit_code?: unknown; exit_signal?: unknown };
+    const exitCode =
+      typeof j.exit_code === "number"
+        ? j.exit_code
+        : typeof j.exit_signal === "number" && j.exit_signal > 0
+          ? 128 + j.exit_signal
+          : 1;
+    return {
+      stdout: typeof j.stdout === "string" ? j.stdout : "",
+      stderr: typeof j.stderr === "string" ? j.stderr : "",
+      exit_code: exitCode,
+    };
+  }
+
+  async deleteMachine(id: string): Promise<void> {
+    const res = await this.requestJson("DELETE", `/${encodeURIComponent(id)}?force=true`);
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`fly-machines: delete ${id} failed: HTTP ${res.status}: ${res.text.slice(0, 300)}`);
+    }
+  }
+}
+
+export class FlyMachinesExecChannel implements ExecChannel {
+  readonly workdir = "/workspace/cac-workspace";
+
+  constructor(
+    private machineId: string,
+    private api: FlyMachinesApi,
+  ) {}
+
+  async run(command: string, opts: { input?: string; timeout_ms?: number } = {}): Promise<ExecResult> {
+    let full = `mkdir -p "${this.workdir}" && cd "${this.workdir}" && ${command}`;
+    if (opts.input !== undefined) {
+      const b64 = Buffer.from(opts.input, "utf8").toString("base64");
+      full = `printf '%s' '${b64}' | base64 -d > /tmp/.cac-stdin && ${full} < /tmp/.cac-stdin`;
+    }
+    return this.api.exec(this.machineId, full, opts.timeout_ms);
+  }
+}
+
+function machineNameFor(spec: SessionSpec): string {
+  const tenant = spec.tenant_id
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 16);
+  const unique = spec.session_id.replace(/[^a-f0-9]/gi, "").toLowerCase().slice(0, 16);
+  return `cac-${tenant || "default"}-${unique}`;
+}
+
+export class FlyMachinesProvider implements ComputeProvider {
+  readonly name = "fly-machines";
+  private api: FlyMachinesApi | null;
+  private reason: string | null;
+  private region?: string;
+  private image: string;
+  private cpuKind: string;
+  private cpus: number;
+  private memoryMb: number;
+
+  constructor(opts: FlyMachinesOptions = {}) {
+    let token = opts.token ?? process.env.CAC_FLY_API_TOKEN ?? process.env.FLY_API_TOKEN;
+    const tokenFile = process.env.CAC_FLY_TOKEN_FILE;
+    if (!token && tokenFile) {
+      try {
+        token = readFileSync(tokenFile, "utf8").trim() || undefined;
+      } catch {
+        token = undefined;
+      }
+    }
+    const app = opts.app ?? process.env.CAC_FLY_MACHINES_APP;
+    this.region = opts.region ?? process.env.CAC_FLY_MACHINES_REGION;
+    this.image = opts.image ?? process.env.CAC_FLY_MACHINES_IMAGE ?? "debian:bookworm-slim";
+    this.cpuKind = opts.cpuKind ?? "shared";
+    this.cpus = opts.cpus ?? 1;
+    this.memoryMb = opts.memoryMb ?? 256;
+    const baseUrl = (opts.baseUrl ?? process.env.CAC_FLY_MACHINES_API_URL ?? "https://api.machines.dev").replace(
+      /\/$/,
+      "",
+    );
+
+    if (!token || !app) {
+      this.api = null;
+      this.reason =
+        "fly-machines provider unavailable: set CAC_FLY_API_TOKEN (or FLY_API_TOKEN / CAC_FLY_TOKEN_FILE) and CAC_FLY_MACHINES_APP";
+    } else {
+      this.api = new FlyMachinesApi(token, app, baseUrl, opts.timeoutMs ?? 30_000);
+      this.reason = null;
+    }
+  }
+
+  available(): boolean {
+    return this.api !== null;
+  }
+
+  unavailableReason(): string | null {
+    return this.reason;
+  }
+
+  async createSession(spec: SessionSpec): Promise<ProviderSession> {
+    if (!this.api) throw new Error(this.reason ?? "fly-machines provider unavailable");
+    const machine = await this.api.createMachine({
+      name: machineNameFor(spec),
+      region: this.region,
+      image: this.image,
+      cpuKind: this.cpuKind,
+      cpus: this.cpus,
+      memoryMb: this.memoryMb,
+    });
+    try {
+      await this.api.waitStarted(machine.id, machine.instance_id);
+      const channel = new FlyMachinesExecChannel(machine.id, this.api);
+      const mk = await channel.run(`mkdir -p "${channel.workdir}"`);
+      if (mk.exit_code !== 0) {
+        throw new Error(`fly-machines: could not create workspace in ${machine.id}: ${mk.stderr.slice(0, 300)}`);
+      }
+      return { provider_ref: machine.id, channel };
+    } catch (err) {
+      await this.api.deleteMachine(machine.id).catch(() => {});
+      throw err;
+    }
+  }
+
+  async destroySession(session: ProviderSession): Promise<void> {
+    if (!this.api) throw new Error(this.reason ?? "fly-machines provider unavailable");
+    await this.api.deleteMachine(session.provider_ref);
+  }
+
+  async snapshotWorkspace(_session: ProviderSession, _snapshotId: string): Promise<string> {
+    throw new Error("fly-machines provider: workspace checkpoints unsupported");
+  }
+
+  async restoreWorkspace(_session: ProviderSession, _checkpointRef: string): Promise<void> {
+    throw new Error("fly-machines provider: workspace checkpoints unsupported");
+  }
+}

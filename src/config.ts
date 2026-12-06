@@ -26,6 +26,14 @@ export interface CacConfigFile {
       tokenFile?: string;
       apiUrl?: string;
     };
+    flyMachines?: {
+      token?: string;
+      tokenFile?: string;
+      app?: string;
+      region?: string;
+      image?: string;
+      apiUrl?: string;
+    };
   };
   http?: {
     host?: string;
@@ -59,6 +67,14 @@ export interface CacConfig {
     sprites: {
       token?: string;
       tokenFile?: string;
+      apiUrl: string;
+    };
+    flyMachines: {
+      token?: string;
+      tokenFile?: string;
+      app?: string;
+      region?: string;
+      image: string;
       apiUrl: string;
     };
   };
@@ -154,7 +170,20 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
         apiUrl: optionalString(sp, "apiUrl", "providers.sprites"),
       };
     }
-    out.providers = { sprites };
+    let flyMachines: NonNullable<CacConfigFile["providers"]>["flyMachines"];
+    if (raw.providers.flyMachines !== undefined) {
+      if (!isRecord(raw.providers.flyMachines)) throw new Error("config error: providers.flyMachines must be an object");
+      const fm = raw.providers.flyMachines;
+      flyMachines = {
+        token: optionalString(fm, "token", "providers.flyMachines"),
+        tokenFile: optionalString(fm, "tokenFile", "providers.flyMachines"),
+        app: optionalString(fm, "app", "providers.flyMachines"),
+        region: optionalString(fm, "region", "providers.flyMachines"),
+        image: optionalString(fm, "image", "providers.flyMachines"),
+        apiUrl: optionalString(fm, "apiUrl", "providers.flyMachines"),
+      };
+    }
+    out.providers = { sprites, flyMachines };
   }
 
   if (raw.http !== undefined) {
@@ -257,6 +286,16 @@ export function loadConfig(opts?: {
     file.providers?.sprites?.token ??
     readTokenFile(fileSpritesTokenFile, false);
 
+  const envFlyTokenFile = nonEmpty(env.CAC_FLY_TOKEN_FILE);
+  const fileFlyTokenFile = file.providers?.flyMachines?.tokenFile;
+  const flyTokenFile = envFlyTokenFile ?? fileFlyTokenFile;
+  const flyToken =
+    nonEmpty(env.CAC_FLY_API_TOKEN) ??
+    nonEmpty(env.FLY_API_TOKEN) ??
+    readTokenFile(envFlyTokenFile, false) ??
+    file.providers?.flyMachines?.token ??
+    readTokenFile(fileFlyTokenFile, false);
+
   const dashboardPassword =
     resolveEnvWithDeprecation(env, "CAC_DASHBOARD_PASSWORD", "CAC_DASHBOARD_TOKEN", warn) ??
     file.http?.dashboardPassword;
@@ -296,6 +335,18 @@ export function loadConfig(opts?: {
           /\/$/,
           "",
         ),
+      },
+      flyMachines: {
+        token: flyToken,
+        tokenFile: flyTokenFile,
+        app: nonEmpty(env.CAC_FLY_MACHINES_APP) ?? file.providers?.flyMachines?.app,
+        region: nonEmpty(env.CAC_FLY_MACHINES_REGION) ?? file.providers?.flyMachines?.region,
+        image: nonEmpty(env.CAC_FLY_MACHINES_IMAGE) ?? file.providers?.flyMachines?.image ?? "debian:bookworm-slim",
+        apiUrl: (
+          nonEmpty(env.CAC_FLY_MACHINES_API_URL) ??
+          file.providers?.flyMachines?.apiUrl ??
+          "https://api.machines.dev"
+        ).replace(/\/$/, ""),
       },
     },
     http: {
@@ -338,6 +389,14 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
         token: maskSecret(cfg.providers.sprites.token),
         tokenFile: cfg.providers.sprites.tokenFile ?? null,
         apiUrl: cfg.providers.sprites.apiUrl,
+      },
+      flyMachines: {
+        token: maskSecret(cfg.providers.flyMachines.token),
+        tokenFile: cfg.providers.flyMachines.tokenFile ?? null,
+        app: cfg.providers.flyMachines.app ?? null,
+        region: cfg.providers.flyMachines.region ?? null,
+        image: cfg.providers.flyMachines.image,
+        apiUrl: cfg.providers.flyMachines.apiUrl,
       },
     },
     http: {
