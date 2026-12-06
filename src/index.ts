@@ -1,35 +1,27 @@
-// Daemon entrypoint: `node dist/index.js` serves the MCP tool surface on
-// stdio. Data lives under CAC_DATA_DIR (default: ./.data in the cwd).
-// Providers: local is always available; sprites activates only when
-// SPRITES_TOKEN is present in the environment.
+// Daemon entrypoint: `node dist/src/index.js` serves the MCP tool surface on
+// stdio. Configuration loads from cac.json (or CAC_CONFIG) when present, with
+// environment variables overriding file values. Data lives under dataDir
+// (CAC_DATA_DIR, default ./.data).
+// Providers: local is always available; sprites activates only when a Sprites
+// token is configured.
 //
 // Dashboard (Phase 2): if CAC_DASHBOARD_PASSWORD (or deprecated
-// CAC_DASHBOARD_TOKEN) is set, a read-only HTTP dashboard is served on
-// CAC_DASHBOARD_PORT (default 8734, loopback only). No password => no
-// dashboard listener at all. Open it in a browser via
+// CAC_DASHBOARD_TOKEN, or http.dashboardPassword in cac.json) is set, a
+// read-only HTTP dashboard is served on port 8734 (loopback by default).
+// No password => no dashboard listener at all. Open it in a browser via
 //   http://127.0.0.1:8734/?token=<CAC_DASHBOARD_PASSWORD>
 // (the password is exchanged for an HttpOnly cookie and stripped from the URL).
 
-import { join } from "node:path";
-import { readFileSync } from "node:fs";
 import { Daemon } from "./daemon.js";
 import { McpServer } from "./mcp.js";
 import { startDashboard, type RunningDashboard } from "./dashboard.js";
 import { CloudflareQueuesBroker } from "./cf-broker.js";
-import { resolveEnvWithDeprecation } from "./env.js";
+import { formatRedactedConfig, loadConfig, type CacConfig } from "./config.js";
 import type { Broker } from "./broker.js";
 
-// Broker selection (step 4): CAC_BROKER=cloudflare routes the event bus
-// through Cloudflare Queues; anything else keeps the local SQLite broker.
-// Cloudflare config comes from the environment; the token may also be
-// read from a file (CAC_CF_TOKEN_FILE) like the Sprites credential.
-function buildBroker(): { broker: Broker | undefined; label: string } {
-  if (process.env.CAC_BROKER !== "cloudflare") return { broker: undefined, label: "local" };
-  const token =
-    process.env.CAC_CF_API_TOKEN ??
-    (process.env.CAC_CF_TOKEN_FILE ? readFileSync(process.env.CAC_CF_TOKEN_FILE, "utf8").trim() : undefined);
-  const accountId = process.env.CAC_CF_ACCOUNT_ID;
-  const queueId = process.env.CAC_CF_QUEUE_ID;
+function buildBroker(cfg: CacConfig): { broker: Broker | undefined; label: string } {
+  if (cfg.broker.type !== "cloudflare") return { broker: undefined, label: "local" };
+  const { apiToken: token, accountId, queueId, dlqId } = cfg.broker.cloudflare;
   if (!token || !accountId || !queueId) {
     throw new Error(
       "CAC_BROKER=cloudflare requires CAC_CF_API_TOKEN (or CAC_CF_TOKEN_FILE), CAC_CF_ACCOUNT_ID and CAC_CF_QUEUE_ID",
@@ -39,16 +31,30 @@ function buildBroker(): { broker: Broker | undefined; label: string } {
     broker: new CloudflareQueuesBroker({
       accountId,
       queueId,
-      dlqId: process.env.CAC_CF_DLQ_ID,
+      dlqId,
       token,
     }),
     label: "cloudflare-queues",
   };
 }
 
-const dataDir = process.env.CAC_DATA_DIR ?? join(process.cwd(), ".data");
-const { broker, label: brokerLabel } = buildBroker();
-const daemon = new Daemon({ dataDir, broker });
+const cfg = loadConfig();
+
+if (process.argv.includes("--print-config")) {
+  process.stdout.write(JSON.stringify(formatRedactedConfig(cfg), null, 2) + "\n");
+  process.exit(0);
+}
+
+const { broker, label: brokerLabel } = buildBroker(cfg);
+const daemon = new Daemon({
+  dataDir: cfg.dataDir,
+  tenantId: cfg.tenantId,
+  broker,
+  sprites: {
+    token: cfg.providers.sprites.token,
+    baseUrl: cfg.providers.sprites.apiUrl,
+  },
+});
 daemon.start();
 process.stderr.write(`[cac] broker: ${brokerLabel}\n`);
 
@@ -57,26 +63,14 @@ for (const p of daemon.providerStatus()) {
     `[cac] provider ${p.name}: ${p.available ? "available" : `unavailable (${p.reason})`}\n`,
   );
 }
-process.stderr.write(`[cac] data dir: ${dataDir}\n`);
+process.stderr.write(`[cac] data dir: ${cfg.dataDir}\n`);
 
 const mcpServer = new McpServer(daemon);
 
 let dashboard: RunningDashboard | null = null;
-const dashboardPassword = resolveEnvWithDeprecation(
-  process.env,
-  "CAC_DASHBOARD_PASSWORD",
-  "CAC_DASHBOARD_TOKEN",
-);
+const dashboardPassword = cfg.http.dashboardPassword;
 if (dashboardPassword) {
-  const port = Number.parseInt(process.env.CAC_DASHBOARD_PORT ?? "8734", 10);
-  // Default bind stays loopback. CAC_DASHBOARD_HOST=0.0.0.0 is for hosts
-  // whose ingress proxy reaches the process over a private interface
-  // (Fly Machines): the proxy is then the only public door, and the token
-  // gate still applies to every request.
-  const host = process.env.CAC_DASHBOARD_HOST;
-  // MCP-over-HTTP mounts on the same HTTP server when CAC_MCP_PASSWORD is set;
-  // it carries its own bearer credential, separate from the dashboard's.
-  const mcpPassword = resolveEnvWithDeprecation(process.env, "CAC_MCP_PASSWORD", "CAC_MCP_TOKEN");
+  const { port, host, mcpPassword } = cfg.http;
   dashboard = await startDashboard(daemon, {
     token: dashboardPassword,
     port,
@@ -93,7 +87,7 @@ if (dashboardPassword) {
   process.stderr.write("[cac] dashboard: disabled (CAC_DASHBOARD_PASSWORD not set)\n");
 }
 
-if (process.env.CAC_NO_STDIO === "1") {
+if (cfg.noStdio) {
   // Service mode (e.g. running as a Sprites service): no stdio client will
   // ever attach, and serveStdio() resolves the moment stdin hits EOF, which
   // would shut the daemon down immediately. Park forever instead; the

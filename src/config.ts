@@ -1,0 +1,312 @@
+// Configuration loader: loads optional cac.json (or path from CAC_CONFIG)
+// and applies environment variable overrides (env > file > defaults).
+// When no config file exists, behavior matches pure env-var configuration.
+
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { resolveEnvWithDeprecation } from "./env.js";
+
+export interface CacConfigFile {
+  dataDir?: string;
+  tenantId?: string;
+  noStdio?: boolean;
+  broker?: {
+    type?: "local" | "cloudflare";
+    cloudflare?: {
+      accountId?: string;
+      queueId?: string;
+      dlqId?: string;
+      apiToken?: string;
+      tokenFile?: string;
+    };
+  };
+  providers?: {
+    sprites?: {
+      token?: string;
+      tokenFile?: string;
+      apiUrl?: string;
+    };
+  };
+  http?: {
+    host?: string;
+    port?: number;
+    dashboardPassword?: string;
+    mcpPassword?: string;
+  };
+}
+
+export interface CacConfig {
+  configFile: string | null;
+  dataDir: string;
+  tenantId: string;
+  noStdio: boolean;
+  broker: {
+    type: "local" | "cloudflare";
+    cloudflare: {
+      accountId?: string;
+      queueId?: string;
+      dlqId?: string;
+      apiToken?: string;
+      tokenFile?: string;
+    };
+  };
+  providers: {
+    sprites: {
+      token?: string;
+      tokenFile?: string;
+      apiUrl: string;
+    };
+  };
+  http: {
+    host?: string;
+    port: number;
+    dashboardPassword?: string;
+    mcpPassword?: string;
+  };
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function nonEmpty(v: string | undefined): string | undefined {
+  return v !== undefined && v !== "" ? v : undefined;
+}
+
+function optionalString(obj: Record<string, unknown>, key: string, ctx: string): string | undefined {
+  const v = obj[key];
+  if (v === undefined) return undefined;
+  if (typeof v !== "string") throw new Error(`config error: ${ctx}.${key} must be a string`);
+  return nonEmpty(v);
+}
+
+function optionalBoolean(obj: Record<string, unknown>, key: string, ctx: string): boolean | undefined {
+  const v = obj[key];
+  if (v === undefined) return undefined;
+  if (typeof v !== "boolean") throw new Error(`config error: ${ctx}.${key} must be a boolean`);
+  return v;
+}
+
+function parsePort(raw: unknown, source: string): number {
+  const n = typeof raw === "number" ? raw : Number.parseInt(String(raw), 10);
+  if (!Number.isInteger(n) || n < 0 || n > 65535) {
+    throw new Error(`config error: ${source} must be an integer port (0..65535)`);
+  }
+  return n;
+}
+
+function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
+  if (!isRecord(raw)) throw new Error(`config error: ${filePath} must contain a JSON object`);
+
+  const out: CacConfigFile = {};
+  out.dataDir = optionalString(raw, "dataDir", "root");
+  out.tenantId = optionalString(raw, "tenantId", "root");
+  out.noStdio = optionalBoolean(raw, "noStdio", "root");
+
+  if (raw.broker !== undefined) {
+    if (!isRecord(raw.broker)) throw new Error("config error: broker must be an object");
+    const typeRaw = optionalString(raw.broker, "type", "broker");
+    if (typeRaw !== undefined && typeRaw !== "local" && typeRaw !== "cloudflare") {
+      throw new Error(`config error: broker.type must be "local" or "cloudflare" (got ${JSON.stringify(typeRaw)})`);
+    }
+    let cloudflare: NonNullable<CacConfigFile["broker"]>["cloudflare"];
+    if (raw.broker.cloudflare !== undefined) {
+      if (!isRecord(raw.broker.cloudflare)) throw new Error("config error: broker.cloudflare must be an object");
+      const cf = raw.broker.cloudflare;
+      cloudflare = {
+        accountId: optionalString(cf, "accountId", "broker.cloudflare"),
+        queueId: optionalString(cf, "queueId", "broker.cloudflare"),
+        dlqId: optionalString(cf, "dlqId", "broker.cloudflare"),
+        apiToken: optionalString(cf, "apiToken", "broker.cloudflare"),
+        tokenFile: optionalString(cf, "tokenFile", "broker.cloudflare"),
+      };
+    }
+    out.broker = { type: typeRaw, cloudflare };
+  }
+
+  if (raw.providers !== undefined) {
+    if (!isRecord(raw.providers)) throw new Error("config error: providers must be an object");
+    let sprites: NonNullable<CacConfigFile["providers"]>["sprites"];
+    if (raw.providers.sprites !== undefined) {
+      if (!isRecord(raw.providers.sprites)) throw new Error("config error: providers.sprites must be an object");
+      const sp = raw.providers.sprites;
+      sprites = {
+        token: optionalString(sp, "token", "providers.sprites"),
+        tokenFile: optionalString(sp, "tokenFile", "providers.sprites"),
+        apiUrl: optionalString(sp, "apiUrl", "providers.sprites"),
+      };
+    }
+    out.providers = { sprites };
+  }
+
+  if (raw.http !== undefined) {
+    if (!isRecord(raw.http)) throw new Error("config error: http must be an object");
+    const h = raw.http;
+    out.http = {
+      host: optionalString(h, "host", "http"),
+      port: h.port !== undefined ? parsePort(h.port, "http.port") : undefined,
+      dashboardPassword: optionalString(h, "dashboardPassword", "http"),
+      mcpPassword: optionalString(h, "mcpPassword", "http"),
+    };
+  }
+
+  return out;
+}
+
+function readTokenFile(filePath: string | undefined, throwOnError: boolean): string | undefined {
+  if (!filePath) return undefined;
+  try {
+    return nonEmpty(readFileSync(filePath, "utf8").trim());
+  } catch (err) {
+    if (throwOnError) {
+      throw new Error(`failed to read token file ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return undefined;
+  }
+}
+
+export function loadConfig(opts?: {
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  warn?: (msg: string) => void;
+}): CacConfig {
+  const env = opts?.env ?? process.env;
+  const cwd = opts?.cwd ?? process.cwd();
+  const warn = opts?.warn;
+
+  const explicitPath = nonEmpty(env.CAC_CONFIG?.trim());
+  let configFile: string | null = null;
+  let file: CacConfigFile = {};
+
+  if (explicitPath) {
+    const resolved = resolve(cwd, explicitPath);
+    if (!existsSync(resolved)) {
+      throw new Error(`config file not found: ${resolved}`);
+    }
+    configFile = resolved;
+  } else {
+    const defaultPath = join(cwd, "cac.json");
+    if (existsSync(defaultPath)) {
+      configFile = defaultPath;
+    }
+  }
+
+  if (configFile) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(configFile, "utf8"));
+    } catch (err) {
+      throw new Error(
+        `config error: invalid JSON in ${configFile}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    file = parseConfigFile(parsed, configFile);
+  }
+
+  const brokerType: "local" | "cloudflare" =
+    env.CAC_BROKER !== undefined
+      ? env.CAC_BROKER === "cloudflare"
+        ? "cloudflare"
+        : "local"
+      : (file.broker?.type ?? "local");
+
+  const envCfTokenFile = nonEmpty(env.CAC_CF_TOKEN_FILE);
+  const fileCfTokenFile = file.broker?.cloudflare?.tokenFile;
+  const cfTokenFile = envCfTokenFile ?? fileCfTokenFile;
+  const cfApiToken =
+    nonEmpty(env.CAC_CF_API_TOKEN) ??
+    readTokenFile(envCfTokenFile, brokerType === "cloudflare") ??
+    file.broker?.cloudflare?.apiToken ??
+    readTokenFile(fileCfTokenFile, brokerType === "cloudflare");
+
+  const envSpritesTokenFile = nonEmpty(env.CAC_SPRITES_TOKEN_FILE);
+  const fileSpritesTokenFile = file.providers?.sprites?.tokenFile;
+  const spritesTokenFile = envSpritesTokenFile ?? fileSpritesTokenFile;
+  const spritesToken =
+    nonEmpty(env.SPRITES_TOKEN) ??
+    nonEmpty(env.CAC_SPRITES_TOKEN) ??
+    readTokenFile(envSpritesTokenFile, false) ??
+    file.providers?.sprites?.token ??
+    readTokenFile(fileSpritesTokenFile, false);
+
+  const dashboardPassword =
+    resolveEnvWithDeprecation(env, "CAC_DASHBOARD_PASSWORD", "CAC_DASHBOARD_TOKEN", warn) ??
+    file.http?.dashboardPassword;
+  const mcpPassword =
+    resolveEnvWithDeprecation(env, "CAC_MCP_PASSWORD", "CAC_MCP_TOKEN", warn) ?? file.http?.mcpPassword;
+
+  const port =
+    env.CAC_DASHBOARD_PORT !== undefined && env.CAC_DASHBOARD_PORT !== ""
+      ? parsePort(env.CAC_DASHBOARD_PORT, "CAC_DASHBOARD_PORT")
+      : (file.http?.port ?? 8734);
+
+  return {
+    configFile,
+    dataDir: nonEmpty(env.CAC_DATA_DIR) ?? file.dataDir ?? join(cwd, ".data"),
+    tenantId: nonEmpty(env.CAC_TENANT_ID) ?? file.tenantId ?? "default",
+    noStdio: env.CAC_NO_STDIO !== undefined ? env.CAC_NO_STDIO === "1" : (file.noStdio ?? false),
+    broker: {
+      type: brokerType,
+      cloudflare: {
+        accountId: nonEmpty(env.CAC_CF_ACCOUNT_ID) ?? file.broker?.cloudflare?.accountId,
+        queueId: nonEmpty(env.CAC_CF_QUEUE_ID) ?? file.broker?.cloudflare?.queueId,
+        dlqId: nonEmpty(env.CAC_CF_DLQ_ID) ?? file.broker?.cloudflare?.dlqId,
+        apiToken: cfApiToken,
+        tokenFile: cfTokenFile,
+      },
+    },
+    providers: {
+      sprites: {
+        token: spritesToken,
+        tokenFile: spritesTokenFile,
+        apiUrl: (nonEmpty(env.CAC_SPRITES_API_URL) ?? file.providers?.sprites?.apiUrl ?? "https://api.sprites.dev").replace(
+          /\/$/,
+          "",
+        ),
+      },
+    },
+    http: {
+      host: nonEmpty(env.CAC_DASHBOARD_HOST) ?? file.http?.host,
+      port,
+      dashboardPassword,
+      mcpPassword,
+    },
+  };
+}
+
+function maskSecret(val: string | undefined): string | null {
+  return val ? "***" : null;
+}
+
+/** Return the effective configuration as a JSON-safe object with every secret masked. */
+export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
+  return {
+    configFile: cfg.configFile,
+    dataDir: cfg.dataDir,
+    tenantId: cfg.tenantId,
+    noStdio: cfg.noStdio,
+    broker: {
+      type: cfg.broker.type,
+      cloudflare: {
+        accountId: cfg.broker.cloudflare.accountId ?? null,
+        queueId: cfg.broker.cloudflare.queueId ?? null,
+        dlqId: cfg.broker.cloudflare.dlqId ?? null,
+        apiToken: maskSecret(cfg.broker.cloudflare.apiToken),
+        tokenFile: cfg.broker.cloudflare.tokenFile ?? null,
+      },
+    },
+    providers: {
+      sprites: {
+        token: maskSecret(cfg.providers.sprites.token),
+        tokenFile: cfg.providers.sprites.tokenFile ?? null,
+        apiUrl: cfg.providers.sprites.apiUrl,
+      },
+    },
+    http: {
+      host: cfg.http.host ?? null,
+      port: cfg.http.port,
+      dashboardPassword: maskSecret(cfg.http.dashboardPassword),
+      mcpPassword: maskSecret(cfg.http.mcpPassword),
+    },
+  };
+}
