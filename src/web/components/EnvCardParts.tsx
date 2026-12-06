@@ -1,0 +1,288 @@
+import { useState } from "react";
+import { formatDuration } from "../../dashboard-format.js";
+import { api, ApiError } from "../api.js";
+import { useDashboardActions } from "../context.js";
+import type { EnvironmentView } from "../types.js";
+import { ScriptBlock } from "./ScriptBlock.js";
+import { TimeDisplay } from "./TimeDisplay.js";
+
+export function shortSha(sha: string | null | undefined): string {
+  return sha ? String(sha).slice(0, 12) : "";
+}
+
+export function EnvStatusBanners({ env }: { env: EnvironmentView }) {
+  return (
+    <>
+      {env.status === "publishing" && (
+        <div className="env-publishing">
+          <div>
+            {[
+              "Clean-room verification running",
+              env.publishing?.script_revision != null ? `rev ${env.publishing.script_revision}` : "",
+              env.publishing?.target_version != null ? `v${env.publishing.target_version}` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+            {env.publishing?.started_at && (
+              <>
+                {" · started "}
+                <TimeDisplay iso={env.publishing.started_at} includeRelative />
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {env.last_publish_error && (
+        <div className="env-error">
+          <div>
+            {[
+              "Publish verification failed",
+              env.last_publish_error.script_revision != null
+                ? `rev ${env.last_publish_error.script_revision}`
+                : "",
+              env.last_publish_error.exit_code != null
+                ? `exit ${env.last_publish_error.exit_code}`
+                : "",
+              env.last_publish_error.duration_ms != null
+                ? formatDuration(env.last_publish_error.duration_ms)
+                : "",
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+            {env.last_publish_error.at && (
+              <>
+                {" · "}
+                <TimeDisplay iso={env.last_publish_error.at} includeRelative />
+              </>
+            )}
+          </div>
+          {env.last_publish_error.message && (
+            <div className="mono">{env.last_publish_error.message}</div>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
+export function EnvScripts({ env }: { env: EnvironmentView }) {
+  const hasPublishedScript = env.version > 0 && env.published_script != null;
+  const draftDiffersFromPublished =
+    hasPublishedScript &&
+    (env.status !== "published" ||
+      (env.published_script_revision != null &&
+        env.script_revision !== env.published_script_revision) ||
+      Boolean(
+        env.published_script_sha256 &&
+          env.script_sha256 &&
+          env.script_sha256 !== env.published_script_sha256,
+      ));
+
+  const pubParts = [`Published script (v${env.version}`];
+  if (env.published_script_revision != null) pubParts.push(`rev ${env.published_script_revision}`);
+  if (env.published_script_sha256) pubParts.push(`sha256 ${shortSha(env.published_script_sha256)}`);
+
+  const pubInfo = env.publishing || null;
+  const curSha =
+    pubInfo?.script_sha256 ||
+    env.pending_script_sha256 ||
+    env.approved_script_sha256 ||
+    env.script_sha256;
+  const curRev =
+    pubInfo?.script_revision ??
+    env.pending_script_revision ??
+    env.approved_script_revision ??
+    env.script_revision;
+  const roleLabel =
+    env.status === "pending_approval"
+      ? "Pending approval script"
+      : env.status === "publishing"
+        ? "Verifying script"
+        : env.status === "approved"
+          ? "Approved script"
+          : hasPublishedScript
+            ? "Draft script (unpublished)"
+            : "Setup script";
+  let curLabel = "";
+  if (env.current_script != null) {
+    const curParts = [roleLabel];
+    if (curRev) curParts.push(`rev ${curRev}`);
+    if (curSha) curParts.push(`sha256 ${shortSha(curSha)}`);
+    curLabel = curParts.join(" · ");
+  }
+
+  return (
+    <>
+      {hasPublishedScript && (
+        <ScriptBlock
+          labelText={`${pubParts.join(" · ")})`}
+          fullSha={env.published_script_sha256}
+          scriptText={env.published_script}
+        />
+      )}
+      {(!hasPublishedScript || draftDiffersFromPublished) && (
+        <ScriptBlock labelText={curLabel} fullSha={curSha} scriptText={env.current_script} />
+      )}
+    </>
+  );
+}
+
+export interface EnvManagementControlsProps {
+  env: EnvironmentView;
+  onRequestArchiveConfirm: (envName: string) => void;
+}
+
+export function EnvManagementControls({
+  env,
+  onRequestArchiveConfirm,
+}: EnvManagementControlsProps) {
+  const { showToast, triggerRefresh } = useDashboardActions();
+  const [decisionBusy, setDecisionBusy] = useState(false);
+  const [decisionStatus, setDecisionStatus] = useState("");
+  const [pubBusy, setPubBusy] = useState(false);
+  const [restBusy, setRestBusy] = useState(false);
+
+  const pendingRev =
+    env.pending_script_revision != null ? env.pending_script_revision : env.script_revision;
+  const pendingSha = env.pending_script_sha256 || env.script_sha256;
+
+  const appRev =
+    env.approved_script_revision != null ? env.approved_script_revision : env.script_revision;
+  const appSha = env.approved_script_sha256 || env.script_sha256;
+
+  const handleDecision = async (action: "approve" | "reject") => {
+    setDecisionBusy(true);
+    try {
+      await api(`/api/environments/${encodeURIComponent(env.name)}/${action}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ script_revision: pendingRev, script_sha256: pendingSha }),
+      });
+      const msg =
+        action === "approve"
+          ? "Approved. Event appended to the log."
+          : "Rejected. Event appended to the log.";
+      setDecisionStatus(msg);
+      showToast(msg, "ok");
+      triggerRefresh();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        const msg = "Script changed before approval saved. Reloading the latest revision.";
+        setDecisionStatus(msg);
+        showToast(msg, "err");
+        triggerRefresh();
+      } else {
+        const msg = e instanceof Error ? e.message : String(e);
+        setDecisionStatus(`Save failed (${msg}). Try again.`);
+        setDecisionBusy(false);
+      }
+    }
+  };
+
+  const handlePublish = async () => {
+    setPubBusy(true);
+    try {
+      await api(`/api/environments/${encodeURIComponent(env.name)}/publish`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ script_revision: appRev, script_sha256: appSha }),
+      });
+      showToast("Publish verification started.", "ok");
+      triggerRefresh();
+    } catch (e) {
+      setPubBusy(false);
+      const msg = e instanceof Error ? e.message : String(e);
+      showToast(`Publish failed (${msg}). Try again.`, "err");
+    }
+  };
+
+  const handleRestore = async () => {
+    setRestBusy(true);
+    try {
+      await api(`/api/environments/${encodeURIComponent(env.name)}/unarchive`, { method: "POST" });
+      showToast("Environment restored.", "ok");
+      triggerRefresh();
+    } catch (e) {
+      setRestBusy(false);
+      const msg = e instanceof Error ? e.message : String(e);
+      showToast(`Restore failed (${msg}). Try again.`, "err");
+    }
+  };
+
+  return (
+    <>
+      {env.status === "pending_approval" && (
+        <div className="env-actions">
+          <button
+            type="button"
+            className="btn-approve"
+            disabled={decisionBusy}
+            onClick={() => {
+              void handleDecision("approve");
+            }}
+          >
+            Approve
+          </button>
+          <button
+            type="button"
+            className="btn-reject"
+            disabled={decisionBusy}
+            onClick={() => {
+              void handleDecision("reject");
+            }}
+          >
+            Reject
+          </button>
+          <span className="muted small">{decisionStatus}</span>
+          <span className="muted small">
+            Appends one decision event. Tensor publishes the verified environment separately.
+          </span>
+        </div>
+      )}
+
+      {env.status === "approved" && !env.archived && (
+        <div className="env-actions">
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={pubBusy}
+            onClick={() => {
+              void handlePublish();
+            }}
+          >
+            {env.last_publish_error ? "Retry publish" : "Publish"}
+          </button>
+          <span className="muted small">
+            Runs clean-room verification on a fresh VM for this approved script.
+          </span>
+        </div>
+      )}
+
+      {env.name !== "default" && env.status !== "publishing" && !env.setup_session_live && (
+        <div className="env-actions">
+          {!env.archived ? (
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              onClick={() => onRequestArchiveConfirm(env.name)}
+            >
+              Archive
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              disabled={restBusy}
+              onClick={() => {
+                void handleRestore();
+              }}
+            >
+              Restore
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  );
+}

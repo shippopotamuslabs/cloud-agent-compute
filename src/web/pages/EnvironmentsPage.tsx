@@ -1,0 +1,282 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  computeEnvironmentCounts,
+  dedupeEnvironments,
+  filterEnvironments,
+  formatDuration,
+} from "../../dashboard-format.js";
+import { api } from "../api.js";
+import {
+  EnvManagementControls,
+  EnvScripts,
+  EnvStatusBanners,
+} from "../components/EnvCardParts.js";
+import { InlineConfirm } from "../components/InlineConfirm.js";
+import { StatusBadge } from "../components/StatusBadge.js";
+import { TimeDisplay } from "../components/TimeDisplay.js";
+import { useDashboardActions } from "../context.js";
+import type { EnvFilterState, EnvironmentView } from "../types.js";
+
+const DEFAULT_ENV_FILTER: EnvFilterState = {
+  query: "",
+  status: "all",
+  provider: "all",
+  archivedMode: "exclude",
+};
+
+function isEnvFiltered(f: EnvFilterState): boolean {
+  return (
+    Boolean(f.query) ||
+    f.status !== "all" ||
+    f.provider !== "all" ||
+    f.archivedMode !== "exclude"
+  );
+}
+
+export interface EnvironmentsPageProps {
+  refreshTick: number;
+  onPendingCountChange: (count: number) => void;
+}
+
+export function EnvironmentsPage({ refreshTick, onPendingCountChange }: EnvironmentsPageProps) {
+  const { showToast, triggerRefresh } = useDashboardActions();
+  const [envs, setEnvs] = useState<EnvironmentView[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [filter, setFilter] = useState<EnvFilterState>(DEFAULT_ENV_FILTER);
+  const [archiveTarget, setArchiveTarget] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    document.title = "CAC: Environments";
+    const seq = ++reqSeqRef.current;
+    let active = true;
+    void api<EnvironmentView[]>("/api/environments")
+      .then((res) => {
+        if (!active || seq !== reqSeqRef.current) return;
+        const deduped = dedupeEnvironments(res || []);
+        setEnvs(deduped);
+        setLoadError(null);
+        onPendingCountChange(
+          deduped.filter((x) => !x.archived && x.status === "pending_approval").length,
+        );
+      })
+      .catch((e) => {
+        if (!active || seq !== reqSeqRef.current) return;
+        setLoadError(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [refreshTick, onPendingCountChange]);
+
+  const counts = useMemo(() => computeEnvironmentCounts(envs || []), [envs]);
+  const filtered = useMemo(() => filterEnvironments(envs || [], filter), [envs, filter]);
+  const provOptions = useMemo(() => {
+    const provs = new Set<string>();
+    for (const x of envs || []) {
+      if (x.provider) provs.add(x.provider);
+    }
+    return [["all", "All providers"], ...[...provs].map((p) => [p, p])] as Array<[string, string]>;
+  }, [envs]);
+
+  if (loadError && envs === null) {
+    return <p className="err">{`Load failed (${loadError}). Reload to try again.`}</p>;
+  }
+  if (envs === null) {
+    return <p className="muted">Loading...</p>;
+  }
+
+  return (
+    <section>
+      <h2>Environments</h2>
+      <div className="body">
+        <div className="kpi-strip">
+          <button
+            type="button"
+            className={`kpi-pill${
+              filter.archivedMode === "exclude" && filter.status === "all" ? " active" : ""
+            }`}
+            onClick={() =>
+              setFilter((prev) => ({ ...prev, archivedMode: "exclude", status: "all" }))
+            }
+          >
+            {`All (${counts.total})`}
+          </button>
+          {(
+            [
+              ["pending_approval", "Pending approval", counts.pending_approval, counts.pending_approval > 0],
+              ["approved", "Approved", counts.approved, false],
+              ["publishing", "Publishing", counts.publishing, false],
+              ["published", "Published", counts.published, false],
+              ["draft", "Draft", counts.draft, false],
+            ] as const
+          ).map(([key, label, count, warn]) => (
+            <button
+              key={key}
+              type="button"
+              className={`kpi-pill${
+                filter.archivedMode === "exclude" && filter.status === key ? " active" : ""
+              }${warn ? " warn" : ""}`}
+              onClick={() =>
+                setFilter((prev) => ({
+                  ...prev,
+                  archivedMode: "exclude",
+                  status: prev.status === key ? "all" : key,
+                }))
+              }
+            >
+              {`${label} (${count})`}
+            </button>
+          ))}
+          <button
+            type="button"
+            className={`kpi-pill${filter.archivedMode === "only" ? " active" : ""}`}
+            onClick={() =>
+              setFilter((prev) => ({
+                ...prev,
+                archivedMode: prev.archivedMode === "only" ? "exclude" : "only",
+                status: "all",
+              }))
+            }
+          >
+            {`Archived (${counts.archived})`}
+          </button>
+        </div>
+
+        <div className="toolbar">
+          <input
+            id="env-search"
+            type="search"
+            className="search-input"
+            placeholder="Search name, provider, or script"
+            value={filter.query}
+            onChange={(e) => setFilter((prev) => ({ ...prev, query: e.target.value }))}
+          />
+          <select
+            className="filter-select"
+            aria-label="Provider"
+            value={filter.provider}
+            onChange={(e) => setFilter((prev) => ({ ...prev, provider: e.target.value }))}
+          >
+            {provOptions.map(([val, txt]) => (
+              <option key={val} value={val}>
+                {txt}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            hidden={!isEnvFiltered(filter)}
+            onClick={() => setFilter(DEFAULT_ENV_FILTER)}
+          >
+            Clear filters
+          </button>
+        </div>
+
+        <div>
+          {archiveTarget && (
+            <InlineConfirm
+              promptText={`Hides ${archiveTarget} and blocks new sessions from using it. Its history stays intact.`}
+              confirmLabel="Confirm archive"
+              confirmClassName="btn-danger"
+              onCancel={() => setArchiveTarget(null)}
+              onConfirm={async () => {
+                await api(`/api/environments/${encodeURIComponent(archiveTarget)}/archive`, {
+                  method: "POST",
+                });
+                setArchiveTarget(null);
+                showToast("Environment archived.", "ok");
+                triggerRefresh();
+              }}
+            />
+          )}
+        </div>
+
+        <div className="env-list">
+          {!envs.length ? (
+            <p className="muted">No environments yet. Tensor starts them with env.setup_start.</p>
+          ) : !filtered.length ? (
+            <div className="env-actions">
+              <span className="muted">No environments match these filters.</span>
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                onClick={() => setFilter(DEFAULT_ENV_FILTER)}
+              >
+                Reset filters
+              </button>
+            </div>
+          ) : (
+            filtered.map((env) => {
+              const histLen = Array.isArray(env.script_history) ? env.script_history.length : 0;
+              const metaParts: string[] = [
+                env.provider || "",
+                env.version > 0 ? `v${env.version} published` : "unpublished",
+                env.script_revision ? `script rev ${env.script_revision} of ${histLen}` : "",
+              ];
+              if (typeof env.published_verification_duration_ms === "number") {
+                const vd = formatDuration(env.published_verification_duration_ms);
+                if (vd) metaParts.push(`verified in ${vd}`);
+              }
+              const envTs = env.updated_at || env.created_at;
+              const sessLabel =
+                typeof env.session_count === "number"
+                  ? `${env.session_count}${env.session_count === 1 ? " session" : " sessions"}${
+                      (env.live_session_count || 0) > 0 ? ` (${env.live_session_count} live)` : ""
+                    }`
+                  : null;
+
+              return (
+                <div key={env.name} className="call env-card">
+                  <div className="env-card-head">
+                    <div className="env-card-title">
+                      <a className="tool" href={`/environments/${encodeURIComponent(env.name)}`}>
+                        {env.name}
+                      </a>
+                      <StatusBadge status={env.status} />
+                      {env.archived && <span className="tag tag-archived">Archived</span>}
+                      <span className="meta">
+                        {metaParts.filter(Boolean).join(" · ")}
+                        {envTs && (
+                          <>
+                            {env.updated_at ? " · updated " : " · created "}
+                            <TimeDisplay iso={envTs} includeRelative />
+                          </>
+                        )}
+                      </span>
+                    </div>
+                    <div className="env-actions">
+                      {sessLabel && (
+                        <a className="small" href={`/?env=${encodeURIComponent(env.name)}`}>
+                          {sessLabel}
+                        </a>
+                      )}
+                      {env.setup_session_id && (
+                        <a
+                          className="small"
+                          href={`/sessions/${encodeURIComponent(env.setup_session_id)}`}
+                        >
+                          {env.setup_session_live ? "Setup session (live)" : "Setup session"}
+                        </a>
+                      )}
+                      <a className="small" href={`/environments/${encodeURIComponent(env.name)}`}>
+                        Details
+                      </a>
+                    </div>
+                  </div>
+                  <EnvStatusBanners env={env} />
+                  <EnvScripts env={env} />
+                  <EnvManagementControls
+                    env={env}
+                    onRequestArchiveConfirm={(name) => setArchiveTarget(name)}
+                  />
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}

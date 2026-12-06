@@ -1,0 +1,270 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { formatDuration, sortSessionsByActivity } from "../../dashboard-format.js";
+import { api } from "../api.js";
+import { CopyButton } from "../components/CopyButton.js";
+import {
+  EnvManagementControls,
+  EnvScripts,
+  EnvStatusBanners,
+  shortSha,
+} from "../components/EnvCardParts.js";
+import { InlineConfirm } from "../components/InlineConfirm.js";
+import { StatusBadge } from "../components/StatusBadge.js";
+import { TimeDisplay } from "../components/TimeDisplay.js";
+import { useDashboardActions } from "../context.js";
+import type { EnvironmentView, SessionSummary } from "../types.js";
+
+export interface EnvironmentDetailPageProps {
+  envName: string;
+  refreshTick: number;
+}
+
+export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetailPageProps) {
+  const { showToast, triggerRefresh } = useDashboardActions();
+  const [env, setEnv] = useState<EnvironmentView | null>(null);
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [confirmArchive, setConfirmArchive] = useState(false);
+  const [openRevs, setOpenRevs] = useState<Record<number, boolean>>({});
+  const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    setEnv(null);
+    setLoadError(null);
+    setConfirmArchive(false);
+    setOpenRevs({});
+  }, [envName]);
+
+  useEffect(() => {
+    const seq = ++reqSeqRef.current;
+    let active = true;
+    void Promise.all([
+      api<EnvironmentView>(`/api/environments/${encodeURIComponent(envName)}`),
+      api<SessionSummary[]>("/api/sessions"),
+    ])
+      .then(([envRes, sessionsRes]) => {
+        if (!active || seq !== reqSeqRef.current) return;
+        document.title = `CAC: ${envRes.name}`;
+        setEnv(envRes);
+        setSessions(sessionsRes || []);
+        setLoadError(null);
+      })
+      .catch((e) => {
+        if (!active || seq !== reqSeqRef.current) return;
+        setLoadError(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [envName, refreshTick]);
+
+  const history = useMemo(
+    () => (env && Array.isArray(env.script_history) ? [...env.script_history].reverse() : []),
+    [env],
+  );
+  const envSessions = useMemo(
+    () => sortSessionsByActivity(sessions.filter((x) => x.environment === env?.name)),
+    [sessions, env?.name],
+  );
+
+  if (loadError && !env) {
+    return <p className="err">{`Load failed (${loadError}). Reload to try again.`}</p>;
+  }
+  if (!env) {
+    return <p className="muted">Loading...</p>;
+  }
+
+  return (
+    <>
+      <div className="detail-head">
+        <span className="tool">{env.name}</span>
+        <StatusBadge status={env.status} />
+        {env.archived && <span className="tag tag-archived">Archived</span>}
+        {env.provider && <span className="muted small">{env.provider}</span>}
+        <a className="back-link" href="/environments">
+          All environments
+        </a>
+      </div>
+
+      <section>
+        <h2>Environment summary</h2>
+        <div className="body">
+          <div className="kv-grid">
+            <div className="kv-card">
+              <div className="kv-label">Provider</div>
+              <div className="kv-val">{env.provider || "-"}</div>
+            </div>
+            <div className="kv-card">
+              <div className="kv-label">Published version</div>
+              <div className="kv-val">{env.version > 0 ? `v${env.version}` : "Unpublished"}</div>
+            </div>
+            {env.published_strategy && (
+              <div className="kv-card">
+                <div className="kv-label">Strategy</div>
+                <div className="kv-val">{env.published_strategy}</div>
+              </div>
+            )}
+            {typeof env.published_verification_duration_ms === "number" && (
+              <div className="kv-card">
+                <div className="kv-label">Verification time</div>
+                <div className="kv-val">
+                  {formatDuration(env.published_verification_duration_ms) || "-"}
+                </div>
+              </div>
+            )}
+            <div className="kv-card">
+              <div className="kv-label">Latest revision</div>
+              <div className="kv-val">
+                {env.script_revision ? `rev ${env.script_revision}` : "None"}
+              </div>
+            </div>
+            {env.script_sha256 && (
+              <div className="kv-card">
+                <div className="kv-label">Current SHA-256</div>
+                <div className="kv-val">
+                  <div className="env-actions">
+                    <span className="mono small">{shortSha(env.script_sha256)}</span>
+                    <CopyButton text={env.script_sha256} label="Copy" />
+                  </div>
+                </div>
+              </div>
+            )}
+            {env.setup_session_id && (
+              <div className="kv-card">
+                <div className="kv-label">Setup session</div>
+                <div className="kv-val">
+                  <a
+                    className="mono small"
+                    href={`/sessions/${encodeURIComponent(env.setup_session_id)}`}
+                    title={env.setup_session_id}
+                  >
+                    {`${env.setup_session_id.slice(0, 8)}…`}
+                  </a>
+                </div>
+              </div>
+            )}
+            <div className="kv-card">
+              <div className="kv-label">Updated</div>
+              <div className="kv-val">
+                <TimeDisplay iso={env.updated_at || env.created_at} includeRelative />
+              </div>
+            </div>
+          </div>
+
+          <EnvStatusBanners env={env} />
+          <EnvManagementControls
+            env={env}
+            onRequestArchiveConfirm={() => setConfirmArchive(true)}
+          />
+          <div>
+            {confirmArchive && (
+              <InlineConfirm
+                promptText={`Hides ${env.name} and blocks new sessions from using it. Its history stays intact.`}
+                confirmLabel="Confirm archive"
+                confirmClassName="btn-danger"
+                onCancel={() => setConfirmArchive(false)}
+                onConfirm={async () => {
+                  await api(`/api/environments/${encodeURIComponent(env.name)}/archive`, {
+                    method: "POST",
+                  });
+                  setConfirmArchive(false);
+                  showToast("Environment archived.", "ok");
+                  triggerRefresh();
+                }}
+              />
+            )}
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <h2>Setup scripts</h2>
+        <div className="body">
+          <EnvScripts env={env} />
+        </div>
+      </section>
+
+      <section>
+        <h2>Script revision history</h2>
+        <div className="body">
+          {!history.length ? (
+            <p className="muted">No script revisions recorded yet.</p>
+          ) : (
+            history.map((rev) => {
+              const isShown = Boolean(openRevs[rev.script_revision]);
+              return (
+                <div key={rev.script_revision} className="call">
+                  <div className="code-head">
+                    <div>
+                      <span className="tool">{`rev ${rev.script_revision}`}</span>
+                      {rev.published_as_version != null && (
+                        <>
+                          {"  "}
+                          <span className="badge st-published">
+                            {`published v${rev.published_as_version}`}
+                          </span>
+                        </>
+                      )}
+                      <span className="meta">
+                        {`  · ${shortSha(rev.script_sha256)} · `}
+                        <TimeDisplay iso={rev.ts} includeRelative />
+                      </span>
+                    </div>
+                    <div className="row-actions">
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm"
+                        onClick={() =>
+                          setOpenRevs((prev) => ({
+                            ...prev,
+                            [rev.script_revision]: !prev[rev.script_revision],
+                          }))
+                        }
+                      >
+                        {isShown ? "Hide script" : "Show script"}
+                      </button>
+                      <CopyButton text={rev.script || ""} label="Copy script" />
+                    </div>
+                  </div>
+                  <pre className="script" hidden={!isShown}>
+                    {rev.script || ""}
+                  </pre>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </section>
+
+      <section>
+        <h2>{`Sessions using this environment (${envSessions.length})`}</h2>
+        <div className="body">
+          {!envSessions.length ? (
+            <p className="muted">No sessions have used this environment yet.</p>
+          ) : (
+            <>
+              <div className="mgmt-row">
+                <a className="small" href={`/?env=${encodeURIComponent(env.name)}`}>
+                  Filter in Sessions
+                </a>
+              </div>
+              {envSessions.slice(0, 15).map((sess) => (
+                <div key={sess.session_id} className="call">
+                  <StatusBadge status={sess.status} />
+                  {"  "}
+                  <a className="mono" href={`/sessions/${encodeURIComponent(sess.session_id)}`}>
+                    {`${sess.session_id.slice(0, 8)}…`}
+                  </a>
+                  <span className="meta">
+                    {`  · ${sess.project || "default"} · `}
+                    <TimeDisplay iso={sess.last_activity_at} includeRelative className="ts" />
+                  </span>
+                </div>
+              ))}
+            </>
+          )}
+        </div>
+      </section>
+    </>
+  );
+}
