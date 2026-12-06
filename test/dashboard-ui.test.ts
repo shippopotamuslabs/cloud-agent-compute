@@ -574,3 +574,311 @@ test("dashboard client routes isolate pages, support back navigation, dedupe env
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("dashboard sessions discovery, management actions, detail event log, and quick-jump", { timeout: 30_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-sess-ui-"));
+  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
+  daemon.start();
+  let dash: RunningDashboard | null = null;
+  try {
+    dash = await startDashboard(daemon, { token: "sess-ui-tok", port: 0 });
+    const html = await (
+      await fetch(`http://127.0.0.1:${dash.port}/`, { headers: { authorization: "Bearer sess-ui-tok" } })
+    ).text();
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch);
+
+    const makeStubEl = (tag: string, id = "") => {
+      const attrs = new Map<string, string>();
+      const classes = new Set<string>();
+      const listeners: Record<string, Array<(e?: any) => Promise<void> | void>> = {};
+      const node: any = {
+        tag,
+        tagName: tag.toUpperCase(),
+        id,
+        dataset: {},
+        children: [],
+        parentElement: null,
+        hidden: false,
+        value: "",
+        _textContent: "",
+        get textContent() {
+          return this._textContent;
+        },
+        set textContent(v: string) {
+          this._textContent = v;
+        },
+        set className(v: string) {
+          classes.clear();
+          for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c);
+        },
+        get className() {
+          return [...classes].join(" ");
+        },
+        classList: {
+          toggle(c: string, force?: boolean) {
+            if (force === undefined) classes.has(c) ? classes.delete(c) : classes.add(c);
+            else if (force) classes.add(c);
+            else classes.delete(c);
+          },
+          add(c: string) {
+            classes.add(c);
+          },
+          contains(c: string) {
+            return classes.has(c);
+          },
+        },
+        appendChild(c: any) {
+          if (c && typeof c === "object") c.parentElement = this;
+          this.children.push(c);
+          return c;
+        },
+        removeChild(c: any) {
+          this.children = this.children.filter((x: any) => x !== c);
+        },
+        replaceChildren(...args: any[]) {
+          this.children = [];
+          for (const a of args) this.appendChild(a);
+        },
+        addEventListener(type: string, fn: (e?: any) => Promise<void> | void) {
+          (listeners[type] ||= []).push(fn);
+        },
+        listeners,
+        setAttribute(k: string, v: string) {
+          attrs.set(k, String(v));
+        },
+        removeAttribute(k: string) {
+          attrs.delete(k);
+        },
+        getAttribute(k: string) {
+          return k === "href" ? this.href ?? null : k === "datetime" ? this.dateTime : attrs.get(k) ?? null;
+        },
+        hasAttribute(k: string) {
+          return attrs.has(k);
+        },
+        focus() {},
+      };
+      return node;
+    };
+    const collectText = (n: any): string =>
+      !n ? "" : typeof n.text === "string" ? n.text : [n.textContent || "", ...(n.children || []).map(collectText)].join(" ");
+    const findAll = (n: any, pred: (x: any) => boolean): any[] =>
+      !n || typeof n !== "object" ? [] : [...(pred(n) ? [n] : []), ...(n.children || []).flatMap((c: any) => findAll(c, pred))];
+
+    const mainNode = makeStubEl("main", "main");
+    const qjOpen = makeStubEl("button", "qj-open");
+    const qjRoot = makeStubEl("div", "qj-root");
+    const elementsById: Record<string, any> = {
+      main: mainNode,
+      live: makeStubEl("span", "live"),
+      "live-text": makeStubEl("span", "live-text"),
+      "nav-sessions": makeStubEl("a", "nav-sessions"),
+      "nav-envs": makeStubEl("a", "nav-envs"),
+      "nav-system": makeStubEl("a", "nav-system"),
+      "qj-open": qjOpen,
+      "qj-root": qjRoot,
+      "toast-host": makeStubEl("div", "toast-host"),
+    };
+
+    const historyStack: string[] = ["/"];
+    let historyIdx = 0;
+    const locationObj: any = {
+      origin: "http://localhost",
+      get pathname() {
+        return historyStack[historyIdx].split("?")[0];
+      },
+      get search() {
+        const idx = historyStack[historyIdx].indexOf("?");
+        return idx === -1 ? "" : historyStack[historyIdx].slice(idx);
+      },
+      get href() {
+        return "http://localhost" + historyStack[historyIdx];
+      },
+    };
+    const posts: string[] = [];
+    const ctx: Record<string, unknown> = {
+      Intl, Date, Math, Number, String, Array, Map, Set, URL, URLSearchParams, Error, JSON,
+      document: {
+        title: "",
+        documentElement: makeStubEl("html"),
+        getElementById: (id: string) => elementsById[id] || makeStubEl("div", id),
+        createElement: (tag: string) => makeStubEl(tag),
+        createTextNode: (text: string) => ({ text }),
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      window: { addEventListener: () => {} },
+      location: locationObj,
+      history: {
+        pushState(_s: unknown, _t: string, p: string) {
+          historyStack.splice(historyIdx + 1);
+          historyStack.push(p);
+          historyIdx = historyStack.length - 1;
+        },
+        replaceState(_s: unknown, _t: string, p: string) {
+          historyStack[historyIdx] = p;
+        },
+      },
+      fetch: (url: string, opts?: any) => {
+        if (opts?.method === "POST") {
+          posts.push(url);
+          return Promise.resolve({ ok: true, json: async () => ({ ok: true }) });
+        }
+        if (url === "/api/sessions") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => [
+              {
+                session_id: "run-live-1111",
+                kind: "run",
+                status: "waiting",
+                live: true,
+                archived: false,
+                environment: "android",
+                project: "stratum",
+                provider: "sprites",
+                last_activity_at: "2026-12-06T12:00:00Z",
+                event_count: 8,
+                waiting_question: "Ship release?",
+                todo_progress: { done: 1, total: 2 },
+              },
+              {
+                session_id: "done-old-2222",
+                kind: "run",
+                status: "done",
+                live: false,
+                archived: false,
+                environment: "default",
+                project: "bloviate",
+                provider: "local",
+                last_activity_at: "2026-12-06T11:00:00Z",
+                event_count: 4,
+              },
+              {
+                session_id: "arch-old-3333",
+                kind: "run",
+                status: "stopped",
+                live: false,
+                archived: true,
+                environment: "default",
+                project: "old-proj",
+                provider: "local",
+                last_activity_at: "2026-12-06T10:00:00Z",
+                event_count: 2,
+              },
+            ],
+          });
+        }
+        if (url === "/api/environments") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => [{ name: "android", provider: "sprites", status: "published", version: 1, script_history: [] }],
+          });
+        }
+        if (url === "/api/sessions/run-live-1111") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              session_id: "run-live-1111",
+              kind: "run",
+              status: "waiting",
+              live: true,
+              archived: false,
+              environment: "android",
+              project: "stratum",
+              provider: "sprites",
+              created_at: "2026-12-06T11:50:00Z",
+              last_activity_at: "2026-12-06T12:00:00Z",
+              event_count: 3,
+              waiting: { question: "Ship release?", since: "2026-12-06T12:00:00Z" },
+              todos: [{ text: "Build", status: "done" }, { text: "Deploy", status: "in_progress" }],
+              messages: [],
+              tool_calls: [
+                { call_id: "c1", tool: "session.read", target: "README.md", started_at: "2026-12-06T11:51:00Z", finished_at: "2026-12-06T11:51:01Z", exit_status: 0 },
+                { call_id: "c2", tool: "session.exec", target: "npm test", started_at: "2026-12-06T11:52:00Z", finished_at: "2026-12-06T11:52:02Z", exit_status: 1, error: "boom" },
+              ],
+              processes: [],
+              intent_notes: [],
+            }),
+          });
+        }
+        if (url === "/api/sessions/run-live-1111/events") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              session_id: "run-live-1111",
+              events: [{ seq: 1, type: "session.created", ts: "2026-12-06T11:50:00Z", payload: { project: "stratum" } }],
+            }),
+          });
+        }
+        throw new Error("unexpected fetch: " + url);
+      },
+      EventSource: class { onopen() {} onerror() {} onmessage() {} },
+      setInterval: () => 0,
+      setTimeout: () => 0,
+      encodeURIComponent,
+      decodeURIComponent,
+    };
+    vm.runInNewContext(scriptMatch[1], ctx);
+    const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+    await flush();
+
+    // Sessions page renders unarchived sessions + waiting banner + KPI pills
+    const pageText = collectText(mainNode);
+    assert.ok(pageText.includes("stratum"));
+    assert.ok(pageText.includes("bloviate"));
+    assert.equal(pageText.includes("old-proj"), false, "archived hidden by default");
+    assert.ok(pageText.includes("Ship release?"), "waiting banner shown");
+
+    // Click Archived (1) KPI pill shows only old-proj in the table
+    const archKpi = findAll(mainNode, (n) => n.tag === "button" && n.textContent === "Archived (1)")[0];
+    assert.ok(archKpi);
+    archKpi.listeners.click[0]();
+    const archTable = findAll(mainNode, (n) => n.tag === "table")[0];
+    assert.ok(archTable);
+    assert.ok(collectText(archTable).includes("old-proj"));
+    assert.equal(collectText(archTable).includes("stratum"), false);
+
+    // Switch back to All (2) and trigger Stop inline confirm + Confirm stop
+    const allKpi = findAll(mainNode, (n) => n.tag === "button" && n.textContent === "All (2)")[0];
+    allKpi.listeners.click[0]();
+    const stopBtn = findAll(mainNode, (n) => n.tag === "button" && n.textContent === "Stop")[0];
+    assert.ok(stopBtn);
+    stopBtn.listeners.click[0]();
+    const confirmStop = findAll(mainNode, (n) => n.tag === "button" && n.textContent === "Confirm stop")[0];
+    assert.ok(confirmStop);
+    await confirmStop.listeners.click[0]();
+    await flush();
+    assert.ok(posts.includes("/api/sessions/run-live-1111/stop"));
+
+    // Navigate to detail, filter tool calls to Failed, load event log
+    (ctx as any).navigate("/sessions/run-live-1111");
+    await flush();
+    const failedChip = findAll(mainNode, (n) => n.tag === "button" && String(n.textContent).startsWith("Failed ("))[0];
+    assert.ok(failedChip);
+    failedChip.listeners.click[0]();
+    const tcText = collectText(mainNode);
+    assert.ok(tcText.includes("npm test"));
+    assert.equal(tcText.includes("README.md"), false, "passed tool call filtered out");
+
+    const loadEvBtn = findAll(mainNode, (n) => n.tag === "button" && n.textContent === "Load event log")[0];
+    assert.ok(loadEvBtn);
+    loadEvBtn.listeners.click[0]();
+    await flush();
+    assert.ok(collectText(mainNode).includes("session.created"));
+
+    // Quick-jump modal opens, loads sessions & environments, and navigates
+    await qjOpen.listeners.click[0]();
+    await flush();
+    const qjText = collectText(qjRoot);
+    assert.ok(qjText.includes("android") && qjText.includes("stratum"));
+    const envBtn = findAll(qjRoot, (n) => n.tag === "button" && collectText(n).includes("android"))[0];
+    assert.ok(envBtn);
+    envBtn.listeners.click[0]();
+    assert.equal(locationObj.pathname, "/environments/android");
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

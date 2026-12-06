@@ -199,3 +199,217 @@ export function dedupeEnvironments<T extends DedupeableEnvironment>(envs: readon
   }
   return out;
 }
+
+export interface FilterableSession {
+  session_id?: string;
+  kind?: string;
+  status?: string;
+  live?: boolean;
+  archived?: boolean;
+  environment?: string | null;
+  project?: string | null;
+  provider?: string | null;
+  created_at?: string | null;
+  last_activity_at?: string | null;
+  event_count?: number;
+  waiting_question?: string | null;
+  last_error?: string | null;
+  completion_summary?: string | null;
+}
+
+export interface SessionFilterOptions {
+  query?: string;
+  status?: string;
+  environment?: string;
+  provider?: string;
+  kind?: string;
+  archivedMode?: "exclude" | "only" | "include";
+}
+
+export interface SessionCounts {
+  total: number;
+  active: number;
+  live: number;
+  waiting: number;
+  done: number;
+  failed: number;
+  stopped: number;
+  archived: number;
+}
+
+/**
+ * Filter sessions by archived visibility, status bucket, environment,
+ * provider, session kind, and free-text query. Pure and non-mutating.
+ */
+export function filterSessions<T extends FilterableSession>(
+  sessions: readonly T[],
+  opts?: SessionFilterOptions,
+): T[] {
+  if (!Array.isArray(sessions)) return [];
+  const o = opts || {};
+  const archivedMode = o.archivedMode || "exclude";
+  const status = o.status || "all";
+  const environment = o.environment || "all";
+  const provider = o.provider || "all";
+  const kind = o.kind || "all";
+  const q = typeof o.query === "string" ? o.query.trim().toLowerCase() : "";
+
+  return sessions.filter((s) => {
+    if (!s) return false;
+    const isArch = Boolean(s.archived);
+    if (archivedMode === "exclude" && isArch) return false;
+    if (archivedMode === "only" && !isArch) return false;
+
+    if (status === "active") {
+      if (s.status !== "provisioning" && s.status !== "running" && s.status !== "idle" && s.status !== "waiting") {
+        return false;
+      }
+    } else if (status !== "all" && s.status !== status) {
+      return false;
+    }
+
+    if (environment !== "all" && (s.environment || "") !== environment) return false;
+    if (provider !== "all" && (s.provider || "") !== provider) return false;
+    if (kind !== "all" && (s.kind || "run") !== kind) return false;
+
+    if (q) {
+      const hay = [
+        s.project,
+        s.environment,
+        s.provider,
+        s.session_id,
+        s.waiting_question,
+        s.last_error,
+        s.completion_summary,
+      ]
+        .filter(Boolean)
+        .join("\n")
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * Sort sessions by activity (default), created time, event count, or project name.
+ */
+export function sortSessions<T extends FilterableSession>(sessions: readonly T[], sortBy?: string): T[] {
+  if (sortBy === "created") {
+    return [...sessions].sort((a, b) => {
+      const ta = Date.parse((a && a.created_at) || "");
+      const tb = Date.parse((b && b.created_at) || "");
+      const av = !Number.isNaN(ta);
+      const bv = !Number.isNaN(tb);
+      if (av && bv && ta !== tb) return tb - ta;
+      if (av !== bv) return av ? -1 : 1;
+      const sa = String((a && a.session_id) || "");
+      const sb = String((b && b.session_id) || "");
+      return sa < sb ? -1 : sa > sb ? 1 : 0;
+    });
+  }
+  if (sortBy === "events") {
+    return [...sessions].sort((a, b) => {
+      const ea = typeof a.event_count === "number" ? a.event_count : 0;
+      const eb = typeof b.event_count === "number" ? b.event_count : 0;
+      if (ea !== eb) return eb - ea;
+      const ta = Date.parse((a && (a.last_activity_at || a.created_at)) || "");
+      const tb = Date.parse((b && (b.last_activity_at || b.created_at)) || "");
+      if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) return tb - ta;
+      const sa = String((a && a.session_id) || "");
+      const sb = String((b && b.session_id) || "");
+      return sa < sb ? -1 : sa > sb ? 1 : 0;
+    });
+  }
+  if (sortBy === "project") {
+    return [...sessions].sort((a, b) => {
+      const pa = String((a && a.project) || "").toLowerCase();
+      const pb = String((b && b.project) || "").toLowerCase();
+      if (pa !== pb) return pa < pb ? -1 : 1;
+      const ta = Date.parse((a && (a.last_activity_at || a.created_at)) || "");
+      const tb = Date.parse((b && (b.last_activity_at || b.created_at)) || "");
+      if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) return tb - ta;
+      const sa = String((a && a.session_id) || "");
+      const sb = String((b && b.session_id) || "");
+      return sa < sb ? -1 : sa > sb ? 1 : 0;
+    });
+  }
+  return sortSessionsByActivity(sessions);
+}
+
+/**
+ * Count sessions across status buckets (excluding archived from main totals).
+ */
+export function computeSessionCounts(sessions: readonly FilterableSession[]): SessionCounts {
+  const counts: SessionCounts = {
+    total: 0,
+    active: 0,
+    live: 0,
+    waiting: 0,
+    done: 0,
+    failed: 0,
+    stopped: 0,
+    archived: 0,
+  };
+  if (!Array.isArray(sessions)) return counts;
+  for (const s of sessions) {
+    if (!s) continue;
+    if (s.archived) {
+      counts.archived += 1;
+      continue;
+    }
+    counts.total += 1;
+    if (s.live) counts.live += 1;
+    if (s.status === "provisioning" || s.status === "running" || s.status === "idle" || s.status === "waiting") {
+      counts.active += 1;
+    }
+    if (s.status === "waiting") counts.waiting += 1;
+    else if (s.status === "done") counts.done += 1;
+    else if (s.status === "failed") counts.failed += 1;
+    else if (s.status === "stopped") counts.stopped += 1;
+  }
+  return counts;
+}
+
+export interface FilterableToolCall {
+  tool?: string;
+  target?: string;
+  finished_at?: string;
+  exit_status?: number | string;
+  error?: string;
+}
+
+/**
+ * Filter tool calls by query text, outcome bucket, and display order.
+ */
+export function filterToolCalls<T extends FilterableToolCall>(
+  calls: readonly T[],
+  opts?: { query?: string; status?: string; newestFirst?: boolean },
+): T[] {
+  if (!Array.isArray(calls)) return [];
+  const o = opts || {};
+  const status = o.status || "all";
+  const q = typeof o.query === "string" ? o.query.trim().toLowerCase() : "";
+
+  const out = calls.filter((c) => {
+    if (!c) return false;
+    const isRunning = !c.finished_at;
+    const isFailed =
+      Boolean(c.error) ||
+      (!isRunning &&
+        c.exit_status !== undefined &&
+        c.exit_status !== 0 &&
+        c.exit_status !== "0" &&
+        c.exit_status !== "ok");
+    if (status === "running" && !isRunning) return false;
+    if (status === "failed" && !isFailed) return false;
+    if (status === "ok" && (isRunning || isFailed)) return false;
+
+    if (q) {
+      const hay = [c.tool, c.target, c.error].filter(Boolean).join("\n").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  return o.newestFirst ? [...out].reverse() : out;
+}
