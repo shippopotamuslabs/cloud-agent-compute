@@ -257,25 +257,41 @@ From your agent, or any MCP client:
    `session.stop {"session_id": "..."}` — destroys the remote VM; the
    session record stays in the dashboard forever.
 
-### 7. Environments (local provider)
+### 7. Environments (Clean-Room Verified Script Replay)
 
 A run session starts from a naked machine and **may not install
-anything**. On the `local` provider, reusable setups are built once,
-approved by you, and snapshotted:
+anything** interactively. Reusable setups are defined as plain setup
+scripts (no credentials, capped at 48 KB), approved by you against the
+exact revision and SHA-256 hash, verified on a fresh disposable VM, and
+replayed asynchronously when run sessions start:
 
 1. The agent calls `env.setup_start` and drives a setup session with the
    normal `session.*` tools, converging on a setup script
-   (`env.set_script`).
-2. `env.request_approval` marks it pending. You review the exact script
-   in the dashboard and click Approve or Reject. Approval binds to that
-   script revision — any later edit sends it back to draft.
-3. The agent calls `env.publish`; the workspace is checkpointed.
-4. `session.create {"environment": "<name>"}` restores the checkpoint.
-   Creating against an unpublished environment fails loudly.
+   (`env.set_script`). Static scanning rejects literal secrets and checks
+   serialized event size.
+2. `env.request_approval` marks it pending with `script_revision` and
+   `script_sha256`. You review the exact script in the dashboard and click
+   Approve or Reject (a 409 conflict rejects stale approvals if the script
+   changed). Approval attaches to that exact revision and hash — any later
+   edit sends the draft back to `draft` without altering any already
+   published version.
+3. The agent calls `env.publish`; the daemon provisions a fresh disposable
+   VM on the environment's target provider (`local`, `sprites`, or
+   `fly-machines`), runs the approved script non-interactively with a
+   scrubbed environment (`bash -euo pipefail`,
+   `DEBIAN_FRONTEND=noninteractive`), destroys the verification VM on every
+   outcome, and emits `env.published` only on exit 0 (failures emit
+   `env.publish_failed` and keep status `approved` for retry).
+4. `session.create {"environment": "<name>"}` provisions a fresh VM,
+   delivers the published script (`/fs/write` on Sprites, `config.files`
+   on Fly Machines), starts replay asynchronously, and returns immediately
+   in `provisioning` status. On exit 0 the session transitions to
+   `running`; on failure or timeout the VM is destroyed, `session.failed`
+   is recorded, and a wake fires. Creating against an unpublished
+   environment or a mismatched provider fails loudly.
 
 The `default` environment is implicitly published (empty workspace), so
-none of this is required to start. See [Known limitations](#known-limitations)
-for cloud providers.
+none of this is required to start.
 
 ### 8. Wake notifications: webhook or `cac-hook` (optional)
 
@@ -476,22 +492,12 @@ write returns 405.
 
 ## Known limitations
 
-- **128 KB queue messages.** Cloudflare Queues caps message size; an
-  event carrying a larger payload (a huge exec output) fails loudly at
-  publish instead of being truncated or dropped. Chunking is future
-  work.
-- **Cloud environment checkpoints are unsupported (`sprites` and `fly-machines`).**
-  The `local` provider snapshots directories; on `sprites` and
-  `fly-machines`, `env.publish` and non-`default` environment restores
-  fail loudly. Live verification of the Sprites checkpoint API showed
-  that `POST /v1/sprites/{name}/checkpoint`,
-  `GET /v1/sprites/{name}/checkpoints`, and
-  `POST /v1/sprites/{name}/checkpoints/{id}/restore` only roll back the
-  originating sprite in place — restoring a checkpoint onto a different
-  sprite fails with `SBD checkpoint not found`, and `POST /v1/sprites`
-  has no checkpoint-source or clone parameter — so it cannot satisfy
-  CAC's cross-session `env.publish` → destroy setup VM → `session.create`
-  contract. Cloud run sessions use the `default` environment.
+- **48 KB setup script cap (128 KB queue messages).** Cloudflare Queues
+  caps message size at 128 KB; setup scripts are capped at 48 KB raw
+  UTF-8 and checked against worst-case JSON escaping so `env.*` events
+  never exceed the broker limit. Other huge payloads (e.g. giant exec
+  outputs) still fail loudly at publish instead of being truncated or
+  dropped.
 - **The outbox retry buffer is in memory** (flushed at every tool-call
   boundary). A hard kill mid-call can lose the in-flight event.
 - **The in-session agent runs daemon-side** and drives the remote VM

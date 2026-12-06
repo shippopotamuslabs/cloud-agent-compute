@@ -84,7 +84,7 @@ test("dashboard and login page apply dark/light gospel palette, glass header, an
     assert.ok(dashHtml.includes("Appends a note to this session's event log for Tensor to read on its next turn."));
 
     // UI/UX polish: status pills, live indicator, todos, exit colors, focus rings, skip link, phone responsive
-    for (const st of ["running", "waiting", "done", "failed", "stopped"]) {
+    for (const st of ["provisioning", "running", "waiting", "done", "failed", "stopped"]) {
       assert.ok(dashHtml.includes(`.st-${st}`), `status pill style .st-${st}`);
     }
     assert.ok(dashHtml.includes("live-dot"), "SSE live indicator dot");

@@ -325,7 +325,7 @@ export class EventStore {
       const p = ev.payload;
       switch (ev.type) {
         case "session.created":
-          state.status = "running";
+          state.status = p.initial_status === "provisioning" ? "provisioning" : "running";
           if (typeof p.environment === "string") state.environment = p.environment;
           if (typeof p.project === "string") state.project = p.project;
           if (typeof p.provider === "string") state.provider = p.provider;

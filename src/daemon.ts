@@ -20,7 +20,7 @@ import {
   type SessionState,
   type WakeRecord,
 } from "./types.js";
-import type { ComputeProvider, ProviderSession } from "./providers/index.js";
+import type { BootstrapFile, ComputeProvider, ProviderSession } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
 import { SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
 import { FlyMachinesProvider, type FlyMachinesOptions } from "./providers/fly-machines.js";
@@ -57,6 +57,9 @@ interface LiveSession {
   kind: SessionKind;
   /** For setup sessions: the environment being built. For run sessions: the environment in use. */
   environment: string;
+  provisioning?: boolean;
+  abortProvisioning?: AbortController;
+  provisioningPromise?: Promise<void>;
 }
 
 /** Environment names become path segments in checkpoint ids; keep them tame. */
@@ -110,6 +113,14 @@ export class Daemon {
   }
 
   async shutdown(): Promise<void> {
+    const inflight: Promise<void>[] = [];
+    for (const l of this.live.values()) {
+      if (l.provisioning) {
+        l.abortProvisioning?.abort();
+        if (l.provisioningPromise) inflight.push(l.provisioningPromise);
+      }
+    }
+    if (inflight.length > 0) await Promise.allSettled(inflight);
     this.pump.stop();
     await this.pump.drain();
     this.wake.stop();
@@ -142,18 +153,24 @@ export class Daemon {
     environment?: string;
     project?: string;
     provider?: string;
-  }): Promise<{ session_id: string; environment: string; project: string; provider: string; workdir: string }> {
+  }): Promise<{
+    session_id: string;
+    environment: string;
+    project: string;
+    provider: string;
+    workdir: string;
+    status: "provisioning" | "running";
+  }> {
     const environment = args.environment ?? "default";
     const project = args.project ?? "default";
 
-    // Phase 3 environment gating: named environments exist only through
-    // the setup flow, and run sessions may start only from a PUBLISHED
-    // environment — its checkpoint is restored into the fresh workspace
-    // before the session starts. The Phase 1 "default" environment stays
-    // implicitly published with no checkpoint (empty workspace), so the
-    // skeleton loop keeps working with zero setup.
+    // Named environments use Clean-Room Verified Script Replay: validate the
+    // published script, hash, and provider BEFORE creating any VM, provision
+    // a fresh VM with the script delivered, return immediately in
+    // "provisioning" status, and run the replay script asynchronously.
     let publishedScript: string | null = null;
     let publishedSha: string | null = null;
+    let publishedRevision: number | null = null;
     let env = this.store.getEnvironment(this.tenantId, environment);
     let providerName: string;
     if (environment === "default") {
@@ -188,6 +205,7 @@ export class Daemon {
       }
       publishedScript = envState.published_script;
       publishedSha = envState.published_script_sha256;
+      publishedRevision = envState.published_script_revision;
       providerName = publishedProvider;
     }
     const provider = this.providers.get(providerName);
@@ -210,48 +228,156 @@ export class Daemon {
       project,
       ...(bootstrapFile ? { bootstrapFiles: [bootstrapFile] } : {}),
     });
+
+    const isAsyncBootstrap = publishedScript !== null && publishedSha !== null && bootstrapFile !== null;
     try {
-      if (publishedScript !== null && publishedSha !== null && bootstrapFile) {
-        const res = await runBootstrapScript({
-          provider,
-          providerSession,
-          script: publishedScript,
-          expectedSha256: publishedSha,
-          bootstrapFile,
-          nonce: bootstrapNonce,
-          timeoutMs: this.bootstrapTimeoutMs,
-          pollIntervalMs: this.bootstrapPollIntervalMs,
-        });
-        if (!res.ok) {
-          throw new Error(res.error ?? `environment ${environment} bootstrap failed`);
-        }
-      }
+      this.store.registerSession({
+        tenant_id: this.tenantId,
+        session_id,
+        environment,
+        project,
+        provider: providerName,
+        provider_ref: providerSession.provider_ref,
+        workdir: providerSession.channel.workdir,
+        kind: "run",
+      });
     } catch (err) {
       await provider.destroySession(providerSession).catch(() => undefined);
       throw err;
     }
-    this.store.registerSession({
-      tenant_id: this.tenantId,
+    const outbox = new Outbox(this.broker, this.tenantId, session_id);
+    const agent = new SessionAgent(providerSession.channel, outbox, session_id);
+    const abortController = isAsyncBootstrap ? new AbortController() : undefined;
+    const liveEntry: LiveSession = {
+      agent,
+      provider,
+      providerSession,
+      kind: "run",
+      environment,
+      provisioning: isAsyncBootstrap,
+      abortProvisioning: abortController,
+    };
+    this.live.set(session_id, liveEntry);
+    agent.emitCreated({
+      environment,
+      project,
+      provider: providerName,
+      kind: "run",
+      initialStatus: isAsyncBootstrap ? "provisioning" : "running",
+      ...(publishedRevision !== null ? { published_script_revision: publishedRevision } : {}),
+      ...(publishedSha !== null ? { published_script_sha256: publishedSha } : {}),
+    });
+    await agent.flushEvents();
+    await this.pump.drain();
+
+    if (isAsyncBootstrap && publishedScript !== null && publishedSha !== null && bootstrapFile && abortController) {
+      liveEntry.provisioningPromise = this.runSessionBootstrap({
+        sessionId: session_id,
+        environment,
+        live: liveEntry,
+        script: publishedScript,
+        expectedSha256: publishedSha,
+        scriptRevision: publishedRevision!,
+        bootstrapFile,
+        nonce: bootstrapNonce,
+        signal: abortController.signal,
+      });
+    }
+
+    return {
       session_id,
       environment,
       project,
       provider: providerName,
-      provider_ref: providerSession.provider_ref,
       workdir: providerSession.channel.workdir,
-      kind: "run",
-    });
-    const outbox = new Outbox(this.broker, this.tenantId, session_id);
-    const agent = new SessionAgent(providerSession.channel, outbox, session_id);
-    this.live.set(session_id, { agent, provider, providerSession, kind: "run", environment });
-    agent.emitCreated({ environment, project, provider: providerName, kind: "run" });
-    await agent.flushEvents();
-    await this.pump.drain();
-    return { session_id, environment, project, provider: providerName, workdir: providerSession.channel.workdir };
+      status: isAsyncBootstrap ? "provisioning" : "running",
+    };
+  }
+
+  private async runSessionBootstrap(args: {
+    sessionId: string;
+    environment: string;
+    live: LiveSession;
+    script: string;
+    expectedSha256: string;
+    scriptRevision: number;
+    bootstrapFile: BootstrapFile;
+    nonce: string;
+    signal: AbortSignal;
+  }): Promise<void> {
+    const { sessionId, environment, live, script, expectedSha256, scriptRevision, bootstrapFile, nonce, signal } = args;
+    try {
+      const result = await runBootstrapScript({
+        provider: live.provider,
+        providerSession: live.providerSession,
+        script,
+        expectedSha256,
+        bootstrapFile,
+        nonce,
+        timeoutMs: this.bootstrapTimeoutMs,
+        pollIntervalMs: this.bootstrapPollIntervalMs,
+        signal,
+      });
+      if (signal.aborted || result.aborted) return;
+
+      if (result.ok) {
+        if (this.live.get(sessionId) !== live) return;
+        live.provisioning = false;
+        live.agent.emitEvent("session.state_changed", {
+          status: "running",
+          environment,
+          script_revision: scriptRevision,
+          script_sha256: expectedSha256,
+          bootstrap_duration_ms: result.durationMs,
+        });
+        await live.agent.flushEvents();
+        await this.pump.drain();
+        return;
+      }
+
+      const reason = result.error ?? `environment ${environment} bootstrap exited ${result.exitCode ?? "unknown"}`;
+      live.provisioning = false;
+      live.agent.emitEvent("session.failed", {
+        error: reason,
+        phase: "bootstrap",
+        environment,
+        script_revision: scriptRevision,
+        script_sha256: expectedSha256,
+        exit_code: result.exitCode,
+        duration_ms: result.durationMs,
+      });
+      await live.agent.flushEvents().catch(() => undefined);
+      await this.pump.drain().catch(() => undefined);
+      await live.provider.destroySession(live.providerSession).catch(() => undefined);
+      if (this.live.get(sessionId) === live) this.live.delete(sessionId);
+    } catch (err) {
+      if (signal.aborted) return;
+      const reason = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
+      live.provisioning = false;
+      live.agent.emitEvent("session.failed", {
+        error: reason,
+        phase: "bootstrap",
+        environment,
+        script_revision: scriptRevision,
+        script_sha256: expectedSha256,
+        exit_code: null,
+        duration_ms: null,
+      });
+      await live.agent.flushEvents().catch(() => undefined);
+      await this.pump.drain().catch(() => undefined);
+      await live.provider.destroySession(live.providerSession).catch(() => undefined);
+      if (this.live.get(sessionId) === live) this.live.delete(sessionId);
+    }
   }
 
   agentFor(sessionId: string): SessionAgent {
     const live = this.live.get(sessionId);
     if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
+    if (live.provisioning) {
+      throw new Error(
+        `session ${sessionId} is still provisioning environment ${live.environment}; wait until status is running`,
+      );
+    }
     return live.agent;
   }
 
@@ -672,6 +798,13 @@ export class Daemon {
   async stopSession(sessionId: string): Promise<void> {
     const live = this.live.get(sessionId);
     if (!live) throw new Error(`no live session ${sessionId}`);
+    if (live.provisioning && live.abortProvisioning) {
+      live.abortProvisioning.abort();
+      if (live.provisioningPromise) {
+        await live.provisioningPromise.catch(() => undefined);
+      }
+      if (!this.live.has(sessionId)) return;
+    }
     live.agent.emitState("stopped");
     await live.agent.flushEvents();
     await this.pump.drain();

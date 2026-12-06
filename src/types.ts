@@ -57,7 +57,7 @@ export interface SessionEvent {
   payload: Record<string, unknown>;
 }
 
-export type SessionStatus = "running" | "idle" | "waiting" | "done" | "failed" | "stopped";
+export type SessionStatus = "provisioning" | "running" | "idle" | "waiting" | "done" | "failed" | "stopped";
 
 export interface ToolCallRecord {
   call_id: string;
