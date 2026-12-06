@@ -5,6 +5,10 @@ already in this bundle. Tensor cannot run these steps: Fly deployment
 needs flyctl with the account token, and Muse's access to that token is
 vault-mediated by design.
 
+Bundle contents: Dockerfile, docker-entrypoint.sh, fly.toml, DEPLOY.md,
+package.json, and dist/ (without dist/test). The entrypoint must ship
+with the Dockerfile — the image will not build without it.
+
 ## 0. Install flyctl and sign in
 
 ```sh

@@ -25,17 +25,22 @@ export class LocalProvider implements ComputeProvider {
   constructor(
     private rootDir: string,
     private checkpointsRoot: string = join(rootDir, "..", "checkpoints"),
+    /** A local session is a shell on the daemon host: off wherever the daemon is network-exposed. */
+    private enabled: boolean = true,
   ) {}
 
   available(): boolean {
-    return true;
+    return this.enabled;
   }
 
   unavailableReason(): string | null {
-    return null;
+    return this.enabled
+      ? null
+      : "local provider disabled (it runs sessions on the daemon host; enable with CAC_ENABLE_LOCAL_PROVIDER=1 outside service mode)";
   }
 
   async createSession(spec: SessionSpec): Promise<ProviderSession> {
+    if (!this.enabled) throw new Error(`local provider: ${this.unavailableReason()}`);
     const workdir = join(this.rootDir, "tenants", spec.tenant_id, "sessions", spec.session_id, "workspace");
     mkdirSync(workdir, { recursive: true });
     return { provider_ref: workdir, channel: new LocalExecChannel(workdir) };

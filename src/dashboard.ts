@@ -36,6 +36,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { Daemon } from "./daemon.js";
 import type { McpServer } from "./mcp.js";
 import { handleMcpHttpRequest } from "./mcp-http.js";
+import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
 import type { SessionEvent, SessionState } from "./types.js";
 
 export interface DashboardOptions {
@@ -93,7 +94,10 @@ function sessionSummary(s: SessionState): Record<string, unknown> {
   };
 }
 
+const MAX_SSE_CLIENTS = 32;
+
 export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Promise<RunningDashboard> {
+  const throttle = new AuthThrottle();
   const sseClients = new Set<ServerResponse>();
   const unsubscribe = daemon.store.onAppend((ev: SessionEvent) => {
     if (ev.tenant_id !== daemon.tenantId) return;
@@ -141,16 +145,17 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           sendJson(res, 404, { error: "not found" });
           return;
         }
-        await handleMcpHttpRequest(opts.mcp.server, opts.mcp.token, req, res);
+        await handleMcpHttpRequest(opts.mcp.server, opts.mcp.token, req, res, throttle);
         return;
       }
 
       // ---- auth: every route, no exceptions ----
       if (!tokenMatches(requestToken(req, url), opts.token)) {
         // Diagnostic (kept deliberately): never log credential values, only
-        // their shape — which channels carried something and how long it
-        // was. Added 2026-12-05 while chasing a live login failure where
-        // the correct link token still produced a 401 through the proxy.
+        // the shape of what was PRESENTED — which channels carried something
+        // and how long it was. The expected credential's shape is never
+        // logged: a fingerprint of it would be an offline brute-force
+        // oracle for a weak hand-set password (audit F5, 2026-12-05).
         const q = url.searchParams.get("token");
         const cookieNames = (req.headers.cookie ?? "")
           .split(";")
@@ -159,17 +164,18 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         const fp = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 8);
         process.stderr.write(
           `[cac] dashboard 401: path=${path} query_token=${q ? `len${q.length} fp${fp(q)}` : "absent"} ` +
-            `expected=len${opts.token.length} fp${fp(opts.token)} ` +
             `bearer=${req.headers.authorization ? "present" : "absent"} cookies=[${cookieNames.join(",")}]\n`,
         );
+        await sleep(throttle.recordFailure(clientKey(req, "dashboard")));
         sendJson(res, 401, { error: "unauthorized: dashboard token required" });
         return;
       }
+      throttle.recordSuccess(clientKey(req, "dashboard"));
       // Browser convenience: a valid ?token= becomes an HttpOnly cookie and
       // the URL is cleaned, so the token does not linger in the address bar.
       if (url.searchParams.has("token") && (path === "/" || path.startsWith("/sessions/") || path === "/environments")) {
         res.writeHead(302, {
-          "set-cookie": `${COOKIE_NAME}=${encodeURIComponent(opts.token)}; HttpOnly; Path=/; SameSite=Strict`,
+          "set-cookie": `${COOKIE_NAME}=${encodeURIComponent(opts.token)}; HttpOnly; Secure; Path=/; SameSite=Strict`,
           location: path,
         });
         res.end();
@@ -216,6 +222,10 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
 
         // ---- live updates: SSE over newly persisted events ----
         if (req.method === "GET" && path === "/api/events") {
+          if (sseClients.size >= MAX_SSE_CLIENTS) {
+            sendJson(res, 503, { error: "too many event streams" });
+            return;
+          }
           res.writeHead(200, {
             "content-type": "text/event-stream",
             "cache-control": "no-store",
