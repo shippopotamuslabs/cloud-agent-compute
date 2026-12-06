@@ -202,12 +202,12 @@ const TOOLS = [
   {
     name: "env.publish",
     description:
-      "Phase 3 (setup sessions only): publish the environment at a new version by verifying the approved setup script on a fresh disposable VM (clean-room replay). Only callable when the environment is in 'approved' state.",
+      "Phase 3 (setup sessions only): start asynchronous clean-room verification for an approved environment on a fresh disposable VM. Returns promptly in 'publishing' status; verification runs in the daemon and records env.published or env.publish_failed (both wake the driver).",
     inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"] },
   },
   {
     name: "env.list",
-    description: "Phase 3: list all environments with folded status (draft / pending_approval / approved / published), published version, and current script revision.",
+    description: "Phase 3: list all environments with folded status (draft / pending_approval / approved / publishing / published), published version, and current script revision.",
     inputSchema: { type: "object", properties: {} },
   },
   {
@@ -367,6 +367,7 @@ export class McpServer {
             script_sha256: e.script_sha256,
             published_script_revision: e.published_script_revision,
             published_script_sha256: e.published_script_sha256,
+            publishing: e.publishing,
             last_publish_error: e.last_publish_error,
             setup_session_id: e.setup_session_id,
             updated_at: e.updated_at,

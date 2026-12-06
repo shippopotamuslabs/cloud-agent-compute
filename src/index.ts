@@ -74,6 +74,12 @@ const daemon = new Daemon({
     : undefined,
 });
 daemon.start();
+const sweep = await daemon.waitForBootSweep();
+if (sweep.reapedVms > 0 || sweep.failedEnvs.length > 0) {
+  process.stderr.write(
+    `[cac] boot sweep: reaped ${sweep.reapedVms} orphaned verification VM(s), failed ${sweep.failedEnvs.length} interrupted publish(es)\n`,
+  );
+}
 process.stderr.write(`[cac] broker: ${brokerLabel}\n`);
 
 for (const p of daemon.providerStatus()) {

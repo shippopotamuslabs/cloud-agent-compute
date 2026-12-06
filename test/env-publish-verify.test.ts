@@ -29,6 +29,16 @@ function framed(chunks: { stdout?: string; stderr?: string }, exitCode: number):
   return Buffer.concat(parts);
 }
 
+async function waitForPublishSettled(mcp: McpServer, environment: string, timeoutMs = 15_000): Promise<any> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const st = parseTool(await mcp.callTool("env.get", { environment }));
+    if (st.status !== "publishing") return st;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`environment ${environment} stayed in publishing past ${timeoutMs}ms`);
+}
+
 test("local clean-room publish verifies in scrubbed fresh session, cleans up VM, and handles transient failure + timeout", { timeout: 60_000 }, async () => {
   process.env.CAC_VERIFY_HOST_LEAK_GUARD = "must-not-appear-in-verify";
   const dataDir = mkdtempSync(join(tmpdir(), "cac-pub-local-"));
@@ -69,20 +79,14 @@ test("local clean-room publish verifies in scrubbed fresh session, cleans up VM,
     assert.equal(app1.status, 201);
     await app1.text();
 
-    const failPub: any = await mcp.callTool("env.publish", { session_id: s1.session_id });
-    assert.equal(failPub.isError, true, "failing verification rejects env.publish");
-    const failText = String(failPub.content[0].text);
-    assert.match(failText, /exited 17/);
-    assert.equal(
-      failText.includes("ghp_FakeStderrLeakToken0123456789abcdef"),
-      false,
-      "stderr tail redacts secret-shaped tokens",
-    );
+    const failPub = parseTool(await mcp.callTool("env.publish", { session_id: s1.session_id }));
+    assert.equal(failPub.status, "publishing", "env.publish returns promptly in publishing state");
 
-    const afterFail = parseTool(await mcp.callTool("env.get", { environment: "retry-env" }));
-    assert.equal(afterFail.status, "approved", "status stays approved after transient failure");
+    const afterFail = await waitForPublishSettled(mcp, "retry-env");
+    assert.equal(afterFail.status, "approved", "status returns to approved after transient failure");
     assert.equal(afterFail.version, 0, "failed verification leaves env unpublished");
     assert.ok(afterFail.last_publish_error);
+    assert.match(afterFail.last_publish_error.message, /exited 17/);
     assert.equal(afterFail.last_publish_error.exit_code, 17);
     assert.equal(
       afterFail.last_publish_error.message.includes("ghp_FakeStderrLeakToken0123456789abcdef"),
@@ -98,18 +102,19 @@ test("local clean-room publish verifies in scrubbed fresh session, cleans up VM,
     const { writeFileSync } = await import("node:fs");
     writeFileSync(flagFile, "ok", "utf8");
     const okPub = parseTool(await mcp.callTool("env.publish", { session_id: s1.session_id }));
-    assert.equal(okPub.version, 1);
-    assert.equal(okPub.status, "published");
+    assert.equal(okPub.target_version, 1);
+    assert.equal(okPub.status, "publishing");
     assert.equal(okPub.strategy, "clean-room-replay");
     assert.equal(okPub.provider, "local");
     assert.equal(okPub.script_revision, 1);
     assert.equal(okPub.script_sha256, sha256Hex(transientScript));
-    assert.ok(okPub.verification_duration_ms >= 0);
 
-    const afterOk = parseTool(await mcp.callTool("env.get", { environment: "retry-env" }));
+    const afterOk = await waitForPublishSettled(mcp, "retry-env");
     assert.equal(afterOk.status, "published");
+    assert.equal(afterOk.version, 1);
     assert.equal(afterOk.last_publish_error, null);
     assert.equal(afterOk.published_strategy, "clean-room-replay");
+    assert.ok((afterOk.published_verification_duration_ms ?? -1) >= 0);
     assert.deepEqual(readdirSync(sessionsDir), [s1.session_id], "verification VM destroyed after success");
     await mcp.callTool("session.stop", { session_id: s1.session_id });
     assert.deepEqual(readdirSync(sessionsDir), []);
@@ -127,13 +132,13 @@ test("local clean-room publish verifies in scrubbed fresh session, cleans up VM,
     assert.equal(app2.status, 201);
     await app2.text();
 
-    const timeoutPub: any = await mcp.callTool("env.publish", { session_id: s2.session_id });
-    assert.equal(timeoutPub.isError, true);
-    assert.match(String(timeoutPub.content[0].text), /timed out/i);
-    assert.deepEqual(readdirSync(sessionsDir), [s2.session_id], "timed-out verification VM destroyed");
-    const afterTimeout = parseTool(await mcp.callTool("env.get", { environment: "timeout-env" }));
+    const timeoutPub = parseTool(await mcp.callTool("env.publish", { session_id: s2.session_id }));
+    assert.equal(timeoutPub.status, "publishing");
+    const afterTimeout = await waitForPublishSettled(mcp, "timeout-env");
     assert.equal(afterTimeout.status, "approved");
     assert.equal(afterTimeout.version, 0);
+    assert.match(afterTimeout.last_publish_error?.message ?? "", /timed out/i);
+    assert.deepEqual(readdirSync(sessionsDir), [s2.session_id], "timed-out verification VM destroyed");
     await mcp.callTool("session.stop", { session_id: s2.session_id });
     assert.equal(existsSync(join(dataDir, "checkpoints")), false, "no checkpoint directory used");
   } finally {
@@ -160,6 +165,9 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
         liveSprites.set(name, { files: new Map(), cleaned: false });
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ name, status: "running" }));
+      } else if (req.method === "GET" && u.pathname === "/v1/sprites") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ sprites: [...liveSprites.keys()].map((name) => ({ name })), org: null }));
       } else if (req.method === "PUT" && u.pathname.endsWith("/fs/write")) {
         const name = decodeURIComponent(u.pathname.split("/")[3]);
         const path = u.searchParams.get("path") ?? "";
@@ -213,6 +221,8 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
         }
         liveMachines.set(id, { files, cleaned: false });
         res.end(JSON.stringify({ id, instance_id: `inst_${machineSeq}`, state: "created" }));
+      } else if (req.method === "GET" && u.pathname === "/v1/apps/cac-app/machines") {
+        res.end(JSON.stringify([...liveMachines.keys()].map((id) => ({ id, state: "started" }))));
       } else if (req.method === "GET" && u.pathname.endsWith("/wait")) {
         res.end(JSON.stringify({ ok: true, state: "started" }));
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
@@ -276,14 +286,21 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
     await spApp.text();
 
     failSpriteVerify = true;
-    const spFail: any = await mcp.callTool("env.publish", { session_id: spSetup.session_id });
-    assert.equal(spFail.isError, true);
+    const spFail = parseTool(await mcp.callTool("env.publish", { session_id: spSetup.session_id }));
+    assert.equal(spFail.status, "publishing");
+    const spAfterFail = await waitForPublishSettled(mcp, "sp-env");
+    assert.equal(spAfterFail.status, "approved");
+    assert.ok(spAfterFail.last_publish_error);
     assert.equal(liveSprites.size, 1, "only setup sprite remains; verify sprite destroyed on failure");
 
     failSpriteVerify = false;
     const spOk = parseTool(await mcp.callTool("env.publish", { session_id: spSetup.session_id }));
-    assert.equal(spOk.version, 1);
+    assert.equal(spOk.status, "publishing");
+    assert.equal(spOk.target_version, 1);
     assert.equal(spOk.provider, "sprites");
+    const spAfterOk = await waitForPublishSettled(mcp, "sp-env");
+    assert.equal(spAfterOk.status, "published");
+    assert.equal(spAfterOk.version, 1);
     assert.equal(liveSprites.size, 1, "verify sprite destroyed after success");
     await mcp.callTool("session.stop", { session_id: spSetup.session_id });
     assert.equal(liveSprites.size, 0);
@@ -302,8 +319,11 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
     await flApp.text();
 
     const flOk = parseTool(await mcp.callTool("env.publish", { session_id: flSetup.session_id }));
-    assert.equal(flOk.version, 1);
+    assert.equal(flOk.status, "publishing");
     assert.equal(flOk.provider, "fly-machines");
+    const flAfterOk = await waitForPublishSettled(mcp, "fl-env");
+    assert.equal(flAfterOk.status, "published");
+    assert.equal(flAfterOk.version, 1);
     assert.equal(liveMachines.size, 1, "only setup machine remains; verify machine destroyed");
     await mcp.callTool("session.stop", { session_id: flSetup.session_id });
     assert.equal(liveMachines.size, 0);
