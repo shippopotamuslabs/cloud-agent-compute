@@ -33,6 +33,11 @@ export interface CacConfigFile {
     dashboardPassword?: string;
     mcpPassword?: string;
   };
+  wake?: {
+    webhookUrl?: string;
+    webhookSecret?: string;
+    webhookTimeoutMs?: number;
+  };
 }
 
 export interface CacConfig {
@@ -63,6 +68,11 @@ export interface CacConfig {
     dashboardPassword?: string;
     mcpPassword?: string;
   };
+  wake: {
+    webhookUrl?: string;
+    webhookSecret?: string;
+    webhookTimeoutMs: number;
+  };
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -91,6 +101,14 @@ function parsePort(raw: unknown, source: string): number {
   const n = typeof raw === "number" ? raw : Number.parseInt(String(raw), 10);
   if (!Number.isInteger(n) || n < 0 || n > 65535) {
     throw new Error(`config error: ${source} must be an integer port (0..65535)`);
+  }
+  return n;
+}
+
+function parseTimeoutMs(raw: unknown, source: string): number {
+  const n = typeof raw === "number" ? raw : Number.parseInt(String(raw), 10);
+  if (!Number.isInteger(n) || n < 1) {
+    throw new Error(`config error: ${source} must be a positive integer (ms)`);
   }
   return n;
 }
@@ -147,6 +165,16 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
       port: h.port !== undefined ? parsePort(h.port, "http.port") : undefined,
       dashboardPassword: optionalString(h, "dashboardPassword", "http"),
       mcpPassword: optionalString(h, "mcpPassword", "http"),
+    };
+  }
+
+  if (raw.wake !== undefined) {
+    if (!isRecord(raw.wake)) throw new Error("config error: wake must be an object");
+    const w = raw.wake;
+    out.wake = {
+      webhookUrl: optionalString(w, "webhookUrl", "wake"),
+      webhookSecret: optionalString(w, "webhookSecret", "wake"),
+      webhookTimeoutMs: w.webhookTimeoutMs !== undefined ? parseTimeoutMs(w.webhookTimeoutMs, "wake.webhookTimeoutMs") : undefined,
     };
   }
 
@@ -240,6 +268,11 @@ export function loadConfig(opts?: {
       ? parsePort(env.CAC_DASHBOARD_PORT, "CAC_DASHBOARD_PORT")
       : (file.http?.port ?? 8734);
 
+  const webhookTimeoutMs =
+    env.CAC_WAKE_WEBHOOK_TIMEOUT_MS !== undefined && env.CAC_WAKE_WEBHOOK_TIMEOUT_MS !== ""
+      ? parseTimeoutMs(env.CAC_WAKE_WEBHOOK_TIMEOUT_MS, "CAC_WAKE_WEBHOOK_TIMEOUT_MS")
+      : (file.wake?.webhookTimeoutMs ?? 5000);
+
   return {
     configFile,
     dataDir: nonEmpty(env.CAC_DATA_DIR) ?? file.dataDir ?? join(cwd, ".data"),
@@ -270,6 +303,11 @@ export function loadConfig(opts?: {
       port,
       dashboardPassword,
       mcpPassword,
+    },
+    wake: {
+      webhookUrl: nonEmpty(env.CAC_WAKE_WEBHOOK_URL) ?? file.wake?.webhookUrl,
+      webhookSecret: nonEmpty(env.CAC_WAKE_WEBHOOK_SECRET) ?? file.wake?.webhookSecret,
+      webhookTimeoutMs,
     },
   };
 }
@@ -307,6 +345,11 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
       port: cfg.http.port,
       dashboardPassword: maskSecret(cfg.http.dashboardPassword),
       mcpPassword: maskSecret(cfg.http.mcpPassword),
+    },
+    wake: {
+      webhookUrl: cfg.wake.webhookUrl ?? null,
+      webhookSecret: maskSecret(cfg.wake.webhookSecret),
+      webhookTimeoutMs: cfg.wake.webhookTimeoutMs,
     },
   };
 }
