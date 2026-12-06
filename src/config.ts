@@ -46,6 +46,7 @@ export interface CacConfigFile {
     webhookUrl?: string;
     webhookSecret?: string;
     webhookTimeoutMs?: number;
+    token?: string;
   };
 }
 
@@ -90,6 +91,7 @@ export interface CacConfig {
     webhookUrl?: string;
     webhookSecret?: string;
     webhookTimeoutMs: number;
+    token?: string;
   };
 }
 
@@ -206,6 +208,7 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
     out.wake = {
       webhookUrl: optionalString(w, "webhookUrl", "wake"),
       webhookSecret: optionalString(w, "webhookSecret", "wake"),
+      token: optionalString(w, "token", "wake"),
       webhookTimeoutMs: w.webhookTimeoutMs !== undefined ? parseTimeoutMs(w.webhookTimeoutMs, "wake.webhookTimeoutMs") : undefined,
     };
   }
@@ -364,6 +367,7 @@ export function loadConfig(opts?: {
       webhookUrl: nonEmpty(env.CAC_WAKE_WEBHOOK_URL) ?? file.wake?.webhookUrl,
       webhookSecret: nonEmpty(env.CAC_WAKE_WEBHOOK_SECRET) ?? file.wake?.webhookSecret,
       webhookTimeoutMs,
+      token: nonEmpty(env.CAC_WAKE_TOKEN) ?? file.wake?.token,
     },
   };
 }
@@ -414,6 +418,7 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
     wake: {
       webhookUrl: cfg.wake.webhookUrl ?? null,
       webhookSecret: maskSecret(cfg.wake.webhookSecret),
+      token: maskSecret(cfg.wake.token),
       webhookTimeoutMs: cfg.wake.webhookTimeoutMs,
     },
   };

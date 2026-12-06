@@ -25,6 +25,54 @@ test("password: hash/verify round trip, wrong password and malformed hashes reje
   await assert.rejects(() => hashPassword(""), /must not be empty/);
 });
 
+test("dashboard wake token: unlocks only the wake feed, never the dashboard", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-wake-"));
+  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
+  daemon.start();
+  let dash: RunningDashboard | null = null;
+  try {
+    const password = "owner-password-123";
+    const wakeToken = "wake-machine-token-abc";
+    dash = await startDashboard(daemon, {
+      passwordHash: await hashPassword(password),
+      wakeToken,
+      port: 0,
+    });
+    const base = `http://127.0.0.1:${dash.port}`;
+    const wake = { authorization: `Bearer ${wakeToken}` };
+
+    const feed = await fetch(base + "/api/wake", { headers: wake });
+    assert.equal(feed.status, 200, "wake token reads the wake feed");
+    assert.deepEqual(await feed.json(), []);
+
+    const mark = await fetch(base + "/api/wake/999/delivered", { method: "POST", headers: wake });
+    assert.equal(mark.status, 404, "wake token reaches the delivered route (404 = no such record, not 401)");
+    await mark.text();
+
+    const sessions = await fetch(base + "/api/sessions", { headers: wake });
+    assert.equal(sessions.status, 401, "wake token must NOT unlock the dashboard API");
+    await sessions.text();
+
+    const page = await fetch(base + "/", { headers: wake, redirect: "manual" });
+    assert.equal(page.status, 302, "wake token must NOT unlock the dashboard page");
+    await page.text();
+
+    const wrong = await fetch(base + "/api/wake", { headers: { authorization: "Bearer wrong-token" } });
+    assert.equal(wrong.status, 401);
+    await wrong.text();
+
+    const byPassword = await fetch(base + "/api/wake", {
+      headers: { authorization: `Bearer ${password}` },
+    });
+    assert.equal(byPassword.status, 200, "dashboard password still reads the wake feed");
+    await byPassword.text();
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("dashboard hash mode: login form, session cookie, bearer-by-password, no ?token= flow", { timeout: 60_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-pass-"));
   const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
