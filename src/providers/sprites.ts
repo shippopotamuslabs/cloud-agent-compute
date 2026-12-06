@@ -27,6 +27,7 @@
 // (see test/sprites.test.ts) until a token is wired in at deploy time.
 // CAC_SPRITES_API_URL overrides the base URL (used by the mock-server test).
 
+import { readFileSync } from "node:fs";
 import type { ExecChannel } from "../channel.js";
 import type { ExecResult } from "../types.js";
 import type { ComputeProvider, ProviderSession, SessionSpec } from "./index.js";
@@ -243,12 +244,26 @@ export class SpritesProvider implements ComputeProvider {
   private reason: string | null;
 
   constructor(opts: SpritesOptions = {}) {
-    const token = opts.token ?? process.env.SPRITES_TOKEN ?? process.env.CAC_SPRITES_TOKEN;
+    // Token sources, in order: explicit option, SPRITES_TOKEN,
+    // CAC_SPRITES_TOKEN, then the file named by CAC_SPRITES_TOKEN_FILE.
+    // The file route exists so the owner can install the credential into
+    // the daemon's machine himself (e.g. via the sprite CLI) without the
+    // token ever passing through Muse's vault, chat, or this process's
+    // environment spec.
+    let token = opts.token ?? process.env.SPRITES_TOKEN ?? process.env.CAC_SPRITES_TOKEN;
+    const tokenFile = process.env.CAC_SPRITES_TOKEN_FILE;
+    if (!token && tokenFile) {
+      try {
+        token = readFileSync(tokenFile, "utf8").trim() || undefined;
+      } catch {
+        token = undefined;
+      }
+    }
     const baseUrl = (opts.baseUrl ?? process.env.CAC_SPRITES_API_URL ?? "https://api.sprites.dev").replace(/\/$/, "");
     if (!token) {
       this.api = null;
       this.reason =
-        "sprites provider unavailable: no Fly/Sprites credentials in env (set SPRITES_TOKEN once Sean provides an account)";
+        "sprites provider unavailable: no Fly/Sprites credentials (set SPRITES_TOKEN or CAC_SPRITES_TOKEN_FILE once Sean provides an account)";
     } else {
       this.api = new SpritesApi(token, baseUrl, opts.timeoutMs ?? 30_000);
       this.reason = null;
