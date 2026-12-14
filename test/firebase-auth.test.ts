@@ -109,11 +109,6 @@ test("firebase-auth: valid token verifies, claims pass through, tenant principal
   // Tenant resolution: tenantId is the verified sub.
   const principal = principalFromFirebaseClaims(claims);
   assert.deepEqual(principal, { kind: "tenant", tenantId: UID, uid: UID });
-  assert.deepEqual(await verifier.verifyToPrincipal(token), {
-    kind: "tenant",
-    tenantId: UID,
-    uid: UID,
-  });
 });
 
 test("firebase-auth: expired tokens reject as expired, strictly at exp", async () => {

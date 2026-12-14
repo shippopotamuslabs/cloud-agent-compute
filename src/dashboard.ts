@@ -69,11 +69,10 @@ import { VaultAuthError, VaultValidationError } from "./vault.js";
 import {
   FirebaseAuthError,
   looksLikeJwt,
-  ownerBreakglassPrincipal,
   principalFromFirebaseClaims,
   type FirebaseIdTokenVerifierLike,
-  type Principal,
 } from "./firebase-auth.js";
+import { ownerBreakglassPrincipal, type Principal } from "./principal.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";

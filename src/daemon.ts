@@ -37,7 +37,7 @@ import {
   type VaultPullResult,
 } from "./vault.js";
 import { EntitlementGate } from "./entitlement.js";
-import { type Principal } from "./firebase-auth.js";
+import { type Principal } from "./principal.js";
 import type { BootstrapFile, ComputeProvider, ProviderSession } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
 import { SpritesProvider, type SpritesOptions } from "./providers/sprites.js";

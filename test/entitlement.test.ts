@@ -15,7 +15,7 @@ import {
   type EntitlementClient,
   type EntitlementResult,
 } from "../src/entitlement.js";
-import type { Principal } from "../src/firebase-auth.js";
+import type { Principal } from "../src/principal.js";
 import { formatRedactedConfig, loadConfig } from "../src/config.js";
 import { Daemon } from "../src/daemon.js";
 
