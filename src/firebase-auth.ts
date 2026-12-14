@@ -14,7 +14,7 @@
 // only, never token material.
 
 import { constants, createPublicKey, createVerify } from "node:crypto";
-import { principalFromFirebaseClaims, type Principal } from "./principal.js";
+import type { Principal } from "./principal.js";
 
 /** Minimal JWK shape this verifier consumes (RSA public keys from the JWKS). */
 export interface FirebaseJwk {
@@ -63,6 +63,11 @@ export interface FirebaseClaims {
   email?: string;
   email_verified?: boolean;
   [key: string]: unknown;
+}
+
+/** The only place a tenant principal is built: from verified Firebase claims. */
+export function principalFromFirebaseClaims(claims: FirebaseClaims): Principal {
+  return { kind: "tenant", tenantId: claims.sub, uid: claims.sub };
 }
 
 export interface JwksFetchResult {
@@ -296,10 +301,6 @@ export class FirebaseIdTokenVerifier implements FirebaseIdTokenVerifierLike {
     return payload as unknown as FirebaseClaims;
   }
 
-  /** Verify a token and resolve the tenant principal from its claims. */
-  async verifyToPrincipal(token: string): Promise<Principal> {
-    return principalFromFirebaseClaims(await this.verify(token));
-  }
 }
 
 /**
