@@ -463,11 +463,11 @@ warning.
 
 `cac-rekey-tenant` rewrites every `tenant_id` from one tenant name to
 another in `events.db` (and the local `broker.db` when present), and
-renames `workspaces/tenants/<old>` when present. Production was re-keyed
-from `sean` to the owner's Firebase uid (ENC-802). Procedure: take a
-backup first (for example `VACUUM INTO` a timestamped copy), then dry-run,
-then stop the daemon, run for real, and flip `CAC_TENANT_ID` in the same
-change before restarting:
+renames `workspaces/tenants/<old>` when present. It exists to move the
+production tenant from its legacy name (`sean`) to the owner's Firebase
+uid (ENC-802): take a backup first (for example `VACUUM INTO` a
+timestamped copy), dry-run, then run it with the daemon stopped before
+deploying a config whose `CAC_TENANT_ID` names the uid:
 
 ```bash
 node dist/src/rekey-tenant-cli.js --data-dir <dir> --from sean --to <uid> --dry-run
