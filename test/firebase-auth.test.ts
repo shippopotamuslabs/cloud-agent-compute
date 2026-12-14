@@ -9,10 +9,10 @@ import { createHmac, createSign, generateKeyPairSync, type KeyObject } from "nod
 import {
   FirebaseAuthError,
   FirebaseIdTokenVerifier,
-  principalFromFirebaseClaims,
   verifyFirebaseIdToken,
   type FirebaseJwk,
 } from "../src/firebase-auth.js";
+import { principalFromFirebaseClaims } from "../src/principal.js";
 
 const PROJECT = "enclave-497101";
 const KID = "test-kid";
