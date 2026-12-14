@@ -459,6 +459,25 @@ the new `*_PASSWORD` var and its deprecated `*_TOKEN` alias are set, the
 new name wins; using only the deprecated name logs a one-line deprecation
 warning.
 
+### Re-keying the tenant id (one-shot)
+
+`cac-rekey-tenant` rewrites every `tenant_id` from one tenant name to
+another in `events.db` (and the local `broker.db` when present), and
+renames `workspaces/tenants/<old>` when present. Production was re-keyed
+from `sean` to the owner's Firebase uid (ENC-802). Procedure: take a
+backup first (for example `VACUUM INTO` a timestamped copy), then dry-run,
+then stop the daemon, run for real, and flip `CAC_TENANT_ID` in the same
+change before restarting:
+
+```bash
+node dist/src/rekey-tenant-cli.js --data-dir <dir> --from sean --to <uid> --dry-run
+node dist/src/rekey-tenant-cli.js --data-dir <dir> --from sean --to <uid>
+```
+
+The tool refuses when source and target are the same, when the target
+tenant already has rows, or when the source tenant has no rows. A dry run
+opens the databases read-only and writes nothing.
+
 ## Tools
 
 Sessions: `session.create`, `session.exec` (`background: true` for
