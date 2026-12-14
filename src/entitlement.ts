@@ -26,7 +26,7 @@
 // Override uids (operator allowlist) are consulted before the client and
 // the cache and never expire.
 
-import type { Principal } from "./firebase-auth.js";
+import type { Principal } from "./principal.js";
 
 export type EntitlementResult = "entitled" | "not-entitled" | "unavailable";
 

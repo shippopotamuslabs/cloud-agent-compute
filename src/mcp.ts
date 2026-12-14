@@ -9,7 +9,7 @@
 
 import { createInterface } from "node:readline";
 import type { Daemon } from "./daemon.js";
-import { ownerBreakglassPrincipal, type Principal } from "./firebase-auth.js";
+import { ownerBreakglassPrincipal, type Principal } from "./principal.js";
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
