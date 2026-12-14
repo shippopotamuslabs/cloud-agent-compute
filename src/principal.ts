@@ -17,11 +17,6 @@ export type Principal =
   | { kind: "tenant"; tenantId: string; uid: string }
   | { kind: "owner-breakglass"; tenantId: string };
 
-/** The only place a tenant principal is built: from verified Firebase claims. */
-export function principalFromFirebaseClaims(claims: { sub: string }): Principal {
-  return { kind: "tenant", tenantId: claims.sub, uid: claims.sub };
-}
-
 /**
  * Break-glass construction site. Call this only after legacy credential
  * success (dashboard password, dashboard legacy token, MCP bearer) or at

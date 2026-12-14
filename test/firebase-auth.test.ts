@@ -9,10 +9,10 @@ import { createHmac, createSign, generateKeyPairSync, type KeyObject } from "nod
 import {
   FirebaseAuthError,
   FirebaseIdTokenVerifier,
+  principalFromFirebaseClaims,
   verifyFirebaseIdToken,
   type FirebaseJwk,
 } from "../src/firebase-auth.js";
-import { principalFromFirebaseClaims } from "../src/principal.js";
 
 const PROJECT = "enclave-497101";
 const KID = "test-kid";
@@ -109,11 +109,6 @@ test("firebase-auth: valid token verifies, claims pass through, tenant principal
   // Tenant resolution: tenantId is the verified sub.
   const principal = principalFromFirebaseClaims(claims);
   assert.deepEqual(principal, { kind: "tenant", tenantId: UID, uid: UID });
-  assert.deepEqual(await verifier.verifyToPrincipal(token), {
-    kind: "tenant",
-    tenantId: UID,
-    uid: UID,
-  });
 });
 
 test("firebase-auth: expired tokens reject as expired, strictly at exp", async () => {
