@@ -335,8 +335,8 @@ export class EventStore {
   }
 
   /**
-   * Distinct tenant ids present in the store (sessions + environments), in
-   * first-seen order. Used at boot to discover every tenant with rows so
+   * Distinct tenant ids present in the store (sessions + environments),
+   * sorted by tenant_id. Used at boot to discover every tenant with rows so
    * per-tenant housekeeping (the publish sweep) covers them all. Tenant ids
    * only; no row data.
    */
