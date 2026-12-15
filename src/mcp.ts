@@ -9,6 +9,7 @@
 
 import { createInterface } from "node:readline";
 import type { Daemon } from "./daemon.js";
+import { ownerBreakglassPrincipal, type Principal } from "./firebase-auth.js";
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -231,7 +232,21 @@ function textResult(value: unknown, isError = false): Record<string, unknown> {
 export class McpServer {
   constructor(private daemon: Daemon) {}
 
-  async callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  /**
+   * Default principal for a request with no explicit principal: the owner
+   * break-glass principal for the daemon tenant. Break-glass construction
+   * site: stdio runs under the existing local-trust boundary, and the
+   * HTTP transport calls this only after MCP bearer success.
+   */
+  defaultPrincipal(): Principal {
+    return ownerBreakglassPrincipal(this.daemon.tenantId);
+  }
+
+  async callTool(
+    name: string,
+    args: Record<string, unknown>,
+    principal?: Principal,
+  ): Promise<Record<string, unknown>> {
     const d = this.daemon;
     const sid = () => {
       const s = args.session_id;
@@ -245,6 +260,7 @@ export class McpServer {
             environment: args.environment as string | undefined,
             project: args.project as string | undefined,
             provider: args.provider as string | undefined,
+            principal: principal ?? this.defaultPrincipal(),
           });
           return textResult(r);
         }
@@ -388,8 +404,16 @@ export class McpServer {
     }
   }
 
-  /** Handle one JSON-RPC request; null means "notification, no reply". Shared by the stdio and HTTP transports. */
-  async handleJsonRpc(req: JsonRpcRequest): Promise<Record<string, unknown> | null> {
+  /**
+   * Handle one JSON-RPC request; null means "notification, no reply".
+   * Shared by the stdio and HTTP transports. The optional principal is the
+   * acting principal for gated tools (session.create); when omitted, the
+   * break-glass default applies (stdio local trust).
+   */
+  async handleJsonRpc(
+    req: JsonRpcRequest,
+    principal?: Principal,
+  ): Promise<Record<string, unknown> | null> {
     const { id, method, params } = req;
     if (id === undefined) return null; // notification: nothing to answer
     switch (method) {
@@ -410,7 +434,7 @@ export class McpServer {
       case "tools/call": {
         const name = String(params?.name ?? "");
         const args = (params?.arguments as Record<string, unknown>) ?? {};
-        const result = await this.callTool(name, args);
+        const result = await this.callTool(name, args, principal);
         return { jsonrpc: "2.0", id, result };
       }
       default:

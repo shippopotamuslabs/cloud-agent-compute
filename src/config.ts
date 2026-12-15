@@ -57,6 +57,17 @@ export interface CacConfigFile {
     /** Repository slug ("owner/repo") bound to an environment or project name. */
     environmentRepos?: Record<string, string>;
   };
+  firebase?: {
+    projectId?: string;
+  };
+  entitlement?: {
+    url?: string;
+    token?: string;
+    /** Override uids: a csv string or a list of uids. */
+    overrideUids?: string | string[];
+    timeoutMs?: number;
+    cacheTtlMs?: number;
+  };
 }
 
 export interface CacConfig {
@@ -113,6 +124,17 @@ export interface CacConfig {
     installationId?: string;
     apiUrl: string;
     environmentRepos: Record<string, string>;
+  };
+  firebase: {
+    projectId: string;
+  };
+  entitlement: {
+    url?: string;
+    /** Shared secret for the Enclave entitlement endpoint. SECRET: masked in prints, never logged. */
+    token?: string;
+    overrideUids: string[];
+    timeoutMs: number;
+    cacheTtlMs: number;
   };
 }
 
@@ -261,7 +283,43 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
     };
   }
 
+  if (raw.firebase !== undefined) {
+    if (!isRecord(raw.firebase)) throw new Error("config error: firebase must be an object");
+    out.firebase = {
+      projectId: optionalString(raw.firebase, "projectId", "firebase"),
+    };
+  }
+
+  if (raw.entitlement !== undefined) {
+    if (!isRecord(raw.entitlement)) throw new Error("config error: entitlement must be an object");
+    const e = raw.entitlement;
+    out.entitlement = {
+      url: optionalString(e, "url", "entitlement"),
+      token: optionalString(e, "token", "entitlement"),
+      overrideUids: e.overrideUids !== undefined ? parseOverrideUids(e.overrideUids, "entitlement.overrideUids") : undefined,
+      timeoutMs: e.timeoutMs !== undefined ? parseTimeoutMs(e.timeoutMs, "entitlement.timeoutMs") : undefined,
+      cacheTtlMs: e.cacheTtlMs !== undefined ? parseTimeoutMs(e.cacheTtlMs, "entitlement.cacheTtlMs") : undefined,
+    };
+  }
+
   return out;
+}
+
+/** Override uids arrive as a csv string (env) or a list (cac.json): trim each, drop empties. */
+function parseOverrideUids(raw: unknown, source: string): string[] {
+  if (typeof raw === "string") {
+    return raw.split(",").map((s) => s.trim()).filter((s) => s !== "");
+  }
+  if (Array.isArray(raw)) {
+    const out: string[] = [];
+    for (const v of raw) {
+      if (typeof v !== "string") throw new Error(`config error: ${source} must contain only strings`);
+      const trimmed = v.trim();
+      if (trimmed !== "") out.push(trimmed);
+    }
+    return out;
+  }
+  throw new Error(`config error: ${source} must be a csv string or a list of uids`);
 }
 
 function readTokenFile(filePath: string | undefined, throwOnError: boolean): string | undefined {
@@ -372,6 +430,23 @@ export function loadConfig(opts?: {
       ? parseTimeoutMs(env.CAC_ENV_BOOTSTRAP_TIMEOUT_MS, "CAC_ENV_BOOTSTRAP_TIMEOUT_MS")
       : (file.bootstrapTimeoutMs ?? DEFAULT_BOOTSTRAP_TIMEOUT_MS);
 
+  const entitlementTimeoutMs =
+    env.CAC_ENTITLEMENT_TIMEOUT_MS !== undefined && env.CAC_ENTITLEMENT_TIMEOUT_MS !== ""
+      ? parseTimeoutMs(env.CAC_ENTITLEMENT_TIMEOUT_MS, "CAC_ENTITLEMENT_TIMEOUT_MS")
+      : (file.entitlement?.timeoutMs ?? 2000);
+
+  const entitlementCacheTtlMs =
+    env.CAC_ENTITLEMENT_CACHE_TTL_MS !== undefined && env.CAC_ENTITLEMENT_CACHE_TTL_MS !== ""
+      ? parseTimeoutMs(env.CAC_ENTITLEMENT_CACHE_TTL_MS, "CAC_ENTITLEMENT_CACHE_TTL_MS")
+      : (file.entitlement?.cacheTtlMs ?? 60_000);
+
+  const entitlementOverrideUids =
+    nonEmpty(env.CAC_ENTITLEMENT_OVERRIDE_UIDS) !== undefined
+      ? parseOverrideUids(env.CAC_ENTITLEMENT_OVERRIDE_UIDS as string, "CAC_ENTITLEMENT_OVERRIDE_UIDS")
+      : (file.entitlement?.overrideUids !== undefined
+          ? parseOverrideUids(file.entitlement.overrideUids, "entitlement.overrideUids")
+          : []);
+
   let envReposOverride: Record<string, string> | undefined;
   const envReposRaw = nonEmpty(env.CAC_GITHUB_ENV_REPOS);
   if (envReposRaw !== undefined) {
@@ -450,6 +525,16 @@ export function loadConfig(opts?: {
       apiUrl: (nonEmpty(env.CAC_GITHUB_API_URL) ?? file.github?.apiUrl ?? "https://api.github.com").replace(/\/$/, ""),
       environmentRepos: envReposOverride ?? file.github?.environmentRepos ?? {},
     },
+    firebase: {
+      projectId: nonEmpty(env.CAC_FIREBASE_PROJECT_ID) ?? file.firebase?.projectId ?? "enclave-497101",
+    },
+    entitlement: {
+      url: nonEmpty(env.CAC_ENTITLEMENT_URL) ?? file.entitlement?.url,
+      token: nonEmpty(env.CAC_ENTITLEMENT_TOKEN) ?? file.entitlement?.token,
+      overrideUids: entitlementOverrideUids,
+      timeoutMs: entitlementTimeoutMs,
+      cacheTtlMs: entitlementCacheTtlMs,
+    },
   };
 }
 
@@ -508,6 +593,16 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
       installationId: cfg.github.installationId ?? null,
       apiUrl: cfg.github.apiUrl,
       environmentRepos: cfg.github.environmentRepos,
+    },
+    firebase: {
+      projectId: cfg.firebase.projectId,
+    },
+    entitlement: {
+      url: cfg.entitlement.url ?? null,
+      token: maskSecret(cfg.entitlement.token),
+      overrideUids: cfg.entitlement.overrideUids.length > 0 ? `set (n=${cfg.entitlement.overrideUids.length})` : null,
+      timeoutMs: cfg.entitlement.timeoutMs,
+      cacheTtlMs: cfg.entitlement.cacheTtlMs,
     },
   };
 }
