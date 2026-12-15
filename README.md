@@ -461,13 +461,23 @@ warning.
 
 ### Re-keying the tenant id (one-shot)
 
-`cac-rekey-tenant` rewrites every `tenant_id` from one tenant name to
-another in `events.db` (and the local `broker.db` when present), and
-renames `workspaces/tenants/<old>` when present. It exists to move the
-production tenant from its legacy name (`sean`) to the owner's Firebase
-uid (ENC-802): take a backup first (for example `VACUUM INTO` a
-timestamped copy), dry-run, then run it with the daemon stopped before
-deploying a config whose `CAC_TENANT_ID` names the uid:
+`cac-rekey-tenant` rewrites every `tenant_id` in the local database
+files from one tenant name to another (`events.db`, and the local
+`broker.db` when present), rewrites the tenant segment in stored session
+paths, and renames `workspaces/tenants/<old>` when present. It exists to
+move the production tenant from its legacy name (`sean`) to the owner's
+Firebase uid (ENC-802). Run it before deploying a config whose
+`CAC_TENANT_ID` names the uid:
+
+1. When the broker is Cloudflare Queues, drain the Cloudflare queues and
+   verify backlog 0 before stopping the daemon. In-flight messages for
+   the old tenant otherwise dead-letter, because the tool only rewrites
+   the local database files.
+2. Stop the daemon.
+3. Take a backup after the daemon has stopped. Back up `events.db` (for
+   example with `VACUUM INTO` a timestamped copy), the local `broker.db`
+   when present, and the whole `workspaces` tree.
+4. Dry-run, check the printed counts, then run it for real:
 
 ```bash
 node dist/src/rekey-tenant-cli.js --data-dir <dir> --from sean --to <uid> --dry-run
@@ -475,8 +485,13 @@ node dist/src/rekey-tenant-cli.js --data-dir <dir> --from sean --to <uid>
 ```
 
 The tool refuses when source and target are the same, when the target
-tenant already has rows, or when the source tenant has no rows. A dry run
-opens the databases read-only and writes nothing.
+tenant already has rows, when the source tenant has no rows, when
+`workspaces/tenants/<new>` already exists, or when a database schema
+does not carry exactly the expected tenant tables. A dry run opens the
+databases read-only and moves no rows, although SQLite sidecar files may
+appear. If a real run commits the databases but fails to rename the
+workspace directory, re-running the tool resumes and completes the
+rename.
 
 ## Tools
 
@@ -690,6 +705,7 @@ npm run config:print  # effective merged config with secrets masked
 npm run setup         # cac-setup CLI (Cloudflare Queues + fly.toml.template)
 npm run doctor        # cac-doctor CLI (read-only health checks)
 npm run hook          # cac-hook CLI (wake feed poller)
+npm run rekey-tenant  # cac-rekey-tenant CLI (one-shot tenant_id re-key)
 ```
 
 Layout: `src/daemon.ts` is the control plane; `src/config.ts` and

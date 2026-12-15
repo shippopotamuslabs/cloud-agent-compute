@@ -1,13 +1,13 @@
 // Tenant re-key tests (ENC-802): seed a temp events.db + broker.db with a
 // source tenant and an untouched bystander tenant, then prove the dry run
-// writes nothing, the real run moves every table (and the workspace tree)
+// moves no rows, the real run moves every table (and the workspace tree)
 // with folds under the new tenant matching the old tenant byte for byte,
 // and the refusals fire on identical names, target collisions, and an
 // empty source.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, rmSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, rmSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -193,15 +193,17 @@ function cleanup(seedResult: SeedResult): void {
   rmSync(seedResult.dataDir, { recursive: true, force: true });
 }
 
-test("dry run reports counts and writes nothing", async () => {
+test("dry run reports counts and moves no rows", async () => {
   const seeded = await seed();
   try {
     const report = rekeyTenant(rekeyArgs(seeded, true));
     assert.equal(report.dryRun, true);
     assert.deepEqual(report.events, seeded.expectedEvents);
     assert.deepEqual(report.broker, seeded.expectedBroker);
-    assert.equal(report.totalMoved, 12);
+    assert.equal(report.totalRows, 12);
+    assert.equal(report.resumed, false);
     assert.equal(report.postChecks.zeroRowsRemainUnderFrom, null);
+    assert.equal(report.postChecks.noStaleTenantPaths, null);
     assert.equal(report.postChecks.integrityOk, true);
     assert.equal(report.workspaces?.present, true);
     assert.equal(report.workspaces?.moved, false);
@@ -229,12 +231,15 @@ test("real run moves every table; folds under the new tenant match the old tenan
     const report = rekeyTenant(rekeyArgs(seeded, false));
     assert.deepEqual(report.events, seeded.expectedEvents);
     assert.deepEqual(report.broker, seeded.expectedBroker);
-    assert.equal(report.totalMoved, 12);
+    assert.equal(report.totalRows, 12);
+    assert.equal(report.resumed, false);
     assert.deepEqual(report.postChecks, {
       zeroRowsRemainUnderFrom: true,
       targetCountsMatch: true,
+      noStaleTenantPaths: true,
       integrityOk: true,
     });
+    assert.equal(report.resumed, false);
     assert.equal(report.workspaces?.moved, true);
     assert.equal(report.workspaces?.pathsUpdated, 1);
 
@@ -352,7 +357,267 @@ test("missing events DB refuses; missing broker DB is skipped", async () => {
     const report = rekeyTenant(rekeyArgs(seeded, false));
     assert.equal(report.broker, null, "absent broker DB reported as null");
     assert.deepEqual(report.events, seeded.expectedEvents);
-    assert.equal(report.totalMoved, 10);
+    assert.equal(report.totalRows, 10);
+  } finally {
+    cleanup(seeded);
+  }
+});
+
+test("tenant id validation refuses slashes, empty, dotdot, control chars, whitespace, and over-length ids", async () => {
+  const seeded = await seed();
+  try {
+    const badIds: Array<[string, RegExp]> = [
+      ["a/b", /path separators/],
+      ["a\\b", /path separators/],
+      ["", /non-empty/],
+      ["..", /path separators or be/],
+      [".", /path separators or be/],
+      ["a\u0001b", /control characters/],
+      [" sean", /surrounding whitespace/],
+      ["sean ", /surrounding whitespace/],
+      ["x".repeat(256), /255 bytes/],
+    ];
+    for (const [bad, pattern] of badIds) {
+      assert.throws(
+        () => rekeyTenant({ ...rekeyArgs(seeded, false), from: bad }),
+        (err: unknown) => err instanceof RekeyError && pattern.test(err.message),
+        `source id ${JSON.stringify(bad)} refused`,
+      );
+      assert.throws(
+        () => rekeyTenant({ ...rekeyArgs(seeded, false), to: bad }),
+        (err: unknown) => err instanceof RekeyError && pattern.test(err.message),
+        `target id ${JSON.stringify(bad)} refused`,
+      );
+    }
+  } finally {
+    cleanup(seeded);
+  }
+});
+
+test("workspace target directory already present refuses before touching rows", async () => {
+  const seeded = await seed();
+  try {
+    mkdirSync(join(seeded.workspacesDir, "tenants", TO), { recursive: true });
+    assert.throws(
+      () => rekeyTenant(rekeyArgs(seeded, false)),
+      (err: unknown) => err instanceof RekeyError && /workspace directory already exists/.test(err.message),
+    );
+    assert.throws(
+      () => rekeyTenant(rekeyArgs(seeded, true)),
+      (err: unknown) => err instanceof RekeyError && /workspace directory already exists/.test(err.message),
+      "dry run refuses identically",
+    );
+    const store = new EventStore(seeded.eventsDbPath);
+    assert.deepEqual(store.listSessions(FROM), seeded.pre.sessions, "refusal wrote nothing");
+    store.close();
+  } finally {
+    cleanup(seeded);
+  }
+});
+
+test("dry-run refusal parity: collision and empty source refuse identically", async () => {
+  const colliding = await seed({ targetSession: true });
+  try {
+    assert.throws(
+      () => rekeyTenant(rekeyArgs(colliding, true)),
+      (err: unknown) => err instanceof RekeyError && /already has rows/.test(err.message),
+    );
+  } finally {
+    cleanup(colliding);
+  }
+
+  const seeded = await seed();
+  try {
+    for (const dryRun of [true, false]) {
+      assert.throws(
+        () => rekeyTenant({ ...rekeyArgs(seeded, dryRun), from: "nobody-tenant" }),
+        (err: unknown) => err instanceof RekeyError && /no rows/.test(err.message),
+        `empty source refuses with dryRun=${dryRun}`,
+      );
+    }
+  } finally {
+    cleanup(seeded);
+  }
+});
+
+test("broker update failure rolls back the events database too", async () => {
+  const seeded = await seed();
+  try {
+    const rawBroker = new DatabaseSync(seeded.brokerDbPath);
+    rawBroker.exec(
+      `CREATE TRIGGER fail_rekey_queue BEFORE UPDATE OF tenant_id ON queue
+       BEGIN SELECT RAISE(ABORT, 'forced broker failure'); END;`,
+    );
+    rawBroker.close();
+
+    assert.throws(
+      () => rekeyTenant(rekeyArgs(seeded, false)),
+      (err: unknown) => err instanceof RekeyError && /forced broker failure|rolled back/.test(err.message),
+    );
+
+    const store = new EventStore(seeded.eventsDbPath);
+    assert.deepEqual(store.listSessions(FROM), seeded.pre.sessions, "events rows rolled back");
+    assert.deepEqual(store.listSessions(TO), [], "no events rows under target");
+    store.close();
+    const broker = new LocalBroker(seeded.brokerDbPath);
+    assert.equal((await broker.listDlq(FROM)).length, 1, "broker rows also unchanged");
+    assert.equal((await broker.listDlq(TO)).length, 0);
+    broker.close();
+    assert.ok(existsSync(join(seeded.workspacesDir, "tenants", FROM)), "workspace dir untouched");
+
+    const rawCleanup = new DatabaseSync(seeded.brokerDbPath);
+    rawCleanup.exec(`DROP TRIGGER fail_rekey_queue;`);
+    rawCleanup.close();
+    const report = rekeyTenant(rekeyArgs(seeded, false));
+    assert.equal(report.totalRows, 12, "re-run succeeds after the failure is cleared");
+  } finally {
+    cleanup(seeded);
+  }
+});
+
+test("rename failure after commit attaches the report; a re-run resumes the rename", async () => {
+  const seeded = await seed();
+  const tenantsDir = join(seeded.workspacesDir, "tenants");
+  try {
+    chmodSync(tenantsDir, 0o555);
+    let caught: unknown = null;
+    try {
+      rekeyTenant(rekeyArgs(seeded, false));
+    } catch (err) {
+      caught = err;
+    } finally {
+      chmodSync(tenantsDir, 0o755);
+    }
+    assert.ok(caught instanceof RekeyError, "rename failure throws RekeyError");
+    assert.match(caught.message, /renaming the workspace directory failed/);
+    assert.match(caught.message, /resume the rename/);
+    assert.equal(caught.report?.totalRows, 12, "partial report attached to the error");
+    assert.equal(caught.report?.workspaces?.moved, false);
+
+    const store = new EventStore(seeded.eventsDbPath);
+    assert.deepEqual(store.listSessions(FROM), [], "databases committed before the rename");
+    assert.equal(store.listSessions(TO).length, 2);
+    store.close();
+    assert.ok(existsSync(join(tenantsDir, FROM)), "source workspace still present");
+    assert.ok(!existsSync(join(tenantsDir, TO)), "target workspace not yet created");
+
+    const resumed = rekeyTenant(rekeyArgs(seeded, false));
+    assert.equal(resumed.resumed, true, "second run is the resume path, not an empty-source refusal");
+    assert.equal(resumed.totalRows, 12);
+    assert.equal(resumed.workspaces?.moved, true);
+    assert.equal(resumed.workspaces?.resumed, true);
+    assert.deepEqual(resumed.postChecks, {
+      zeroRowsRemainUnderFrom: true,
+      targetCountsMatch: true,
+      noStaleTenantPaths: true,
+      integrityOk: true,
+    });
+    assert.ok(
+      existsSync(join(tenantsDir, TO, "sessions", RUN_SID, "workspace", "hello.txt")),
+      "workspace contents moved on resume",
+    );
+    assert.ok(!existsSync(join(tenantsDir, FROM)));
+  } finally {
+    try {
+      chmodSync(tenantsDir, 0o755);
+    } catch {
+      // Cleanup below still reports the real failure if this throws.
+    }
+    cleanup(seeded);
+  }
+});
+
+test("stored paths are rewritten even when the workspace directory is absent", async () => {
+  const seeded = await seed();
+  try {
+    rmSync(join(seeded.workspacesDir, "tenants", FROM), { recursive: true, force: true });
+    const report = rekeyTenant(rekeyArgs(seeded, false));
+    assert.equal(report.workspaces?.present, false);
+    assert.equal(report.workspaces?.moved, false);
+    assert.equal(report.workspaces?.pathsUpdated, 1);
+    assert.equal(report.postChecks.noStaleTenantPaths, true);
+
+    const raw = new DatabaseSync(seeded.eventsDbPath, { readOnly: true });
+    const row = raw
+      .prepare(`SELECT workdir, provider_ref FROM sessions WHERE tenant_id = ? AND session_id = ?`)
+      .get(TO, RUN_SID) as { workdir: string; provider_ref: string };
+    raw.close();
+    assert.ok(row.workdir.includes(`/tenants/${TO}/`), `workdir rewritten: ${row.workdir}`);
+    assert.ok(row.provider_ref.includes(`/tenants/${TO}/`), `provider_ref rewritten: ${row.provider_ref}`);
+  } finally {
+    cleanup(seeded);
+  }
+});
+
+test("a stored path ending exactly in the tenant segment is rewritten", async () => {
+  const seeded = await seed();
+  try {
+    const trailing = join(seeded.workspacesDir, "tenants", FROM);
+    const store = new EventStore(seeded.eventsDbPath);
+    store.registerSession({
+      tenant_id: FROM,
+      session_id: "sess-trailing",
+      environment: "default",
+      project: "rekey-test",
+      provider: "local",
+      provider_ref: trailing,
+      workdir: trailing,
+      kind: "run",
+    });
+    store.close();
+
+    const report = rekeyTenant(rekeyArgs(seeded, false));
+    assert.equal(report.totalRows, 13);
+    assert.equal(report.workspaces?.pathsUpdated, 2, "middle-segment and trailing-segment rows both rewritten");
+    assert.equal(report.postChecks.noStaleTenantPaths, true);
+
+    const raw = new DatabaseSync(seeded.eventsDbPath, { readOnly: true });
+    const row = raw
+      .prepare(`SELECT workdir, provider_ref FROM sessions WHERE tenant_id = ? AND session_id = ?`)
+      .get(TO, "sess-trailing") as { workdir: string; provider_ref: string };
+    raw.close();
+    const expected = join(seeded.workspacesDir, "tenants", TO);
+    assert.equal(row.workdir, expected);
+    assert.equal(row.provider_ref, expected);
+    assert.ok(!row.workdir.endsWith(`/tenants/${FROM}`));
+  } finally {
+    cleanup(seeded);
+  }
+});
+
+test("an unexpected tenant table refuses as a schema mismatch", async () => {
+  const seeded = await seed();
+  try {
+    const raw = new DatabaseSync(seeded.eventsDbPath);
+    raw.exec(`CREATE TABLE extra_tenant_rows (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT NOT NULL);`);
+    raw.close();
+    assert.throws(
+      () => rekeyTenant(rekeyArgs(seeded, false)),
+      (err: unknown) =>
+        err instanceof RekeyError &&
+        /unexpected tenant-table set/.test(err.message) &&
+        /extra_tenant_rows/.test(err.message),
+    );
+    const store = new EventStore(seeded.eventsDbPath);
+    assert.deepEqual(store.listSessions(FROM), seeded.pre.sessions, "schema refusal wrote nothing");
+    store.close();
+  } finally {
+    cleanup(seeded);
+  }
+});
+
+test("a corrupt events file surfaces as a wrapped RekeyError with database context", async () => {
+  const seeded = await seed();
+  try {
+    const corruptPath = join(seeded.dataDir, "corrupt-events.db");
+    writeFileSync(corruptPath, "this is not a sqlite database");
+    assert.throws(
+      () => rekeyTenant({ ...rekeyArgs(seeded, true), eventsDbPath: corruptPath }),
+      (err: unknown) =>
+        err instanceof RekeyError &&
+        /events database at/.test(err.message) &&
+        err.message.includes(corruptPath),
+    );
   } finally {
     cleanup(seeded);
   }
