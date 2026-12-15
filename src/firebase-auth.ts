@@ -117,6 +117,7 @@ const GOOGLE_JWKS_URL =
   "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
 const JWKS_CACHE_CAP_SEC = 3600;
 const JWKS_CACHE_FLOOR_SEC = 60;
+const JWKS_MIN_REFRESH_INTERVAL_MS = 60_000;
 /** Small future-skew allowance for issuer-clock claims (iat, nbf) only. Never applied to exp. */
 const FUTURE_SKEW_MS = 60_000;
 
@@ -177,8 +178,16 @@ async function fetchGoogleJwks(): Promise<JwksFetchResult> {
 
 /**
  * Stateful verifier: caches JWKS keys by kid, honors the JWKS max-age
- * (capped at 1h, floored at 60s), and refreshes exactly once on an
- * unknown kid before failing. Reuse one instance per process (the
+ * (capped at 1h, floored at 60s), and refreshes on an unknown kid before
+ * failing — subject to a minimum refresh interval. A refresh may start
+ * only when the cache is empty or expired, or at least
+ * JWKS_MIN_REFRESH_INTERVAL_MS has elapsed since the last refresh
+ * attempt (success or failure; concurrent fetches still share one
+ * inflight fetch). Otherwise an unknown kid rejects immediately without
+ * fetching, so unauthenticated unknown-kid tokens cannot hammer Google's
+ * JWKS endpoint. Tradeoff: a newly rotated kid may wait up to the
+ * interval before it is picked up while the cache is still fresh; an
+ * expired cache always refreshes. Reuse one instance per process (the
  * dashboard does) so the cache survives across requests.
  */
 export class FirebaseIdTokenVerifier implements FirebaseIdTokenVerifierLike {
@@ -187,6 +196,7 @@ export class FirebaseIdTokenVerifier implements FirebaseIdTokenVerifierLike {
   private readonly now: () => number;
   private keysByKid = new Map<string, FirebaseJwk>();
   private cacheExpiresAt = 0;
+  private lastRefreshAttemptAt: number | null = null;
   private inflight: Promise<void> | null = null;
 
   constructor(opts: FirebaseVerifierOptions) {
@@ -198,6 +208,7 @@ export class FirebaseIdTokenVerifier implements FirebaseIdTokenVerifierLike {
 
   private async refreshJwks(): Promise<void> {
     if (this.inflight) return this.inflight;
+    this.lastRefreshAttemptAt = this.now();
     this.inflight = (async () => {
       try {
         const { keys, maxAgeSec } = await this.fetchJwks();
@@ -220,8 +231,18 @@ export class FirebaseIdTokenVerifier implements FirebaseIdTokenVerifierLike {
 
   private async keyForKid(kid: string): Promise<FirebaseJwk> {
     const cached = this.keysByKid.get(kid);
-    if (cached && this.cacheExpiresAt > this.now()) return cached;
-    // Cold cache, expired cache, or unknown kid: refresh exactly once, then fail.
+    const now = this.now();
+    if (cached && this.cacheExpiresAt > now) return cached;
+    const cacheEmptyOrExpired = this.cacheExpiresAt <= now;
+    const intervalElapsed =
+      this.lastRefreshAttemptAt === null ||
+      now - this.lastRefreshAttemptAt >= JWKS_MIN_REFRESH_INTERVAL_MS;
+    // Rate-limit refreshes on unknown kid while the cache is fresh:
+    // reject without fetching unless an inflight refresh can be shared.
+    if (!cacheEmptyOrExpired && !intervalElapsed && this.inflight === null) {
+      throw new FirebaseAuthError("unknown-kid");
+    }
+    // Cold cache, expired cache, or unknown kid after the interval: refresh once, then fail.
     await this.refreshJwks();
     const key = this.keysByKid.get(kid);
     if (!key) throw new FirebaseAuthError("unknown-kid");
