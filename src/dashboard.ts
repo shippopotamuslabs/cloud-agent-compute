@@ -42,6 +42,12 @@
 //    the dashboard is not started at all (see index.ts). Browsers get the
 //    password once via ?token=... which sets an HttpOnly cookie (EventSource
 //    cannot set headers); API clients use the Authorization header.
+//    Hash mode adds the login form plus cookie sessions. ENC-800 adds a
+//    Firebase verifier: a JWT-shaped Bearer may verify as a tenant
+//    principal, and POST /api/auth/firebase exchanges a verified token for
+//    a tenant-bound cookie. Legacy credentials bind the owner break-glass
+//    principal. Firebase tokens never unlock /api/wake, the vault
+//    endpoints, or /mcp.
 //
 // Dependency-free: node:http + one inline HTML page (no frameworks).
 
@@ -60,6 +66,14 @@ import { handleMcpHttpRequest } from "./mcp-http.js";
 import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
 import { verifyPassword } from "./password.js";
 import { VaultAuthError, VaultValidationError } from "./vault.js";
+import {
+  FirebaseAuthError,
+  looksLikeJwt,
+  ownerBreakglassPrincipal,
+  principalFromFirebaseClaims,
+  type FirebaseIdTokenVerifierLike,
+  type Principal,
+} from "./firebase-auth.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
@@ -92,12 +106,35 @@ export interface DashboardOptions {
   brokerLabel?: string;
   /** Daemon version shown on the System page. */
   version?: string;
+  /**
+   * Firebase ID-token verifier (ENC-800). When set, a JWT-shaped Bearer
+   * value is verified as a Firebase token first (see resolvePrincipal for
+   * the deterministic order), and POST /api/auth/firebase exchanges a
+   * verified token for a tenant-bound cookie session. Firebase tokens
+   * stay off /api/wake, the vault endpoints, and /mcp.
+   */
+  firebaseVerifier?: FirebaseIdTokenVerifierLike;
+}
+
+interface DashboardSession {
+  principal: Principal;
+  expiresAt: number;
 }
 
 export interface RunningDashboard {
   server: Server;
   port: number;
   close(): Promise<void>;
+  /**
+   * Resolve the acting principal for a request: cookie session first,
+   * then a JWT-shaped Firebase Bearer, then the legacy dashboard
+   * credential. Null means unauthenticated. This is the same resolution
+   * the HTTP gate uses; it exists as a seam so tests (and later
+   * per-request tenant threading, ENC-801) can observe the binding.
+   * Note the gate applies one extra rule on top: tenant principals are
+   * refused on the wake routes.
+   */
+  resolvePrincipal(req: IncomingMessage, url?: URL | string): Promise<Principal | null>;
 }
 
 const COOKIE_NAME = "cac_token";
@@ -108,25 +145,6 @@ function tokenMatches(provided: string | null, expected: string): boolean {
   const a = Buffer.from(provided);
   const b = Buffer.from(expected);
   return a.length === b.length && timingSafeEqual(a, b);
-}
-
-function requestToken(req: IncomingMessage, url: URL): string | null {
-  const auth = req.headers.authorization;
-  if (auth?.startsWith("Bearer ")) return auth.slice("Bearer ".length);
-  // An explicit ?token= in the URL outranks the cookie: it is a deliberate
-  // credential presentation (the login link), and a stale or wrong cookie
-  // must not shadow it — that combination locked the owner out of the live
-  // dashboard on 2026-12-05 even with the correct token in the URL.
-  const query = url.searchParams.get("token");
-  if (query) return query;
-  const cookie = req.headers.cookie;
-  if (cookie) {
-    for (const part of cookie.split(";")) {
-      const [k, ...rest] = part.trim().split("=");
-      if (k === COOKIE_NAME) return rest.join("=");
-    }
-  }
-  return null;
 }
 
 function isDashboardHtmlPath(path: string): boolean {
@@ -184,8 +202,13 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
   }
   const throttle = new AuthThrottle();
   const hashMode = !!opts.passwordHash;
-  /** Login sessions (hash mode): session id -> expiry epoch ms. In-memory: a daemon restart asks for one fresh login. */
-  const loginSessions = new Map<string, number>();
+  /**
+   * Cookie sessions: session id -> bound principal + expiry epoch ms.
+   * In-memory: a daemon restart asks for one fresh login. Password-login
+   * sessions bind the owner break-glass principal; Firebase exchange
+   * sessions bind the tenant principal from the verified claims.
+   */
+  const loginSessions = new Map<string, DashboardSession>();
 
   const cookieValue = (req: IncomingMessage): string | null => {
     const cookie = req.headers.cookie;
@@ -203,19 +226,75 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     return null;
   };
 
-  const checkAuth = async (req: IncomingMessage, url: URL): Promise<boolean> => {
-    if (hashMode) {
-      const sid = cookieValue(req);
-      if (sid) {
-        const exp = loginSessions.get(sid);
-        if (exp !== undefined && exp > Date.now()) return true;
-        if (exp !== undefined) loginSessions.delete(sid);
-      }
-      const auth = req.headers.authorization;
-      if (auth?.startsWith("Bearer ")) return verifyPassword(auth.slice("Bearer ".length), opts.passwordHash!);
-      return false;
+  /**
+   * Request principal resolution, in deterministic order:
+   * 1. Cookie session (password login or Firebase exchange), when fresh.
+   * 2. Bearer: when the value is JWT-shaped (three dotted parts) and a
+   *    Firebase verifier is configured, Firebase verification is tried
+   *    first; success yields a tenant principal built only from verified
+   *    claims. A JWT-shaped value that fails verification falls through
+   *    to the legacy credential check, so the legacy password-as-bearer
+   *    keeps working exactly as before. A non-JWT Bearer never reaches
+   *    the verifier.
+   * 3. Legacy credential: hash mode verifies the password bearer; legacy
+   *    mode matches the plaintext token from Bearer, ?token=, or the
+   *    token cookie. Any legacy success is break-glass.
+   */
+  const resolvePrincipal = async (
+    req: IncomingMessage,
+    url: URL,
+  ): Promise<Principal | null> => {
+    const sid = cookieValue(req);
+    if (sid) {
+      const session = loginSessions.get(sid);
+      if (session && session.expiresAt > Date.now()) return session.principal;
+      if (session) loginSessions.delete(sid);
     }
-    return tokenMatches(requestToken(req, url), opts.token!);
+
+    const auth = req.headers.authorization;
+    if (auth?.startsWith("Bearer ")) {
+      const bearer = auth.slice("Bearer ".length);
+      if (opts.firebaseVerifier && looksLikeJwt(bearer)) {
+        try {
+          const claims = await opts.firebaseVerifier.verify(bearer);
+          // Tenant principal: constructed only from verified Firebase claims.
+          return principalFromFirebaseClaims(claims);
+        } catch {
+          // Fall through to the legacy credential check (step 3). The
+          // rejection reason is never logged with token material.
+        }
+      }
+      if (hashMode) {
+        if (await verifyPassword(bearer, opts.passwordHash!)) {
+          // Break-glass: dashboard password bearer success.
+          return ownerBreakglassPrincipal(daemon.tenantId);
+        }
+        return null;
+      }
+      if (tokenMatches(bearer, opts.token!)) {
+        // Break-glass: dashboard legacy token bearer success.
+        return ownerBreakglassPrincipal(daemon.tenantId);
+      }
+      return null;
+    }
+
+    if (!hashMode) {
+      const query = url.searchParams.get("token");
+      if (query && tokenMatches(query, opts.token!)) {
+        // Break-glass: dashboard legacy token (?token=) success.
+        return ownerBreakglassPrincipal(daemon.tenantId);
+      }
+      const cookie = cookieValue(req);
+      if (cookie && tokenMatches(cookie, opts.token!)) {
+        // Break-glass: dashboard legacy token (cookie) success.
+        return ownerBreakglassPrincipal(daemon.tenantId);
+      }
+    }
+    return null;
+  };
+
+  const checkAuth = async (req: IncomingMessage, url: URL): Promise<boolean> => {
+    return (await resolvePrincipal(req, url)) !== null;
   };
 
   const sseClients = new Set<ServerResponse>();
@@ -332,7 +411,11 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         if (password && (await verifyPassword(password, opts.passwordHash!))) {
           throttle.recordSuccess(clientKey(req, "login"));
           const sid = randomBytes(32).toString("hex");
-          loginSessions.set(sid, Date.now() + SESSION_TTL_MS);
+          // Break-glass: password-login session binds the owner principal.
+          loginSessions.set(sid, {
+            principal: ownerBreakglassPrincipal(daemon.tenantId),
+            expiresAt: Date.now() + SESSION_TTL_MS,
+          });
           res.writeHead(302, {
             "set-cookie": `${COOKIE_NAME}=${sid}; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}`,
             location: "/",
@@ -354,6 +437,51 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         });
         res.end();
         return;
+      }
+
+      // ---- Firebase exchange (ENC-800): verified ID token -> tenant-bound
+      // cookie session. Unauthenticated like the login form; throttled like
+      // other auth failures. This route exists only when a verifier is
+      // configured. Failures carry the verifier reason only, never token
+      // material. Data routes below still serve the daemon tenant in this
+      // change (per-request data threading is ENC-801); the principal
+      // binding itself is real. ----
+      if (opts.firebaseVerifier && path === "/api/auth/firebase" && req.method === "POST") {
+        const body = await readRequestBody(req, res, "firebase auth body too large");
+        if (body === null) return;
+        let idToken: unknown;
+        try {
+          const raw = JSON.parse(body) as unknown;
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not an object");
+          idToken = (raw as { idToken?: unknown }).idToken;
+        } catch {
+          sendJson(res, 400, { error: "body must be JSON: {\"idToken\": \"...\"}" });
+          return;
+        }
+        if (typeof idToken !== "string" || idToken === "") {
+          sendJson(res, 400, { error: "body must be JSON: {\"idToken\": \"...\"}" });
+          return;
+        }
+        try {
+          const claims = await opts.firebaseVerifier.verify(idToken);
+          // Tenant principal: constructed only from verified Firebase claims.
+          const principal = principalFromFirebaseClaims(claims);
+          throttle.recordSuccess(clientKey(req, "firebase-auth"));
+          const sid = randomBytes(32).toString("hex");
+          loginSessions.set(sid, { principal, expiresAt: Date.now() + SESSION_TTL_MS });
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "cache-control": "no-store",
+            "set-cookie": `${COOKIE_NAME}=${sid}; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}`,
+          });
+          res.end(JSON.stringify({ tenantId: principal.tenantId }));
+          return;
+        } catch (err) {
+          await sleep(throttle.recordFailure(clientKey(req, "firebase-auth")));
+          const reason = err instanceof FirebaseAuthError ? err.reason : "jwks-unavailable";
+          sendJson(res, 401, { error: `unauthorized: firebase token rejected (${reason})` });
+          return;
+        }
       }
 
       // ---- wake feed: its own scoped machine credential ----
@@ -417,7 +545,14 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       }
 
       // ---- auth: every other route, no exceptions ----
-      if (!wakeAuthed && !(await checkAuth(req, url))) {
+      // The wake routes keep their own credential domain: a tenant
+      // principal (Firebase Bearer or Firebase cookie session) never
+      // passes here. The wake token itself, and legacy dashboard
+      // credentials (break-glass principals), keep today's behavior.
+      const requestPrincipal = wakeAuthed ? null : await resolvePrincipal(req, url);
+      const tenantOnWakeRoute =
+        isWakeRoute && requestPrincipal?.kind === "tenant";
+      if (!wakeAuthed && (tenantOnWakeRoute || requestPrincipal === null)) {
         // Diagnostic (kept deliberately): never log credential values, only
         // the shape of what was PRESENTED — which channels carried something
         // and how long it was. The expected credential's shape is never
@@ -819,6 +954,15 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
   return {
     server,
     port,
+    resolvePrincipal: async (req: IncomingMessage, url?: URL | string) => {
+      const parsed =
+        url === undefined
+          ? new URL(req.url ?? "/", "http://localhost")
+          : typeof url === "string"
+            ? new URL(url, "http://localhost")
+            : url;
+      return resolvePrincipal(req, parsed);
+    },
     close: async () => {
       unsubscribe();
       clearInterval(heartbeat);
