@@ -9,6 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
+import { ownerBreakglassPrincipal } from "../src/firebase-auth.js";
 import { LocalProvider } from "../src/providers/local.js";
 import { LocalExecChannel } from "../src/channel.js";
 import { AuthThrottle } from "../src/auth-throttle.js";
@@ -48,7 +49,7 @@ test("F1: a daemon with the local provider disabled refuses local sessions but s
   try {
     const status = daemon.providerStatus().find((s) => s.name === "local");
     assert.equal(status?.available, false);
-    await assert.rejects(() => daemon.createSession({ provider: "local", project: "x" }), /disabled/);
+    await assert.rejects(() => daemon.createSession({ principal: ownerBreakglassPrincipal(daemon.tenantId), provider: "local", project: "x" }), /disabled/);
   } finally {
     await daemon.shutdown();
     rmSync(dataDir, { recursive: true, force: true });

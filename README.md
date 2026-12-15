@@ -416,7 +416,7 @@ runtime.
 |---|---|---|---|
 | `CAC_CONFIG` | — | path to config JSON file | `./cac.json` if present |
 | `CAC_DATA_DIR` | `dataDir` | event store, broker DB (local mode), workspaces, checkpoints | `./.data` |
-| `CAC_TENANT_ID` | `tenantId` | tenant id stamped on every entity | `default` |
+| `CAC_TENANT_ID` | `tenantId` | owner (break-glass) tenant id; tenant requests carry their own | `default` |
 | `CAC_NO_STDIO` | `noStdio` | `1` = service mode (no stdio MCP; disables `local` provider unless opted in) | `false` |
 | `CAC_ENABLE_LOCAL_PROVIDER` | — | `1` = allow the `local` provider in service mode (`CAC_NO_STDIO=1`) | unset |
 | `CAC_ENV_BOOTSTRAP_TIMEOUT_MS` | `bootstrapTimeoutMs` | clean-room environment bootstrap timeout (ms) for publish and session replay | `600000` |
@@ -478,7 +478,8 @@ runtime dependencies: RS256 signatures check against Google's
 securetoken JWKS with `node:crypto`, expiry is strict, and rejections
 carry a machine-readable reason only, never token material.
 
-Tenant spend runs through an entitlement gate at `session.create`.
+Tenant spend runs through an entitlement gate at `session.create` and
+at environment setup start (`env.setup_start`).
 The daemon calls the Enclave functions endpoint (built on the Enclave
 side, not in this repo):
 
@@ -493,7 +494,7 @@ Gate rules: an entitled answer, a cached entitled answer, or a uid in
 `CAC_ENTITLEMENT_OVERRIDE_UIDS` lets the session start. Definitive
 answers cache for `CAC_ENTITLEMENT_CACHE_TTL_MS`; unavailable is never
 cached, so it denies now and retries on the next call. With no
-`CAC_ENTITLEMENT_URL` set, tenant principals deny at `session.create`
+`CAC_ENTITLEMENT_URL` set, tenant principals deny at both gated calls
 (fail closed): tenant spend stays closed until the Enclave endpoint
 ships and the URL is configured.
 
@@ -503,9 +504,37 @@ design and are unaffected. The operator funds break-glass compute
 personally, so the gate does not apply to it. Credential domains stay
 separate throughout: Firebase tokens are not accepted on `/api/wake`
 (wake token only), the vault endpoints (session credentials only), or
-`/mcp`. Per-user MCP tokens land later (ENC-803), and per-request
-tenant data threading lands with ENC-801; this change gates spend and
-resolves principals without scoping dashboard data per tenant.
+`/mcp`. Per-user MCP tokens land later (ENC-803).
+
+### Per-request tenant scoping
+
+Every daemon operation now runs under the acting principal. The tenant
+for a request comes from the authenticated principal (a verified
+Firebase token on the dashboard, a legacy credential binding the owner
+break-glass principal, the stdio transport default), never from daemon
+config and never from request or tool arguments.
+
+- Sessions, environments, events, notes, todos, wake records, vault
+  credentials, and the dead-letter list resolve inside the principal's
+  tenant. Asking for another tenant's session or environment returns
+  the same not-found answer as an id that does not exist.
+- Live sessions, in-flight publishes, and event-ordering chains are
+  keyed by tenant plus id, so same-named work under two tenants never
+  collides. Wake evaluation runs one engine per tenant, created on the
+  tenant's first event. Dashboard live streams deliver only the
+  requesting tenant's events.
+- The boot sweep covers the owner tenant plus every tenant found in
+  the store, reaping each tenant's verification VMs under its own name
+  prefix.
+- The wake feed keeps its own credential: the wake token acts as the
+  owner break-glass principal and lists owner wakes only. Tenant wake
+  isolation holds at the daemon layer for later surfaces.
+
+Still global by design: the GitHub environment-to-repository bindings
+(`CAC_GITHUB_ENV_REPOS`, read only for sessions and environments the
+principal's tenant owns; per-tenant vault scoping is ENC-807), the wake
+webhook URL and secret, provider credentials, and the entitlement
+endpoint configuration. Per-user MCP tokens are ENC-803.
 
 ### Re-keying the tenant id (one-shot)
 
