@@ -441,6 +441,12 @@ runtime.
 | `CAC_DASHBOARD_PORT` | `http.port` | dashboard/MCP HTTP port | `8734` |
 | `CAC_DASHBOARD_HOST` | `http.host` | bind address; `0.0.0.0` on Fly, loopback otherwise | loopback |
 | `CAC_MCP_PASSWORD` | `http.mcpPassword` | MCP endpoint password; unset = no `/mcp` route (deprecated alias: `CAC_MCP_TOKEN`) | unset |
+| `CAC_FIREBASE_PROJECT_ID` | `firebase.projectId` | Firebase project id: expected ID-token audience and issuer | `enclave-497101` |
+| `CAC_ENTITLEMENT_URL` | `entitlement.url` | Enclave entitlement endpoint (POST `{uid, tenantId}`); unset keeps tenant spend closed | unset |
+| `CAC_ENTITLEMENT_TOKEN` | `entitlement.token` | Bearer token for the entitlement endpoint (secret) | unset |
+| `CAC_ENTITLEMENT_OVERRIDE_UIDS` | `entitlement.overrideUids` | Comma-separated uids that are always entitled | unset |
+| `CAC_ENTITLEMENT_TIMEOUT_MS` | `entitlement.timeoutMs` | Entitlement request timeout (ms) | `2000` |
+| `CAC_ENTITLEMENT_CACHE_TTL_MS` | `entitlement.cacheTtlMs` | Entitlement answer cache TTL (ms) | `60000` |
 | `CAC_WAKE_WEBHOOK_URL` | `wake.webhookUrl` | URL to POST new wake records to as JSON | unset |
 | `CAC_WAKE_WEBHOOK_SECRET` | `wake.webhookSecret` | HMAC-SHA256 secret for `X-CAC-Signature` webhook header | unset |
 | `CAC_WAKE_WEBHOOK_TIMEOUT_MS` | `wake.webhookTimeoutMs` | wake webhook request timeout (ms) | `5000` |
@@ -458,6 +464,48 @@ additionally requires `CAC_MCP_PASSWORD` (`http.mcpPassword`). When both
 the new `*_PASSWORD` var and its deprecated `*_TOKEN` alias are set, the
 new name wins; using only the deprecated name logs a one-line deprecation
 warning.
+
+### Firebase tenant auth and the entitlement contract
+
+The dashboard accepts Firebase ID tokens from the configured project
+(`CAC_FIREBASE_PROJECT_ID`, default `enclave-497101`). `POST
+/api/auth/firebase` with JSON `{"idToken": "..."}` exchanges a verified
+token for the same HttpOnly cookie session the password login sets,
+bound to a tenant principal whose tenant id is the verified uid
+(`sub`). A JWT-shaped `Authorization: Bearer` value on dashboard API
+routes resolves the same tenant principal. Verification has zero
+runtime dependencies: RS256 signatures check against Google's
+securetoken JWKS with `node:crypto`, expiry is strict, and rejections
+carry a machine-readable reason only, never token material.
+
+Tenant spend runs through an entitlement gate at `session.create`.
+The daemon calls the Enclave functions endpoint (built on the Enclave
+side, not in this repo):
+
+- Request: `POST {CAC_ENTITLEMENT_URL}` with JSON `{"uid": "...",
+  "tenantId": "..."}` and, when `CAC_ENTITLEMENT_TOKEN` is set, an
+  `Authorization: Bearer` header.
+- `200 {"entitled": true}` means entitled. `200 {"entitled": false}`
+  and `404` mean not entitled. Any other status, a timeout, a network
+  error, or a malformed body means unavailable.
+
+Gate rules: an entitled answer, a cached entitled answer, or a uid in
+`CAC_ENTITLEMENT_OVERRIDE_UIDS` lets the session start. Definitive
+answers cache for `CAC_ENTITLEMENT_CACHE_TTL_MS`; unavailable is never
+cached, so it denies now and retries on the next call. With no
+`CAC_ENTITLEMENT_URL` set, tenant principals deny at `session.create`
+(fail closed): tenant spend stays closed until the Enclave endpoint
+ships and the URL is configured.
+
+Owner break-glass principals (dashboard password or legacy token, MCP
+bearer, and the stdio local transport) bypass the spend gate by
+design and are unaffected. The operator funds break-glass compute
+personally, so the gate does not apply to it. Credential domains stay
+separate throughout: Firebase tokens are not accepted on `/api/wake`
+(wake token only), the vault endpoints (session credentials only), or
+`/mcp`. Per-user MCP tokens land later (ENC-803), and per-request
+tenant data threading lands with ENC-801; this change gates spend and
+resolves principals without scoping dashboard data per tenant.
 
 ### Re-keying the tenant id (one-shot)
 

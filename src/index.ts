@@ -20,6 +20,8 @@ import { McpServer } from "./mcp.js";
 import { startDashboard, type RunningDashboard } from "./dashboard.js";
 import { CloudflareQueuesBroker } from "./cf-broker.js";
 import { formatRedactedConfig, loadConfig, type CacConfig } from "./config.js";
+import { FirebaseIdTokenVerifier } from "./firebase-auth.js";
+import { EntitlementGate, HttpEntitlementClient } from "./entitlement.js";
 import type { Broker } from "./broker.js";
 
 function buildBroker(cfg: CacConfig): { broker: Broker | undefined; label: string } {
@@ -58,6 +60,21 @@ if (process.argv.includes("--print-config")) {
 
 const { broker, label: brokerLabel } = buildBroker(cfg);
 const localProviderEnabled = !cfg.noStdio || process.env.CAC_ENABLE_LOCAL_PROVIDER === "1";
+// ENC-800: Firebase verification and the tenant entitlement gate. With no
+// entitlement URL configured the gate fails closed for tenant principals
+// (tenants stay unentitled until CAC_ENTITLEMENT_URL is set); the owner
+// break-glass paths (stdio, dashboard password, MCP bearer) are unchanged.
+const firebaseVerifier = new FirebaseIdTokenVerifier({ projectId: cfg.firebase.projectId });
+const entitlementGate = new EntitlementGate({
+  client: cfg.entitlement.url
+    ? new HttpEntitlementClient(cfg.entitlement.url, {
+        token: cfg.entitlement.token,
+        timeoutMs: cfg.entitlement.timeoutMs,
+      })
+    : undefined,
+  overrideUids: cfg.entitlement.overrideUids,
+  cacheTtlMs: cfg.entitlement.cacheTtlMs,
+});
 const daemon = new Daemon({
   dataDir: cfg.dataDir,
   tenantId: cfg.tenantId,
@@ -88,6 +105,7 @@ const daemon = new Daemon({
     apiUrl: cfg.github.apiUrl,
     environmentRepos: cfg.github.environmentRepos,
   },
+  entitlementGate,
 });
 daemon.start();
 const sweep = await daemon.waitForBootSweep();
@@ -121,6 +139,7 @@ if (dashboardPassword || dashboardPasswordHash) {
     mcp: mcpPassword ? { server: mcpServer, token: mcpPassword } : undefined,
     brokerLabel,
     version: packageVersion,
+    firebaseVerifier,
   });
   process.stderr.write(
     `[cac] dashboard: http://${host ?? "127.0.0.1"}:${dashboard.port}/ (${dashboardPasswordHash ? "login form (hashed password)" : "password auth"}, session & environment management)\n`,
