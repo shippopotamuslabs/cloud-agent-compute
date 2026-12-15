@@ -11,6 +11,14 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { LocalExecChannel } from "../channel.js";
 import type { BootstrapFile, ComputeProvider, OrphanVerifyVm, ProviderSession, SessionSpec } from "./index.js";
 
+/** Path segment holding every tenant workspace tree under the workspaces root. */
+export const TENANTS_SEGMENT = "tenants";
+
+/** The tenant workspace directory: `<workspacesRoot>/tenants/<tenantId>`. */
+export function tenantWorkspaceDir(workspacesRoot: string, tenantId: string): string {
+  return join(workspacesRoot, TENANTS_SEGMENT, tenantId);
+}
+
 export class LocalProvider implements ComputeProvider {
   readonly name = "local";
   readonly bootstrapStrategy = "detached" as const;
@@ -35,7 +43,7 @@ export class LocalProvider implements ComputeProvider {
   async createSession(spec: SessionSpec): Promise<ProviderSession> {
     if (!this.enabled) throw new Error(`local provider: ${this.unavailableReason()}`);
     const dirName = spec.purpose === "verify" ? `verify-${spec.session_id}` : spec.session_id;
-    const workdir = join(this.rootDir, "tenants", spec.tenant_id, "sessions", dirName, "workspace");
+    const workdir = join(tenantWorkspaceDir(this.rootDir, spec.tenant_id), "sessions", dirName, "workspace");
     mkdirSync(workdir, { recursive: true });
     return { provider_ref: workdir, channel: new LocalExecChannel(workdir) };
   }
@@ -48,7 +56,7 @@ export class LocalProvider implements ComputeProvider {
   }
 
   async listVerificationVms(tenantId: string): Promise<OrphanVerifyVm[]> {
-    const sessionsDir = join(this.rootDir, "tenants", tenantId, "sessions");
+    const sessionsDir = join(tenantWorkspaceDir(this.rootDir, tenantId), "sessions");
     if (!existsSync(sessionsDir)) return [];
     const out: OrphanVerifyVm[] = [];
     for (const entry of readdirSync(sessionsDir)) {
@@ -60,7 +68,7 @@ export class LocalProvider implements ComputeProvider {
   }
 
   async destroyByRef(providerRef: string): Promise<void> {
-    const tenantsRoot = resolve(this.rootDir, "tenants");
+    const tenantsRoot = resolve(this.rootDir, TENANTS_SEGMENT);
     const target = resolve(providerRef);
     const rel = relative(tenantsRoot, target);
     if (!rel || rel.startsWith("..") || isAbsolute(rel) || !basename(target).startsWith("verify-")) {
