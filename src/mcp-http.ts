@@ -86,7 +86,14 @@ export async function handleMcpHttpRequest(
     return;
   }
 
-  const out = await mcp.handleJsonRpc(parsed as Parameters<McpServer["handleJsonRpc"]>[0]);
+  // Break-glass: MCP bearer success above is a legacy credential success,
+  // so the request acts as the owner break-glass principal. Firebase
+  // tokens are not accepted here (per-user MCP tokens are ENC-803); a
+  // Firebase bearer fails bearerMatches and never reaches this line.
+  const out = await mcp.handleJsonRpc(
+    parsed as Parameters<McpServer["handleJsonRpc"]>[0],
+    mcp.defaultPrincipal(),
+  );
   if (out === null) {
     // Notification: accepted, no body (Streamable HTTP contract).
     if (!res.writableEnded && !res.destroyed) {

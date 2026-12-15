@@ -36,6 +36,8 @@ import {
   vaultBootstrapPath,
   type VaultPullResult,
 } from "./vault.js";
+import { EntitlementGate } from "./entitlement.js";
+import { ownerBreakglassPrincipal, type Principal } from "./firebase-auth.js";
 import type { BootstrapFile, ComputeProvider, ProviderSession } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
 import { SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
@@ -84,6 +86,14 @@ export interface DaemonOptions {
     /** Fetch override for tests. */
     fetchFn?: typeof fetch;
   };
+  /**
+   * Tenant spend gate checked at session.create. When absent, a default
+   * gate applies: tenant principals deny (fail closed) and owner
+   * break-glass principals pass, so direct library and stdio callers keep
+   * today's behavior while tenants stay closed until an entitlement
+   * client is configured.
+   */
+  entitlementGate?: EntitlementGate;
 }
 
 interface LiveSession {
@@ -139,6 +149,7 @@ export class Daemon {
   private bootstrapPollIntervalMs?: number;
   private vaultEnv: NodeJS.ProcessEnv;
   private githubOpts: NonNullable<DaemonOptions["github"]>;
+  private readonly entitlementGate: EntitlementGate;
   /** Delivered bootstrap-file path per session (shred target at exchange). */
   private vaultDeliveredPaths = new Map<string, string>();
 
@@ -148,6 +159,7 @@ export class Daemon {
     this.bootstrapPollIntervalMs = opts.bootstrapPollIntervalMs;
     this.vaultEnv = opts.vaultEnv ?? process.env;
     this.githubOpts = opts.github ?? {};
+    this.entitlementGate = opts.entitlementGate ?? new EntitlementGate({});
     this.store = new EventStore(join(opts.dataDir, "events.db"));
     this.broker = opts.broker ?? new LocalBroker(join(opts.dataDir, "broker.db"));
     this.pump = new EventPump(this.broker, this.store);
@@ -226,6 +238,12 @@ export class Daemon {
     environment?: string;
     project?: string;
     provider?: string;
+    /**
+     * Acting principal for the entitlement gate. Defaults to the owner
+     * break-glass principal for this daemon's tenant (direct library and
+     * stdio callers, the existing local-trust boundary).
+     */
+    principal?: Principal;
   }): Promise<{
     session_id: string;
     environment: string;
@@ -236,6 +254,14 @@ export class Daemon {
     /** Guest path of the vault bootstrap token file (path only, never the token), or null when delivery failed. */
     vault_bootstrap_file: string | null;
   }> {
+    // Entitlement gate first, before any VM or provider work. The default
+    // principal is break-glass: constructed here only for direct library
+    // and stdio callers under the existing local-trust boundary. The
+    // session itself is still created under the daemon tenant in this
+    // change; per-request tenant data threading is ENC-801.
+    const principal = args.principal ?? ownerBreakglassPrincipal(this.tenantId);
+    await this.entitlementGate.assertEntitled(principal);
+
     const environment = args.environment ?? "default";
     const project = args.project ?? "default";
 
@@ -623,6 +649,9 @@ export class Daemon {
    * Start a setup session for a named environment-to-be: a naked workspace
    * (no checkpoint restored, no project tooling assumptions) whose session
    * carries the environment's env.* lifecycle events.
+   *
+   * Not entitlement-gated in ENC-800: spend-gate threading for setup and
+   * env operations lands with per-request tenant threading (ENC-801).
    */
   async startSetupSession(args: {
     environment: string;
