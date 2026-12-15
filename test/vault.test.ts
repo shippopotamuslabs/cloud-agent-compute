@@ -22,7 +22,7 @@ import { existsSync, readFileSync, rmSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
-import { ownerBreakglassPrincipal } from "../src/firebase-auth.js";
+import { ownerBreakglassPrincipal } from "../src/principal.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import {

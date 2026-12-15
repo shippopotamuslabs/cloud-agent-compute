@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
-import { ownerBreakglassPrincipal } from "../src/firebase-auth.js";
+import { ownerBreakglassPrincipal } from "../src/principal.js";
 import { LocalProvider } from "../src/providers/local.js";
 import { LocalExecChannel } from "../src/channel.js";
 import { AuthThrottle } from "../src/auth-throttle.js";

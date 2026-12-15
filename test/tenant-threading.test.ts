@@ -15,12 +15,8 @@ import { Daemon } from "../src/daemon.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { hashPassword } from "../src/password.js";
-import {
-  FirebaseIdTokenVerifier,
-  ownerBreakglassPrincipal,
-  type FirebaseJwk,
-  type Principal,
-} from "../src/firebase-auth.js";
+import { FirebaseIdTokenVerifier, type FirebaseJwk } from "../src/firebase-auth.js";
+import { ownerBreakglassPrincipal, type Principal } from "../src/principal.js";
 import {
   EntitlementDeniedError,
   EntitlementGate,
