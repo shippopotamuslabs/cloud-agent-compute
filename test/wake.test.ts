@@ -21,6 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Daemon } from "../src/daemon.js";
+import { ownerBreakglassPrincipal } from "../src/firebase-auth.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import type { SessionEvent } from "../src/types.js";
@@ -60,7 +61,7 @@ test("wake: waiting/note/complete each wake exactly once; ordinary events never 
     await call("session.exec", { session_id: sid, command: "echo working" });
     await call("session.set_todos", { session_id: sid, todos: [{ text: "t", status: "in_progress" }] });
     await call("session.post_message", { session_id: sid, text: "narrating" });
-    const agent = daemon.agentFor(sid);
+    const agent = daemon.agentFor(sid, ownerBreakglassPrincipal(daemon.tenantId));
     agent.emitEvent("session.heartbeat", {});
     await agent.flushEvents();
     await daemon.flushEvents();
@@ -91,7 +92,7 @@ test("wake: waiting/note/complete each wake exactly once; ordinary events never 
     assert.equal(wakes().length, 1, "resuming does not wake");
 
     // ---- (b) intent note: one wake record ----
-    await daemon.addIntentNote(sid, "heads up: freeze at 5pm");
+    await daemon.addIntentNote(sid, "heads up: freeze at 5pm", ownerBreakglassPrincipal(daemon.tenantId));
     assert.equal(wakes().length, 2);
     assert.equal(wakes()[1].condition, "intent.note_left");
     assert.equal(wakes()[1].detail.text, "heads up: freeze at 5pm");
@@ -143,14 +144,14 @@ test("wake: session.fail wakes; nonzero background exit wakes once; clean exit d
   try {
     const created = await call("session.create", { environment: "default", project: "wake-fail" });
     const sid: string = created.session_id;
-    const agent = daemon.agentFor(sid);
+    const agent = daemon.agentFor(sid, ownerBreakglassPrincipal(daemon.tenantId));
     const wakes = () => daemon.store.listWakeRecords("test-tenant");
 
     const waitForExit = async (processId: string): Promise<void> => {
       for (let i = 0; i < 50; i++) {
         await agent.processList();
         await daemon.flushEvents();
-        const st = daemon.getState(sid)!;
+        const st = daemon.getState(sid, ownerBreakglassPrincipal(daemon.tenantId))!;
         if (st.processes.find((p) => p.process_id === processId)?.exited_at) return;
         await new Promise((r) => setTimeout(r, 100));
       }
@@ -192,10 +193,10 @@ test("hook feed + CLI --once delivers exactly once; DLQ exposed by /api/system b
   daemon.start();
   let dash: RunningDashboard | null = null;
   try {
-    const created = await daemon.createSession({ environment: "default", project: "hook-proj" });
+    const created = await daemon.createSession({ principal: ownerBreakglassPrincipal(daemon.tenantId), environment: "default", project: "hook-proj" });
     const sid = created.session_id;
-    await daemon.setWaiting(sid, "Ship it?");
-    await daemon.addIntentNote(sid, "note for the hook");
+    await daemon.setWaiting(sid, "Ship it?", ownerBreakglassPrincipal(daemon.tenantId));
+    await daemon.addIntentNote(sid, "note for the hook", ownerBreakglassPrincipal(daemon.tenantId));
 
     dash = await startDashboard(daemon, { token: TOKEN, port: 0 });
     const base = `http://127.0.0.1:${dash.port}`;

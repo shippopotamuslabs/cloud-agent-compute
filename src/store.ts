@@ -334,6 +334,45 @@ export class EventStore {
       .run(tenantId, sessionId);
   }
 
+  /**
+   * Distinct tenant ids present in the store (sessions + environments),
+   * sorted by tenant_id. Used at boot to discover every tenant with rows so
+   * per-tenant housekeeping (the publish sweep) covers them all. Tenant ids
+   * only; no row data.
+   */
+  listTenants(): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT tenant_id FROM sessions UNION SELECT tenant_id FROM environments ORDER BY tenant_id`,
+      )
+      .all() as unknown as { tenant_id: string }[];
+    return rows.map((r) => r.tenant_id);
+  }
+
+  /**
+   * Tenant owning an unexchanged, unexpired bootstrap digest for a session.
+   * The vault HTTP exchange presents no other principal: the session's own
+   * bootstrap token is the credential, and its row carries the tenant. The
+   * exchange itself still runs tenant-scoped once the tenant is resolved.
+   */
+  findVaultBootstrapTenant(sessionId: string, bootstrapHash: string): string | null {
+    const row = this.db
+      .prepare(
+        `SELECT tenant_id FROM session_vault_credentials
+         WHERE session_id = ? AND bootstrap_hash = ? AND exchanged_at IS NULL AND bootstrap_expires_at > ?`,
+      )
+      .get(sessionId, bootstrapHash, new Date().toISOString()) as { tenant_id: string } | undefined;
+    return row?.tenant_id ?? null;
+  }
+
+  /** Tenant owning a session credential digest, or null when no row matches. */
+  getVaultCredentialTenant(credentialHash: string): string | null {
+    const row = this.db
+      .prepare(`SELECT tenant_id FROM session_vault_credentials WHERE credential_hash = ?`)
+      .get(credentialHash) as { tenant_id: string } | undefined;
+    return row?.tenant_id ?? null;
+  }
+
   listSessions(tenantId: string): string[] {
     const rows = this.db
       .prepare(`SELECT session_id FROM sessions WHERE tenant_id = ? ORDER BY created_at`)

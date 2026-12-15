@@ -22,6 +22,7 @@ import { existsSync, readFileSync, rmSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
+import { ownerBreakglassPrincipal } from "../src/firebase-auth.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import {
@@ -103,7 +104,7 @@ async function publishEnvironment(mcp: McpServer, daemon: Daemon, name: string):
   await daemon.appendEnvDecision(name, "approved", {
     script_revision: req.script_revision,
     script_sha256: req.script_sha256,
-  });
+  }, ownerBreakglassPrincipal(daemon.tenantId));
   await mcp.callTool("env.publish", { session_id: sid });
   for (let i = 0; i < 400; i++) {
     const st = parseTool(await mcp.callTool("env.get", { environment: name }));
@@ -193,14 +194,14 @@ test("binding fold and validation through the setup-session log", { timeout: 60_
     const sid = setup.session_id as string;
 
     // Daemon credential names and malformed names are rejected.
-    await assert.rejects(() => daemon.setVaultBinding("bind-env", "SPRITES_TOKEN", true), VaultValidationError);
-    await assert.rejects(() => daemon.setVaultBinding("bind-env", "CAC_VAULT_lowercase", true), VaultValidationError);
+    await assert.rejects(() => daemon.setVaultBinding("bind-env", "SPRITES_TOKEN", true, ownerBreakglassPrincipal(daemon.tenantId)), VaultValidationError);
+    await assert.rejects(() => daemon.setVaultBinding("bind-env", "CAC_VAULT_lowercase", true, ownerBreakglassPrincipal(daemon.tenantId)), VaultValidationError);
     // A prefixed name with no value on the daemon is rejected at bind time.
-    await assert.rejects(() => daemon.setVaultBinding("bind-env", "CAC_VAULT_MISSING", true), VaultValidationError);
+    await assert.rejects(() => daemon.setVaultBinding("bind-env", "CAC_VAULT_MISSING", true, ownerBreakglassPrincipal(daemon.tenantId)), VaultValidationError);
     // Unknown environment is rejected.
-    await assert.rejects(() => daemon.setVaultBinding("no-such-env", "CAC_VAULT_ALPHA", true), /unknown environment/);
+    await assert.rejects(() => daemon.setVaultBinding("no-such-env", "CAC_VAULT_ALPHA", true, ownerBreakglassPrincipal(daemon.tenantId)), /unknown environment/);
 
-    const bound = await daemon.setVaultBinding("bind-env", "CAC_VAULT_ALPHA", true);
+    const bound = await daemon.setVaultBinding("bind-env", "CAC_VAULT_ALPHA", true, ownerBreakglassPrincipal(daemon.tenantId));
     assert.deepEqual(bound, { environment: "bind-env", secret_name: "CAC_VAULT_ALPHA", bound: true, changed: true });
 
     let state = parseTool(await mcp.callTool("env.get", { environment: "bind-env" }));
@@ -208,7 +209,7 @@ test("binding fold and validation through the setup-session log", { timeout: 60_
     assert.deepEqual(state.vault_secret_names, ["CAC_VAULT_ALPHA"]);
 
     // Re-binding is a no-op and appends no second event.
-    const again = await daemon.setVaultBinding("bind-env", "CAC_VAULT_ALPHA", true);
+    const again = await daemon.setVaultBinding("bind-env", "CAC_VAULT_ALPHA", true, ownerBreakglassPrincipal(daemon.tenantId));
     assert.equal(again.changed, false);
     const boundEvents = daemon.store
       .getEvents("test-tenant", sid)
@@ -220,7 +221,7 @@ test("binding fold and validation through the setup-session log", { timeout: 60_
       source: "dashboard",
     });
 
-    const unbound = await daemon.setVaultBinding("bind-env", "CAC_VAULT_ALPHA", false);
+    const unbound = await daemon.setVaultBinding("bind-env", "CAC_VAULT_ALPHA", false, ownerBreakglassPrincipal(daemon.tenantId));
     assert.equal(unbound.changed, true);
     state = parseTool(await mcp.callTool("env.get", { environment: "bind-env" }));
     assert.deepEqual(state.vault_secrets, []);
@@ -241,8 +242,8 @@ test("pull scoping: a session pulls only its own environment's bindings", { time
   try {
     parseTool(await mcp.callTool("env.setup_start", { environment: "scope-a" }));
     parseTool(await mcp.callTool("env.setup_start", { environment: "scope-b" }));
-    await daemon.setVaultBinding("scope-a", "CAC_VAULT_ALPHA", true);
-    await daemon.setVaultBinding("scope-b", "CAC_VAULT_BETA", true);
+    await daemon.setVaultBinding("scope-a", "CAC_VAULT_ALPHA", true, ownerBreakglassPrincipal(daemon.tenantId));
+    await daemon.setVaultBinding("scope-b", "CAC_VAULT_BETA", true, ownerBreakglassPrincipal(daemon.tenantId));
 
     // Seed run sessions directly in the store: pull enforcement reads the
     // session record's environment and the folded bindings.
@@ -266,24 +267,24 @@ test("pull scoping: a session pulls only its own environment's bindings", { time
         bootstrap_hash: hashVaultToken(token),
         expires_at: new Date(Date.now() + 60_000).toISOString(),
       });
-      const exchanged = await daemon.exchangeVaultBootstrap(sessionId, token);
+      const exchanged = await daemon.exchangeVaultBootstrap(sessionId, token, ownerBreakglassPrincipal(daemon.tenantId));
       return exchanged.credential;
     };
 
     const credA = await seedSession("scope-a");
     const credB = await seedSession("scope-b");
 
-    const pullA = await daemon.pullVaultSecrets(credA);
+    const pullA = await daemon.pullVaultSecrets(credA, ownerBreakglassPrincipal(daemon.tenantId));
     assert.equal(pullA.environment, "scope-a");
     assert.deepEqual(pullA.secrets, { CAC_VAULT_ALPHA: "alpha-value" });
     assert.equal(pullA.github_installation_token, null);
 
-    const pullB = await daemon.pullVaultSecrets(credB);
+    const pullB = await daemon.pullVaultSecrets(credB, ownerBreakglassPrincipal(daemon.tenantId));
     assert.equal(pullB.environment, "scope-b");
     assert.deepEqual(pullB.secrets, { CAC_VAULT_BETA: "beta-value" });
 
-    await assert.rejects(() => daemon.pullVaultSecrets("not-a-credential"), VaultAuthError);
-    await assert.rejects(() => daemon.pullVaultSecrets(""), VaultAuthError);
+    await assert.rejects(() => daemon.pullVaultSecrets("not-a-credential", ownerBreakglassPrincipal(daemon.tenantId)), VaultAuthError);
+    await assert.rejects(() => daemon.pullVaultSecrets("", ownerBreakglassPrincipal(daemon.tenantId)), VaultAuthError);
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }
@@ -314,8 +315,8 @@ test("end to end: create, exchange once, pull, mint, HTTP surface", { timeout: 1
   let dash: RunningDashboard | null = null;
   try {
     await publishEnvironment(mcp, daemon, "vault-e2e");
-    await daemon.setVaultBinding("vault-e2e", "CAC_VAULT_ALPHA", true);
-    await daemon.setVaultBinding("vault-e2e", GITHUB_APP_KEY_SECRET, true);
+    await daemon.setVaultBinding("vault-e2e", "CAC_VAULT_ALPHA", true, ownerBreakglassPrincipal(daemon.tenantId));
+    await daemon.setVaultBinding("vault-e2e", GITHUB_APP_KEY_SECRET, true, ownerBreakglassPrincipal(daemon.tenantId));
 
     // ---- session.create delivers a bootstrap token out of band ----
     // Named-environment sessions issue at the running transition, so
@@ -343,15 +344,15 @@ test("end to end: create, exchange once, pull, mint, HTTP surface", { timeout: 1
     assert.ok(!logJson.includes(bootstrapToken), "bootstrap token stays out of the event log");
 
     // ---- exchange: exactly once ----
-    await assert.rejects(() => daemon.exchangeVaultBootstrap(sessionId, "wrong-token"), VaultAuthError);
-    const exchanged = await daemon.exchangeVaultBootstrap(sessionId, bootstrapToken);
+    await assert.rejects(() => daemon.exchangeVaultBootstrap(sessionId, "wrong-token", ownerBreakglassPrincipal(daemon.tenantId)), VaultAuthError);
+    const exchanged = await daemon.exchangeVaultBootstrap(sessionId, bootstrapToken, ownerBreakglassPrincipal(daemon.tenantId));
     assert.equal(exchanged.session_id, sessionId);
     assert.equal(exchanged.environment, "vault-e2e");
     assert.ok(exchanged.credential.length >= 32);
-    await assert.rejects(() => daemon.exchangeVaultBootstrap(sessionId, bootstrapToken), VaultAuthError);
+    await assert.rejects(() => daemon.exchangeVaultBootstrap(sessionId, bootstrapToken, ownerBreakglassPrincipal(daemon.tenantId)), VaultAuthError);
 
     // ---- pull: scoped values plus a minted token, key stays home ----
-    const pull = await daemon.pullVaultSecrets(exchanged.credential);
+    const pull = await daemon.pullVaultSecrets(exchanged.credential, ownerBreakglassPrincipal(daemon.tenantId));
     assert.deepEqual(pull.secrets, { CAC_VAULT_ALPHA: "alpha-value" });
     assert.equal(pull.github_installation_token?.token, "fake-minted-token");
     assert.equal(pull.github_installation_token?.repository, "shippopotamuslabs/stratum");
@@ -430,7 +431,7 @@ test("end to end: create, exchange once, pull, mint, HTTP surface", { timeout: 1
     });
     assert.equal(unbindRes.status, 201);
     await unbindRes.text();
-    const afterUnbind = await daemon.pullVaultSecrets(exBody.credential);
+    const afterUnbind = await daemon.pullVaultSecrets(exBody.credential, ownerBreakglassPrincipal(daemon.tenantId));
     assert.deepEqual(afterUnbind.secrets, {}, "unbinding takes effect on the next pull");
 
     const badBind = await fetch(`${base}/api/environments/vault-e2e/vault-secrets/bind`, {

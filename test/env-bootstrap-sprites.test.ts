@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
+import { ownerBreakglassPrincipal } from "../src/firebase-auth.js";
 import { McpServer } from "../src/mcp.js";
 import { SessionAgent } from "../src/agent.js";
 import { LocalBroker } from "../src/broker.js";
@@ -187,11 +188,11 @@ test("sprites bootstrap runs through single attached exec (no setsid, no exit po
 
     await waitUntil(() => attachedStartedCount === 1 && releaseAttached !== null, 5_000, "attached publish exec start");
     // While attached exec is held, environment stays in `publishing`
-    assert.equal(daemon.getEnvironmentState("sp-attached")?.status, "publishing");
+    assert.equal(daemon.getEnvironmentState("sp-attached", ownerBreakglassPrincipal(daemon.tenantId))?.status, "publishing");
     releaseAttached!();
     releaseAttached = null;
 
-    await waitUntil(() => daemon.getEnvironmentState("sp-attached")?.status === "published", 5_000, "env published");
+    await waitUntil(() => daemon.getEnvironmentState("sp-attached", ownerBreakglassPrincipal(daemon.tenantId))?.status === "published", 5_000, "env published");
 
     const verifyCalls = execCalls.filter((c) => c.sprite.includes("-verify-"));
     assert.equal(
@@ -211,11 +212,11 @@ test("sprites bootstrap runs through single attached exec (no setsid, no exit po
     assert.equal(created.status, "provisioning");
 
     await waitUntil(() => attachedStartedCount === 2 && releaseAttached !== null, 5_000, "attached replay exec start");
-    assert.equal(daemon.getState(created.session_id)?.status, "provisioning");
+    assert.equal(daemon.getState(created.session_id, ownerBreakglassPrincipal(daemon.tenantId))?.status, "provisioning");
     releaseAttached!();
     releaseAttached = null;
 
-    await waitUntil(() => daemon.getState(created.session_id)?.status === "running", 5_000, "session running");
+    await waitUntil(() => daemon.getState(created.session_id, ownerBreakglassPrincipal(daemon.tenantId))?.status === "running", 5_000, "session running");
     const replayCalls = execCalls.slice(callsBeforeReplay);
     assert.equal(replayCalls.filter((c) => c.shell.includes("bash -euo pipefail")).length, 1);
     assert.equal(replayCalls.some((c) => c.shell.includes("setsid")), false);
@@ -227,11 +228,11 @@ test("sprites bootstrap runs through single attached exec (no setsid, no exit po
     mode = "stall-timeout";
     const callsBeforeTimeout = execCalls.length;
     const timedOutRun = parseTool(await mcp.callTool("session.create", { environment: "sp-attached", project: "p-to" }));
-    await waitUntil(() => daemon.getState(timedOutRun.session_id)?.status === "failed", 10_000, "replay timeout");
-    const toState = daemon.getState(timedOutRun.session_id)!;
+    await waitUntil(() => daemon.getState(timedOutRun.session_id, ownerBreakglassPrincipal(daemon.tenantId))?.status === "failed", 10_000, "replay timeout");
+    const toState = daemon.getState(timedOutRun.session_id, ownerBreakglassPrincipal(daemon.tenantId))!;
     assert.match(toState.failure?.error ?? "", /timed out after 400ms/);
     assert.match(toState.failure?.error ?? "", /apt-get stalled on mirror/);
-    assert.ok(daemon.listPendingWakes().some((w) => w.session_id === timedOutRun.session_id && w.condition === "session.failed"));
+    assert.ok(daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId)).some((w) => w.session_id === timedOutRun.session_id && w.condition === "session.failed"));
     await waitUntil(() => liveSprites.size === 1, 5_000, "timed-out replay sprite destroyed");
     assert.equal(liveSprites.size, 1, "timed-out replay sprite destroyed");
     const toAttached = execCalls.slice(callsBeforeTimeout).find((c) => c.shell.includes("bash -euo pipefail"))!;
@@ -251,10 +252,10 @@ test("sprites bootstrap runs through single attached exec (no setsid, no exit po
     await app2.text();
 
     await mcp.callTool("env.publish", { session_id: setup2.session_id });
-    await waitUntil(() => daemon.getEnvironmentState("sp-timeout")?.status === "approved", 10_000, "publish timeout settle");
-    const pubToState = daemon.getEnvironmentState("sp-timeout")!;
+    await waitUntil(() => daemon.getEnvironmentState("sp-timeout", ownerBreakglassPrincipal(daemon.tenantId))?.status === "approved", 10_000, "publish timeout settle");
+    const pubToState = daemon.getEnvironmentState("sp-timeout", ownerBreakglassPrincipal(daemon.tenantId))!;
     assert.match(pubToState.last_publish_error?.message ?? "", /timed out after 400ms/);
-    assert.ok(daemon.listPendingWakes().some((w) => w.condition === "env.publish_failed" && w.detail.environment === "sp-timeout"));
+    assert.ok(daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId)).some((w) => w.condition === "env.publish_failed" && w.detail.environment === "sp-timeout"));
     const pubToAttached = execCalls.slice(callsBeforePubTimeout).find((c) => c.shell.includes("bash -euo pipefail"))!;
     assert.equal(pubToAttached.aborted, true, "publish attached exec aborted on timeout");
 

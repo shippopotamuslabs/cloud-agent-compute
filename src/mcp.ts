@@ -248,6 +248,11 @@ export class McpServer {
     principal?: Principal,
   ): Promise<Record<string, unknown>> {
     const d = this.daemon;
+    // Acting principal for every tool in this call: the transport-supplied
+    // principal, or the break-glass default at this boundary (stdio local
+    // trust; HTTP calls only after MCP bearer success). Tool arguments
+    // never carry a tenant.
+    const acting = principal ?? this.defaultPrincipal();
     const sid = () => {
       const s = args.session_id;
       if (typeof s !== "string" || !s) throw new Error("session_id is required");
@@ -260,12 +265,12 @@ export class McpServer {
             environment: args.environment as string | undefined,
             project: args.project as string | undefined,
             provider: args.provider as string | undefined,
-            principal: principal ?? this.defaultPrincipal(),
+            principal: acting,
           });
           return textResult(r);
         }
         case "session.exec": {
-          const agent = d.agentFor(sid());
+          const agent = d.agentFor(sid(), acting);
           const r = await agent.exec(String(args.command ?? ""), {
             timeout_ms: args.timeout_ms as number | undefined,
             background: args.background as boolean | undefined,
@@ -274,69 +279,69 @@ export class McpServer {
           return textResult(r);
         }
         case "session.read": {
-          const r = await d.agentFor(sid()).read(String(args.path ?? ""));
+          const r = await d.agentFor(sid(), acting).read(String(args.path ?? ""));
           await d.flushEvents();
           return textResult(r);
         }
         case "session.write": {
-          await d.agentFor(sid()).write(String(args.path ?? ""), String(args.content ?? ""));
+          await d.agentFor(sid(), acting).write(String(args.path ?? ""), String(args.content ?? ""));
           await d.flushEvents();
           return textResult({ ok: true, path: args.path });
         }
         case "session.edit": {
-          await d.agentFor(sid()).edit(String(args.path ?? ""), String(args.old_text ?? ""), String(args.new_text ?? ""));
+          await d.agentFor(sid(), acting).edit(String(args.path ?? ""), String(args.old_text ?? ""), String(args.new_text ?? ""));
           await d.flushEvents();
           return textResult({ ok: true, path: args.path });
         }
         case "session.process_list": {
-          const r = await d.agentFor(sid()).processList();
+          const r = await d.agentFor(sid(), acting).processList();
           await d.flushEvents();
           return textResult(r);
         }
         case "session.process_log": {
-          const r = await d.agentFor(sid()).processLog(String(args.process_id ?? ""), args.lines as number | undefined);
+          const r = await d.agentFor(sid(), acting).processLog(String(args.process_id ?? ""), args.lines as number | undefined);
           await d.flushEvents();
           return textResult(r);
         }
         case "session.process_kill": {
-          await d.agentFor(sid()).processKill(String(args.process_id ?? ""));
+          await d.agentFor(sid(), acting).processKill(String(args.process_id ?? ""));
           await d.flushEvents();
           return textResult({ ok: true, process_id: args.process_id });
         }
         case "session.set_todos": {
           const todos = Array.isArray(args.todos) ? args.todos : [];
-          d.agentFor(sid()).setTodos(todos);
+          d.agentFor(sid(), acting).setTodos(todos);
           await d.flushEvents();
           return textResult({ ok: true, count: todos.length });
         }
         case "session.post_message": {
-          d.agentFor(sid()).postMessage(String(args.text ?? ""));
+          d.agentFor(sid(), acting).postMessage(String(args.text ?? ""));
           await d.flushEvents();
           return textResult({ ok: true });
         }
         case "session.set_waiting": {
-          const ev = await d.setWaiting(sid(), String(args.question ?? ""));
+          const ev = await d.setWaiting(sid(), String(args.question ?? ""), acting);
           return textResult({ ok: true, type: ev.type, seq: ev.seq });
         }
         case "session.clear_waiting": {
-          const ev = await d.clearWaiting(sid());
+          const ev = await d.clearWaiting(sid(), acting);
           return textResult({ ok: true, type: ev.type, seq: ev.seq });
         }
         case "session.complete": {
-          const ev = await d.completeSession(sid(), args.summary as string | undefined);
+          const ev = await d.completeSession(sid(), acting, args.summary as string | undefined);
           return textResult({ ok: true, type: ev.type, seq: ev.seq });
         }
         case "session.fail": {
-          const ev = await d.failSession(sid(), args.error as string | undefined);
+          const ev = await d.failSession(sid(), acting, args.error as string | undefined);
           return textResult({ ok: true, type: ev.type, seq: ev.seq });
         }
         case "session.get_state": {
-          const state = d.getState(sid());
+          const state = d.getState(sid(), acting);
           if (!state) return textResult(`unknown session ${args.session_id}`, true);
           return textResult(state);
         }
         case "session.list": {
-          const sessions = d.listSessionStates().map((s) => ({
+          const sessions = d.listSessionStates(acting).map((s) => ({
             session_id: s.session_id,
             kind: s.kind,
             status: s.status,
@@ -350,30 +355,31 @@ export class McpServer {
           return textResult(sessions);
         }
         case "session.stop": {
-          await d.stopSession(sid());
+          await d.stopSession(sid(), acting);
           return textResult({ ok: true, stopped: args.session_id });
         }
         case "env.setup_start": {
           const r = await d.startSetupSession({
             environment: String(args.environment ?? ""),
             provider: args.provider as string | undefined,
+            principal: acting,
           });
           return textResult(r);
         }
         case "env.set_script": {
-          const r = await d.setEnvScript(sid(), String(args.script ?? ""));
+          const r = await d.setEnvScript(sid(), String(args.script ?? ""), acting);
           return textResult(r);
         }
         case "env.request_approval": {
-          const r = await d.requestEnvApproval(sid());
+          const r = await d.requestEnvApproval(sid(), acting);
           return textResult(r);
         }
         case "env.publish": {
-          const r = await d.publishEnvironment(sid());
+          const r = await d.publishEnvironment(sid(), acting);
           return textResult(r);
         }
         case "env.list": {
-          const envs = d.listEnvironmentStates().map((e) => ({
+          const envs = d.listEnvironmentStates(acting).map((e) => ({
             name: e.name,
             status: e.status,
             provider: e.provider,
@@ -392,7 +398,7 @@ export class McpServer {
         }
         case "env.get": {
           const name = typeof args.environment === "string" ? args.environment : typeof args.name === "string" ? args.name : "";
-          const state = d.getEnvironmentState(name);
+          const state = d.getEnvironmentState(name, acting);
           if (!state) return textResult(`unknown environment ${name}`, true);
           return textResult(state);
         }
@@ -407,8 +413,8 @@ export class McpServer {
   /**
    * Handle one JSON-RPC request; null means "notification, no reply".
    * Shared by the stdio and HTTP transports. The optional principal is the
-   * acting principal for gated tools (session.create); when omitted, the
-   * break-glass default applies (stdio local trust).
+   * acting principal for every tool call; when omitted, the break-glass
+   * default applies at this transport boundary (stdio local trust).
    */
   async handleJsonRpc(
     req: JsonRpcRequest,

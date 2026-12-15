@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
+import { ownerBreakglassPrincipal } from "../src/firebase-auth.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { sha256Hex } from "../src/store.js";
@@ -131,7 +132,7 @@ test("async env.publish returns promptly, tracks publishing state, wakes once on
     assert.equal(envEvsAfterFail.filter((e) => e.type === "env.publish_failed").length, 1);
     assert.equal(envEvsAfterFail.filter((e) => e.type === "env.published").length, 0);
 
-    const wakesAfterFail = daemon.listPendingWakes();
+    const wakesAfterFail = daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId));
     const failWakes = wakesAfterFail.filter((w) => w.condition === "env.publish_failed");
     assert.equal(failWakes.length, 1, "exactly one env.publish_failed wake record created");
     assert.equal(failWakes[0].detail.environment, "slow-env");
@@ -153,7 +154,7 @@ test("async env.publish returns promptly, tracks publishing state, wakes once on
     assert.equal(envEvsAfterOk.filter((e) => e.type === "env.published").length, 1);
     assert.equal(envEvsAfterOk.filter((e) => e.type === "env.publish_failed").length, 1);
 
-    const wakesAfterOk = daemon.listPendingWakes();
+    const wakesAfterOk = daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId));
     const pubWakes = wakesAfterOk.filter((w) => w.condition === "env.published");
     assert.equal(pubWakes.length, 1, "exactly one env.published wake record created");
     assert.equal(pubWakes[0].detail.environment, "slow-env");
@@ -163,7 +164,7 @@ test("async env.publish returns promptly, tracks publishing state, wakes once on
     const pubEv = envEvsAfterOk.find((e) => e.type === "env.published")!;
     await daemon.broker.publish(pubEv);
     await daemon.flushEvents();
-    assert.equal(daemon.listPendingWakes().filter((w) => w.condition === "env.published").length, 1);
+    assert.equal(daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId)).filter((w) => w.condition === "env.published").length, 1);
 
     await mcp.callTool("session.stop", { session_id: setup.session_id });
   } finally {
@@ -302,11 +303,11 @@ test("aborted MCP HTTP request mid-publish still finishes once with zero leaked 
 
     // Wait until verification sprite is created and environment is in `publishing`
     for (let i = 0; i < 100; i++) {
-      const st = daemon.getEnvironmentState("abort-env");
+      const st = daemon.getEnvironmentState("abort-env", ownerBreakglassPrincipal(daemon.tenantId));
       if (st?.status === "publishing" && verifyCreateCount === 1) break;
       await new Promise((r) => setTimeout(r, 20));
     }
-    assert.equal(daemon.getEnvironmentState("abort-env")?.status, "publishing");
+    assert.equal(daemon.getEnvironmentState("abort-env", ownerBreakglassPrincipal(daemon.tenantId))?.status, "publishing");
     assert.equal(verifyCreateCount, 1);
 
     // Verification sprite name carries identifiable verify marker
@@ -341,7 +342,7 @@ test("aborted MCP HTTP request mid-publish still finishes once with zero leaked 
     const evs = daemon.store.getEnvironmentEvents("sean").filter((e) => e.payload.environment === "abort-env");
     assert.equal(evs.filter((e) => e.type === "env.published").length, 1);
     assert.equal(evs.filter((e) => e.type === "env.publish_failed").length, 0);
-    assert.equal(daemon.listPendingWakes().filter((w) => w.condition === "env.published").length, 1);
+    assert.equal(daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId)).filter((w) => w.condition === "env.published").length, 1);
 
     await mcp.callTool("session.stop", { session_id: setup.session_id });
     assert.equal(liveSprites.size, 0);
@@ -461,8 +462,8 @@ test("boot-time orphan sweep reaps orphaned verification VMs across providers, f
     const crashSha = sha256Hex(crashScript);
     await mcp1.callTool("env.set_script", { session_id: sCrash.session_id, script: crashScript });
     await mcp1.callTool("env.request_approval", { session_id: sCrash.session_id });
-    await daemon1.appendEnvDecision("crashed-env", "approved", { script_revision: 1, script_sha256: crashSha });
-    const crashAgent = daemon1.agentFor(sCrash.session_id);
+    await daemon1.appendEnvDecision("crashed-env", "approved", { script_revision: 1, script_sha256: crashSha }, ownerBreakglassPrincipal(daemon1.tenantId));
+    const crashAgent = daemon1.agentFor(sCrash.session_id, ownerBreakglassPrincipal(daemon1.tenantId));
     crashAgent.emitEvent("env.publish_started", {
       environment: "crashed-env",
       provider: "local",
@@ -479,7 +480,7 @@ test("boot-time orphan sweep reaps orphaned verification VMs across providers, f
     const readySha = sha256Hex(readyScript);
     await mcp1.callTool("env.set_script", { session_id: sReady.session_id, script: readyScript });
     await mcp1.callTool("env.request_approval", { session_id: sReady.session_id });
-    await daemon1.appendEnvDecision("restart-ready-env", "approved", { script_revision: 1, script_sha256: readySha });
+    await daemon1.appendEnvDecision("restart-ready-env", "approved", { script_revision: 1, script_sha256: readySha }, ownerBreakglassPrincipal(daemon1.tenantId));
     await daemon1.shutdown();
     daemon1 = null;
 
@@ -511,11 +512,11 @@ test("boot-time orphan sweep reaps orphaned verification VMs across providers, f
     assert.deepEqual([...liveMachines.keys()], ["mach_live_session"]);
 
     // `crashed-env` is back to `approved` with error and wake record
-    const crashedState = daemon2.getEnvironmentState("crashed-env")!;
+    const crashedState = daemon2.getEnvironmentState("crashed-env", ownerBreakglassPrincipal(daemon2.tenantId))!;
     assert.equal(crashedState.status, "approved");
     assert.equal(crashedState.publishing, null);
     assert.match(crashedState.last_publish_error?.message ?? "", /interrupted by daemon restart/);
-    assert.ok(daemon2.listPendingWakes().some((w) => w.condition === "env.publish_failed" && w.detail.environment === "crashed-env"));
+    assert.ok(daemon2.listPendingWakes(ownerBreakglassPrincipal(daemon2.tenantId)).some((w) => w.condition === "env.publish_failed" && w.detail.environment === "crashed-env"));
 
     // Idempotent second sweep is a no-op
     const sweep2 = await daemon2.sweepOrphanedPublishes();
@@ -529,7 +530,7 @@ test("boot-time orphan sweep reaps orphaned verification VMs across providers, f
     const publishedRestarted = await waitForPublishSettled(mcp2, "restart-ready-env");
     assert.equal(publishedRestarted.status, "published");
     assert.equal(publishedRestarted.version, 1);
-    assert.ok(daemon2.listPendingWakes().some((w) => w.condition === "env.published" && w.detail.environment === "restart-ready-env"));
+    assert.ok(daemon2.listPendingWakes(ownerBreakglassPrincipal(daemon2.tenantId)).some((w) => w.condition === "env.published" && w.detail.environment === "restart-ready-env"));
 
     await daemon2.shutdown();
     daemon2 = null;

@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
+import { ownerBreakglassPrincipal } from "../src/firebase-auth.js";
 import { signWakePayload, verifyWakeSignature } from "../src/wake.js";
 import { formatRedactedConfig, loadConfig } from "../src/config.js";
 
@@ -44,8 +45,8 @@ test("wake webhook signs payloads with HMAC-SHA256, verifies signatures, and ded
   daemon.start();
 
   try {
-    const { session_id } = await daemon.createSession({ environment: "default", project: "wh-proj" });
-    await daemon.completeSession(session_id, "all done");
+    const { session_id } = await daemon.createSession({ principal: ownerBreakglassPrincipal(daemon.tenantId), environment: "default", project: "wh-proj" });
+    await daemon.completeSession(session_id, ownerBreakglassPrincipal(daemon.tenantId), "all done");
 
     for (let i = 0; i < 40 && received.length === 0; i++) {
       await new Promise((r) => setTimeout(r, 25));
@@ -131,10 +132,10 @@ test("wake webhook logs bad-signature 401, 500, and timeout errors without block
   d2.start();
 
   try {
-    const s1 = await d1.createSession({ environment: "default", project: "p1" });
-    await d1.setWaiting(s1.session_id, "Approve?");
+    const s1 = await d1.createSession({ principal: ownerBreakglassPrincipal(d1.tenantId), environment: "default", project: "p1" });
+    await d1.setWaiting(s1.session_id, "Approve?", ownerBreakglassPrincipal(d1.tenantId));
     // Wake record is persisted immediately despite 401 webhook failure.
-    assert.equal(d1.listPendingWakes().length, 1);
+    assert.equal(d1.listPendingWakes(ownerBreakglassPrincipal(d1.tenantId)).length, 1);
     for (let i = 0; i < 40 && errors1.length === 0; i++) {
       await new Promise((r) => setTimeout(r, 25));
     }
@@ -142,9 +143,9 @@ test("wake webhook logs bad-signature 401, 500, and timeout errors without block
     assert.match(errors1[0], /HTTP 401/);
     assert.equal(errors1[0].includes("sender-secret"), false, "error log must never leak secret");
 
-    const s2 = await d2.createSession({ environment: "default", project: "p2" });
-    await d2.failSession(s2.session_id, "boom");
-    assert.equal(d2.listPendingWakes().length, 1);
+    const s2 = await d2.createSession({ principal: ownerBreakglassPrincipal(d2.tenantId), environment: "default", project: "p2" });
+    await d2.failSession(s2.session_id, ownerBreakglassPrincipal(d2.tenantId), "boom");
+    assert.equal(d2.listPendingWakes(ownerBreakglassPrincipal(d2.tenantId)).length, 1);
     for (let i = 0; i < 40 && errors2.length === 0; i++) {
       await new Promise((r) => setTimeout(r, 25));
     }
