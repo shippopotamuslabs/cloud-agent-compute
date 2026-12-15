@@ -1,7 +1,7 @@
 // ENC-800: zero-dependency Firebase ID-token verification.
 // Real RSA crypto, stubbed JWKS, no network. Cases pin each rejection
 // reason, the RS256-only rule, strict expiry, JWKS caching, and the
-// single-refresh rule for unknown kids.
+// rate-limited refresh rule for unknown kids.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -158,17 +158,108 @@ test("firebase-auth: alg none and alg HS256 reject as bad-alg before any key wor
 
 test("firebase-auth: unknown kid refreshes JWKS exactly once, then rejects", async () => {
   let fetches = 0;
-  const verifier = makeVerifier(async () => {
-    fetches += 1;
-    return { keys: [jwk], maxAgeSec: 3600 };
+  let nowMs = NOW_MS;
+  const verifier = new FirebaseIdTokenVerifier({
+    projectId: PROJECT,
+    fetchJwks: async () => {
+      fetches += 1;
+      return { keys: [jwk], maxAgeSec: 3600 };
+    },
+    now: () => nowMs,
   });
   // Warm the cache with the known kid.
   await verifier.verify(makeToken());
   assert.equal(fetches, 1);
+  // Advance past the minimum refresh interval so the unknown kid may refresh.
+  nowMs += 60_000;
   // A token naming an unknown kid triggers exactly one refresh, then fails.
   const unknownKidToken = makeToken({}, { header: { kid: "other-kid" } });
   await rejectsWithReason(verifier.verify(unknownKidToken), "unknown-kid");
   assert.equal(fetches, 2, "exactly one refresh for the unknown kid");
+});
+
+test("firebase-auth: unknown-kid refreshes are rate-limited while cache is fresh", async () => {
+  let fetches = 0;
+  const verifier = makeVerifier(async () => {
+    fetches += 1;
+    return { keys: [jwk], maxAgeSec: 3600 };
+  });
+  // Cold start: first unknown kid does exactly one refresh, then rejects.
+  await rejectsWithReason(
+    verifier.verify(makeToken({}, { header: { kid: "unknown-1" } })),
+    "unknown-kid",
+  );
+  assert.equal(fetches, 1, "cold-start unknown kid does exactly one refresh");
+  // Second unknown kid while the cache is fresh: no fetch, same rejection.
+  await rejectsWithReason(
+    verifier.verify(makeToken({}, { header: { kid: "unknown-2" } })),
+    "unknown-kid",
+  );
+  assert.equal(fetches, 1, "unknown kid within the interval does not fetch");
+  // Known kid from the fresh cache still verifies with zero extra fetches.
+  await verifier.verify(makeToken());
+  assert.equal(fetches, 1, "known kid hits the fresh cache");
+});
+
+test("firebase-auth: unknown kid refreshes again after the minimum interval", async () => {
+  let fetches = 0;
+  let nowMs = NOW_MS;
+  const verifier = new FirebaseIdTokenVerifier({
+    projectId: PROJECT,
+    fetchJwks: async () => {
+      fetches += 1;
+      return { keys: [jwk], maxAgeSec: 3600 };
+    },
+    now: () => nowMs,
+  });
+  await rejectsWithReason(
+    verifier.verify(makeToken({}, { header: { kid: "unknown-1" } })),
+    "unknown-kid",
+  );
+  assert.equal(fetches, 1);
+  nowMs += 60_000;
+  await rejectsWithReason(
+    verifier.verify(makeToken({}, { header: { kid: "unknown-2" } })),
+    "unknown-kid",
+  );
+  assert.equal(fetches, 2, "second refresh happens after the interval");
+  // Immediately again: rate-limited, no third fetch.
+  await rejectsWithReason(
+    verifier.verify(makeToken({}, { header: { kid: "unknown-3" } })),
+    "unknown-kid",
+  );
+  assert.equal(fetches, 2, "no refresh before the next interval");
+});
+
+test("firebase-auth: failed JWKS refresh counts toward the rate limit", async () => {
+  let fetches = 0;
+  let nowMs = NOW_MS;
+  let fail = false;
+  const verifier = new FirebaseIdTokenVerifier({
+    projectId: PROJECT,
+    fetchJwks: async () => {
+      fetches += 1;
+      if (fail) throw new Error("network down");
+      return { keys: [jwk], maxAgeSec: 3600 };
+    },
+    now: () => nowMs,
+  });
+  // Warm the cache, then advance past the interval and fail the refresh.
+  await verifier.verify(makeToken());
+  assert.equal(fetches, 1);
+  nowMs += 60_000;
+  fail = true;
+  await rejectsWithReason(
+    verifier.verify(makeToken({}, { header: { kid: "unknown-1" } })),
+    "jwks-unavailable",
+  );
+  assert.equal(fetches, 2);
+  // The failed attempt counts: next unknown kid rejects without fetching.
+  await rejectsWithReason(
+    verifier.verify(makeToken({}, { header: { kid: "unknown-2" } })),
+    "unknown-kid",
+  );
+  assert.equal(fetches, 2, "failed refresh also starts the interval");
 });
 
 test("firebase-auth: malformed shapes reject as malformed", async () => {
