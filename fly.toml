@@ -18,9 +18,9 @@ primary_region = "iad"
   CAC_DASHBOARD_HOST = "0.0.0.0"
   CAC_DASHBOARD_PORT = "8734"
   CAC_DATA_DIR = "/data"
-  # Production data was re-keyed from the legacy tenant name to the
-  # owner's Firebase uid (ENC-802; see cac-rekey-tenant). Keep this in
-  # sync with the tenant_id rows in events.db or history disappears.
+  # Re-key production data with cac-rekey-tenant before deploying this
+  # config, or history disappears. CAC_TENANT_ID must match the
+  # tenant_id rows in events.db (ENC-802).
   CAC_TENANT_ID = "hbWxQYaTV7WyJ39rLRiq9to9LCu2"
 
 [[mounts]]
