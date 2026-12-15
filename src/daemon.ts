@@ -135,11 +135,57 @@ export class SessionManagementConflictError extends Error {}
 export class EnvManagementConflictError extends Error {}
 export class EnvManagementValidationError extends Error {}
 
+/**
+ * Tenant-partitioned map: an entry is addressed by (tenantId, id), so no
+ * composite string key is ever built and one tenant's entries can be
+ * iterated without scanning other tenants'. Deleting a tenant's last
+ * entry drops its inner map, so empty partitions never accumulate.
+ */
+class TenantScopedMap<V> {
+  private byTenant = new Map<string, Map<string, V>>();
+
+  get(tenantId: string, id: string): V | undefined {
+    return this.byTenant.get(tenantId)?.get(id);
+  }
+
+  set(tenantId: string, id: string, value: V): this {
+    let inner = this.byTenant.get(tenantId);
+    if (!inner) {
+      inner = new Map<string, V>();
+      this.byTenant.set(tenantId, inner);
+    }
+    inner.set(id, value);
+    return this;
+  }
+
+  delete(tenantId: string, id: string): boolean {
+    const inner = this.byTenant.get(tenantId);
+    if (!inner) return false;
+    const deleted = inner.delete(id);
+    if (inner.size === 0) this.byTenant.delete(tenantId);
+    return deleted;
+  }
+
+  has(tenantId: string, id: string): boolean {
+    return this.byTenant.get(tenantId)?.has(id) ?? false;
+  }
+
+  /** Iterate one tenant's `[id, value]` entries only. */
+  *entriesForTenant(tenantId: string): IterableIterator<[string, V]> {
+    const inner = this.byTenant.get(tenantId);
+    if (inner) yield* inner.entries();
+  }
+
+  /** Iterate every value across all tenants (shutdown / boot sweeps). */
+  *values(): IterableIterator<V> {
+    for (const inner of this.byTenant.values()) yield* inner.values();
+  }
+}
+
 export class Daemon {
   readonly store: EventStore;
   readonly broker: Broker;
   readonly pump: EventPump;
-  readonly wake: WakeEngine;
   /**
    * Owner (break-glass) tenant from config. Construction-time identity
    * only: it seeds break-glass principals at transport boundaries and the
@@ -149,11 +195,11 @@ export class Daemon {
   readonly tenantId: string;
   readonly startedAt = new Date().toISOString();
   private providers = new Map<string, ComputeProvider>();
-  private live = new Map<string, LiveSession>();
-  private publishingEnvs = new Map<string, ActivePublish>();
+  private live = new TenantScopedMap<LiveSession>();
+  private publishingEnvs = new TenantScopedMap<ActivePublish>();
   private wakeByTenant = new Map<string, WakeEngine>();
   private wakeWebhookOpts?: WakeWebhookOptions;
-  private envEventChains = new Map<string, Promise<void>>();
+  private envEventChains = new TenantScopedMap<Promise<void>>();
   private bootSweepPromise: Promise<{ reapedVms: number; failedEnvs: string[] }> | null = null;
   private bootstrapTimeoutMs?: number;
   private bootstrapPollIntervalMs?: number;
@@ -161,7 +207,7 @@ export class Daemon {
   private githubOpts: NonNullable<DaemonOptions["github"]>;
   private readonly entitlementGate: EntitlementGate;
   /** Delivered bootstrap-file path per session (shred target at exchange). */
-  private vaultDeliveredPaths = new Map<string, string>();
+  private vaultDeliveredPaths = new TenantScopedMap<string>();
 
   constructor(opts: DaemonOptions) {
     this.tenantId = opts.tenantId ?? DEFAULT_TENANT;
@@ -180,7 +226,7 @@ export class Daemon {
     // first time the tenant appends an event. The owner tenant engine is
     // built here at boot (break-glass construction site); the dispatch
     // subscription creates engines for any other tenant on first append.
-    this.wake = this.wakeForTenant(this.tenantId);
+    this.wakeForTenant(this.tenantId);
     this.store.onAppend((ev) => {
       this.wakeForTenant(ev.tenant_id);
     });
@@ -203,10 +249,6 @@ export class Daemon {
       engine.start();
     }
     return engine;
-  }
-
-  private tenantKey(tenantId: string, id: string): string {
-    return `${tenantId}\0${id}`;
   }
 
   start(): void {
@@ -411,7 +453,7 @@ export class Daemon {
       provisioning: isAsyncBootstrap,
       abortProvisioning: abortController,
     };
-    this.live.set(this.tenantKey(tenantId, session_id), liveEntry);
+    this.live.set(tenantId, session_id, liveEntry);
     agent.emitCreated({
       environment,
       project,
@@ -482,7 +524,7 @@ export class Daemon {
       // canonical tmpfs path, e.g. local) so the exchange can shred
       // that exact file. In-memory only; after a daemon restart the
       // exchange falls back to the canonical path.
-      this.vaultDeliveredPaths.set(this.tenantKey(args.tenantId, args.session_id), delivered);
+      this.vaultDeliveredPaths.set(args.tenantId, args.session_id, delivered);
       return delivered;
     } catch {
       this.store.revokeVaultCredentials(args.tenantId, args.session_id);
@@ -517,7 +559,7 @@ export class Daemon {
       if (signal.aborted || result.aborted) return;
 
       if (result.ok) {
-        if (this.live.get(this.tenantKey(live.tenantId, sessionId)) !== live) return;
+        if (this.live.get(live.tenantId, sessionId) !== live) return;
         // Deferred vault issuance (see createSession): the replay has
         // written and cleaned up its temp script, and the session is
         // still marked provisioning, so the token lands before any
@@ -529,7 +571,7 @@ export class Daemon {
           provider: live.provider,
           providerSession: live.providerSession,
         });
-        if (this.live.get(this.tenantKey(live.tenantId, sessionId)) !== live) return;
+        if (this.live.get(live.tenantId, sessionId) !== live) return;
         live.provisioning = false;
         live.agent.emitEvent("session.state_changed", {
           status: "running",
@@ -557,7 +599,7 @@ export class Daemon {
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
       await live.provider.destroySession(live.providerSession).catch(() => undefined);
-      if (this.live.get(this.tenantKey(live.tenantId, sessionId)) === live) this.live.delete(this.tenantKey(live.tenantId, sessionId));
+      if (this.live.get(live.tenantId, sessionId) === live) this.live.delete(live.tenantId, sessionId);
     } catch (err) {
       if (signal.aborted) return;
       const reason = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
@@ -574,12 +616,12 @@ export class Daemon {
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
       await live.provider.destroySession(live.providerSession).catch(() => undefined);
-      if (this.live.get(this.tenantKey(live.tenantId, sessionId)) === live) this.live.delete(this.tenantKey(live.tenantId, sessionId));
+      if (this.live.get(live.tenantId, sessionId) === live) this.live.delete(live.tenantId, sessionId);
     }
   }
 
   agentFor(sessionId: string, principal: Principal): SessionAgent {
-    const live = this.live.get(this.tenantKey(principal.tenantId, sessionId));
+    const live = this.live.get(principal.tenantId, sessionId);
     if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
     if (live.provisioning) {
       throw new Error(
@@ -591,7 +633,7 @@ export class Daemon {
 
   /** The setup tools operate on setup sessions only — enforced by session kind. */
   private setupSessionFor(sessionId: string, principal: Principal): LiveSession {
-    const live = this.live.get(this.tenantKey(principal.tenantId, sessionId));
+    const live = this.live.get(principal.tenantId, sessionId);
     if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
     if (live.kind !== "setup") {
       throw new Error(
@@ -608,7 +650,7 @@ export class Daemon {
    */
   private resolvePublishSetupSession(sessionId: string, principal: Principal): { environment: string; sessionId: string } {
     const tenantId = principal.tenantId;
-    const live = this.live.get(this.tenantKey(tenantId, sessionId));
+    const live = this.live.get(tenantId, sessionId);
     if (live) {
       if (live.kind !== "setup") {
         throw new Error(
@@ -641,12 +683,12 @@ export class Daemon {
     sessionId: string,
     type: EventType,
     payload: Record<string, unknown>,
+    notPersistedMessage?: string,
   ): Promise<SessionEvent> {
-    const chainKey = this.tenantKey(tenantId, sessionId);
-    const prev = this.envEventChains.get(chainKey) ?? Promise.resolve();
+    const prev = this.envEventChains.get(tenantId, sessionId) ?? Promise.resolve();
     const run = prev.catch(() => undefined).then(async () => {
       let ev: SessionEvent;
-      const live = this.live.get(chainKey);
+      const live = this.live.get(tenantId, sessionId);
       if (live) {
         ev = live.agent.emitEvent(type, payload);
         await live.agent.flushEvents();
@@ -666,16 +708,17 @@ export class Daemon {
       const persisted = this.store
         .getEvents(tenantId, sessionId)
         .some((e) => e.seq === ev.seq && e.type === type);
-      if (!persisted) throw new Error(`${type} event was not persisted (broker delivery failed)`);
+      if (!persisted)
+        throw new Error(notPersistedMessage ?? `${type} event was not persisted (broker delivery failed)`);
       return ev;
     });
     const tail = run.then(
       () => undefined,
       () => undefined,
     );
-    this.envEventChains.set(chainKey, tail);
+    this.envEventChains.set(tenantId, sessionId, tail);
     void tail.then(() => {
-      if (this.envEventChains.get(chainKey) === tail) this.envEventChains.delete(chainKey);
+      if (this.envEventChains.get(tenantId, sessionId) === tail) this.envEventChains.delete(tenantId, sessionId);
     });
     return run;
   }
@@ -720,8 +763,8 @@ export class Daemon {
         );
       }
     }
-    for (const [sid, l] of this.live) {
-      if (l.tenantId === tenantId && l.kind === "setup" && l.environment === name) {
+    for (const [sid, l] of this.live.entriesForTenant(tenantId)) {
+      if (l.kind === "setup" && l.environment === name) {
         throw new Error(`a setup session for environment ${name} is already live (${sid}); publish or stop it first`);
       }
     }
@@ -754,7 +797,7 @@ export class Daemon {
           void this.pump.drain().catch(() => undefined);
         },
       });
-      this.live.set(this.tenantKey(tenantId, session_id), { tenantId, agent, provider, providerSession, kind: "setup", environment: name });
+      this.live.set(tenantId, session_id, { tenantId, agent, provider, providerSession, kind: "setup", environment: name });
       agent.emitCreated({ environment: name, project: name, provider: providerName, kind: "setup" });
       agent.emitEvent("env.setup_started", { environment: name, provider: providerName });
       await agent.flushEvents();
@@ -784,7 +827,7 @@ export class Daemon {
       provider: live.provider.name,
     });
     const envState = this.store.foldEnvironmentState(tenantId, name);
-    if (this.publishingEnvs.has(this.tenantKey(tenantId, name)) || envState?.status === "publishing") {
+    if (this.publishingEnvs.has(tenantId, name) || envState?.status === "publishing") {
       throw new Error(
         `environment ${name} is currently publishing; wait for verification to finish before editing the setup script`,
       );
@@ -864,7 +907,7 @@ export class Daemon {
     const { environment: name } = this.resolvePublishSetupSession(sessionId, principal);
     const envState = this.store.foldEnvironmentState(tenantId, name);
     if (!envState) throw new Error(`unknown environment ${name}`);
-    if (this.publishingEnvs.has(this.tenantKey(tenantId, name)) || envState.status === "publishing") {
+    if (this.publishingEnvs.has(tenantId, name) || envState.status === "publishing") {
       throw new Error(`environment ${name} is already publishing; wait for verification to finish`);
     }
     if (envState.status !== "approved") {
@@ -910,7 +953,7 @@ export class Daemon {
       verifySessionId,
       abortController,
     };
-    this.publishingEnvs.set(this.tenantKey(tenantId, name), activePublish);
+    this.publishingEnvs.set(tenantId, name, activePublish);
 
     try {
       await this.emitEnvEvent(tenantId, sessionId, "env.publish_started", {
@@ -923,7 +966,7 @@ export class Daemon {
         verify_session_id: verifySessionId,
       });
     } catch (err) {
-      if (this.publishingEnvs.get(this.tenantKey(tenantId, name)) === activePublish) this.publishingEnvs.delete(this.tenantKey(tenantId, name));
+      if (this.publishingEnvs.get(tenantId, name) === activePublish) this.publishingEnvs.delete(tenantId, name);
       throw err;
     }
 
@@ -1000,8 +1043,8 @@ export class Daemon {
     };
 
     const releaseLock = (): void => {
-      if (this.publishingEnvs.get(this.tenantKey(tenantId, name)) === activePublish) {
-        this.publishingEnvs.delete(this.tenantKey(tenantId, name));
+      if (this.publishingEnvs.get(tenantId, name) === activePublish) {
+        this.publishingEnvs.delete(tenantId, name);
       }
     };
 
@@ -1173,7 +1216,7 @@ export class Daemon {
     for (const tenantId of tenants) {
       for (const envState of this.store.listEnvironmentStates(tenantId)) {
         if (envState.status !== "publishing") continue;
-        if (this.publishingEnvs.has(this.tenantKey(tenantId, envState.name))) continue;
+        if (this.publishingEnvs.has(tenantId, envState.name)) continue;
         if (!envState.setup_session_id) continue;
         try {
           await this.emitEnvEvent(tenantId, envState.setup_session_id, "env.publish_failed", {
@@ -1290,28 +1333,13 @@ export class Daemon {
       ...(decisionRev !== null ? { script_revision: decisionRev } : {}),
       ...(decisionSha !== null ? { script_sha256: decisionSha } : {}),
     };
-    let ev: SessionEvent;
-    const live = this.live.get(this.tenantKey(tenantId, setupSessionId));
-    if (live) {
-      ev = live.agent.emitEvent(type, payload);
-      await live.agent.flushEvents();
-    } else {
-      ev = {
-        tenant_id: tenantId,
-        session_id: setupSessionId,
-        seq: this.store.lastSeq(tenantId, setupSessionId) + 1,
-        type,
-        ts: new Date().toISOString(),
-        payload,
-      };
-      await this.broker.publish(ev);
-    }
-    await this.pump.drain();
-    const persisted = this.store
-      .getEvents(tenantId, setupSessionId)
-      .some((e) => e.seq === ev.seq && e.type === type);
-    if (!persisted) throw new Error("approval decision was not persisted (broker delivery failed)");
-    return ev;
+    return this.emitEnvEvent(
+      tenantId,
+      setupSessionId,
+      type,
+      payload,
+      "approval decision was not persisted (broker delivery failed)",
+    );
   }
 
   getEnvironmentState(name: string, principal: Principal): EnvironmentState | null {
@@ -1384,39 +1412,23 @@ export class Daemon {
   }
 
   /**
-   * Append one env.* event through the environment's setup-session log:
-   * through the live agent when the setup session is running, otherwise
-   * directly through the broker with the next seq. Verified persisted
-   * before returning. Same shape as appendEnvDecision's append step.
+   * Append one env.* event through the environment's setup-session log
+   * via emitEnvEvent (serialized per setup session, verified persisted
+   * before returning).
    */
-  private async appendEnvCarrierEvent(
+  private appendEnvCarrierEvent(
     tenantId: string,
     setupSessionId: string,
     type: EventType,
     payload: Record<string, unknown>,
   ): Promise<SessionEvent> {
-    let ev: SessionEvent;
-    const live = this.live.get(this.tenantKey(tenantId, setupSessionId));
-    if (live) {
-      ev = live.agent.emitEvent(type, payload);
-      await live.agent.flushEvents();
-    } else {
-      ev = {
-        tenant_id: tenantId,
-        session_id: setupSessionId,
-        seq: this.store.lastSeq(tenantId, setupSessionId) + 1,
-        type,
-        ts: new Date().toISOString(),
-        payload,
-      };
-      await this.broker.publish(ev);
-    }
-    await this.pump.drain();
-    const persisted = this.store
-      .getEvents(tenantId, setupSessionId)
-      .some((e) => e.seq === ev.seq && e.type === type);
-    if (!persisted) throw new Error("environment event was not persisted (broker delivery failed)");
-    return ev;
+    return this.emitEnvEvent(
+      tenantId,
+      setupSessionId,
+      type,
+      payload,
+      "environment event was not persisted (broker delivery failed)",
+    );
   }
 
   /**
@@ -1480,9 +1492,9 @@ export class Daemon {
       throw new VaultAuthError("bootstrap token is invalid, expired, or already exchanged");
     }
     const record = this.store.getSessionRecord(tenantId, sessionId);
-    const live = this.live.get(this.tenantKey(tenantId, sessionId));
-    const deliveredPath = this.vaultDeliveredPaths.get(this.tenantKey(tenantId, sessionId)) ?? vaultBootstrapPath(sessionId);
-    this.vaultDeliveredPaths.delete(this.tenantKey(tenantId, sessionId));
+    const live = this.live.get(tenantId, sessionId);
+    const deliveredPath = this.vaultDeliveredPaths.get(tenantId, sessionId) ?? vaultBootstrapPath(sessionId);
+    this.vaultDeliveredPaths.delete(tenantId, sessionId);
     if (live) {
       await live.providerSession.channel
         .run(`rm -f -- ${deliveredPath}`)
@@ -1615,7 +1627,7 @@ export class Daemon {
     ) {
       throw new EnvDecisionValidationError("publish requires script_revision and script_sha256");
     }
-    if (this.publishingEnvs.has(this.tenantKey(tenantId, name)) || envState.status === "publishing") {
+    if (this.publishingEnvs.has(tenantId, name) || envState.status === "publishing") {
       throw new EnvDecisionConflictError(`environment ${name} is already publishing`);
     }
     if (envState.status !== "approved") {
@@ -1642,11 +1654,11 @@ export class Daemon {
     const envState = this.store.foldEnvironmentState(tenantId, name);
     if (!envState) throw new Error(`unknown environment ${name}`);
     if (archived) {
-      if (this.publishingEnvs.has(this.tenantKey(tenantId, name)) || envState.status === "publishing") {
+      if (this.publishingEnvs.has(tenantId, name) || envState.status === "publishing") {
         throw new EnvManagementConflictError("wait for publish verification to finish before archiving");
       }
-      for (const l of this.live.values()) {
-        if (l.tenantId === tenantId && l.kind === "setup" && l.environment === name) {
+      for (const [, l] of this.live.entriesForTenant(tenantId)) {
+        if (l.kind === "setup" && l.environment === name) {
           throw new EnvManagementConflictError(`stop the active setup session for ${name} before archiving`);
         }
       }
@@ -1668,15 +1680,11 @@ export class Daemon {
   }
 
   isSessionLive(sessionId: string, principal: Principal): boolean {
-    return this.live.has(this.tenantKey(principal.tenantId, sessionId));
+    return this.live.has(principal.tenantId, sessionId);
   }
 
   liveSessionCount(principal: Principal): number {
-    let count = 0;
-    for (const l of this.live.values()) {
-      if (l.tenantId === principal.tenantId) count += 1;
-    }
-    return count;
+    return [...this.live.entriesForTenant(principal.tenantId)].length;
   }
 
   getSessionEvents(sessionId: string, principal: Principal): SessionEvent[] | null {
@@ -1694,7 +1702,7 @@ export class Daemon {
     if (!this.store.sessionExists(tenantId, sessionId)) {
       throw new Error(`unknown session ${sessionId}`);
     }
-    if (this.live.has(this.tenantKey(tenantId, sessionId))) {
+    if (this.live.has(tenantId, sessionId)) {
       await this.stopSession(sessionId, principal);
       const after = this.getState(sessionId, principal);
       return { stopped: true, was_live: true, status: after?.status ?? "stopped" };
@@ -1730,7 +1738,7 @@ export class Daemon {
     const state = this.getState(sessionId, principal)!;
     if (archived) {
       if (
-        this.live.has(this.tenantKey(tenantId, sessionId)) ||
+        this.live.has(tenantId, sessionId) ||
         state.status === "provisioning" ||
         state.status === "running" ||
         state.status === "idle" ||
@@ -1767,24 +1775,24 @@ export class Daemon {
 
   async stopSession(sessionId: string, principal: Principal): Promise<void> {
     const tenantId = principal.tenantId;
-    const live = this.live.get(this.tenantKey(tenantId, sessionId));
+    const live = this.live.get(tenantId, sessionId);
     if (!live) throw new Error(`no live session ${sessionId}`);
     if (live.provisioning && live.abortProvisioning) {
       live.abortProvisioning.abort();
       if (live.provisioningPromise) {
         await live.provisioningPromise.catch(() => undefined);
       }
-      if (!this.live.has(this.tenantKey(live.tenantId, sessionId))) return;
+      if (!this.live.has(live.tenantId, sessionId)) return;
     }
     await live.agent.close();
     live.agent.emitState("stopped");
     await live.agent.flushEvents();
     await this.pump.drain();
     await live.provider.destroySession(live.providerSession);
-    this.live.delete(this.tenantKey(live.tenantId, sessionId));
+    this.live.delete(live.tenantId, sessionId);
     // A stopped session's vault credential dies with it.
     this.store.revokeVaultCredentials(tenantId, sessionId);
-    this.vaultDeliveredPaths.delete(this.tenantKey(tenantId, sessionId));
+    this.vaultDeliveredPaths.delete(tenantId, sessionId);
   }
 
   getState(sessionId: string, principal: Principal): SessionState | null {
@@ -1821,7 +1829,7 @@ export class Daemon {
       throw new Error(`unknown session ${sessionId}`);
     }
     let ev: SessionEvent;
-    const live = this.live.get(this.tenantKey(tenantId, sessionId));
+    const live = this.live.get(tenantId, sessionId);
     if (live) {
       ev = live.agent.emitIntentNote(trimmed);
       await live.agent.flushEvents();
@@ -1857,7 +1865,7 @@ export class Daemon {
     emit: (agent: SessionAgent) => SessionEvent,
   ): Promise<SessionEvent> {
     const tenantId = principal.tenantId;
-    const live = this.live.get(this.tenantKey(tenantId, sessionId));
+    const live = this.live.get(tenantId, sessionId);
     if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
     const ev = emit(live.agent);
     await live.agent.flushEvents();
