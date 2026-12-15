@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
+import { ownerBreakglassPrincipal } from "../src/firebase-auth.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { hashPassword } from "../src/password.js";
@@ -34,8 +35,8 @@ test("dashboard management API: session stop, reconcile, archive/unarchive, even
     const wakeAuthed = { authorization: `Bearer ${wakeToken}`, "content-type": "application/json" };
 
     // 1. Live session -> stop via dashboard -> archive -> unarchive
-    const s1 = await daemon.createSession({ environment: "default", project: "alpha" });
-    const agent1 = daemon.agentFor(s1.session_id);
+    const s1 = await daemon.createSession({ principal: ownerBreakglassPrincipal(daemon.tenantId), environment: "default", project: "alpha" });
+    const agent1 = daemon.agentFor(s1.session_id, ownerBreakglassPrincipal(daemon.tenantId));
     agent1.setTodos([
       { text: "step 1", status: "done" },
       { text: "step 2", status: "in_progress" },
@@ -91,7 +92,7 @@ test("dashboard management API: session stop, reconcile, archive/unarchive, even
     assert.equal(stopBody.ok, true);
     assert.equal(stopBody.was_live, true);
     assert.equal(stopBody.status, "stopped");
-    assert.equal(daemon.isSessionLive(s1.session_id), false);
+    assert.equal(daemon.isSessionLive(s1.session_id, ownerBreakglassPrincipal(daemon.tenantId)), false);
 
     // Stopping again returns 409
     const stopAgain = await fetch(`${base}/api/sessions/${s1.session_id}/stop`, {
@@ -102,13 +103,13 @@ test("dashboard management API: session stop, reconcile, archive/unarchive, even
     await stopAgain.text();
 
     // Archive preserves last_activity_at
-    const beforeArchive = daemon.getState(s1.session_id)!;
+    const beforeArchive = daemon.getState(s1.session_id, ownerBreakglassPrincipal(daemon.tenantId))!;
     const archRes = await fetch(`${base}/api/sessions/${s1.session_id}/archive`, {
       method: "POST",
       headers: authed,
     });
     assert.equal(archRes.status, 201);
-    const afterArchive = daemon.getState(s1.session_id)!;
+    const afterArchive = daemon.getState(s1.session_id, ownerBreakglassPrincipal(daemon.tenantId))!;
     assert.equal(afterArchive.archived, true);
     assert.ok(afterArchive.archived_at);
     assert.equal(afterArchive.last_activity_at, beforeArchive.last_activity_at);
@@ -127,7 +128,7 @@ test("dashboard management API: session stop, reconcile, archive/unarchive, even
       headers: authed,
     });
     assert.equal(unarchRes.status, 201);
-    const afterUnarch = daemon.getState(s1.session_id)!;
+    const afterUnarch = daemon.getState(s1.session_id, ownerBreakglassPrincipal(daemon.tenantId))!;
     assert.equal(afterUnarch.archived, false);
     assert.equal(afterUnarch.archived_at, null);
     assert.equal(afterUnarch.last_activity_at, beforeArchive.last_activity_at);
@@ -159,7 +160,7 @@ test("dashboard management API: session stop, reconcile, archive/unarchive, even
     const recBody = (await reconcileRes.json()) as any;
     assert.equal(recBody.was_live, false);
     assert.equal(recBody.status, "stopped");
-    assert.equal(daemon.getState("stale-orphaned-sess")?.status, "stopped");
+    assert.equal(daemon.getState("stale-orphaned-sess", ownerBreakglassPrincipal(daemon.tenantId))?.status, "stopped");
 
     // Unknown session -> 404
     const missingStop = await fetch(`${base}/api/sessions/does-not-exist/stop`, { method: "POST", headers: authed });
@@ -248,11 +249,11 @@ test("dashboard management API: environment publish, archive/unarchive, and crea
     assert.equal(okPubBody.status, "publishing");
 
     for (let i = 0; i < 200; i++) {
-      const st = daemon.getEnvironmentState("mgmt-env")!;
+      const st = daemon.getEnvironmentState("mgmt-env", ownerBreakglassPrincipal(daemon.tenantId))!;
       if (st.status === "published") break;
       await new Promise((r) => setTimeout(r, 25));
     }
-    assert.equal(daemon.getEnvironmentState("mgmt-env")?.status, "published");
+    assert.equal(daemon.getEnvironmentState("mgmt-env", ownerBreakglassPrincipal(daemon.tenantId))?.status, "published");
 
     // Cannot archive while setup session is still live -> 409
     const archLive = await fetch(`${base}/api/environments/mgmt-env/archive`, { method: "POST", headers: authed });
@@ -269,7 +270,7 @@ test("dashboard management API: environment publish, archive/unarchive, and crea
 
     const archEnv = await fetch(`${base}/api/environments/mgmt-env/archive`, { method: "POST", headers: authed });
     assert.equal(archEnv.status, 201);
-    assert.equal(daemon.getEnvironmentState("mgmt-env")?.archived, true);
+    assert.equal(daemon.getEnvironmentState("mgmt-env", ownerBreakglassPrincipal(daemon.tenantId))?.archived, true);
 
     // Enriched /api/environments/:name includes session_count, live_session_count, setup_session_live
     const envDetail = (await (await fetch(`${base}/api/environments/mgmt-env`, { headers: authed })).json()) as any;
@@ -280,14 +281,14 @@ test("dashboard management API: environment publish, archive/unarchive, and crea
 
     // createSession refuses archived environment
     await assert.rejects(
-      () => daemon.createSession({ environment: "mgmt-env", project: "blocked" }),
+      () => daemon.createSession({ principal: ownerBreakglassPrincipal(daemon.tenantId), environment: "mgmt-env", project: "blocked" }),
       /archived/,
     );
 
     // Unarchive restores usability
     const unarchEnv = await fetch(`${base}/api/environments/mgmt-env/unarchive`, { method: "POST", headers: authed });
     assert.equal(unarchEnv.status, 201);
-    assert.equal(daemon.getEnvironmentState("mgmt-env")?.archived, false);
+    assert.equal(daemon.getEnvironmentState("mgmt-env", ownerBreakglassPrincipal(daemon.tenantId))?.archived, false);
 
     // Route HTML shell serves /environments/:name
     const htmlRes = await fetch(`${base}/environments/mgmt-env`, { headers: authed });

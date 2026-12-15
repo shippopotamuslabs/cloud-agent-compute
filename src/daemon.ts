@@ -37,7 +37,7 @@ import {
   type VaultPullResult,
 } from "./vault.js";
 import { EntitlementGate } from "./entitlement.js";
-import { ownerBreakglassPrincipal, type Principal } from "./firebase-auth.js";
+import { type Principal } from "./firebase-auth.js";
 import type { BootstrapFile, ComputeProvider, ProviderSession } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
 import { SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
@@ -97,6 +97,7 @@ export interface DaemonOptions {
 }
 
 interface LiveSession {
+    tenantId: string;
   agent: SessionAgent;
   provider: ComputeProvider;
   providerSession: ProviderSession;
@@ -109,6 +110,7 @@ interface LiveSession {
 }
 
 interface ActivePublish {
+    tenantId: string;
   environment: string;
   setupSessionId: string;
   verifySessionId: string;
@@ -138,11 +140,19 @@ export class Daemon {
   readonly broker: Broker;
   readonly pump: EventPump;
   readonly wake: WakeEngine;
+  /**
+   * Owner (break-glass) tenant from config. Construction-time identity
+   * only: it seeds break-glass principals at transport boundaries and the
+   * boot sweep. Everyday operations take their tenant from the acting
+   * Principal, never from this field.
+   */
   readonly tenantId: string;
   readonly startedAt = new Date().toISOString();
   private providers = new Map<string, ComputeProvider>();
   private live = new Map<string, LiveSession>();
   private publishingEnvs = new Map<string, ActivePublish>();
+  private wakeByTenant = new Map<string, WakeEngine>();
+  private wakeWebhookOpts?: WakeWebhookOptions;
   private envEventChains = new Map<string, Promise<void>>();
   private bootSweepPromise: Promise<{ reapedVms: number; failedEnvs: string[] }> | null = null;
   private bootstrapTimeoutMs?: number;
@@ -165,8 +175,15 @@ export class Daemon {
     this.pump = new EventPump(this.broker, this.store);
     // Phase 4: the wake engine backfills from the persisted log and then
     // follows newly persisted events, writing durable wake records.
-    this.wake = new WakeEngine(this.store, this.tenantId, opts.wakeWebhook);
-    this.wake.start();
+    this.wakeWebhookOpts = opts.wakeWebhook;
+    // Wake engines are tenant-bound, one per tenant, created lazily the
+    // first time the tenant appends an event. The owner tenant engine is
+    // built here at boot (break-glass construction site); the dispatch
+    // subscription creates engines for any other tenant on first append.
+    this.wake = this.wakeForTenant(this.tenantId);
+    this.store.onAppend((ev) => {
+      this.wakeForTenant(ev.tenant_id);
+    });
     const local = new LocalProvider(
       join(opts.dataDir, "workspaces"),
       opts.localProviderEnabled ?? true,
@@ -176,6 +193,20 @@ export class Daemon {
     this.providers.set(sprites.name, sprites);
     const flyMachines = new FlyMachinesProvider(opts.flyMachines);
     this.providers.set(flyMachines.name, flyMachines);
+  }
+
+  private wakeForTenant(tenantId: string): WakeEngine {
+    let engine = this.wakeByTenant.get(tenantId);
+    if (!engine) {
+      engine = new WakeEngine(this.store, tenantId, this.wakeWebhookOpts);
+      this.wakeByTenant.set(tenantId, engine);
+      engine.start();
+    }
+    return engine;
+  }
+
+  private tenantKey(tenantId: string, id: string): string {
+    return `${tenantId}\0${id}`;
   }
 
   start(): void {
@@ -208,7 +239,7 @@ export class Daemon {
     if (inflight.length > 0) await Promise.allSettled(inflight);
     this.pump.stop();
     await this.pump.drain();
-    this.wake.stop();
+    for (const engine of this.wakeByTenant.values()) engine.stop();
     this.broker.close();
     this.store.close();
   }
@@ -239,11 +270,12 @@ export class Daemon {
     project?: string;
     provider?: string;
     /**
-     * Acting principal for the entitlement gate. Defaults to the owner
-     * break-glass principal for this daemon's tenant (direct library and
-     * stdio callers, the existing local-trust boundary).
+     * Acting principal. Required: the tenant for every store, provider,
+     * outbox, and vault call in this operation comes from it. Transports
+     * supply it (MCP stdio/HTTP, dashboard); direct callers pass a
+     * break-glass principal built at their own boundary.
      */
-    principal?: Principal;
+    principal: Principal;
   }): Promise<{
     session_id: string;
     environment: string;
@@ -254,12 +286,11 @@ export class Daemon {
     /** Guest path of the vault bootstrap token file (path only, never the token), or null when delivery failed. */
     vault_bootstrap_file: string | null;
   }> {
-    // Entitlement gate first, before any VM or provider work. The default
-    // principal is break-glass: constructed here only for direct library
-    // and stdio callers under the existing local-trust boundary. The
-    // session itself is still created under the daemon tenant in this
-    // change; per-request tenant data threading is ENC-801.
-    const principal = args.principal ?? ownerBreakglassPrincipal(this.tenantId);
+    // Entitlement gate first, before any VM or provider work. Every
+    // tenant below comes from the acting principal (ENC-801); no tenant
+    // is read from request arguments or from daemon config.
+    const principal = args.principal;
+    const tenantId = principal.tenantId;
     await this.entitlementGate.assertEntitled(principal);
 
     const environment = args.environment ?? "default";
@@ -272,7 +303,7 @@ export class Daemon {
     let publishedScript: string | null = null;
     let publishedSha: string | null = null;
     let publishedRevision: number | null = null;
-    let env = this.store.getEnvironment(this.tenantId, environment);
+    let env = this.store.getEnvironment(tenantId, environment);
     let providerName: string;
     if (environment === "default") {
       providerName = args.provider ?? env?.provider ?? this.resolveDefaultProvider();
@@ -282,7 +313,7 @@ export class Daemon {
           `unknown environment: ${environment} — named environments are created through the setup flow (env.setup_start) and must be published before use`,
         );
       }
-      const envState = this.store.foldEnvironmentState(this.tenantId, environment);
+      const envState = this.store.foldEnvironmentState(tenantId, environment);
       if (
         !envState ||
         envState.version < 1 ||
@@ -317,8 +348,8 @@ export class Daemon {
     if (!provider.available()) throw new Error(provider.unavailableReason() ?? `provider ${providerName} unavailable`);
 
     if (environment === "default" && !env) {
-      this.store.upsertEnvironment(this.tenantId, environment, providerName);
-      env = this.store.getEnvironment(this.tenantId, environment);
+      this.store.upsertEnvironment(tenantId, environment, providerName);
+      env = this.store.getEnvironment(tenantId, environment);
     }
 
     const session_id = randomUUID();
@@ -326,7 +357,7 @@ export class Daemon {
     const bootstrapFile =
       publishedScript !== null ? makeBootstrapFile(publishedScript, bootstrapNonce) : null;
     const providerSession = await provider.createSession({
-      tenant_id: this.tenantId,
+      tenant_id: tenantId,
       session_id,
       environment,
       project,
@@ -336,7 +367,7 @@ export class Daemon {
     const isAsyncBootstrap = publishedScript !== null && publishedSha !== null && bootstrapFile !== null;
     try {
       this.store.registerSession({
-        tenant_id: this.tenantId,
+        tenant_id: tenantId,
         session_id,
         environment,
         project,
@@ -361,8 +392,8 @@ export class Daemon {
     // that case; delivery completes with provisioning.
     const vaultBootstrapFile = isAsyncBootstrap
       ? vaultBootstrapPath(session_id)
-      : await this.issueVaultBootstrap({ session_id, environment, provider, providerSession });
-    const outbox = new Outbox(this.broker, this.tenantId, session_id);
+      : await this.issueVaultBootstrap({ tenantId, session_id, environment, provider, providerSession });
+    const outbox = new Outbox(this.broker, tenantId, session_id);
     const agent = new SessionAgent(providerSession.channel, outbox, session_id, {
       keepaliveForBackground: Boolean(provider.requiresBackgroundKeepalive),
       onBackgroundProcessesUpdated: () => {
@@ -371,6 +402,7 @@ export class Daemon {
     });
     const abortController = isAsyncBootstrap ? new AbortController() : undefined;
     const liveEntry: LiveSession = {
+      tenantId,
       agent,
       provider,
       providerSession,
@@ -379,7 +411,7 @@ export class Daemon {
       provisioning: isAsyncBootstrap,
       abortProvisioning: abortController,
     };
-    this.live.set(session_id, liveEntry);
+    this.live.set(this.tenantKey(tenantId, session_id), liveEntry);
     agent.emitCreated({
       environment,
       project,
@@ -426,6 +458,7 @@ export class Daemon {
    * never logged, never placed in an event, and never returned here.
    */
   private async issueVaultBootstrap(args: {
+    tenantId: string;
     session_id: string;
     environment: string;
     provider: ComputeProvider;
@@ -433,7 +466,7 @@ export class Daemon {
   }): Promise<string | null> {
     const token = newVaultToken();
     this.store.putVaultBootstrap({
-      tenant_id: this.tenantId,
+      tenant_id: args.tenantId,
       session_id: args.session_id,
       environment: args.environment,
       bootstrap_hash: hashVaultToken(token),
@@ -449,10 +482,10 @@ export class Daemon {
       // canonical tmpfs path, e.g. local) so the exchange can shred
       // that exact file. In-memory only; after a daemon restart the
       // exchange falls back to the canonical path.
-      this.vaultDeliveredPaths.set(args.session_id, delivered);
+      this.vaultDeliveredPaths.set(this.tenantKey(args.tenantId, args.session_id), delivered);
       return delivered;
     } catch {
-      this.store.revokeVaultCredentials(this.tenantId, args.session_id);
+      this.store.revokeVaultCredentials(args.tenantId, args.session_id);
       return null;
     }
   }
@@ -484,18 +517,19 @@ export class Daemon {
       if (signal.aborted || result.aborted) return;
 
       if (result.ok) {
-        if (this.live.get(sessionId) !== live) return;
+        if (this.live.get(this.tenantKey(live.tenantId, sessionId)) !== live) return;
         // Deferred vault issuance (see createSession): the replay has
         // written and cleaned up its temp script, and the session is
         // still marked provisioning, so the token lands before any
         // tool call can run.
         await this.issueVaultBootstrap({
+          tenantId: live.tenantId,
           session_id: sessionId,
           environment,
           provider: live.provider,
           providerSession: live.providerSession,
         });
-        if (this.live.get(sessionId) !== live) return;
+        if (this.live.get(this.tenantKey(live.tenantId, sessionId)) !== live) return;
         live.provisioning = false;
         live.agent.emitEvent("session.state_changed", {
           status: "running",
@@ -523,7 +557,7 @@ export class Daemon {
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
       await live.provider.destroySession(live.providerSession).catch(() => undefined);
-      if (this.live.get(sessionId) === live) this.live.delete(sessionId);
+      if (this.live.get(this.tenantKey(live.tenantId, sessionId)) === live) this.live.delete(this.tenantKey(live.tenantId, sessionId));
     } catch (err) {
       if (signal.aborted) return;
       const reason = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
@@ -540,12 +574,12 @@ export class Daemon {
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
       await live.provider.destroySession(live.providerSession).catch(() => undefined);
-      if (this.live.get(sessionId) === live) this.live.delete(sessionId);
+      if (this.live.get(this.tenantKey(live.tenantId, sessionId)) === live) this.live.delete(this.tenantKey(live.tenantId, sessionId));
     }
   }
 
-  agentFor(sessionId: string): SessionAgent {
-    const live = this.live.get(sessionId);
+  agentFor(sessionId: string, principal: Principal): SessionAgent {
+    const live = this.live.get(this.tenantKey(principal.tenantId, sessionId));
     if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
     if (live.provisioning) {
       throw new Error(
@@ -556,8 +590,8 @@ export class Daemon {
   }
 
   /** The setup tools operate on setup sessions only — enforced by session kind. */
-  private setupSessionFor(sessionId: string): LiveSession {
-    const live = this.live.get(sessionId);
+  private setupSessionFor(sessionId: string, principal: Principal): LiveSession {
+    const live = this.live.get(this.tenantKey(principal.tenantId, sessionId));
     if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
     if (live.kind !== "setup") {
       throw new Error(
@@ -572,8 +606,9 @@ export class Daemon {
    * sessions and for persisted setup sessions whose environment is waiting in
    * `approved` across a daemon restart.
    */
-  private resolvePublishSetupSession(sessionId: string): { environment: string; sessionId: string } {
-    const live = this.live.get(sessionId);
+  private resolvePublishSetupSession(sessionId: string, principal: Principal): { environment: string; sessionId: string } {
+    const tenantId = principal.tenantId;
+    const live = this.live.get(this.tenantKey(tenantId, sessionId));
     if (live) {
       if (live.kind !== "setup") {
         throw new Error(
@@ -582,7 +617,7 @@ export class Daemon {
       }
       return { environment: live.environment, sessionId };
     }
-    const reg = this.store.getSessionRecord(this.tenantId, sessionId);
+    const reg = this.store.getSessionRecord(tenantId, sessionId);
     if (!reg) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
     if (reg.kind !== "setup") {
       throw new Error(
@@ -590,7 +625,7 @@ export class Daemon {
       );
     }
     if (!reg.environment) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
-    const envState = this.store.foldEnvironmentState(this.tenantId, reg.environment);
+    const envState = this.store.foldEnvironmentState(tenantId, reg.environment);
     if (!envState || envState.setup_session_id !== sessionId) {
       throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
     }
@@ -602,23 +637,25 @@ export class Daemon {
    * sessionId so background verification and boot sweeps never collide on seq.
    */
   private emitEnvEvent(
+    tenantId: string,
     sessionId: string,
     type: EventType,
     payload: Record<string, unknown>,
   ): Promise<SessionEvent> {
-    const prev = this.envEventChains.get(sessionId) ?? Promise.resolve();
+    const chainKey = this.tenantKey(tenantId, sessionId);
+    const prev = this.envEventChains.get(chainKey) ?? Promise.resolve();
     const run = prev.catch(() => undefined).then(async () => {
       let ev: SessionEvent;
-      const live = this.live.get(sessionId);
+      const live = this.live.get(chainKey);
       if (live) {
         ev = live.agent.emitEvent(type, payload);
         await live.agent.flushEvents();
       } else {
         await this.pump.drain();
         ev = {
-          tenant_id: this.tenantId,
+          tenant_id: tenantId,
           session_id: sessionId,
-          seq: this.store.lastSeq(this.tenantId, sessionId) + 1,
+          seq: this.store.lastSeq(tenantId, sessionId) + 1,
           type,
           ts: new Date().toISOString(),
           payload,
@@ -627,7 +664,7 @@ export class Daemon {
       }
       await this.pump.drain();
       const persisted = this.store
-        .getEvents(this.tenantId, sessionId)
+        .getEvents(tenantId, sessionId)
         .some((e) => e.seq === ev.seq && e.type === type);
       if (!persisted) throw new Error(`${type} event was not persisted (broker delivery failed)`);
       return ev;
@@ -636,9 +673,9 @@ export class Daemon {
       () => undefined,
       () => undefined,
     );
-    this.envEventChains.set(sessionId, tail);
+    this.envEventChains.set(chainKey, tail);
     void tail.then(() => {
-      if (this.envEventChains.get(sessionId) === tail) this.envEventChains.delete(sessionId);
+      if (this.envEventChains.get(chainKey) === tail) this.envEventChains.delete(chainKey);
     });
     return run;
   }
@@ -650,15 +687,18 @@ export class Daemon {
    * (no checkpoint restored, no project tooling assumptions) whose session
    * carries the environment's env.* lifecycle events.
    *
-   * Not entitlement-gated in ENC-800: spend-gate threading for setup and
-   * env operations lands with per-request tenant threading (ENC-801).
+   * Entitlement-gated like session.create (ENC-801): a setup session
+   * spends provider resources under the acting principal's tenant.
    */
   async startSetupSession(args: {
     environment: string;
     provider?: string;
+    principal: Principal;
   }): Promise<{ session_id: string; environment: string; provider: string }> {
+    const tenantId = args.principal.tenantId;
+    await this.entitlementGate.assertEntitled(args.principal);
     const name = validateEnvironmentName(args.environment);
-    const existingEnv = this.store.getEnvironment(this.tenantId, name);
+    const existingEnv = this.store.getEnvironment(tenantId, name);
     if (existingEnv && args.provider && args.provider !== existingEnv.provider) {
       throw new Error(
         `environment ${name} belongs to provider ${existingEnv.provider}, not ${args.provider}`,
@@ -670,7 +710,7 @@ export class Daemon {
     if (!provider.available()) throw new Error(provider.unavailableReason() ?? `provider ${providerName} unavailable`);
 
     if (existingEnv) {
-      const envState = this.store.foldEnvironmentState(this.tenantId, name);
+      const envState = this.store.foldEnvironmentState(tenantId, name);
       if (
         envState &&
         (envState.status === "pending_approval" || envState.status === "approved" || envState.status === "publishing")
@@ -681,24 +721,24 @@ export class Daemon {
       }
     }
     for (const [sid, l] of this.live) {
-      if (l.kind === "setup" && l.environment === name) {
+      if (l.tenantId === tenantId && l.kind === "setup" && l.environment === name) {
         throw new Error(`a setup session for environment ${name} is already live (${sid}); publish or stop it first`);
       }
     }
 
     const session_id = randomUUID();
     const providerSession = await provider.createSession({
-      tenant_id: this.tenantId,
+      tenant_id: tenantId,
       session_id,
       environment: name,
       project: name,
     });
     try {
       if (!existingEnv) {
-        this.store.upsertEnvironment(this.tenantId, name, providerName);
+        this.store.upsertEnvironment(tenantId, name, providerName);
       }
       this.store.registerSession({
-        tenant_id: this.tenantId,
+        tenant_id: tenantId,
         session_id,
         environment: name,
         project: name,
@@ -707,14 +747,14 @@ export class Daemon {
         workdir: providerSession.channel.workdir,
         kind: "setup",
       });
-      const outbox = new Outbox(this.broker, this.tenantId, session_id);
+      const outbox = new Outbox(this.broker, tenantId, session_id);
       const agent = new SessionAgent(providerSession.channel, outbox, session_id, {
         keepaliveForBackground: Boolean(provider.requiresBackgroundKeepalive),
         onBackgroundProcessesUpdated: () => {
           void this.pump.drain().catch(() => undefined);
         },
       });
-      this.live.set(session_id, { agent, provider, providerSession, kind: "setup", environment: name });
+      this.live.set(this.tenantKey(tenantId, session_id), { tenantId, agent, provider, providerSession, kind: "setup", environment: name });
       agent.emitCreated({ environment: name, project: name, provider: providerName, kind: "setup" });
       agent.emitEvent("env.setup_started", { environment: name, provider: providerName });
       await agent.flushEvents();
@@ -730,19 +770,21 @@ export class Daemon {
   async setEnvScript(
     sessionId: string,
     script: string,
+    principal: Principal,
   ): Promise<{ environment: string; script_revision: number; script_sha256: string; status: string }> {
-    const live = this.setupSessionFor(sessionId);
+    const tenantId = principal.tenantId;
+    const live = this.setupSessionFor(sessionId, principal);
     if (typeof script !== "string" || script.trim().length === 0) throw new Error("setup script is required");
     const name = live.environment;
     assertScriptHasNoSecrets(script);
     validateSetupScriptSize(script, {
-      tenantId: this.tenantId,
+      tenantId: tenantId,
       sessionId,
       environment: name,
       provider: live.provider.name,
     });
-    const envState = this.store.foldEnvironmentState(this.tenantId, name);
-    if (this.publishingEnvs.has(name) || envState?.status === "publishing") {
+    const envState = this.store.foldEnvironmentState(tenantId, name);
+    if (this.publishingEnvs.has(this.tenantKey(tenantId, name)) || envState?.status === "publishing") {
       throw new Error(
         `environment ${name} is currently publishing; wait for verification to finish before editing the setup script`,
       );
@@ -757,17 +799,19 @@ export class Daemon {
     });
     await live.agent.flushEvents();
     await this.pump.drain();
-    this.store.updateEnvironmentScript(this.tenantId, name, script);
+    this.store.updateEnvironmentScript(tenantId, name, script);
     return { environment: name, script_revision: revision, script_sha256, status: "draft" };
   }
 
   /** Mark the environment pending_approval with the current script attached. */
   async requestEnvApproval(
     sessionId: string,
+    principal: Principal,
   ): Promise<{ environment: string; status: string; script_revision: number; script_sha256: string }> {
-    const live = this.setupSessionFor(sessionId);
+    const tenantId = principal.tenantId;
+    const live = this.setupSessionFor(sessionId, principal);
     const name = live.environment;
-    const envState = this.store.foldEnvironmentState(this.tenantId, name);
+    const envState = this.store.foldEnvironmentState(tenantId, name);
     if (!envState || envState.current_script === null) {
       throw new Error(`environment ${name} has no setup script yet; call env.set_script first`);
     }
@@ -776,7 +820,7 @@ export class Daemon {
     }
     assertScriptHasNoSecrets(envState.current_script);
     validateSetupScriptSize(envState.current_script, {
-      tenantId: this.tenantId,
+      tenantId: tenantId,
       sessionId,
       environment: name,
       provider: live.provider.name,
@@ -807,7 +851,7 @@ export class Daemon {
    * outcome and emits either `env.published` or `env.publish_failed` once,
    * waking the driver through the WakeEngine.
    */
-  async publishEnvironment(sessionId: string): Promise<{
+  async publishEnvironment(sessionId: string, principal: Principal): Promise<{
     environment: string;
     target_version: number;
     status: "publishing";
@@ -816,10 +860,11 @@ export class Daemon {
     script_revision: number;
     script_sha256: string;
   }> {
-    const { environment: name } = this.resolvePublishSetupSession(sessionId);
-    const envState = this.store.foldEnvironmentState(this.tenantId, name);
+    const tenantId = principal.tenantId;
+    const { environment: name } = this.resolvePublishSetupSession(sessionId, principal);
+    const envState = this.store.foldEnvironmentState(tenantId, name);
     if (!envState) throw new Error(`unknown environment ${name}`);
-    if (this.publishingEnvs.has(name) || envState.status === "publishing") {
+    if (this.publishingEnvs.has(this.tenantKey(tenantId, name)) || envState.status === "publishing") {
       throw new Error(`environment ${name} is already publishing; wait for verification to finish`);
     }
     if (envState.status !== "approved") {
@@ -832,7 +877,7 @@ export class Daemon {
     }
     assertScriptHasNoSecrets(envState.current_script);
     validateSetupScriptSize(envState.current_script, {
-      tenantId: this.tenantId,
+      tenantId: tenantId,
       sessionId,
       environment: name,
       provider: envState.provider,
@@ -859,15 +904,16 @@ export class Daemon {
     const abortController = new AbortController();
 
     const activePublish: ActivePublish = {
+      tenantId,
       environment: name,
       setupSessionId: sessionId,
       verifySessionId,
       abortController,
     };
-    this.publishingEnvs.set(name, activePublish);
+    this.publishingEnvs.set(this.tenantKey(tenantId, name), activePublish);
 
     try {
-      await this.emitEnvEvent(sessionId, "env.publish_started", {
+      await this.emitEnvEvent(tenantId, sessionId, "env.publish_started", {
         environment: name,
         provider: envState.provider,
         target_version: targetVersion,
@@ -877,11 +923,12 @@ export class Daemon {
         verify_session_id: verifySessionId,
       });
     } catch (err) {
-      if (this.publishingEnvs.get(name) === activePublish) this.publishingEnvs.delete(name);
+      if (this.publishingEnvs.get(this.tenantKey(tenantId, name)) === activePublish) this.publishingEnvs.delete(this.tenantKey(tenantId, name));
       throw err;
     }
 
     activePublish.promise = this.runPublishVerification({
+      tenantId,
       activePublish,
       name,
       setupSessionId: sessionId,
@@ -909,6 +956,7 @@ export class Daemon {
   }
 
   private async runPublishVerification(args: {
+    tenantId: string;
     activePublish: ActivePublish;
     name: string;
     setupSessionId: string;
@@ -924,6 +972,7 @@ export class Daemon {
     signal: AbortSignal;
   }): Promise<void> {
     const {
+      tenantId,
       activePublish,
       name,
       setupSessionId,
@@ -951,8 +1000,8 @@ export class Daemon {
     };
 
     const releaseLock = (): void => {
-      if (this.publishingEnvs.get(name) === activePublish) {
-        this.publishingEnvs.delete(name);
+      if (this.publishingEnvs.get(this.tenantKey(tenantId, name)) === activePublish) {
+        this.publishingEnvs.delete(this.tenantKey(tenantId, name));
       }
     };
 
@@ -966,7 +1015,7 @@ export class Daemon {
       outcomeEmitted = true;
       await destroyVerifySessionOnce();
       releaseLock();
-      await this.emitEnvEvent(setupSessionId, "env.publish_failed", {
+      await this.emitEnvEvent(tenantId, setupSessionId, "env.publish_failed", {
         environment: name,
         provider: providerName,
         script_revision: scriptRevision,
@@ -991,7 +1040,7 @@ export class Daemon {
       }
 
       verifySession = await provider.createSession({
-        tenant_id: this.tenantId,
+        tenant_id: tenantId,
         session_id: verifySessionId,
         environment: name,
         project: `${name}-verify`,
@@ -1047,7 +1096,7 @@ export class Daemon {
       outcomeEmitted = true;
       await destroyVerifySessionOnce();
       releaseLock();
-      await this.emitEnvEvent(setupSessionId, "env.published", {
+      await this.emitEnvEvent(tenantId, setupSessionId, "env.published", {
         environment: name,
         version: targetVersion,
         script,
@@ -1083,60 +1132,69 @@ export class Daemon {
       if (pub.verifyProviderRef) activeRefs.add(pub.verifyProviderRef);
     }
 
+    // Boot sweep covers the owner tenant plus every tenant with rows in
+    // the store (discovered from the store, never configured per tenant).
+    // Verification VM names embed the tenant (cac-<tenant>-verify-*), so
+    // the reap stays per tenant.
+    const tenants = [...new Set([this.tenantId, ...this.store.listTenants()])];
     let reapedVms = 0;
-    for (const provider of this.providers.values()) {
-      if (!provider.available() || !provider.listVerificationVms || !provider.destroyByRef) continue;
-      let vms;
-      try {
-        vms = await provider.listVerificationVms(this.tenantId);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (!msg.includes("HTTP 404")) {
-          process.stderr.write(`[cac] boot sweep: failed to list ${provider.name} verification VMs: ${msg}\n`);
-        }
-        continue;
-      }
-      for (const vm of vms) {
-        if (activeRefs.has(vm.provider_ref)) continue;
+    for (const tenantId of tenants) {
+      for (const provider of this.providers.values()) {
+        if (!provider.available() || !provider.listVerificationVms || !provider.destroyByRef) continue;
+        let vms;
         try {
-          await provider.destroyByRef(vm.provider_ref);
-          reapedVms += 1;
-          process.stderr.write(
-            `[cac] boot sweep: reaped orphaned verification VM (${provider.name}: ${vm.label ?? vm.provider_ref})\n`,
-          );
+          vms = await provider.listVerificationVms(tenantId);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          process.stderr.write(
-            `[cac] boot sweep: failed to reap ${provider.name} verification VM ${vm.provider_ref}: ${msg}\n`,
-          );
+          if (!msg.includes("HTTP 404")) {
+            process.stderr.write(`[cac] boot sweep: failed to list ${provider.name} verification VMs: ${msg}\n`);
+          }
+          continue;
+        }
+        for (const vm of vms) {
+          if (activeRefs.has(vm.provider_ref)) continue;
+          try {
+            await provider.destroyByRef(vm.provider_ref);
+            reapedVms += 1;
+            process.stderr.write(
+              `[cac] boot sweep: reaped orphaned verification VM (${provider.name}: ${vm.label ?? vm.provider_ref})\n`,
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            process.stderr.write(
+              `[cac] boot sweep: failed to reap ${provider.name} verification VM ${vm.provider_ref}: ${msg}\n`,
+            );
+          }
         }
       }
     }
 
     const failedEnvs: string[] = [];
-    for (const envState of this.store.listEnvironmentStates(this.tenantId)) {
-      if (envState.status !== "publishing") continue;
-      if (this.publishingEnvs.has(envState.name)) continue;
-      if (!envState.setup_session_id) continue;
-      try {
-        await this.emitEnvEvent(envState.setup_session_id, "env.publish_failed", {
-          environment: envState.name,
-          provider: envState.publishing?.provider ?? envState.provider,
-          script_revision:
-            envState.publishing?.script_revision ?? envState.approved_script_revision ?? envState.script_revision,
-          script_sha256:
-            envState.publishing?.script_sha256 ?? envState.approved_script_sha256 ?? envState.script_sha256,
-          verify_session_id: envState.publishing?.verify_session_id ?? null,
-          error: "publish verification interrupted by daemon restart",
-          exit_code: null,
-          duration_ms: null,
-          timed_out: false,
-          orphaned_on_boot: true,
-        });
-        failedEnvs.push(envState.name);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        process.stderr.write(`[cac] boot sweep: failed to fail stuck publish for ${envState.name}: ${msg}\n`);
+    for (const tenantId of tenants) {
+      for (const envState of this.store.listEnvironmentStates(tenantId)) {
+        if (envState.status !== "publishing") continue;
+        if (this.publishingEnvs.has(this.tenantKey(tenantId, envState.name))) continue;
+        if (!envState.setup_session_id) continue;
+        try {
+          await this.emitEnvEvent(tenantId, envState.setup_session_id, "env.publish_failed", {
+            environment: envState.name,
+            provider: envState.publishing?.provider ?? envState.provider,
+            script_revision:
+              envState.publishing?.script_revision ?? envState.approved_script_revision ?? envState.script_revision,
+            script_sha256:
+              envState.publishing?.script_sha256 ?? envState.approved_script_sha256 ?? envState.script_sha256,
+            verify_session_id: envState.publishing?.verify_session_id ?? null,
+            error: "publish verification interrupted by daemon restart",
+            exit_code: null,
+            duration_ms: null,
+            timed_out: false,
+            orphaned_on_boot: true,
+          });
+          failedEnvs.push(envState.name);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          process.stderr.write(`[cac] boot sweep: failed to fail stuck publish for ${envState.name}: ${msg}\n`);
+        }
       }
     }
 
@@ -1155,9 +1213,11 @@ export class Daemon {
   async appendEnvDecision(
     name: string,
     decision: "approved" | "rejected",
-    expected?: { script_revision?: number; script_sha256?: string },
+    expected: { script_revision?: number; script_sha256?: string } | undefined,
+    principal: Principal,
   ): Promise<SessionEvent> {
-    const envState = this.store.foldEnvironmentState(this.tenantId, name);
+    const tenantId = principal.tenantId;
+    const envState = this.store.foldEnvironmentState(tenantId, name);
     if (!envState) throw new Error(`unknown environment ${name}`);
 
     let decisionRev: number | null = envState.pending_script_revision;
@@ -1231,15 +1291,15 @@ export class Daemon {
       ...(decisionSha !== null ? { script_sha256: decisionSha } : {}),
     };
     let ev: SessionEvent;
-    const live = this.live.get(setupSessionId);
+    const live = this.live.get(this.tenantKey(tenantId, setupSessionId));
     if (live) {
       ev = live.agent.emitEvent(type, payload);
       await live.agent.flushEvents();
     } else {
       ev = {
-        tenant_id: this.tenantId,
+        tenant_id: tenantId,
         session_id: setupSessionId,
-        seq: this.store.lastSeq(this.tenantId, setupSessionId) + 1,
+        seq: this.store.lastSeq(tenantId, setupSessionId) + 1,
         type,
         ts: new Date().toISOString(),
         payload,
@@ -1248,21 +1308,23 @@ export class Daemon {
     }
     await this.pump.drain();
     const persisted = this.store
-      .getEvents(this.tenantId, setupSessionId)
+      .getEvents(tenantId, setupSessionId)
       .some((e) => e.seq === ev.seq && e.type === type);
     if (!persisted) throw new Error("approval decision was not persisted (broker delivery failed)");
     return ev;
   }
 
-  getEnvironmentState(name: string): EnvironmentState | null {
-    const state = this.store.foldEnvironmentState(this.tenantId, name);
+  getEnvironmentState(name: string, principal: Principal): EnvironmentState | null {
+    const tenantId = principal.tenantId;
+    const state = this.store.foldEnvironmentState(tenantId, name);
     if (state) state.vault_secret_names = this.listVaultSecretNames();
     return state;
   }
 
-  listEnvironmentStates(): EnvironmentState[] {
+  listEnvironmentStates(principal: Principal): EnvironmentState[] {
+    const tenantId = principal.tenantId;
     const names = this.listVaultSecretNames();
-    return this.store.listEnvironmentStates(this.tenantId).map((s) => {
+    return this.store.listEnvironmentStates(tenantId).map((s) => {
       s.vault_secret_names = names;
       return s;
     });
@@ -1288,8 +1350,10 @@ export class Daemon {
     environment: string,
     secretName: string,
     bound: boolean,
+    principal: Principal,
   ): Promise<{ environment: string; secret_name: string; bound: boolean; changed: boolean }> {
-    const envState = this.store.foldEnvironmentState(this.tenantId, environment);
+    const tenantId = principal.tenantId;
+    const envState = this.store.foldEnvironmentState(tenantId, environment);
     if (!envState) throw new Error(`unknown environment ${environment}`);
     if (!isVaultSecretName(secretName)) {
       throw new VaultValidationError(
@@ -1311,7 +1375,7 @@ export class Daemon {
       throw new Error(`environment ${environment} has no setup session to carry the binding event`);
     }
     const type = bound ? ("env.secret_bound" as const) : ("env.secret_unbound" as const);
-    await this.appendEnvCarrierEvent(setupSessionId, type, {
+    await this.appendEnvCarrierEvent(tenantId, setupSessionId, type, {
       environment,
       secret_name: secretName,
       source: "dashboard",
@@ -1326,20 +1390,21 @@ export class Daemon {
    * before returning. Same shape as appendEnvDecision's append step.
    */
   private async appendEnvCarrierEvent(
+    tenantId: string,
     setupSessionId: string,
     type: EventType,
     payload: Record<string, unknown>,
   ): Promise<SessionEvent> {
     let ev: SessionEvent;
-    const live = this.live.get(setupSessionId);
+    const live = this.live.get(this.tenantKey(tenantId, setupSessionId));
     if (live) {
       ev = live.agent.emitEvent(type, payload);
       await live.agent.flushEvents();
     } else {
       ev = {
-        tenant_id: this.tenantId,
+        tenant_id: tenantId,
         session_id: setupSessionId,
-        seq: this.store.lastSeq(this.tenantId, setupSessionId) + 1,
+        seq: this.store.lastSeq(tenantId, setupSessionId) + 1,
         type,
         ts: new Date().toISOString(),
         payload,
@@ -1348,7 +1413,7 @@ export class Daemon {
     }
     await this.pump.drain();
     const persisted = this.store
-      .getEvents(this.tenantId, setupSessionId)
+      .getEvents(tenantId, setupSessionId)
       .some((e) => e.seq === ev.seq && e.type === type);
     if (!persisted) throw new Error("environment event was not persisted (broker delivery failed)");
     return ev;
@@ -1365,6 +1430,38 @@ export class Daemon {
   async exchangeVaultBootstrap(
     sessionId: string,
     bootstrapToken: string,
+    principal: Principal,
+  ): Promise<{ session_id: string; environment: string; credential: string }> {
+    return this.exchangeVaultBootstrapForTenant(principal.tenantId, sessionId, bootstrapToken);
+  }
+
+  /**
+   * HTTP vault exchange entry: the session bootstrap token is the
+   * credential and its store row carries the tenant, so the tenant is
+   * resolved from the row and the exchange then runs tenant-scoped
+   * exactly as the principal form. Unknown tokens fail identically.
+   */
+  async exchangeVaultBootstrapByToken(
+    sessionId: string,
+    bootstrapToken: string,
+  ): Promise<{ session_id: string; environment: string; credential: string }> {
+    if (typeof sessionId !== "string" || sessionId === "") {
+      throw new VaultValidationError("session_id is required");
+    }
+    if (typeof bootstrapToken !== "string" || bootstrapToken === "") {
+      throw new VaultValidationError("bootstrap token is required");
+    }
+    const tenantId = this.store.findVaultBootstrapTenant(sessionId, hashVaultToken(bootstrapToken));
+    if (!tenantId) {
+      throw new VaultAuthError("bootstrap token is invalid, expired, or already exchanged");
+    }
+    return this.exchangeVaultBootstrapForTenant(tenantId, sessionId, bootstrapToken);
+  }
+
+  private async exchangeVaultBootstrapForTenant(
+    tenantId: string,
+    sessionId: string,
+    bootstrapToken: string,
   ): Promise<{ session_id: string; environment: string; credential: string }> {
     if (typeof sessionId !== "string" || sessionId === "") {
       throw new VaultValidationError("session_id is required");
@@ -1374,7 +1471,7 @@ export class Daemon {
     }
     const credential = newVaultToken();
     const exchanged = this.store.exchangeVaultBootstrap(
-      this.tenantId,
+      tenantId,
       sessionId,
       hashVaultToken(bootstrapToken),
       hashVaultToken(credential),
@@ -1382,10 +1479,10 @@ export class Daemon {
     if (!exchanged) {
       throw new VaultAuthError("bootstrap token is invalid, expired, or already exchanged");
     }
-    const record = this.store.getSessionRecord(this.tenantId, sessionId);
-    const live = this.live.get(sessionId);
-    const deliveredPath = this.vaultDeliveredPaths.get(sessionId) ?? vaultBootstrapPath(sessionId);
-    this.vaultDeliveredPaths.delete(sessionId);
+    const record = this.store.getSessionRecord(tenantId, sessionId);
+    const live = this.live.get(this.tenantKey(tenantId, sessionId));
+    const deliveredPath = this.vaultDeliveredPaths.get(this.tenantKey(tenantId, sessionId)) ?? vaultBootstrapPath(sessionId);
+    this.vaultDeliveredPaths.delete(this.tenantKey(tenantId, sessionId));
     if (live) {
       await live.providerSession.channel
         .run(`rm -f -- ${deliveredPath}`)
@@ -1406,16 +1503,35 @@ export class Daemon {
    * instead. Values are read from the daemon's environment at pull time
    * and are never logged or persisted by this path.
    */
-  async pullVaultSecrets(credential: string): Promise<VaultPullResult> {
+  async pullVaultSecrets(credential: string, principal: Principal): Promise<VaultPullResult> {
+    return this.pullVaultSecretsForTenant(principal.tenantId, credential);
+  }
+
+  /**
+   * HTTP vault pull entry: the session credential is the credential and
+   * its store row carries the tenant, so the tenant is resolved from the
+   * row and the pull then runs tenant-scoped exactly as the principal
+   * form. Unknown credentials fail identically.
+   */
+  async pullVaultSecretsByCredential(credential: string): Promise<VaultPullResult> {
     if (typeof credential !== "string" || credential === "") {
       throw new VaultAuthError("session credential is required");
     }
-    const resolved = this.store.getVaultCredential(this.tenantId, hashVaultToken(credential));
+    const tenantId = this.store.getVaultCredentialTenant(hashVaultToken(credential));
+    if (!tenantId) throw new VaultAuthError("session credential is invalid or revoked");
+    return this.pullVaultSecretsForTenant(tenantId, credential);
+  }
+
+  private async pullVaultSecretsForTenant(tenantId: string, credential: string): Promise<VaultPullResult> {
+    if (typeof credential !== "string" || credential === "") {
+      throw new VaultAuthError("session credential is required");
+    }
+    const resolved = this.store.getVaultCredential(tenantId, hashVaultToken(credential));
     if (!resolved) throw new VaultAuthError("session credential is invalid or revoked");
-    const record = this.store.getSessionRecord(this.tenantId, resolved.session_id);
+    const record = this.store.getSessionRecord(tenantId, resolved.session_id);
     if (!record) throw new VaultAuthError("session credential is invalid or revoked");
     const environment = record.environment ?? "default";
-    const envState = this.store.foldEnvironmentState(this.tenantId, environment);
+    const envState = this.store.foldEnvironmentState(tenantId, environment);
     const bound = envState?.vault_secrets ?? [];
 
     const result: VaultPullResult = {
@@ -1480,9 +1596,11 @@ export class Daemon {
   /** Publish an approved environment from the dashboard, bound to expected revision + sha256. */
   async publishEnvironmentFromDashboard(
     name: string,
-    expected?: { script_revision?: number; script_sha256?: string },
+    expected: { script_revision?: number; script_sha256?: string } | undefined,
+    principal: Principal,
   ) {
-    const envState = this.store.foldEnvironmentState(this.tenantId, name);
+    const tenantId = principal.tenantId;
+    const envState = this.store.foldEnvironmentState(tenantId, name);
     if (!envState) throw new Error(`unknown environment ${name}`);
     if (envState.archived) {
       throw new EnvManagementConflictError("unarchive this environment before publishing");
@@ -1497,7 +1615,7 @@ export class Daemon {
     ) {
       throw new EnvDecisionValidationError("publish requires script_revision and script_sha256");
     }
-    if (this.publishingEnvs.has(name) || envState.status === "publishing") {
+    if (this.publishingEnvs.has(this.tenantKey(tenantId, name)) || envState.status === "publishing") {
       throw new EnvDecisionConflictError(`environment ${name} is already publishing`);
     }
     if (envState.status !== "approved") {
@@ -1512,22 +1630,23 @@ export class Daemon {
     if (!envState.setup_session_id) {
       throw new Error(`environment ${name} has no setup session`);
     }
-    return await this.publishEnvironment(envState.setup_session_id);
+    return await this.publishEnvironment(envState.setup_session_id, principal);
   }
 
   /** Archive or unarchive a named environment via an append-only env.* event. */
-  async setEnvironmentArchived(name: string, archived: boolean): Promise<SessionEvent> {
+  async setEnvironmentArchived(name: string, archived: boolean, principal: Principal): Promise<SessionEvent> {
+    const tenantId = principal.tenantId;
     if (name === "default") {
       throw new EnvManagementValidationError("the default environment cannot be archived");
     }
-    const envState = this.store.foldEnvironmentState(this.tenantId, name);
+    const envState = this.store.foldEnvironmentState(tenantId, name);
     if (!envState) throw new Error(`unknown environment ${name}`);
     if (archived) {
-      if (this.publishingEnvs.has(name) || envState.status === "publishing") {
+      if (this.publishingEnvs.has(this.tenantKey(tenantId, name)) || envState.status === "publishing") {
         throw new EnvManagementConflictError("wait for publish verification to finish before archiving");
       }
       for (const l of this.live.values()) {
-        if (l.kind === "setup" && l.environment === name) {
+        if (l.tenantId === tenantId && l.kind === "setup" && l.environment === name) {
           throw new EnvManagementConflictError(`stop the active setup session for ${name} before archiving`);
         }
       }
@@ -1542,46 +1661,53 @@ export class Daemon {
     if (!envState.setup_session_id) {
       throw new EnvManagementValidationError(`environment ${name} has no setup session to record archive state`);
     }
-    return await this.emitEnvEvent(envState.setup_session_id, archived ? "env.archived" : "env.unarchived", {
+    return await this.emitEnvEvent(tenantId, envState.setup_session_id, archived ? "env.archived" : "env.unarchived", {
       environment: name,
       source: "dashboard",
     });
   }
 
-  isSessionLive(sessionId: string): boolean {
-    return this.live.has(sessionId);
+  isSessionLive(sessionId: string, principal: Principal): boolean {
+    return this.live.has(this.tenantKey(principal.tenantId, sessionId));
   }
 
-  liveSessionCount(): number {
-    return this.live.size;
+  liveSessionCount(principal: Principal): number {
+    let count = 0;
+    for (const l of this.live.values()) {
+      if (l.tenantId === principal.tenantId) count += 1;
+    }
+    return count;
   }
 
-  getSessionEvents(sessionId: string): SessionEvent[] | null {
-    if (!this.store.sessionExists(this.tenantId, sessionId)) return null;
-    return this.store.getEvents(this.tenantId, sessionId);
+  getSessionEvents(sessionId: string, principal: Principal): SessionEvent[] | null {
+    const tenantId = principal.tenantId;
+    if (!this.store.sessionExists(tenantId, sessionId)) return null;
+    return this.store.getEvents(tenantId, sessionId);
   }
 
   /** Stop a live session (tearing down its VM) or reconcile a non-live active session to stopped. */
   async stopSessionFromDashboard(
     sessionId: string,
+    principal: Principal,
   ): Promise<{ stopped: true; was_live: boolean; status: SessionStatus }> {
-    if (!this.store.sessionExists(this.tenantId, sessionId)) {
+    const tenantId = principal.tenantId;
+    if (!this.store.sessionExists(tenantId, sessionId)) {
       throw new Error(`unknown session ${sessionId}`);
     }
-    if (this.live.has(sessionId)) {
-      await this.stopSession(sessionId);
-      const after = this.getState(sessionId);
+    if (this.live.has(this.tenantKey(tenantId, sessionId))) {
+      await this.stopSession(sessionId, principal);
+      const after = this.getState(sessionId, principal);
       return { stopped: true, was_live: true, status: after?.status ?? "stopped" };
     }
-    const state = this.getState(sessionId)!;
+    const state = this.getState(sessionId, principal)!;
     if (state.status === "done" || state.status === "failed" || state.status === "stopped") {
       throw new SessionManagementConflictError(`session ${sessionId} is already ${state.status}`);
     }
     await this.pump.drain();
     const ev: SessionEvent = {
-      tenant_id: this.tenantId,
+      tenant_id: tenantId,
       session_id: sessionId,
-      seq: this.store.lastSeq(this.tenantId, sessionId) + 1,
+      seq: this.store.lastSeq(tenantId, sessionId) + 1,
       type: "session.state_changed",
       ts: new Date().toISOString(),
       payload: { status: "stopped", source: "dashboard", reason: "reconciled after restart" },
@@ -1589,21 +1715,22 @@ export class Daemon {
     await this.broker.publish(ev);
     await this.pump.drain();
     const persisted = this.store
-      .getEvents(this.tenantId, sessionId)
+      .getEvents(tenantId, sessionId)
       .some((e) => e.seq === ev.seq && e.type === "session.state_changed");
     if (!persisted) throw new Error("stop event was not persisted (broker delivery failed)");
     return { stopped: true, was_live: false, status: "stopped" };
   }
 
   /** Archive or unarchive a terminal session via an append-only event. */
-  async setSessionArchived(sessionId: string, archived: boolean): Promise<SessionEvent> {
-    if (!this.store.sessionExists(this.tenantId, sessionId)) {
+  async setSessionArchived(sessionId: string, archived: boolean, principal: Principal): Promise<SessionEvent> {
+    const tenantId = principal.tenantId;
+    if (!this.store.sessionExists(tenantId, sessionId)) {
       throw new Error(`unknown session ${sessionId}`);
     }
-    const state = this.getState(sessionId)!;
+    const state = this.getState(sessionId, principal)!;
     if (archived) {
       if (
-        this.live.has(sessionId) ||
+        this.live.has(this.tenantKey(tenantId, sessionId)) ||
         state.status === "provisioning" ||
         state.status === "running" ||
         state.status === "idle" ||
@@ -1622,9 +1749,9 @@ export class Daemon {
     await this.pump.drain();
     const type = archived ? ("session.archived" as const) : ("session.unarchived" as const);
     const ev: SessionEvent = {
-      tenant_id: this.tenantId,
+      tenant_id: tenantId,
       session_id: sessionId,
-      seq: this.store.lastSeq(this.tenantId, sessionId) + 1,
+      seq: this.store.lastSeq(tenantId, sessionId) + 1,
       type,
       ts: new Date().toISOString(),
       payload: { source: "dashboard" },
@@ -1632,44 +1759,48 @@ export class Daemon {
     await this.broker.publish(ev);
     await this.pump.drain();
     const persisted = this.store
-      .getEvents(this.tenantId, sessionId)
+      .getEvents(tenantId, sessionId)
       .some((e) => e.seq === ev.seq && e.type === type);
     if (!persisted) throw new Error(`${type} event was not persisted (broker delivery failed)`);
     return ev;
   }
 
-  async stopSession(sessionId: string): Promise<void> {
-    const live = this.live.get(sessionId);
+  async stopSession(sessionId: string, principal: Principal): Promise<void> {
+    const tenantId = principal.tenantId;
+    const live = this.live.get(this.tenantKey(tenantId, sessionId));
     if (!live) throw new Error(`no live session ${sessionId}`);
     if (live.provisioning && live.abortProvisioning) {
       live.abortProvisioning.abort();
       if (live.provisioningPromise) {
         await live.provisioningPromise.catch(() => undefined);
       }
-      if (!this.live.has(sessionId)) return;
+      if (!this.live.has(this.tenantKey(live.tenantId, sessionId))) return;
     }
     await live.agent.close();
     live.agent.emitState("stopped");
     await live.agent.flushEvents();
     await this.pump.drain();
     await live.provider.destroySession(live.providerSession);
-    this.live.delete(sessionId);
+    this.live.delete(this.tenantKey(live.tenantId, sessionId));
     // A stopped session's vault credential dies with it.
-    this.store.revokeVaultCredentials(this.tenantId, sessionId);
-    this.vaultDeliveredPaths.delete(sessionId);
+    this.store.revokeVaultCredentials(tenantId, sessionId);
+    this.vaultDeliveredPaths.delete(this.tenantKey(tenantId, sessionId));
   }
 
-  getState(sessionId: string): SessionState | null {
-    return this.store.foldSessionState(this.tenantId, sessionId);
+  getState(sessionId: string, principal: Principal): SessionState | null {
+    const tenantId = principal.tenantId;
+    return this.store.foldSessionState(tenantId, sessionId);
   }
 
-  listSessions(): string[] {
-    return this.store.listSessions(this.tenantId);
+  listSessions(principal: Principal): string[] {
+    const tenantId = principal.tenantId;
+    return this.store.listSessions(tenantId);
   }
 
   /** Folded state for every session of the tenant (session.list / dashboard). */
-  listSessionStates(): SessionState[] {
-    return this.store.listSessionStates(this.tenantId);
+  listSessionStates(principal: Principal): SessionState[] {
+    const tenantId = principal.tenantId;
+    return this.store.listSessionStates(tenantId);
   }
 
   /**
@@ -1681,23 +1812,24 @@ export class Daemon {
    * Either way the event travels the broker and is verified persisted
    * before this returns.
    */
-  async addIntentNote(sessionId: string, text: string): Promise<SessionEvent> {
+  async addIntentNote(sessionId: string, text: string, principal: Principal): Promise<SessionEvent> {
+    const tenantId = principal.tenantId;
     const trimmed = typeof text === "string" ? text.trim() : "";
     if (!trimmed) throw new Error("note text is required");
     if (trimmed.length > 4000) throw new Error("note text too long (max 4000 chars)");
-    if (!this.store.sessionExists(this.tenantId, sessionId)) {
+    if (!this.store.sessionExists(tenantId, sessionId)) {
       throw new Error(`unknown session ${sessionId}`);
     }
     let ev: SessionEvent;
-    const live = this.live.get(sessionId);
+    const live = this.live.get(this.tenantKey(tenantId, sessionId));
     if (live) {
       ev = live.agent.emitIntentNote(trimmed);
       await live.agent.flushEvents();
     } else {
       ev = {
-        tenant_id: this.tenantId,
+        tenant_id: tenantId,
         session_id: sessionId,
-        seq: this.store.lastSeq(this.tenantId, sessionId) + 1,
+        seq: this.store.lastSeq(tenantId, sessionId) + 1,
         type: "intent.note_left",
         ts: new Date().toISOString(),
         payload: { text: trimmed, source: "dashboard" },
@@ -1706,7 +1838,7 @@ export class Daemon {
     }
     await this.pump.drain();
     const persisted = this.store
-      .getEvents(this.tenantId, sessionId)
+      .getEvents(tenantId, sessionId)
       .some((e) => e.seq === ev.seq && e.type === "intent.note_left");
     if (!persisted) throw new Error("intent note was not persisted (broker delivery failed)");
     return ev;
@@ -1721,15 +1853,17 @@ export class Daemon {
    */
   private async emitViaLiveAgent(
     sessionId: string,
+    principal: Principal,
     emit: (agent: SessionAgent) => SessionEvent,
   ): Promise<SessionEvent> {
-    const live = this.live.get(sessionId);
+    const tenantId = principal.tenantId;
+    const live = this.live.get(this.tenantKey(tenantId, sessionId));
     if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
     const ev = emit(live.agent);
     await live.agent.flushEvents();
     await this.pump.drain();
     const persisted = this.store
-      .getEvents(this.tenantId, sessionId)
+      .getEvents(tenantId, sessionId)
       .some((e) => e.seq === ev.seq && e.type === ev.type);
     if (!persisted) throw new Error(`${ev.type} event was not persisted (broker delivery failed)`);
     return ev;
@@ -1741,11 +1875,11 @@ export class Daemon {
    * with the question; the fold exposes it as state.waiting and the wake
    * engine records a wake for the hook.
    */
-  async setWaiting(sessionId: string, question: string): Promise<SessionEvent> {
+  async setWaiting(sessionId: string, question: string, principal: Principal): Promise<SessionEvent> {
     const q = typeof question === "string" ? question.trim() : "";
     if (!q) throw new Error("question is required");
     if (q.length > 4000) throw new Error("question too long (max 4000 chars)");
-    return this.emitViaLiveAgent(sessionId, (agent) => agent.setWaiting(q));
+    return this.emitViaLiveAgent(sessionId, principal, (agent) => agent.setWaiting(q));
   }
 
   /**
@@ -1753,8 +1887,8 @@ export class Daemon {
    * Resume is EXPLICIT — no other tool call clears waiting implicitly — so
    * the log always shows exactly when Tensor picked the session back up.
    */
-  async clearWaiting(sessionId: string): Promise<SessionEvent> {
-    return this.emitViaLiveAgent(sessionId, (agent) => agent.clearWaiting());
+  async clearWaiting(sessionId: string, principal: Principal): Promise<SessionEvent> {
+    return this.emitViaLiveAgent(sessionId, principal, (agent) => agent.clearWaiting());
   }
 
   /**
@@ -1763,39 +1897,39 @@ export class Daemon {
    * finished work from an abandoned session (a bare stop). This does NOT
    * tear the session down — session.stop remains the teardown step.
    */
-  async completeSession(sessionId: string, summary?: string): Promise<SessionEvent> {
+  async completeSession(sessionId: string, principal: Principal, summary?: string): Promise<SessionEvent> {
     const s = typeof summary === "string" ? summary.trim() : "";
     if (s.length > 4000) throw new Error("summary too long (max 4000 chars)");
-    return this.emitViaLiveAgent(sessionId, (agent) => agent.completeSession(s || undefined));
+    return this.emitViaLiveAgent(sessionId, principal, (agent) => agent.completeSession(s || undefined));
   }
 
   /** Mark the session's work failed (session.fail): emits session.failed. */
-  async failSession(sessionId: string, error?: string): Promise<SessionEvent> {
+  async failSession(sessionId: string, principal: Principal, error?: string): Promise<SessionEvent> {
     const s = typeof error === "string" ? error.trim() : "";
     if (s.length > 4000) throw new Error("error text too long (max 4000 chars)");
-    return this.emitViaLiveAgent(sessionId, (agent) => agent.failSession(s || undefined));
+    return this.emitViaLiveAgent(sessionId, principal, (agent) => agent.failSession(s || undefined));
   }
 
   // ---- Phase 4: wake feed + DLQ (read surfaces for dashboard / hook) ----
 
   /** Undelivered wake records, oldest first — the hook feed. */
-  listPendingWakes(): WakeRecord[] {
-    return this.store.listWakeRecords(this.tenantId, { undeliveredOnly: true });
+  listPendingWakes(principal: Principal): WakeRecord[] {
+    return this.store.listWakeRecords(principal.tenantId, { undeliveredOnly: true });
   }
 
   /** All wake records for the tenant, oldest first (dashboard system feed). */
-  listAllWakeRecords(): WakeRecord[] {
-    return this.store.listWakeRecords(this.tenantId);
+  listAllWakeRecords(principal: Principal): WakeRecord[] {
+    return this.store.listWakeRecords(principal.tenantId);
   }
 
   /** Mark one wake record delivered (hook CLI, after surfacing it). */
-  markWakeDelivered(id: number): boolean {
-    return this.store.markWakeDelivered(this.tenantId, id);
+  markWakeDelivered(id: number, principal: Principal): boolean {
+    return this.store.markWakeDelivered(principal.tenantId, id);
   }
 
   /** Dead-lettered broker messages for the tenant (dashboard system section). */
-  async listDlq(): Promise<DlqEntry[]> {
-    return this.broker.listDlq(this.tenantId);
+  async listDlq(principal: Principal): Promise<DlqEntry[]> {
+    return this.broker.listDlq(principal.tenantId);
   }
 
   /** Pump until every published event is persisted (tests / graceful paths). */

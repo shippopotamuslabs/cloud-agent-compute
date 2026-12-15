@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
+import { ownerBreakglassPrincipal } from "../src/firebase-auth.js";
 import { McpServer } from "../src/mcp.js";
 
 function parseToolResult(result: any): any {
@@ -50,7 +51,7 @@ test("folded state exposes todos/messages/timeline; get_state + list tools; inte
 
     // Intent note on a LIVE session (must travel the agent's outbox so the
     // seq numbers stay contiguous).
-    const liveNote = await daemon.addIntentNote(sid, "note while live");
+    const liveNote = await daemon.addIntentNote(sid, "note while live", ownerBreakglassPrincipal(daemon.tenantId));
     assert.equal(liveNote.type, "intent.note_left");
 
     // ---- session.get_state over MCP ----
@@ -103,9 +104,9 @@ test("folded state exposes todos/messages/timeline; get_state + list tools; inte
     // ---- intent note on a STOPPED session (daemon publishes directly) ----
     await call("session.stop", { session_id: sid });
     const before = daemon.store.getEvents("test-tenant", sid).length;
-    const note = await daemon.addIntentNote(sid, "note after stop");
+    const note = await daemon.addIntentNote(sid, "note after stop", ownerBreakglassPrincipal(daemon.tenantId));
     assert.equal(note.seq, before + 1);
-    const after = daemon.getState(sid);
+    const after = daemon.getState(sid, ownerBreakglassPrincipal(daemon.tenantId));
     assert.ok(after);
     assert.equal(after.status, "stopped");
     assert.deepEqual(
@@ -116,7 +117,7 @@ test("folded state exposes todos/messages/timeline; get_state + list tools; inte
     assert.equal(after.last_activity_at, note.ts);
 
     // Unknown sessions are rejected on both surfaces.
-    await assert.rejects(() => daemon.addIntentNote("no-such-session", "x"), /unknown session/);
+    await assert.rejects(() => daemon.addIntentNote("no-such-session", "x", ownerBreakglassPrincipal(daemon.tenantId)), /unknown session/);
     const badState = await mcp.callTool("session.get_state", { session_id: "no-such-session" });
     assert.equal((badState as any).isError, true);
   } finally {

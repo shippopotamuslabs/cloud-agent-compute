@@ -12,6 +12,7 @@ import { mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
+import { ownerBreakglassPrincipal } from "../src/firebase-auth.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 
@@ -168,7 +169,7 @@ test("async session.create replay: non-blocking provisioning, tool guard, draft 
     assert.equal(failedDir.length > 0 && readdirSync(join(dataDir, "workspaces", "tenants", "test-tenant", "sessions")).includes(failedRun.session_id), false);
 
     // Wake fired through WakeEngine
-    const wakes = daemon.listPendingWakes();
+    const wakes = daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId));
     const failWake = wakes.find((w) => w.session_id === failedRun.session_id && w.condition === "session.failed");
     assert.ok(failWake, "session.failed wake record created on async replay failure");
 
@@ -201,7 +202,7 @@ test("async session.create replay: non-blocking provisioning, tool guard, draft 
     assert.equal(toState.status, "failed");
     assert.match(toState.failure?.error ?? "", /timed out/i);
     assert.ok(
-      daemon.listPendingWakes().some((w) => w.session_id === toRun.session_id && w.condition === "session.failed"),
+      daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId)).some((w) => w.session_id === toRun.session_id && w.condition === "session.failed"),
       "wake fires on replay timeout",
     );
     assert.equal(
@@ -390,7 +391,7 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
     const spFailState = await waitForSessionTerminalOrRunning(mcp, spFailRun.session_id);
     assert.equal(spFailState.status, "failed");
     assert.equal(liveSprites.size, 0, "failed replay destroys sprite");
-    assert.ok(daemon.listPendingWakes().some((w) => w.session_id === spFailRun.session_id && w.condition === "session.failed"));
+    assert.ok(daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId)).some((w) => w.session_id === spFailRun.session_id && w.condition === "session.failed"));
     failSpriteRunReplay = false;
 
     // Publish + async replay on Fly Machines (config.files + cleanup)

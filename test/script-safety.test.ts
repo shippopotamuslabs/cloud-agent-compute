@@ -9,6 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
+import { ownerBreakglassPrincipal } from "../src/firebase-auth.js";
 import { McpServer } from "../src/mcp.js";
 import {
   MAX_SETUP_SCRIPT_BYTES,
@@ -103,7 +104,7 @@ test("env.set_script and env.request_approval reject literal secrets without ech
     // Defense in depth: even if an env.script_updated with a secret somehow existed in the log,
     // env.request_approval rejects it before emitting env.approval_requested.
     const dirtyScript = "#!/bin/bash\necho sk-ant-FakeDefenseInDepth0123456789abcdef\n";
-    const agent = daemon.agentFor(sid);
+    const agent = daemon.agentFor(sid, ownerBreakglassPrincipal(daemon.tenantId));
     agent.emitEvent("env.script_updated", {
       environment: "secret-env",
       script: dirtyScript,
