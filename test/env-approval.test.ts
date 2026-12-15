@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import React from "react";
 import { Daemon } from "../src/daemon.js";
+import { ownerBreakglassPrincipal } from "../src/firebase-auth.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { sha256Hex } from "../src/store.js";
@@ -167,7 +168,7 @@ test("env.publish_failed keeps environment approved and exposes last_publish_err
     await appRes.text();
 
     // Simulate a persisted env.publish_failed event on the setup session
-    const agent = daemon.agentFor(sid);
+    const agent = daemon.agentFor(sid, ownerBreakglassPrincipal(daemon.tenantId));
     agent.emitEvent("env.publish_failed", {
       environment: "err-env",
       provider: "local",
@@ -180,7 +181,7 @@ test("env.publish_failed keeps environment approved and exposes last_publish_err
     await agent.flushEvents();
     await daemon.flushEvents();
 
-    const st = daemon.getEnvironmentState("err-env")!;
+    const st = daemon.getEnvironmentState("err-env", ownerBreakglassPrincipal(daemon.tenantId))!;
     assert.equal(st.status, "approved", "publish_failed leaves status approved for retry");
     assert.equal(st.version, 0);
     assert.equal(st.last_publish_error?.message, "apt-get update exited 100");
@@ -267,13 +268,13 @@ test("startSetupSession validates provider before writing any environment row an
   const d1 = new Daemon({ dataDir: dir1, tenantId: "t", localProviderEnabled: false });
   d1.start();
   try {
-    await assert.rejects(() => d1.startSetupSession({ environment: "orphan-env" }), /no compute provider is available/);
+    await assert.rejects(() => d1.startSetupSession({ principal: ownerBreakglassPrincipal(d1.tenantId), environment: "orphan-env" }), /no compute provider is available/);
     assert.equal(d1.store.getEnvironment("t", "orphan-env"), null, "no row written when no provider available");
 
-    await assert.rejects(() => d1.startSetupSession({ environment: "orphan-explicit", provider: "sprites" }), /unavailable/);
+    await assert.rejects(() => d1.startSetupSession({ principal: ownerBreakglassPrincipal(d1.tenantId), environment: "orphan-explicit", provider: "sprites" }), /unavailable/);
     assert.equal(d1.store.getEnvironment("t", "orphan-explicit"), null, "no row written for unavailable explicit provider");
 
-    await assert.rejects(() => d1.startSetupSession({ environment: "orphan-unknown", provider: "bogus" }), /unknown provider/);
+    await assert.rejects(() => d1.startSetupSession({ principal: ownerBreakglassPrincipal(d1.tenantId), environment: "orphan-unknown", provider: "bogus" }), /unknown provider/);
     assert.equal(d1.store.getEnvironment("t", "orphan-unknown"), null, "no row written for unknown provider");
   } finally {
     await d1.shutdown();
@@ -314,14 +315,14 @@ test("startSetupSession validates provider before writing any environment row an
   });
   d2.start();
   try {
-    await assert.rejects(() => d2.startSetupSession({ environment: "sprite-env" }), /HTTP 500/);
+    await assert.rejects(() => d2.startSetupSession({ principal: ownerBreakglassPrincipal(d2.tenantId), environment: "sprite-env" }), /HTTP 500/);
     assert.equal(d2.store.getEnvironment("t", "sprite-env"), null, "no row written when provider.createSession fails");
 
     failCreate = false;
-    const ok = await d2.startSetupSession({ environment: "sprite-env" });
+    const ok = await d2.startSetupSession({ principal: ownerBreakglassPrincipal(d2.tenantId), environment: "sprite-env" });
     assert.equal(ok.provider, "sprites");
     assert.equal(d2.store.getEnvironment("t", "sprite-env")?.provider, "sprites");
-    await d2.stopSession(ok.session_id);
+    await d2.stopSession(ok.session_id, ownerBreakglassPrincipal(d2.tenantId));
   } finally {
     await d2.shutdown();
     server.close();
@@ -339,7 +340,7 @@ test("startSetupSession validates provider before writing any environment row an
   });
   d3.start();
   try {
-    await assert.rejects(() => d3.startSetupSession({ environment: "ambiguous-env" }), /multiple providers are available/);
+    await assert.rejects(() => d3.startSetupSession({ principal: ownerBreakglassPrincipal(d3.tenantId), environment: "ambiguous-env" }), /multiple providers are available/);
     assert.equal(d3.store.getEnvironment("t", "ambiguous-env"), null, "no row written when provider is ambiguous");
   } finally {
     await d3.shutdown();

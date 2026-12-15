@@ -151,13 +151,13 @@ function isDashboardHtmlPath(path: string): boolean {
   return resolveDashboardRoute(path) !== null;
 }
 
-function sessionSummary(s: SessionState, daemon: Daemon): Record<string, unknown> {
+function sessionSummary(s: SessionState, daemon: Daemon, principal: Principal): Record<string, unknown> {
   const doneTodos = s.todos.filter((t) => t.status === "done").length;
   return {
     session_id: s.session_id,
     kind: s.kind,
     status: s.status,
-    live: daemon.isSessionLive(s.session_id),
+    live: daemon.isSessionLive(s.session_id, principal),
     archived: s.archived,
     archived_at: s.archived_at,
     environment: s.environment,
@@ -177,15 +177,16 @@ function enrichEnvironment(
   env: EnvironmentState,
   sessions: readonly SessionState[],
   daemon: Daemon,
+  principal: Principal,
 ): Record<string, unknown> {
   let sessionCount = 0;
   let liveSessionCount = 0;
   for (const s of sessions) {
     if (s.environment !== env.name) continue;
     sessionCount += 1;
-    if (daemon.isSessionLive(s.session_id)) liveSessionCount += 1;
+    if (daemon.isSessionLive(s.session_id, principal)) liveSessionCount += 1;
   }
-  const setupSessionLive = env.setup_session_id ? daemon.isSessionLive(env.setup_session_id) : false;
+  const setupSessionLive = env.setup_session_id ? daemon.isSessionLive(env.setup_session_id, principal) : false;
   return {
     ...env,
     session_count: sessionCount,
@@ -297,29 +298,31 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     return (await resolvePrincipal(req, url)) !== null;
   };
 
-  const sseClients = new Set<ServerResponse>();
-  const unsubscribe = daemon.store.onAppend((ev: SessionEvent) => {
-    if (ev.tenant_id !== daemon.tenantId) return;
-    const line = `data: ${JSON.stringify({
-      session_id: ev.session_id,
-      seq: ev.seq,
-      type: ev.type,
-      ts: ev.ts,
-    })}\n\n`;
-    for (const res of sseClients) {
-      try {
-        res.write(line);
-      } catch {
-        sseClients.delete(res);
+  // SSE clients register with their principal's tenant; an event is
+    // written only to clients of the tenant it was persisted under.
+    const sseClients = new Set<{ res: ServerResponse; tenantId: string }>();
+    const unsubscribe = daemon.store.onAppend((ev: SessionEvent) => {
+      const line = `data: ${JSON.stringify({
+        session_id: ev.session_id,
+        seq: ev.seq,
+        type: ev.type,
+        ts: ev.ts,
+      })}\n\n`;
+      for (const client of sseClients) {
+        if (client.tenantId !== ev.tenant_id) continue;
+        try {
+          client.res.write(line);
+        } catch {
+          sseClients.delete(client);
+        }
       }
-    }
-  });
+    });
   const heartbeat = setInterval(() => {
-    for (const res of sseClients) {
+    for (const client of sseClients) {
       try {
-        res.write(": heartbeat\n\n");
+        client.res.write(": heartbeat\n\n");
       } catch {
-        sseClients.delete(res);
+        sseClients.delete(client);
       }
     }
   }, 25_000);
@@ -443,9 +446,8 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       // cookie session. Unauthenticated like the login form; throttled like
       // other auth failures. This route exists only when a verifier is
       // configured. Failures carry the verifier reason only, never token
-      // material. Data routes below still serve the daemon tenant in this
-      // change (per-request data threading is ENC-801); the principal
-      // binding itself is real. ----
+      // material. Data routes below run under the resolved principal's
+      // tenant (ENC-801 per-request threading). ----
       if (opts.firebaseVerifier && path === "/api/auth/firebase" && req.method === "POST") {
         const body = await readRequestBody(req, res, "firebase auth body too large");
         if (body === null) return;
@@ -517,7 +519,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
               sendJson(res, 400, { error: "body must be JSON: {\"session_id\": \"...\", \"bootstrap_token\": \"...\"}" });
               return;
             }
-            const out = await daemon.exchangeVaultBootstrap(
+            const out = await daemon.exchangeVaultBootstrapByToken(
               typeof parsed.session_id === "string" ? parsed.session_id : "",
               typeof parsed.bootstrap_token === "string" ? parsed.bootstrap_token : "",
             );
@@ -525,7 +527,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             sendJson(res, 200, out);
             return;
           }
-          const out = await daemon.pullVaultSecrets(bearer ?? "");
+          const out = await daemon.pullVaultSecretsByCredential(bearer ?? "");
           throttle.recordSuccess(clientKey(req, "vault"));
           sendJson(res, 200, out);
           return;
@@ -579,6 +581,12 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         return;
       }
       throttle.recordSuccess(clientKey(req, "dashboard"));
+      // Acting principal for every data route below. The wake token is a
+      // legacy operator credential, so wake-authed requests act as the
+      // owner break-glass principal (break-glass construction site).
+      const principal: Principal = wakeAuthed
+        ? ownerBreakglassPrincipal(daemon.tenantId)
+        : requestPrincipal!;
       // Legacy mode only: a valid ?token= becomes an HttpOnly cookie and
       // the URL is cleaned, so the token does not linger in the address bar.
       if (!hashMode && url.searchParams.has("token") && isDashboardHtmlPath(path)) {
@@ -618,32 +626,32 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
         if (req.method === "GET" && path === "/api/sessions") {
-          sendJson(res, 200, daemon.listSessionStates().map((s) => sessionSummary(s, daemon)));
+          sendJson(res, 200, daemon.listSessionStates(principal).map((s) => sessionSummary(s, daemon, principal)));
           return;
         }
         if (req.method === "GET" && path === "/api/environments") {
-          const sessions = daemon.listSessionStates();
+          const sessions = daemon.listSessionStates(principal);
           sendJson(
             res,
             200,
-            daemon.listEnvironmentStates().map((e) => enrichEnvironment(e, sessions, daemon)),
+            daemon.listEnvironmentStates(principal).map((e) => enrichEnvironment(e, sessions, daemon, principal)),
           );
           return;
         }
         const apiEnv = path.match(/^\/api\/environments\/([^/]+)$/);
         if (req.method === "GET" && apiEnv) {
-          const state = daemon.getEnvironmentState(decodeURIComponent(apiEnv[1]));
+          const state = daemon.getEnvironmentState(decodeURIComponent(apiEnv[1]), principal);
           if (!state) {
             sendJson(res, 404, { error: "unknown environment" });
             return;
           }
-          sendJson(res, 200, enrichEnvironment(state, daemon.listSessionStates(), daemon));
+          sendJson(res, 200, enrichEnvironment(state, daemon.listSessionStates(principal), daemon, principal));
           return;
         }
         const apiSessionEvents = path.match(/^\/api\/sessions\/([^/]+)\/events$/);
         if (req.method === "GET" && apiSessionEvents) {
           const sessionId = decodeURIComponent(apiSessionEvents[1]);
-          const events = daemon.getSessionEvents(sessionId);
+          const events = daemon.getSessionEvents(sessionId, principal);
           if (!events) {
             sendJson(res, 404, { error: "unknown session" });
             return;
@@ -657,12 +665,12 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         const apiSession = path.match(/^\/api\/sessions\/([^/]+)$/);
         if (req.method === "GET" && apiSession) {
           const sessionId = decodeURIComponent(apiSession[1]);
-          const state = daemon.getState(sessionId);
+          const state = daemon.getState(sessionId, principal);
           if (!state) {
             sendJson(res, 404, { error: "unknown session" });
             return;
           }
-          sendJson(res, 200, { ...state, live: daemon.isSessionLive(sessionId) });
+          sendJson(res, 200, { ...state, live: daemon.isSessionLive(sessionId, principal) });
           return;
         }
 
@@ -678,24 +686,25 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             connection: "keep-alive",
           });
           res.write(": connected\n\n");
-          sseClients.add(res);
-          req.on("close", () => sseClients.delete(res));
+          const client = { res, tenantId: principal.tenantId };
+          sseClients.add(client);
+          req.on("close", () => sseClients.delete(client));
           return;
         }
 
         // ---- Phase 4: system section data (broker DLQ, providers, wakes) ----
         if (req.method === "GET" && path === "/api/system") {
-          const dlq = await daemon.listDlq();
-          const sessions = daemon.listSessionStates();
-          const envs = daemon.listEnvironmentStates();
-          const wakes = daemon.listAllWakeRecords();
+          const dlq = await daemon.listDlq(principal);
+          const sessions = daemon.listSessionStates(principal);
+          const envs = daemon.listEnvironmentStates(principal);
+          const wakes = daemon.listAllWakeRecords(principal);
           const pendingWakes = wakes.filter((w) => !w.delivered).length;
           const recentWakes = wakes.slice(-25).reverse();
           sendJson(res, 200, {
             dlq_count: dlq.length,
             dlq,
             version: opts.version ?? "0.0.0",
-            tenant_id: daemon.tenantId,
+            tenant_id: principal.tenantId,
             started_at: daemon.startedAt,
             uptime_ms: Math.max(0, Date.now() - Date.parse(daemon.startedAt)),
             broker: opts.brokerLabel ?? "local",
@@ -703,7 +712,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             providers: daemon.providerStatus(),
             counts: {
               sessions_total: sessions.length,
-              sessions_live: daemon.liveSessionCount(),
+              sessions_live: daemon.liveSessionCount(principal),
               sessions_waiting: sessions.filter((s) => !s.archived && s.status === "waiting").length,
               sessions_archived: sessions.filter((s) => s.archived).length,
               environments_total: envs.length,
@@ -722,13 +731,13 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
 
         // ---- Phase 4: hook feed (machine endpoints, not UI controls) ----
         if (req.method === "GET" && path === "/api/wake") {
-          sendJson(res, 200, daemon.listPendingWakes());
+          sendJson(res, 200, daemon.listPendingWakes(principal));
           return;
         }
         const wakeDelivered = path.match(/^\/api\/wake\/(\d+)\/delivered$/);
         if (req.method === "POST" && wakeDelivered) {
           const id = Number.parseInt(wakeDelivered[1], 10);
-          if (!daemon.markWakeDelivered(id)) {
+          if (!daemon.markWakeDelivered(id, principal)) {
             sendJson(res, 404, { error: `no undelivered wake record ${id}` });
             return;
           }
@@ -754,7 +763,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             return;
           }
           try {
-            const ev = await daemon.addIntentNote(sessionId, text);
+            const ev = await daemon.addIntentNote(sessionId, text, principal);
             sendJson(res, 201, { ok: true, seq: ev.seq, type: ev.type });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -768,7 +777,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         if (req.method === "POST" && sessionStop) {
           const sessionId = decodeURIComponent(sessionStop[1]);
           try {
-            const result = await daemon.stopSessionFromDashboard(sessionId);
+            const result = await daemon.stopSessionFromDashboard(sessionId, principal);
             sendJson(res, 200, { ok: true, session_id: sessionId, ...result });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -785,7 +794,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           const sessionId = decodeURIComponent(sessionArchive[1]);
           const archived = sessionArchive[2] === "archive";
           try {
-            const ev = await daemon.setSessionArchived(sessionId, archived);
+            const ev = await daemon.setSessionArchived(sessionId, archived, principal);
             sendJson(res, 201, { ok: true, session_id: sessionId, archived, seq: ev.seq, type: ev.type });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -816,7 +825,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
               script_revision: typeof parsed.script_revision === "number" ? parsed.script_revision : undefined,
               script_sha256: typeof parsed.script_sha256 === "string" ? parsed.script_sha256 : undefined,
             };
-            const ev = await daemon.appendEnvDecision(name, decision, expected);
+            const ev = await daemon.appendEnvDecision(name, decision, expected, principal);
             sendJson(res, 201, {
               ok: true,
               type: ev.type,
@@ -849,7 +858,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
               script_revision: typeof parsed.script_revision === "number" ? parsed.script_revision : undefined,
               script_sha256: typeof parsed.script_sha256 === "string" ? parsed.script_sha256 : undefined,
             };
-            const result = await daemon.publishEnvironmentFromDashboard(name, expected);
+            const result = await daemon.publishEnvironmentFromDashboard(name, expected, principal);
             sendJson(res, 202, { ok: true, ...result });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -868,7 +877,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           const name = decodeURIComponent(envArchive[1]);
           const archived = envArchive[2] === "archive";
           try {
-            const ev = await daemon.setEnvironmentArchived(name, archived);
+            const ev = await daemon.setEnvironmentArchived(name, archived, principal);
             sendJson(res, 201, { ok: true, environment: name, archived, seq: ev.seq, type: ev.type });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -906,7 +915,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             return;
           }
           try {
-            const out = await daemon.setVaultBinding(envName, parsed.secret_name, bound);
+            const out = await daemon.setVaultBinding(envName, parsed.secret_name, bound, principal);
             sendJson(res, 201, {
               ok: true,
               type: bound ? "env.secret_bound" : "env.secret_unbound",
@@ -966,9 +975,9 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     close: async () => {
       unsubscribe();
       clearInterval(heartbeat);
-      for (const res of sseClients) {
+      for (const client of sseClients) {
         try {
-          res.end();
+          client.res.end();
         } catch {
           /* already gone */
         }

@@ -249,12 +249,12 @@ test("daemon gate: tenant principal with a denying gate rejects before provider 
   daemon.start();
   try {
     await rejectsGate(daemon.createSession({ principal: TENANT }), "unavailable");
-    assert.equal(daemon.listSessionStates().length, 0, "no session and no provider work happened");
+    assert.equal(daemon.listSessionStates(BREAKGLASS).length, 0, "no session and no provider work happened");
 
     // Break-glass bypasses the spend gate by design, even with the same denying gate.
     const created = await daemon.createSession({ principal: BREAKGLASS, project: "gate-bg" });
     assert.ok(created.session_id);
-    await daemon.stopSession(created.session_id);
+    await daemon.stopSession(created.session_id, BREAKGLASS);
   } finally {
     await daemon.shutdown();
     rmSync(dataDir, { recursive: true, force: true });
@@ -272,7 +272,7 @@ test("daemon gate: tenant principal with an entitled gate proceeds to session cr
   try {
     const created = await daemon.createSession({ principal: TENANT, project: "gate-ok" });
     assert.ok(created.session_id);
-    await daemon.stopSession(created.session_id);
+    await daemon.stopSession(created.session_id, TENANT);
   } finally {
     await daemon.shutdown();
     rmSync(dataDir, { recursive: true, force: true });

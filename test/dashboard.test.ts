@@ -12,6 +12,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
+import { ownerBreakglassPrincipal } from "../src/firebase-auth.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 
 const TOKEN = "test-dashboard-token";
@@ -24,9 +25,9 @@ test("dashboard: token auth, folds served, intent note appends exactly one event
   try {
     // Script a session through the daemon, then stop it: everything the
     // dashboard shows must come from the persisted log alone.
-    const created = await daemon.createSession({ environment: "default", project: "dash-proj" });
+    const created = await daemon.createSession({ principal: ownerBreakglassPrincipal(daemon.tenantId), environment: "default", project: "dash-proj" });
     const sid = created.session_id;
-    const agent = daemon.agentFor(sid);
+    const agent = daemon.agentFor(sid, ownerBreakglassPrincipal(daemon.tenantId));
     agent.setTodos([
       { text: "do it", status: "done" },
       { text: "ship it", status: "pending" },
@@ -37,7 +38,7 @@ test("dashboard: token auth, folds served, intent note appends exactly one event
     const execRes = await agent.exec("echo from-session");
     assert.equal(execRes.exit_code, 0);
     await daemon.flushEvents();
-    await daemon.stopSession(sid);
+    await daemon.stopSession(sid, ownerBreakglassPrincipal(daemon.tenantId));
 
     dash = await startDashboard(daemon, { token: TOKEN, port: 0 });
     const base = `http://127.0.0.1:${dash.port}`;
@@ -105,7 +106,7 @@ test("dashboard: token auth, folds served, intent note appends exactly one event
     await missing.text();
 
     // ---- intent note: exactly one event, nothing else changes ----
-    const beforeState = daemon.getState(sid)!;
+    const beforeState = daemon.getState(sid, ownerBreakglassPrincipal(daemon.tenantId))!;
     const beforeCount = daemon.store.countEvents("test-tenant", sid);
 
     const noteNoTok = await fetch(`${base}/api/sessions/${sid}/notes`, {
@@ -133,7 +134,7 @@ test("dashboard: token auth, folds served, intent note appends exactly one event
     assert.equal(noteEvents.length, 1);
     assert.equal(noteEvents[0].payload.text, "please also check the flaky test");
 
-    const afterState = daemon.getState(sid)!;
+    const afterState = daemon.getState(sid, ownerBreakglassPrincipal(daemon.tenantId))!;
     assert.deepEqual(afterState.intent_notes.map((n) => n.text), ["please also check the flaky test"]);
     // Everything else in the fold is untouched by the note.
     assert.equal(afterState.status, beforeState.status);
@@ -170,7 +171,7 @@ test("dashboard: token auth, folds served, intent note appends exactly one event
         sseText += decoder.decode(value, { stream: true });
       }
     })();
-    await daemon.addIntentNote(sid, "second note, via SSE check");
+    await daemon.addIntentNote(sid, "second note, via SSE check", ownerBreakglassPrincipal(daemon.tenantId));
     await Promise.race([
       readUntil,
       new Promise((_, reject) => setTimeout(() => reject(new Error("SSE frame not received in time")), 5_000)),
