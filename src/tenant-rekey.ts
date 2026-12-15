@@ -17,9 +17,11 @@
 // directory, or a schema mismatch, and verify afterwards that zero rows
 // remain under the source tenant.
 //
-// Contract exception (ENC-802): AGENTS.md Design invariants record
-// this tool as the one named exception to the append-only events
-// rule. Only tenant_id changes on existing rows; payloads, sequence
+// Contract exception (ENC-802): AGENTS.md "One-shot tenant re-key
+// exception" names this tool as the one exception to the append-only
+// events rule. The events table is rewritten only in the explicit
+// rewriteEventsTenantId step, not in the generic per-table loop.
+// Only tenant_id changes on existing rows; payloads, sequence
 // numbers, timestamps, and row order stay unchanged, and folds are
 // invariant under the rewrite.
 
@@ -312,6 +314,22 @@ function rewriteSessionPaths(db: DatabaseSync, from: string, to: string): number
   return pathsUpdated;
 }
 
+// Contract exception: AGENTS.md "One-shot tenant re-key exception"
+// (ENC-802) names this step as the single place events rows are
+// rewritten in place. This is a one-shot operator tenant move: only
+// tenant_id changes; payloads, sequence numbers, timestamps, and row
+// order stay untouched, so folds under the new tenant match the old.
+// Backup and dry-run first are procedural preconditions. An empty
+// target tenant and the count check below are enforced by this tool.
+function rewriteEventsTenantId(db: DatabaseSync, from: string, to: string, expectedCount: number): void {
+  const res = db.prepare(`UPDATE ${quoteIdent("events")} SET tenant_id = ? WHERE tenant_id = ?`).run(to, from);
+  if (Number(res.changes) !== expectedCount) {
+    throw new RekeyError(
+      `events.events: expected to move ${expectedCount} rows, moved ${Number(res.changes)}; rolling back both databases`,
+    );
+  }
+}
+
 /**
  * Apply the row updates holding BEGIN IMMEDIATE on every plan database
  * before updating any of them. Counts are taken again inside the
@@ -334,7 +352,9 @@ function executePlans(plans: DbPlan[], from: string, to: string): number {
       }
     }
     for (const plan of plans) {
-      for (const table of plan.tables) {
+      const genericTables =
+        plan.label === "events" ? plan.tables.filter((table) => table !== "events") : plan.tables;
+      for (const table of genericTables) {
         const res = plan.db
           .prepare(`UPDATE ${quoteIdent(table)} SET tenant_id = ? WHERE tenant_id = ?`)
           .run(to, from);
@@ -343,6 +363,9 @@ function executePlans(plans: DbPlan[], from: string, to: string): number {
             `${plan.label}.${table}: expected to move ${plan.movedCounts[table]} rows, moved ${Number(res.changes)}; rolling back both databases`,
           );
         }
+      }
+      if (plan.label === "events") {
+        rewriteEventsTenantId(plan.db, from, to, plan.movedCounts["events"]);
       }
       // Stored local-provider paths embed the tenant segment
       // (workspaces/tenants/<tenant_id>/sessions/...). Rewrite that
