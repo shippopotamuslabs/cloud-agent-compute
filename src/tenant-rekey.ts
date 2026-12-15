@@ -16,10 +16,16 @@
 // already present under the target tenant, an existing target workspace
 // directory, or a schema mismatch, and verify afterwards that zero rows
 // remain under the source tenant.
+//
+// Contract exception (ENC-802): AGENTS.md Design invariants record
+// this tool as the one named exception to the append-only events
+// rule. Only tenant_id changes on existing rows; payloads, sequence
+// numbers, timestamps, and row order stay unchanged, and folds are
+// invariant under the rewrite.
 
 import { existsSync, renameSync } from "node:fs";
-import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { TENANTS_SEGMENT, tenantWorkspaceDir } from "./providers/local.js";
 
 export class RekeyError extends Error {
   /** Partial report, attached when a failure happens after commit. */
@@ -242,6 +248,31 @@ function planDb(
   return { label, path, db, tables, fromCounts, toCounts, movedCounts: {} };
 }
 
+/** `/tenants/<tenant>` for one tenant id, from the shared segment. */
+function tenantPathSegment(tenant: string): string {
+  return `/${TENANTS_SEGMENT}/${tenant}`;
+}
+
+function rewriteTenantPath(value: string | null, from: string, to: string): string | null {
+  if (value === null) return value;
+  const fromSegment = tenantPathSegment(from);
+  const toSegment = tenantPathSegment(to);
+  // Middle segments first, then a final segment with no trailing slash.
+  let out = value.split(`${fromSegment}/`).join(`${toSegment}/`);
+  if (out.endsWith(fromSegment)) out = out.slice(0, -fromSegment.length) + toSegment;
+  return out;
+}
+
+interface SessionPathRow {
+  rowid: number;
+  workdir: string | null;
+  provider_ref: string | null;
+}
+
+function selectSessionPaths(db: DatabaseSync, tenant: string): SessionPathRow[] {
+  return db.prepare(`SELECT rowid, workdir, provider_ref FROM sessions WHERE tenant_id = ?`).all(tenant) as unknown as SessionPathRow[];
+}
+
 /**
  * Rows under the target tenant whose workdir or provider_ref still
  * contains the source tenant segment, either in the middle of the path
@@ -249,17 +280,10 @@ function planDb(
  */
 function countStaleTenantPaths(db: DatabaseSync, path: string, from: string, to: string): number {
   try {
-    const row = db
-      .prepare(
-        `SELECT COUNT(*) AS n FROM sessions
-         WHERE tenant_id = ?
-           AND (instr(workdir, '/tenants/' || ? || '/') > 0
-                OR instr(provider_ref, '/tenants/' || ? || '/') > 0
-                OR (workdir IS NOT NULL AND substr(workdir, -length('/tenants/' || ?)) = '/tenants/' || ?)
-                OR (provider_ref IS NOT NULL AND substr(provider_ref, -length('/tenants/' || ?)) = '/tenants/' || ?))`,
-      )
-      .get(to, from, from, from, from, from, from) as { n: number };
-    return Number(row.n);
+    const segment = tenantPathSegment(from);
+    const stale = (value: string | null): boolean =>
+      value !== null && (value.includes(`${segment}/`) || value.endsWith(segment));
+    return selectSessionPaths(db, to).filter((row) => stale(row.workdir) || stale(row.provider_ref)).length;
   } catch (err) {
     if (err instanceof RekeyError) throw err;
     throw new RekeyError(
@@ -272,34 +296,19 @@ function countStaleTenantPaths(db: DatabaseSync, path: string, from: string, to:
  * Rewrite the tenant segment in stored session paths. Runs regardless
  * of whether the workspace directory exists on disk: stored paths must
  * name the new tenant even when tenants/<from> is already gone.
- * Returns the number of session rows rewritten.
+ * Runs inside the events transaction on rows already under `to`.
+ * Returns the number of session rows actually changed.
  */
-function rewriteSessionPaths(db: DatabaseSync, path: string, from: string, to: string): number {
-  const pathsUpdated = countStaleTenantPaths(db, path, from, to);
-  db.prepare(
-    `UPDATE sessions
-     SET workdir = replace(workdir, '/tenants/' || ? || '/', '/tenants/' || ? || '/'),
-         provider_ref = replace(provider_ref, '/tenants/' || ? || '/', '/tenants/' || ? || '/')
-     WHERE tenant_id = ?
-       AND (instr(workdir, '/tenants/' || ? || '/') > 0
-            OR instr(provider_ref, '/tenants/' || ? || '/') > 0)`,
-  ).run(from, to, from, to, to, from, from);
-  // Paths ending exactly in /tenants/<from> have no trailing slash for
-  // the replace above, so rewrite that final segment in a second update.
-  db.prepare(
-    `UPDATE sessions
-     SET workdir = CASE
-           WHEN workdir IS NOT NULL AND substr(workdir, -length('/tenants/' || ?)) = '/tenants/' || ?
-           THEN substr(workdir, 1, length(workdir) - length('/tenants/' || ?)) || '/tenants/' || ?
-           ELSE workdir END,
-         provider_ref = CASE
-           WHEN provider_ref IS NOT NULL AND substr(provider_ref, -length('/tenants/' || ?)) = '/tenants/' || ?
-           THEN substr(provider_ref, 1, length(provider_ref) - length('/tenants/' || ?)) || '/tenants/' || ?
-           ELSE provider_ref END
-     WHERE tenant_id = ?
-       AND ((workdir IS NOT NULL AND substr(workdir, -length('/tenants/' || ?)) = '/tenants/' || ?)
-            OR (provider_ref IS NOT NULL AND substr(provider_ref, -length('/tenants/' || ?)) = '/tenants/' || ?))`,
-  ).run(from, from, from, to, from, from, from, to, to, from, from, from, from);
+function rewriteSessionPaths(db: DatabaseSync, from: string, to: string): number {
+  const update = db.prepare(`UPDATE sessions SET workdir = ?, provider_ref = ? WHERE rowid = ?`);
+  let pathsUpdated = 0;
+  for (const row of selectSessionPaths(db, to)) {
+    const workdir = rewriteTenantPath(row.workdir, from, to);
+    const providerRef = rewriteTenantPath(row.provider_ref, from, to);
+    if (workdir === row.workdir && providerRef === row.provider_ref) continue;
+    update.run(workdir, providerRef, row.rowid);
+    pathsUpdated++;
+  }
   return pathsUpdated;
 }
 
@@ -310,7 +319,7 @@ function rewriteSessionPaths(db: DatabaseSync, path: string, from: string, to: s
  * back every database that has not yet committed, so an update-phase
  * failure leaves both files unchanged. Returns the pathsUpdated count.
  */
-function executePlans(plans: DbPlan[], eventsPlan: DbPlan, from: string, to: string): number {
+function executePlans(plans: DbPlan[], from: string, to: string): number {
   let pathsUpdated = 0;
   const begun: DbPlan[] = [];
   const committed = new Set<string>();
@@ -339,8 +348,8 @@ function executePlans(plans: DbPlan[], eventsPlan: DbPlan, from: string, to: str
       // (workspaces/tenants/<tenant_id>/sessions/...). Rewrite that
       // segment on the session rows moved above so the renamed
       // workspace directory stays reachable.
-      if (plan === eventsPlan && plan.tables.includes("sessions")) {
-        pathsUpdated = rewriteSessionPaths(plan.db, plan.path, from, to);
+      if (plan.label === "events" && plan.tables.includes("sessions")) {
+        pathsUpdated = rewriteSessionPaths(plan.db, from, to);
       }
     }
     for (const plan of plans) {
@@ -381,7 +390,7 @@ interface PostCheckResults {
   integrityOk: boolean;
 }
 
-function runPostChecks(plans: DbPlan[], eventsPlan: DbPlan, from: string, to: string): PostCheckResults {
+function runPostChecks(plans: DbPlan[], from: string, to: string): PostCheckResults {
   let zeroRowsRemainUnderFrom = true;
   let targetCountsMatch = true;
   let allIntegrityOk = true;
@@ -394,9 +403,11 @@ function runPostChecks(plans: DbPlan[], eventsPlan: DbPlan, from: string, to: st
     }
     if (!checkIntegrity(plan.label, plan.path, plan.db)) allIntegrityOk = false;
   }
-  const stalePaths = eventsPlan.tables.includes("sessions")
-    ? countStaleTenantPaths(eventsPlan.db, eventsPlan.path, from, to)
-    : 0;
+  const eventsPlan = plans.find((plan) => plan.label === "events");
+  const stalePaths =
+    eventsPlan !== undefined && eventsPlan.tables.includes("sessions")
+      ? countStaleTenantPaths(eventsPlan.db, eventsPlan.path, from, to)
+      : 0;
   return {
     zeroRowsRemainUnderFrom,
     targetCountsMatch,
@@ -416,6 +427,205 @@ function postCheckFailureMessage(checks: PostCheckResults): string {
 
 function sumCounts(counts: Record<string, number>): number {
   return Object.values(counts).reduce((a, b) => a + b, 0);
+}
+
+function pendingPostChecks(integrityOk: boolean): RekeyReport["postChecks"] {
+  return {
+    zeroRowsRemainUnderFrom: null,
+    targetCountsMatch: null,
+    noStaleTenantPaths: null,
+    integrityOk,
+  };
+}
+
+function workspacesReport(
+  workspacesDir: string | undefined, from: string, present: boolean,
+  moved: boolean, resumed: boolean, pathsUpdated: number,
+): RekeyReport["workspaces"] {
+  if (workspacesDir === undefined) return null;
+  return { dir: tenantWorkspaceDir(workspacesDir, from), present, moved, resumed, pathsUpdated };
+}
+
+/** The one RekeyReport construction path for dry, resumed, and real runs. */
+function buildReport(from: string, to: string, parts: Omit<RekeyReport, "from" | "to">): RekeyReport {
+  return { from, to, ...parts };
+}
+
+/**
+ * Finish a run whose databases have committed: optionally rename the
+ * workspace tree, then run the post-checks. If the rename fails or the
+ * process dies here, the databases already name the new tenant while
+ * tenants/<from> still exists on disk, and a re-run resumes by
+ * completing the rename. Failures carry the partial report.
+ */
+function finishAfterCommit(args: {
+  report: RekeyReport;
+  plans: DbPlan[];
+  from: string;
+  to: string;
+  wsDir: string | null;
+  wsToDir: string | null;
+  doRename: boolean;
+}): void {
+  const { report, plans, from, to, wsDir, wsToDir, doRename } = args;
+  try {
+    if (doRename) {
+      renameWorkspaceDir(wsDir as string, wsToDir as string, to);
+      if (report.workspaces !== null) report.workspaces.moved = true;
+    }
+    const checks = runPostChecks(plans, from, to);
+    report.postChecks = { ...checks };
+    if (
+      !checks.zeroRowsRemainUnderFrom ||
+      !checks.targetCountsMatch ||
+      !checks.noStaleTenantPaths ||
+      !checks.integrityOk
+    ) {
+      throw new RekeyError(postCheckFailureMessage(checks));
+    }
+  } catch (err) {
+    if (err instanceof RekeyError) {
+      err.report ??= report;
+      throw err;
+    }
+    throw new RekeyError(errorMessage(err), report);
+  }
+}
+
+/** Open both databases, plan each against the expected schema, and integrity-check them. */
+function planDatabases(args: {
+  eventsDbPath: string;
+  brokerPath: string | null;
+  from: string;
+  to: string;
+  open: (label: "events" | "broker", path: string) => DatabaseSync;
+}) {
+  const eventsPlan = planDb("events", args.eventsDbPath, args.open("events", args.eventsDbPath), EXPECTED_EVENTS_TABLES, args.from, args.to);
+  const brokerPlan =
+    args.brokerPath !== null
+      ? planDb("broker", args.brokerPath, args.open("broker", args.brokerPath), EXPECTED_BROKER_TABLES, args.from, args.to)
+      : null;
+  const plans: DbPlan[] = brokerPlan !== null ? [eventsPlan, brokerPlan] : [eventsPlan];
+
+  let preIntegrityOk = true;
+  let corruptPlan: DbPlan | null = null;
+  for (const plan of plans) {
+    if (!checkIntegrity(plan.label, plan.path, plan.db)) {
+      preIntegrityOk = false;
+      corruptPlan ??= plan;
+    }
+  }
+  if (corruptPlan !== null) {
+    throw new RekeyError(
+      `${corruptPlan.label} database failed PRAGMA integrity_check: ${corruptPlan.path}; refusing to re-key a corrupt database`,
+    );
+  }
+
+  return {
+    plans,
+    eventsPlan,
+    brokerPlan,
+    preIntegrityOk,
+    totalFrom: plans.reduce((sum, p) => sum + sumCounts(p.fromCounts), 0),
+    totalTo: plans.reduce((sum, p) => sum + sumCounts(p.toCounts), 0),
+  };
+}
+
+interface RekeyContext {
+  opts: RekeyOptions;
+  planned: ReturnType<typeof planDatabases>;
+  wsDir: string | null;
+  wsToDir: string | null;
+  wsPresent: boolean;
+  wsToPresent: boolean;
+}
+
+/**
+ * Resume detection and rename. A previous run committed both databases
+ * but did not rename the workspace tree: the rows already sit under
+ * the target (and stored paths were rewritten inside those
+ * transactions), so only the rename remains. Returns the report, or
+ * null when this is a fresh run. An empty source with no resume state
+ * refuses here, before any other phase.
+ */
+function completeResumeIfNeeded(ctx: RekeyContext): RekeyReport | null {
+  const { opts, planned, wsDir, wsToDir, wsPresent, wsToPresent } = ctx;
+  const { eventsPlan, brokerPlan, plans, preIntegrityOk, totalFrom, totalTo } = planned;
+  const canResume =
+    totalFrom === 0 &&
+    totalTo > 0 &&
+    wsPresent &&
+    !wsToPresent &&
+    opts.workspacesDir !== undefined;
+  if (totalFrom === 0 && !canResume) {
+    throw new RekeyError(
+      `tenant ${JSON.stringify(opts.from)} has no rows in any table; nothing to re-key (wrong names, or already re-keyed)`,
+    );
+  }
+  if (!canResume) return null;
+
+  eventsPlan.movedCounts = { ...eventsPlan.toCounts };
+  if (brokerPlan !== null) brokerPlan.movedCounts = { ...brokerPlan.toCounts };
+  const report = buildReport(opts.from, opts.to, {
+    dryRun: opts.dryRun,
+    events: { ...eventsPlan.toCounts },
+    broker: brokerPlan !== null ? { ...brokerPlan.toCounts } : null,
+    totalRows: totalTo,
+    resumed: true,
+    workspaces: workspacesReport(opts.workspacesDir, opts.from, wsPresent, false, true, 0),
+    postChecks: pendingPostChecks(preIntegrityOk),
+  });
+  if (opts.dryRun) return report;
+  finishAfterCommit({ report, plans, from: opts.from, to: opts.to, wsDir, wsToDir, doRename: true });
+  return report;
+}
+
+/** Collision and dry-run refusals, then the real move and its finish. */
+function executeAndFinish(ctx: RekeyContext): RekeyReport {
+  const resumed = completeResumeIfNeeded(ctx);
+  if (resumed !== null) return resumed;
+
+  const { opts, planned, wsDir, wsToDir, wsPresent } = ctx;
+  const { eventsPlan, brokerPlan, plans, preIntegrityOk, totalFrom } = planned;
+
+  const collisions = plans.flatMap((p) =>
+    Object.entries(p.toCounts)
+      .filter(([, n]) => n > 0)
+      .map(([table, n]) => `${p.label}.${table}=${n}`),
+  );
+  if (collisions.length > 0) {
+    throw new RekeyError(
+      `target tenant ${JSON.stringify(opts.to)} already has rows (${collisions.join(", ")}); refusing to merge tenants`,
+    );
+  }
+
+  if (opts.dryRun) {
+    return buildReport(opts.from, opts.to, {
+      dryRun: true,
+      events: { ...eventsPlan.fromCounts },
+      broker: brokerPlan !== null ? { ...brokerPlan.fromCounts } : null,
+      totalRows: totalFrom,
+      resumed: false,
+      workspaces: workspacesReport(opts.workspacesDir, opts.from, wsPresent, false, false, 0),
+      postChecks: pendingPostChecks(preIntegrityOk),
+    });
+  }
+
+  const pathsUpdated = executePlans(plans, opts.from, opts.to);
+  const movedEvents = { ...eventsPlan.movedCounts };
+  const movedBroker = brokerPlan !== null ? { ...brokerPlan.movedCounts } : null;
+  const totalRows = sumCounts(movedEvents) + (movedBroker !== null ? sumCounts(movedBroker) : 0);
+  const report = buildReport(opts.from, opts.to, {
+    dryRun: false,
+    events: movedEvents,
+    broker: movedBroker,
+    totalRows,
+    resumed: false,
+    workspaces: workspacesReport(opts.workspacesDir, opts.from, wsPresent, false, false, pathsUpdated),
+    postChecks: pendingPostChecks(preIntegrityOk),
+  });
+  finishAfterCommit({ report, plans, from: opts.from, to: opts.to, wsDir, wsToDir, doRename: wsPresent && wsDir !== null && wsToDir !== null });
+  return report;
 }
 
 /**
@@ -445,8 +655,8 @@ export function rekeyTenant(opts: RekeyOptions): RekeyReport {
   const brokerPath =
     opts.brokerDbPath !== undefined && existsSync(opts.brokerDbPath) ? opts.brokerDbPath : null;
 
-  const wsDir = opts.workspacesDir !== undefined ? join(opts.workspacesDir, "tenants", opts.from) : null;
-  const wsToDir = opts.workspacesDir !== undefined ? join(opts.workspacesDir, "tenants", opts.to) : null;
+  const wsDir = opts.workspacesDir !== undefined ? tenantWorkspaceDir(opts.workspacesDir, opts.from) : null;
+  const wsToDir = opts.workspacesDir !== undefined ? tenantWorkspaceDir(opts.workspacesDir, opts.to) : null;
   const wsPresent = wsDir !== null && existsSync(wsDir);
   const wsToPresent = wsToDir !== null && existsSync(wsToDir);
   if (wsPresent && wsToPresent) {
@@ -463,188 +673,14 @@ export function rekeyTenant(opts: RekeyOptions): RekeyReport {
   };
 
   try {
-    const eventsPlan = planDb(
-      "events",
-      opts.eventsDbPath,
-      open("events", opts.eventsDbPath),
-      EXPECTED_EVENTS_TABLES,
-      opts.from,
-      opts.to,
-    );
-    const brokerPlan =
-      brokerPath !== null
-        ? planDb("broker", brokerPath, open("broker", brokerPath), EXPECTED_BROKER_TABLES, opts.from, opts.to)
-        : null;
-    const plans: DbPlan[] = brokerPlan !== null ? [eventsPlan, brokerPlan] : [eventsPlan];
-
-    let preIntegrityOk = true;
-    let corruptPlan: DbPlan | null = null;
-    for (const plan of plans) {
-      if (!checkIntegrity(plan.label, plan.path, plan.db)) {
-        preIntegrityOk = false;
-        corruptPlan ??= plan;
-      }
-    }
-    if (corruptPlan !== null) {
-      throw new RekeyError(
-        `${corruptPlan.label} database failed PRAGMA integrity_check: ${corruptPlan.path}; refusing to re-key a corrupt database`,
-      );
-    }
-
-    const totalFrom = plans.reduce((sum, p) => sum + sumCounts(p.fromCounts), 0);
-    const totalTo = plans.reduce((sum, p) => sum + sumCounts(p.toCounts), 0);
-
-    const makeWorkspaces = (moved: boolean, resumed: boolean, pathsUpdated: number): RekeyReport["workspaces"] =>
-      opts.workspacesDir === undefined
-        ? null
-        : {
-            dir: join(opts.workspacesDir, "tenants", opts.from),
-            present: wsPresent,
-            moved,
-            resumed,
-            pathsUpdated,
-          };
-
-    // Resume path: a previous run committed both databases but did not
-    // rename the workspace tree. The rows already sit under the target
-    // (and stored paths were rewritten inside those transactions), so
-    // only the rename remains. moved:false for the rows, with resumed
-    // marking that this run completed the rename.
-    const canResume =
-      totalFrom === 0 &&
-      totalTo > 0 &&
-      wsPresent &&
-      !wsToPresent &&
-      opts.workspacesDir !== undefined;
-    if (totalFrom === 0 && !canResume) {
-      throw new RekeyError(
-        `tenant ${JSON.stringify(opts.from)} has no rows in any table; nothing to re-key (wrong names, or already re-keyed)`,
-      );
-    }
-
-    if (canResume) {
-      eventsPlan.movedCounts = { ...eventsPlan.toCounts };
-      if (brokerPlan !== null) brokerPlan.movedCounts = { ...brokerPlan.toCounts };
-      const report: RekeyReport = {
-        from: opts.from,
-        to: opts.to,
-        dryRun: opts.dryRun,
-        events: { ...eventsPlan.toCounts },
-        broker: brokerPlan !== null ? { ...brokerPlan.toCounts } : null,
-        totalRows: totalTo,
-        resumed: true,
-        workspaces: makeWorkspaces(false, true, 0),
-        postChecks: {
-          zeroRowsRemainUnderFrom: null,
-          targetCountsMatch: null,
-          noStaleTenantPaths: null,
-          integrityOk: preIntegrityOk,
-        },
-      };
-      if (opts.dryRun) return report;
-      try {
-        renameWorkspaceDir(wsDir as string, wsToDir as string, opts.to);
-        if (report.workspaces !== null) report.workspaces.moved = true;
-        const checks = runPostChecks(plans, eventsPlan, opts.from, opts.to);
-        report.postChecks = { ...checks };
-        if (
-          !checks.zeroRowsRemainUnderFrom ||
-          !checks.targetCountsMatch ||
-          !checks.noStaleTenantPaths ||
-          !checks.integrityOk
-        ) {
-          throw new RekeyError(postCheckFailureMessage(checks));
-        }
-      } catch (err) {
-        if (err instanceof RekeyError) {
-          err.report ??= report;
-          throw err;
-        }
-        throw new RekeyError(errorMessage(err), report);
-      }
-      return report;
-    }
-
-    const collisions = plans.flatMap((p) =>
-      Object.entries(p.toCounts)
-        .filter(([, n]) => n > 0)
-        .map(([table, n]) => `${p.label}.${table}=${n}`),
-    );
-    if (collisions.length > 0) {
-      throw new RekeyError(
-        `target tenant ${JSON.stringify(opts.to)} already has rows (${collisions.join(", ")}); refusing to merge tenants`,
-      );
-    }
-
-    if (opts.dryRun) {
-      return {
-        from: opts.from,
-        to: opts.to,
-        dryRun: true,
-        events: { ...eventsPlan.fromCounts },
-        broker: brokerPlan !== null ? { ...brokerPlan.fromCounts } : null,
-        totalRows: totalFrom,
-        resumed: false,
-        workspaces: makeWorkspaces(false, false, 0),
-        postChecks: {
-          zeroRowsRemainUnderFrom: null,
-          targetCountsMatch: null,
-          noStaleTenantPaths: null,
-          integrityOk: preIntegrityOk,
-        },
-      };
-    }
-
-    const pathsUpdated = executePlans(plans, eventsPlan, opts.from, opts.to);
-    const movedEvents = { ...eventsPlan.movedCounts };
-    const movedBroker = brokerPlan !== null ? { ...brokerPlan.movedCounts } : null;
-    const totalRows = sumCounts(movedEvents) + (movedBroker !== null ? sumCounts(movedBroker) : 0);
-    const report: RekeyReport = {
+    const planned = planDatabases({
+      eventsDbPath: opts.eventsDbPath,
+      brokerPath,
       from: opts.from,
       to: opts.to,
-      dryRun: false,
-      events: movedEvents,
-      broker: movedBroker,
-      totalRows,
-      resumed: false,
-      workspaces: makeWorkspaces(false, false, pathsUpdated),
-      postChecks: {
-        zeroRowsRemainUnderFrom: null,
-        targetCountsMatch: null,
-        noStaleTenantPaths: null,
-        integrityOk: preIntegrityOk,
-      },
-    };
-
-    try {
-      // Both databases have committed; move the workspace tree to match
-      // next, then run the post-checks. If the rename fails or the
-      // process dies here, the databases already name the new tenant
-      // while tenants/<from> still exists on disk, and a re-run resumes
-      // by completing the rename (see the resume path above).
-      if (wsPresent && wsDir !== null && wsToDir !== null) {
-        renameWorkspaceDir(wsDir, wsToDir, opts.to);
-        if (report.workspaces !== null) report.workspaces.moved = true;
-      }
-      const checks = runPostChecks(plans, eventsPlan, opts.from, opts.to);
-      report.postChecks = { ...checks };
-      if (
-        !checks.zeroRowsRemainUnderFrom ||
-        !checks.targetCountsMatch ||
-        !checks.noStaleTenantPaths ||
-        !checks.integrityOk
-      ) {
-        throw new RekeyError(postCheckFailureMessage(checks));
-      }
-    } catch (err) {
-      if (err instanceof RekeyError) {
-        err.report ??= report;
-        throw err;
-      }
-      throw new RekeyError(errorMessage(err), report);
-    }
-
-    return report;
+      open,
+    });
+    return executeAndFinish({ opts, planned, wsDir, wsToDir, wsPresent, wsToPresent });
   } finally {
     for (const db of opened) {
       try {
@@ -655,7 +691,3 @@ export function rekeyTenant(opts: RekeyOptions): RekeyReport {
     }
   }
 }
-
-
-
-

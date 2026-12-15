@@ -80,6 +80,21 @@ What binds this repo:
   `node:http`, `node:crypto`). A change that adds a dependency is
   wrong by definition here.
 
+### One-shot tenant re-key exception
+
+The `cac-rekey-tenant` operator tool (ENC-802) is the one named
+exception to the append-only rule above. It rewrites only the
+`tenant_id` column, a primary key component, on existing rows in the
+five events store tables and in the local broker tables when present.
+Event payloads, sequence numbers, timestamps, and row order stay
+unchanged, so folds under the new tenant match folds under the old
+tenant. Preconditions hold on every run: a full backup comes first,
+the daemon is stopped, a dry run comes first, and the target tenant
+is empty. The tool enforces the empty target and refuses matching
+source and target names, empty sources, existing target workspace
+directories, and unexpected schemas. This tool is a one-shot operator
+step. Runtime code paths keep events append-only.
+
 ## Working rules
 
 - One pull request per change, targeting roughly 400–500 lines of

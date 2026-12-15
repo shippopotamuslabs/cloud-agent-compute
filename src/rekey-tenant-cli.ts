@@ -5,7 +5,6 @@
 // prints a JSON report of per-table counts. The daemon must be stopped
 // for a real run. Row contents are never printed; counts and paths only.
 
-import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { loadConfig } from "./config.js";
 import { RekeyError, rekeyTenant } from "./tenant-rekey.js";
@@ -68,9 +67,6 @@ function main(): void {
 
   const dataDir = resolve(args.dataDir ?? loadConfig().dataDir);
   const eventsDbPath = join(dataDir, "events.db");
-  if (!existsSync(eventsDbPath)) {
-    throw new Error(`events database not found: ${eventsDbPath} (check --data-dir)`);
-  }
 
   const report = rekeyTenant({
     eventsDbPath,
@@ -89,6 +85,8 @@ try {
   if (err instanceof RekeyError && err.report !== undefined) {
     process.stdout.write(JSON.stringify(err.report, null, 2) + "\n");
   }
-  process.stderr.write(`[cac-rekey-tenant] ${err instanceof Error ? err.message : String(err)}\n`);
+  const message = err instanceof Error ? err.message : String(err);
+  const hint = message.startsWith("events database not found") ? " (check --data-dir)" : "";
+  process.stderr.write(`[cac-rekey-tenant] ${message}${hint}\n`);
   process.exit(1);
 }
