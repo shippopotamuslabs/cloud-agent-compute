@@ -268,19 +268,34 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
                   Filter in Sessions
                 </a>
               </div>
-              {envSessions.slice(0, 15).map((sess) => (
-                <div key={sess.session_id} className="call">
-                  <StatusBadge status={sess.status} />
-                  {"  "}
-                  <a className="mono" href={`/sessions/${encodeURIComponent(sess.session_id)}`}>
-                    {`${sess.session_id.slice(0, 8)}…`}
-                  </a>
-                  <span className="meta">
-                    {`  · ${sess.project || "default"} · `}
-                    <TimeDisplay iso={sess.last_activity_at} includeRelative className="ts" />
-                  </span>
-                </div>
-              ))}
+              <table className="env-sess-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Status</th>
+                    <th scope="col">Session</th>
+                    <th scope="col">Project</th>
+                    <th scope="col" className="env-sess-time">Last activity</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {envSessions.slice(0, 15).map((sess) => (
+                    <tr key={sess.session_id}>
+                      <td>
+                        <StatusBadge status={sess.status} />
+                      </td>
+                      <td>
+                        <a className="mono" href={`/sessions/${encodeURIComponent(sess.session_id)}`}>
+                          {`${sess.session_id.slice(0, 8)}…`}
+                        </a>
+                      </td>
+                      <td className="env-sess-project">{sess.project || "default"}</td>
+                      <td className="env-sess-time">
+                        <TimeDisplay iso={sess.last_activity_at} includeRelative className="ts" />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </>
           )}
         </div>

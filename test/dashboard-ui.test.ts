@@ -376,7 +376,7 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     const envCards = Array.from(view.container.querySelectorAll(".env-card"));
     assert.equal(envCards.length, 3, "three unique environments rendered once each");
     assert.deepEqual(
-      envCards.map((c) => c.querySelector(".env-card-title a.tool")?.textContent),
+      envCards.map((c) => c.querySelector(".env-card-title a.env-card-name")?.textContent),
       ["default", "android", "verifying-env"],
     );
     assert.ok((envCards[1].textContent || "").includes("v1 published"), "dedupe picks higher version");
