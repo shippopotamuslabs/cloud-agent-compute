@@ -848,24 +848,30 @@ export const DASHBOARD_CSS = `
     margin: 0 0 12px;
   }
   .detail-head .back-link { margin-left: auto; font-size: 13px; font-weight: 500; }
+  .session-detail-topbar {
+    border-bottom: 1px solid var(--border-subtle);
+    padding: 10px 0 14px;
+    margin-bottom: 20px;
+  }
+  .session-detail-back {
+    display: inline-block;
+    font-size: 14px;
+    font-weight: 500;
+    padding: 8px 12px;
+    border-radius: 6px;
+    text-decoration: none;
+  }
+  .session-detail-back:hover { background: var(--surface-2); }
   .session-header {
     display: grid;
     gap: 8px;
-    margin: 0 0 12px;
+    margin: 0 0 24px;
     min-width: 0;
+    background: var(--surface-1);
+    border: 1px solid var(--border-default);
+    border-radius: 8px;
+    padding: 20px 24px;
   }
-  .breadcrumb {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 8px;
-    font-size: 14px;
-    line-height: 1.4;
-    min-width: 0;
-  }
-  .breadcrumb a { font-weight: 500; min-width: 0; overflow-wrap: anywhere; }
-  .breadcrumb-sep { color: var(--text-faint); user-select: none; }
-  .breadcrumb-current { color: var(--text-primary); font-weight: 600; }
   .session-pills {
     display: flex;
     flex-wrap: wrap;
@@ -895,10 +901,24 @@ export const DASHBOARD_CSS = `
     min-width: 0;
   }
   .session-detail-main { min-width: 0; }
-  .session-detail-rail {
-    border-left: 1px solid var(--border-subtle);
-    padding-left: 24px;
+  .session-detail-rail { min-width: 0; }
+  .session-detail-main > section,
+  .session-detail-main > .timeline-start,
+  .session-detail-rail > section {
+    background: var(--surface-1);
+    border: 1px solid var(--border-default);
+    border-radius: 8px;
+    padding: 20px 24px;
+    margin: 0 0 24px;
     min-width: 0;
+  }
+  .session-detail-main > section > h2,
+  .session-detail-rail > section > h2 {
+    padding: 0 0 12px;
+  }
+  .session-detail-main > section > .body,
+  .session-detail-rail > section > .body {
+    padding-top: 16px;
   }
   .timeline-start { margin-top: 4px; }
   .rail-kv { display: grid; gap: 0; margin: 0; min-width: 0; }
@@ -1080,7 +1100,6 @@ export const DASHBOARD_CSS = `
     main { padding: 12px 16px 24px; }
     .sys-columns { grid-template-columns: 1fr; gap: 14px; }
     .session-detail-layout { grid-template-columns: minmax(0, 1fr); }
-    .session-detail-rail { border-left: none; border-top: 1px solid var(--border-subtle); padding-left: 0; margin-top: 8px; }
   }
   @media (max-width: 760px) {
     .sidebar {
@@ -1198,6 +1217,10 @@ export const DASHBOARD_CSS = `
     }
     .bottom-nav a { flex: 1 1 0; justify-content: center; min-height: 40px; }
     main { padding: 12px 12px 88px; }
+    .session-header,
+    .session-detail-main > section,
+    .session-detail-main > .timeline-start,
+    .session-detail-rail > section { padding: 16px; }
     .toast-host { bottom: 84px; right: 12px; left: 12px; max-width: none; }
     section > .body { padding: 12px 0 0; }
     .kv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
