@@ -93,6 +93,7 @@ export interface AccountInfo {
   tenantId: string;
   kind: "tenant" | "operator";
   entitlement: "entitled" | "not-entitled" | "unavailable" | "operator";
+  managementApiVersion: number;
 }
 
 export type McpTokenInfo = McpTokenSummary;

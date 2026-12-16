@@ -306,14 +306,21 @@ export class Daemon {
     tenantId: string;
     kind: "tenant" | "operator";
     entitlement: EntitlementStatus;
+    managementApiVersion: number;
   }> {
     if (isOperatorPrincipal(principal)) {
-      return { tenantId: principal.tenantId, kind: "operator", entitlement: "operator" };
+      return {
+        tenantId: principal.tenantId,
+        kind: "operator",
+        entitlement: "operator",
+        managementApiVersion: 1,
+      };
     }
     return {
       tenantId: principal.tenantId,
       kind: "tenant",
       entitlement: await this.entitlementGate.status(principal),
+      managementApiVersion: 1,
     };
   }
 
