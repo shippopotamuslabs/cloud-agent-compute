@@ -861,6 +861,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           const wakes = daemon.listAllWakeRecords(principal);
           const pendingWakes = wakes.filter((w) => !w.delivered).length;
           const recentWakes = wakes.slice(-25).reverse();
+          const spritesQuota = await daemon.listSpriteQuota();
           sendJson(res, 200, {
             dlq_count: dlq.length,
             dlq,
@@ -871,7 +872,12 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             broker: opts.brokerLabel ?? "local",
             sse_clients: sseClients.size,
             providers: daemon.providerStatus(),
-            storage: daemon.getStorageStats(principal),
+            sprites_quota: spritesQuota,
+            webhook: { configured: daemon.isWakeWebhookConfigured() },
+            storage: {
+              ...daemon.getStorageStats(principal),
+              tenant_event_budget_bytes: daemon.getTenantEventBudgetBytes(),
+            },
             counts: {
               sessions_total: sessions.length,
               sessions_live: daemon.liveSessionCount(principal),

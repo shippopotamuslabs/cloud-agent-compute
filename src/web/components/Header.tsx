@@ -9,7 +9,8 @@ export function BottomNav({
 }) {
   const isSessions = route.page === "sessions" || route.page === "session_detail";
   const isEnvs = route.page === "environments" || route.page === "environment_detail";
-  const isSys = route.page === "system";
+  const isSys =
+    route.page === "system" || route.page === "system_hooks" || route.page === "system_storage";
   const isTokens = route.page === "tokens";
   const isAccount = route.page === "account";
   const showSystem = accountKind !== "tenant";

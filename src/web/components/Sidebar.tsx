@@ -48,7 +48,8 @@ export function Sidebar({
 }: SidebarProps) {
   const isSessions = route.page === "sessions" || route.page === "session_detail";
   const isEnvs = route.page === "environments" || route.page === "environment_detail";
-  const isSys = route.page === "system";
+  const isSys =
+    route.page === "system" || route.page === "system_hooks" || route.page === "system_storage";
   const isTokens = route.page === "tokens";
   const isAccount = route.page === "account";
   const showSystem = accountKind !== "tenant";
@@ -136,7 +137,6 @@ export function Sidebar({
               id="nav-system"
               href="/system"
               className={`sidebar-group${isSys ? " active" : ""}`}
-              aria-current={isSys ? "page" : undefined}
             >
               <span className="sidebar-label-text">System</span>
               <SidebarIcon>
@@ -150,7 +150,32 @@ export function Sidebar({
                 {badges.systemDlq > 0 ? String(badges.systemDlq) : ""}
               </span>
             </a>
-            <div className="sidebar-subgroups" />
+            <div className="sidebar-subgroups">
+              <a
+                id="nav-system-overview"
+                href="/system"
+                className={`sidebar-subgroup${route.page === "system" ? " active" : ""}`}
+                aria-current={route.page === "system" ? "page" : undefined}
+              >
+                <span className="sidebar-label-text">Overview</span>
+              </a>
+              <a
+                id="nav-system-hooks"
+                href="/system/hooks"
+                className={`sidebar-subgroup${route.page === "system_hooks" ? " active" : ""}`}
+                aria-current={route.page === "system_hooks" ? "page" : undefined}
+              >
+                <span className="sidebar-label-text">Hooks</span>
+              </a>
+              <a
+                id="nav-system-storage"
+                href="/system/storage"
+                className={`sidebar-subgroup${route.page === "system_storage" ? " active" : ""}`}
+                aria-current={route.page === "system_storage" ? "page" : undefined}
+              >
+                <span className="sidebar-label-text">Storage</span>
+              </a>
+            </div>
           </div>
         )}
         <div className="sidebar-group-item">
