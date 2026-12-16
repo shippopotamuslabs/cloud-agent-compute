@@ -8,7 +8,10 @@ import React from "react";
 import { Daemon } from "../src/daemon.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { hashPassword } from "../src/password.js";
+import { DASHBOARD_CSS } from "../src/dashboard-styles.js";
 import { App } from "../src/web/App.js";
+import { SessionTree } from "../src/web/components/SessionTree.js";
+import { Sidebar } from "../src/web/components/Sidebar.js";
 import { DashboardActionsContext } from "../src/web/context.js";
 import { AccountPage } from "../src/web/pages/AccountPage.js";
 import { AdminPage } from "../src/web/pages/AdminPage.js";
@@ -352,7 +355,8 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     const navSystem = view.container.querySelector("#nav-system")!;
 
     // 1. Initial route "/" renders ONLY Sessions (account fetched once at app level, ENC-804)
-    assert.deepEqual(fetchedPaths, ["/api/sessions", "/api/account"]);
+    // The second /api/sessions call is the sidebar session tree fetch (ENC-1007).
+    assert.deepEqual(fetchedPaths, ["/api/sessions", "/api/sessions", "/api/account"]);
     assert.deepEqual(sectionTitles(), ["Sessions"]);
     assert.equal(navSessions.classList.contains("active"), true);
     assert.equal(navSessions.getAttribute("aria-current"), "page");
@@ -462,10 +466,16 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
       dom.emitSseMessage({ type: "env.script_updated" });
     });
     await dom.flush(200);
-    assert.equal(pendingResponses.length, 2);
-    pendingResponses[1].resolve(dataForPath("/api/environments"));
+    // The SSE refresh also refetches the sidebar tree's /api/sessions (ENC-1007);
+    // the race guard under test is the environments pair, resolved newest first.
+    assert.equal(pendingResponses.length, 3);
+    const envPending = pendingResponses.filter((p) => p.path === "/api/environments");
+    assert.equal(envPending.length, 2);
+    envPending[1].resolve(dataForPath("/api/environments"));
     await dom.flush(20);
-    pendingResponses[0].resolve(dataForPath("/api/environments"));
+    envPending[0].resolve(dataForPath("/api/environments"));
+    await dom.flush(20);
+    for (const p of pendingResponses) p.resolve(dataForPath(p.path));
     await dom.flush(20);
     assert.deepEqual(sectionTitles(), ["Environments"]);
     assert.equal(view.container.querySelectorAll(".env-card").length, 3);
@@ -2032,6 +2042,375 @@ test("tenant account view: /admin shows Not found, Admin nav stays absent, admin
     assert.equal(view.container.querySelector("#mnav-admin"), null, "mobile Admin nav absent for tenant");
     assert.equal(fetchedPaths.some((p) => p.startsWith("/api/admin/")), false, "tenant view never fetches admin APIs");
     assert.equal(fetchedPaths.includes("/api/system"), false, "tenant admin guard never polls /api/system");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("sidebar session tree groups, re-groups, toggles archived, collapses folders, and marks zombies honestly (ENC-1007)", { timeout: 30_000 }, async () => {
+  let sessionData: unknown[] = [
+    { session_id: "aaaa11112222", project: "alpha", environment: "env-one", status: "running", live: true, last_activity_at: "2026-12-06T12:00:00Z", event_count: 3 },
+    { session_id: "bbbb22223333", project: "alpha", environment: "env-two", status: "done", last_activity_at: "2026-12-06T11:00:00Z", event_count: 3 },
+    { session_id: "cccc33334444", project: "beta", environment: "env-one", status: "running", last_activity_at: "2026-12-01T10:00:00Z", event_count: 3 },
+    { session_id: "dddd44445555", project: "beta", environment: "env-two", status: "waiting", live: true, last_activity_at: "2026-12-06T10:00:00Z", event_count: 3 },
+    { session_id: "eeee55556666", project: "beta", environment: "env-one", status: "done", archived: true, last_activity_at: "2026-12-06T13:00:00Z", event_count: 3 },
+  ];
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/sessions/aaaa11112222",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/sessions") return { ok: true, json: async () => sessionData };
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const route = { page: "session_detail" as const, sessionId: "aaaa11112222" };
+    const view = dom.render(React.createElement(SessionTree, { route, refreshTick: 0 }));
+    await dom.flush(30);
+
+    const folderLabels = () =>
+      Array.from(view.container.querySelectorAll(".sidebar-tree-folder-label")).map((el) => el.textContent || "");
+    const folderCounts = () =>
+      Array.from(view.container.querySelectorAll(".sidebar-tree-count")).map((el) => el.textContent || "");
+    const rowHrefs = () =>
+      Array.from(view.container.querySelectorAll(".sidebar-tree-row")).map((el) => el.getAttribute("href"));
+
+    // Default grouping is Project, folders ordered by newest session activity.
+    assert.deepEqual(folderLabels(), ["alpha", "beta"]);
+    assert.deepEqual(folderCounts(), ["2", "2"]);
+    assert.deepEqual(rowHrefs(), [
+      "/sessions/aaaa11112222",
+      "/sessions/bbbb22223333",
+      "/sessions/dddd44445555",
+      "/sessions/cccc33334444",
+    ]);
+    const liveRow = view.container.querySelector('a[href="/sessions/aaaa11112222"]')!;
+    assert.equal(liveRow.classList.contains("is-active"), true, "active route row is highlighted");
+    assert.equal(liveRow.textContent?.includes("No live VM"), false, "live running row carries no zombie label");
+    assert.equal(liveRow.querySelector(".sidebar-tree-dot.is-zombie"), null, "live running dot is solid, not hollow");
+
+    // Zombie row: stale non-live running session gets the hollow dot plus the micro label.
+    const zombieRow = view.container.querySelector('a[href="/sessions/cccc33334444"]')!;
+    assert.ok(zombieRow.textContent?.includes("No live VM"), "zombie row shows No live VM");
+    const zombieDot = zombieRow.querySelector(".sidebar-tree-dot")!;
+    assert.ok(zombieDot.classList.contains("st-running"), "zombie dot keeps its status class");
+    assert.ok(zombieDot.classList.contains("is-zombie"), "zombie dot is hollow, never solid green");
+
+    const openMenu = () => {
+      const btn = view.container.querySelector(".sidebar-tree-picker")!;
+      assert.equal(btn.getAttribute("aria-haspopup"), "menu");
+      dom.fireEvent.click(btn);
+    };
+    const menuRadio = (label: string) =>
+      Array.from(view.container.querySelectorAll('[role="menuitemradio"]')).find((el) => (el.textContent || "").trim().endsWith(label))!;
+
+    // Picker menu: switch grouping to Environment, persisted to localStorage.
+    openMenu();
+    assert.equal(view.container.querySelector(".sidebar-tree-picker")!.getAttribute("aria-expanded"), "true");
+    assert.equal(menuRadio("Project").getAttribute("aria-checked"), "true");
+    dom.fireEvent.click(menuRadio("Environment"));
+    await dom.flush(15);
+    assert.deepEqual(folderLabels(), ["env-one", "env-two"]);
+    assert.equal(dom.win.localStorage.getItem("cac_sidebar_groupby"), "environment", "groupby selection persisted");
+
+    // Switch grouping to Status (ENC-1002 categories).
+    openMenu();
+    dom.fireEvent.click(menuRadio("Status"));
+    await dom.flush(15);
+    assert.deepEqual(folderLabels(), ["Active", "Done", "Waiting"]);
+    assert.deepEqual(folderCounts(), ["2", "1", "1"]);
+
+    // None flattens: no folder headers, every visible session as a row.
+    openMenu();
+    dom.fireEvent.click(menuRadio("None"));
+    await dom.flush(15);
+    assert.equal(view.container.querySelectorAll(".sidebar-tree-folder").length, 0, "None renders no folder headers");
+    assert.equal(rowHrefs().length, 4, "archived session stays hidden by default");
+
+    // Archived toggle reveals the archived session; the menu stays open for the toggle.
+    openMenu();
+    const archivedBox = view.container.querySelector('.sidebar-tree-menu input[type="checkbox"]')!;
+    dom.fireEvent.click(archivedBox);
+    await dom.flush(15);
+    assert.ok(rowHrefs().includes("/sessions/eeee55556666"), "archived toggle shows archived sessions");
+    assert.equal(dom.win.localStorage.getItem("cac_sidebar_tree_archived"), "1", "archived toggle persisted");
+    dom.fireEvent.click(view.container);
+    await dom.flush(15);
+    assert.equal(view.container.querySelector(".sidebar-tree-menu"), null, "outside click closes the picker menu");
+
+    // Back to Project, then collapse the alpha folder: its rows hide and the choice persists.
+    openMenu();
+    dom.fireEvent.click(menuRadio("Project"));
+    await dom.flush(15);
+    const alphaFolder = Array.from(view.container.querySelectorAll(".sidebar-tree-folder")).find((el) =>
+      (el.textContent || "").includes("alpha"),
+    )!;
+    dom.fireEvent.click(alphaFolder);
+    await dom.flush(15);
+    assert.equal(alphaFolder.getAttribute("aria-expanded"), "false");
+    assert.equal(rowHrefs().includes("/sessions/aaaa11112222"), false, "collapsed folder hides its rows");
+    assert.equal(rowHrefs().includes("/sessions/bbbb22223333"), false, "collapsed folder hides all of its rows");
+    assert.ok(
+      (dom.win.localStorage.getItem("cac_sidebar_tree_collapsed") || "").includes("project:alpha"),
+      "collapsed folder persisted",
+    );
+
+    // A refreshTick bump refetches /api/sessions and picks up new sessions.
+    sessionData = [
+      ...sessionData,
+      { session_id: "ffff66667777", project: "gamma", environment: "env-one", status: "done", last_activity_at: "2026-12-06T14:00:00Z", event_count: 1 },
+    ];
+    view.rerender(React.createElement(SessionTree, { route, refreshTick: 1 }));
+    await dom.flush(30);
+    assert.ok(folderLabels().includes("gamma"), "tree refetches on refreshTick change");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("sidebar session tree renders nothing on fetch failure while nav stays intact, and CSS hides it when collapsed (ENC-1007)", { timeout: 30_000 }, async () => {
+  assert.ok(
+    DASHBOARD_CSS.includes('.sidebar[data-collapsed="true"] .sidebar-tree'),
+    "collapsed rail hides the tree in CSS",
+  );
+  assert.ok(DASHBOARD_CSS.includes(".sidebar .sidebar-tree { display: none; }"), "760px rail hides the tree in CSS");
+  assert.ok(DASHBOARD_CSS.includes(".sidebar-tree-dot.is-zombie"), "zombie dot style exists");
+
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/account") return { ok: true, json: async () => ({ tenantId: "tenant-a", kind: "tenant", entitlement: "entitled" }) };
+      if (url === "/api/sessions") return { ok: false, status: 500, json: async () => ({ error: "boom" }) };
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const view = dom.render(React.createElement(App, { hashMode: false }));
+    await dom.flush(30);
+    assert.equal(view.container.querySelector(".sidebar-tree"), null, "failed fetch renders no tree");
+    assert.ok(view.container.querySelector("#nav-sessions"), "Sessions nav link survives tree fetch failure");
+    assert.ok(view.container.querySelector("#nav-envs"), "Environments nav link survives tree fetch failure");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("sidebar is the only tree scroller and resizes by drag, keyboard, and double-click (ENC-1007)", { timeout: 30_000 }, async () => {
+  assert.match(DASHBOARD_CSS, /\.sidebar\s*\{[^}]*overflow-y:\s*hidden/, "sidebar itself does not scroll vertically");
+  assert.equal(DASHBOARD_CSS.includes("max-height: 44vh"), false, "tree scroll no longer capped at 44vh");
+  assert.match(DASHBOARD_CSS, /\.sidebar-tree-scroll::-webkit-scrollbar\s*\{\s*width:\s*8px/, "themed tree scrollbar width");
+  assert.ok(DASHBOARD_CSS.includes("scrollbar-color: var(--border-strong) transparent"), "Firefox tree scrollbar uses theme tokens");
+  assert.match(DASHBOARD_CSS, /\.sidebar-tree-scroll::-webkit-scrollbar-thumb:hover\s*\{\s*background:\s*var\(--text-tertiary\)/, "tree scrollbar hover token");
+  assert.ok(
+    DASHBOARD_CSS.includes('.sidebar[data-collapsed="true"] .sidebar-resize-handle { display: none; }'),
+    "resize handle hidden when collapsed",
+  );
+  assert.ok(DASHBOARD_CSS.includes(".sidebar-resize-handle { display: none; }"), "resize handle hidden in 760px rail");
+  assert.ok(
+    DASHBOARD_CSS.includes('.sidebar[data-collapsed="true"] {\n    flex-basis: var(--sidebar-collapsed-width);\n    width: var(--sidebar-collapsed-width);'),
+    "collapsed rule sets width explicitly so an inline --sidebar-width cannot widen the rail",
+  );
+
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/sessions") return { ok: true, json: async () => [] };
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    dom.win.localStorage.setItem("cac_sidebar_width", "280");
+    const sidebarProps = {
+      route: { page: "sessions" as const, sessionId: null },
+      accountKind: "operator" as const,
+      badges: { sessionsWaiting: 0, envsPending: 0, systemDlq: 0 },
+      themePref: "auto" as const,
+      onCycleTheme: () => {},
+      onOpenQuickJump: () => {},
+      liveState: "on" as const,
+      liveText: "Live",
+      hashMode: false,
+      collapsed: false,
+      onToggleCollapsed: () => {},
+      refreshTick: 0,
+    };
+    const view = dom.render(React.createElement(Sidebar, sidebarProps));
+    await dom.flush(20);
+
+    const aside = view.container.querySelector(".sidebar") as HTMLElement;
+    const handle = view.container.querySelector(".sidebar-resize-handle") as HTMLElement;
+    assert.ok(aside, "sidebar rendered");
+    assert.ok(handle, "resize handle rendered");
+    assert.equal(handle.getAttribute("role"), "separator");
+    assert.equal(handle.getAttribute("aria-orientation"), "vertical");
+    assert.equal(handle.getAttribute("aria-label"), "Resize sidebar");
+    assert.equal(handle.getAttribute("tabindex"), "0");
+    assert.equal(handle.getAttribute("aria-valuenow"), "280", "stored width initializes state");
+    assert.equal(aside.style.getPropertyValue("--sidebar-width"), "280px");
+
+    const widthVar = () => aside.style.getPropertyValue("--sidebar-width");
+    const dispatchWindowPointer = (type: "pointermove" | "pointerup", clientX: number) => {
+      dom.act(() => {
+        dom.win.dispatchEvent(new dom.win.MouseEvent(type, { clientX, bubbles: true, cancelable: true }));
+      });
+    };
+
+    // Pointer drag: live width update, body class during drag, persist only on pointerup.
+    dom.fireEvent.pointerDown(handle, { clientX: 280, button: 0 });
+    dispatchWindowPointer("pointermove", 340);
+    await dom.flush(15);
+    assert.equal(widthVar(), "340px", "pointermove grows the sidebar width var live");
+    assert.equal(handle.getAttribute("aria-valuenow"), "340");
+    assert.equal(dom.win.document.body.classList.contains("sidebar-resizing"), true, "body gains resizing class during drag");
+    assert.equal(dom.win.localStorage.getItem("cac_sidebar_width"), "280", "width not persisted mid-drag");
+    dispatchWindowPointer("pointerup", 340);
+    await dom.flush(15);
+    assert.equal(dom.win.localStorage.getItem("cac_sidebar_width"), "340", "width persisted on pointerup");
+    assert.equal(dom.win.document.body.classList.contains("sidebar-resizing"), false, "body resizing class removed on pointerup");
+
+    // Drag clamps to the 440 maximum.
+    dom.fireEvent.pointerDown(handle, { clientX: 340, button: 0 });
+    dispatchWindowPointer("pointermove", 9999);
+    dispatchWindowPointer("pointerup", 9999);
+    await dom.flush(15);
+    assert.equal(widthVar(), "440px", "drag clamps at 440px");
+    assert.equal(dom.win.localStorage.getItem("cac_sidebar_width"), "440");
+
+    // Drag clamps to the 200 minimum.
+    dom.fireEvent.pointerDown(handle, { clientX: 440, button: 0 });
+    dispatchWindowPointer("pointermove", -9999);
+    dispatchWindowPointer("pointerup", -9999);
+    await dom.flush(15);
+    assert.equal(widthVar(), "200px", "drag clamps at 200px");
+    assert.equal(dom.win.localStorage.getItem("cac_sidebar_width"), "200");
+
+    // Double-click resets to the 240px default and persists.
+    dom.fireEvent.doubleClick(handle);
+    await dom.flush(15);
+    assert.equal(widthVar(), "240px", "double-click resets width");
+    assert.equal(dom.win.localStorage.getItem("cac_sidebar_width"), "240");
+
+    // Arrow keys adjust by 16px and persist.
+    dom.fireEvent.keyDown(handle, { key: "ArrowRight" });
+    await dom.flush(15);
+    assert.equal(widthVar(), "256px", "ArrowRight widens by 16px");
+    assert.equal(dom.win.localStorage.getItem("cac_sidebar_width"), "256");
+    dom.fireEvent.keyDown(handle, { key: "ArrowLeft" });
+    await dom.flush(15);
+    assert.equal(widthVar(), "240px", "ArrowLeft narrows by 16px");
+    assert.equal(dom.win.localStorage.getItem("cac_sidebar_width"), "240");
+
+    // Collapsed rail: the inline custom property stays set but the collapsed
+    // CSS width rule (asserted above) is what sizes the rail.
+    view.rerender(React.createElement(Sidebar, { ...sidebarProps, collapsed: true }));
+    await dom.flush(15);
+    assert.equal(aside.getAttribute("data-collapsed"), "true");
+    assert.equal(widthVar(), "240px", "inline width var coexists with collapsed CSS width");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("sidebar group icons lead headers, tree picker labels its grouping, and sections collapse with auto-expand (ENC-1007 polish)", { timeout: 30_000 }, async () => {
+  assert.match(DASHBOARD_CSS, /\.sidebar-group \.sidebar-icon\s*\{\s*display:\s*block/, "expanded group headers show their leading icon");
+  assert.match(DASHBOARD_CSS, /\.sidebar-icon\s*\{[^}]*width:\s*20px/, "group icon keeps the 20px size");
+  assert.ok(
+    DASHBOARD_CSS.includes('.sidebar[data-collapsed="true"] .sidebar-section-toggle { display: none; }'),
+    "section toggles hidden in the collapsed rail",
+  );
+  assert.ok(DASHBOARD_CSS.includes(".sidebar .sidebar-section-toggle { display: none; }"), "section toggles hidden in the 760px rail");
+  assert.match(DASHBOARD_CSS, /\.sidebar-tree-picker\s*\{[^}]*justify-content:\s*space-between[^}]*width:\s*100%/, "picker is a full-width space-between row");
+  assert.ok(DASHBOARD_CSS.includes(".sidebar-tree-picker-label"), "picker label style exists");
+  assert.match(DASHBOARD_CSS, /\.sidebar-group-item-sessions\.is-section-collapsed\s*\{\s*flex:\s*0 0 auto/, "collapsed sessions section gives up flex growth");
+
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/sessions") {
+        return {
+          ok: true,
+          json: async () => [
+            { session_id: "aaaa11112222", project: "alpha", environment: "env-one", status: "running", live: true, last_activity_at: "2026-12-06T12:00:00Z", event_count: 3 },
+          ],
+        };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const sidebarProps = {
+      route: { page: "sessions" as const, sessionId: null },
+      accountKind: "operator" as const,
+      badges: { sessionsWaiting: 0, envsPending: 0, systemDlq: 0 },
+      themePref: "auto" as const,
+      onCycleTheme: () => {},
+      onOpenQuickJump: () => {},
+      liveState: "on" as const,
+      liveText: "Live",
+      hashMode: false,
+      collapsed: false,
+      onToggleCollapsed: () => {},
+      refreshTick: 0,
+    };
+    const view = dom.render(React.createElement(Sidebar, sidebarProps));
+    await dom.flush(30);
+
+    const toggles = () => Array.from(view.container.querySelectorAll(".sidebar-section-toggle"));
+    const toggleFor = (id: string) => view.container.querySelector(`.sidebar-section-toggle[data-section="${id}"]`)!;
+    assert.deepEqual(
+      toggles().map((t) => t.getAttribute("data-section")),
+      ["sessions", "environments", "system", "admin", "tokens", "account"],
+      "every main group gets a section toggle",
+    );
+    assert.ok(toggles().every((t) => t.getAttribute("aria-expanded") === "true"), "all sections expanded initially");
+    assert.equal(toggleFor("system").getAttribute("aria-label"), "Collapse System section");
+    const navSessionsEl = view.container.querySelector("#nav-sessions")!;
+    assert.equal(navSessionsEl.firstElementChild?.classList.contains("sidebar-icon"), true, "Sessions icon leads the header");
+    assert.ok(view.container.querySelector(".sidebar-tree"), "tree renders while sessions section is expanded");
+
+    // Picker row states its grouping and follows menu selection.
+    const picker = view.container.querySelector(".sidebar-tree-picker")!;
+    assert.equal((picker.textContent || "").trim().startsWith("Grouped By: Project"), true, "picker starts on Project");
+    dom.fireEvent.click(picker);
+    await dom.flush(15);
+    const envRadio = Array.from(view.container.querySelectorAll('[role="menuitemradio"]')).find((el) =>
+      (el.textContent || "").trim().endsWith("Environment"),
+    )!;
+    dom.fireEvent.click(envRadio);
+    await dom.flush(15);
+    assert.equal(
+      (view.container.querySelector(".sidebar-tree-picker")!.textContent || "").trim().startsWith("Grouped By: Environment"),
+      true,
+      "picker follows the Environment selection",
+    );
+
+    // Collapsing System hides its subgroups and persists.
+    dom.fireEvent.click(toggleFor("system"));
+    await dom.flush(15);
+    assert.equal(toggleFor("system").getAttribute("aria-expanded"), "false");
+    assert.equal(toggleFor("system").getAttribute("aria-label"), "Expand System section");
+    assert.equal(view.container.querySelector("#nav-system-hooks"), null, "collapsed System hides subgroup links");
+    assert.ok(
+      (dom.win.localStorage.getItem("cac_sidebar_sections_collapsed") || "").includes("system"),
+      "collapsed section persisted",
+    );
+
+    // Auto-expand: routing to Hooks shows System again despite the persisted collapse.
+    view.rerender(React.createElement(Sidebar, { ...sidebarProps, route: { page: "system_hooks" as const, sessionId: null } }));
+    await dom.flush(15);
+    assert.equal(toggleFor("system").getAttribute("aria-expanded"), "true", "active route auto-expands its section");
+    assert.ok(view.container.querySelector("#nav-system-hooks"), "Hooks subgroup visible under auto-expand");
+
+    // Collapsing Sessions (off its route) hides the tree but keeps the nav link.
+    dom.fireEvent.click(toggleFor("sessions"));
+    await dom.flush(15);
+    assert.equal(toggleFor("sessions").getAttribute("aria-expanded"), "false");
+    assert.equal(view.container.querySelector(".sidebar-tree"), null, "collapsed Sessions hides the tree");
+    assert.ok(view.container.querySelector("#nav-sessions"), "Sessions nav link remains");
+    assert.equal(
+      view.container.querySelector(".sidebar-group-item-sessions")!.classList.contains("is-section-collapsed"),
+      true,
+      "collapsed sessions item carries the no-gap class",
+    );
   } finally {
     await dom.cleanup();
   }

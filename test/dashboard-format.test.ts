@@ -25,6 +25,7 @@ import {
   formatLocalTime,
   formatRelativeTime,
   formatTimestamp,
+  groupSessionsForTree,
   isCuratedDefaultEnvironment,
   isZombieSession,
   partitionEnvironmentsByCurated,
@@ -678,4 +679,82 @@ test("dashboard serves valid React bundle JS and TimeDisplay renders formatTimes
     await daemon.shutdown();
     rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+test("groupSessionsForTree groups by project/environment/status/none with archived filter and activity ordering (ENC-1007)", () => {
+  const now = Date.parse("2026-12-06T13:00:00Z");
+  const sessions = [
+    { session_id: "s-old-alpha", project: "alpha", environment: "env-one", status: "done", last_activity_at: "2026-12-06T09:00:00Z", created_at: "2026-12-06T08:00:00Z" },
+    { session_id: "s-new-beta", project: "beta", environment: "env-two", status: "waiting", live: true, last_activity_at: "2026-12-06T12:00:00Z", created_at: "2026-12-06T08:00:00Z" },
+    { session_id: "s-new-alpha", project: "alpha", environment: "env-two", status: "running", live: true, last_activity_at: "2026-12-06T11:00:00Z", created_at: "2026-12-06T08:00:00Z" },
+    { session_id: "s-no-project", project: null, environment: null, status: "failed", last_activity_at: "2026-12-06T10:00:00Z", created_at: "2026-12-06T08:00:00Z" },
+    { session_id: "s-archived-newest", project: "beta", environment: "env-one", status: "done", archived: true, last_activity_at: "2026-12-06T12:30:00Z", created_at: "2026-12-06T08:00:00Z" },
+    { session_id: "s-created-only", project: "beta", environment: "env-one", status: "idle", last_activity_at: null, created_at: "2026-12-06T11:30:00Z" },
+  ];
+  const ids = (groups: ReturnType<typeof groupSessionsForTree>) => groups.map((g) => g.sessions.map((s) => s.session_id));
+
+  // Project: folders by newest session activity (beta 12:00, alpha 11:00, default 10:00),
+  // rows newest-first inside a folder, created_at fallback, archived hidden.
+  const byProject = groupSessionsForTree(sessions, "project", { showArchived: false, now });
+  assert.deepEqual(byProject.map((g) => g.key), ["beta", "alpha", "default"]);
+  assert.deepEqual(byProject.map((g) => g.label), ["beta", "alpha", "default"]);
+  assert.deepEqual(ids(byProject), [
+    ["s-new-beta", "s-created-only"],
+    ["s-new-alpha", "s-old-alpha"],
+    ["s-no-project"],
+  ]);
+
+  // Archived sessions join their folder when showArchived is on, and the folder jumps first.
+  const withArchived = groupSessionsForTree(sessions, "project", { showArchived: true, now });
+  assert.deepEqual(withArchived.map((g) => g.key), ["beta", "alpha", "default"]);
+  assert.deepEqual(ids(withArchived)[0], ["s-archived-newest", "s-new-beta", "s-created-only"]);
+
+  // Environment: missing environment mirrors the Sessions table "-" cell and stays
+  // distinct from a real environment literally named "default".
+  const envSessions = [
+    ...sessions,
+    { session_id: "s-default-env", project: "alpha", environment: "default", status: "done", last_activity_at: "2026-12-06T07:00:00Z", created_at: "2026-12-06T07:00:00Z" },
+  ];
+  const byEnv = groupSessionsForTree(envSessions, "environment", { showArchived: false, now });
+  assert.deepEqual(byEnv.map((g) => g.key), ["env-two", "env-one", "-", "default"]);
+  assert.deepEqual(ids(byEnv)[2], ["s-no-project"]);
+
+  // Status: ENC-1002 category ids and labels; running and idle both land in Active.
+  const byStatus = groupSessionsForTree(sessions, "status", { showArchived: false, now });
+  assert.deepEqual(
+    byStatus.map((g) => [g.key, g.label]),
+    [
+      ["waiting", "Waiting"],
+      ["active", "Active"],
+      ["failed", "Failed"],
+      ["done", "Done"],
+    ],
+  );
+  assert.deepEqual(ids(byStatus)[1], ["s-created-only", "s-new-alpha"]);
+
+  // None: one flat group, newest-first across every project.
+  const flat = groupSessionsForTree(sessions, "none", { showArchived: false, now });
+  assert.equal(flat.length, 1);
+  assert.equal(flat[0].key, "all");
+  assert.equal(flat[0].label, "");
+  assert.deepEqual(ids(flat)[0], ["s-new-beta", "s-created-only", "s-new-alpha", "s-no-project", "s-old-alpha"]);
+
+  // Empty and fully-filtered inputs return no folders in any mode.
+  for (const mode of ["project", "environment", "status", "none"] as const) {
+    assert.deepEqual(groupSessionsForTree([], mode, { showArchived: false, now }), []);
+    assert.deepEqual(
+      groupSessionsForTree([{ session_id: "arch", status: "done", archived: true }], mode, { showArchived: false, now }),
+      [],
+    );
+  }
+
+  // Input order is not mutated.
+  assert.deepEqual(sessions.map((s) => s.session_id), [
+    "s-old-alpha",
+    "s-new-beta",
+    "s-new-alpha",
+    "s-no-project",
+    "s-archived-newest",
+    "s-created-only",
+  ]);
 });
