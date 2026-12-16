@@ -177,6 +177,47 @@ export interface ToastItem {
   tone: ToastTone;
 }
 
+export interface AdminTenantRow {
+  tenant_id: string;
+  events: number;
+  payload_bytes: number;
+  usage: { sessions: number; minutes: number; cost_micros: number; currency: string };
+  rate_card_version: string;
+}
+
+export interface AdminRateCard {
+  version: string;
+  currency: string;
+  providers: { provider: string; micros_per_hour: number }[];
+}
+
+export interface AdminTenantsPayload {
+  tenants: AdminTenantRow[];
+  budget_bytes: number | null;
+  rate_card: AdminRateCard;
+}
+
+export interface AdminVaultStatus {
+  secret_manager_configured: boolean;
+  project_id: string | null;
+  expected_secret_name: string | null;
+}
+
+export interface AdminRecentReap {
+  name: string;
+  tenant_id: string | null;
+  session_id: string | null;
+  reaped_at: string;
+}
+
+export interface AdminReconcilerStatus {
+  last_run_at: string | null;
+  last_reaped: number;
+  inflight: boolean;
+  candidates: number;
+  recent_reaps: AdminRecentReap[];
+}
+
 export type ThemePref = "auto" | "dark" | "light";
 
 export type LiveConnectionState = "connecting" | "on" | "off";

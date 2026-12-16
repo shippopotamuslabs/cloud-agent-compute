@@ -70,11 +70,25 @@ type SessionRefRow = { tenantId: string; sessionId: string };
  * this Sprites org scope. A second daemon sharing either would see
  * the first daemon's live sprites as orphans after grace.
  */
+/** One recorded reap in the status ring (ENC-1005 admin surface). */
+export interface RecentReap {
+  name: string;
+  tenant_id: string | null;
+  session_id: string | null;
+  reaped_at: string;
+}
+
+const RECENT_REAPS_CAP = 50;
+
 export class SpriteReconciler {
   private readonly deps: SpriteReconcilerDeps;
   private inflightRun: Promise<{ reaped: number; candidates: number }> | null = null;
   /** Sprite name -> daemon-observed first-seen time (ms), for grace. In memory only. */
   private firstSeen = new Map<string, number>();
+  private lastRunAt: string | null = null;
+  private lastReaped = 0;
+  /** Newest first. ENC-999 zombie reaps fold into this same log later. */
+  private recentReaps: RecentReap[] = [];
 
   constructor(deps: SpriteReconcilerDeps) {
     this.deps = deps;
@@ -96,10 +110,33 @@ export class SpriteReconciler {
 
   async reconcileOnce(): Promise<{ reaped: number; candidates: number }> {
     if (this.inflightRun) return this.inflightRun;
-    this.inflightRun = this.runReconcile().finally(() => {
-      this.inflightRun = null;
-    });
+    this.inflightRun = this.runReconcile()
+      .then((result) => {
+        this.lastRunAt = new Date(this.deps.now()).toISOString();
+        this.lastReaped = result.reaped;
+        return result;
+      })
+      .finally(() => {
+        this.inflightRun = null;
+      });
     return this.inflightRun;
+  }
+
+  /** Read-only status for the ENC-1005 admin surface. In memory only. */
+  getStatus(): {
+    last_run_at: string | null;
+    last_reaped: number;
+    inflight: boolean;
+    candidates: number;
+    recent_reaps: RecentReap[];
+  } {
+    return {
+      last_run_at: this.lastRunAt,
+      last_reaped: this.lastReaped,
+      inflight: this.inflightRun !== null,
+      candidates: this.firstSeen.size,
+      recent_reaps: [...this.recentReaps],
+    };
   }
 
   /** Provider-ref -> session attribution map, built from one registry read. */
@@ -117,6 +154,13 @@ export class SpriteReconciler {
    * and never changes the reap outcome.
    */
   private async notifySettled(settlement: DeadSessionSettlement): Promise<void> {
+    this.recentReaps.unshift({
+      name: settlement.providerRef,
+      tenant_id: settlement.tenantId,
+      session_id: settlement.sessionId,
+      reaped_at: settlement.reapedAt,
+    });
+    if (this.recentReaps.length > RECENT_REAPS_CAP) this.recentReaps.length = RECENT_REAPS_CAP;
     if (!this.deps.onSettled) return;
     try {
       await this.deps.onSettled(settlement);

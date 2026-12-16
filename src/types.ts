@@ -47,7 +47,21 @@ export const EVENT_TYPES = [
   // payload carries the name only; values never enter the event log.
   "env.secret_bound",
   "env.secret_unbound",
+  // ENC-1005: durable operator audit record (e.g. a tenant event-budget
+  // change). Carried only by the audit stream (ADMIN_AUDIT_SESSION_ID
+  // below), never inserted through the agent/broker path as session
+  // activity; the session fold ignores it. See EventStore.appendAuditEvent.
+  "admin.audit",
 ] as const;
+
+/**
+ * Well-known event-stream key for the operator audit log (ENC-1005).
+ * It is an events.session_id only: no sessions-table row is ever created
+ * for it, so it cannot surface in session lists (listSessions reads the
+ * sessions table) or fold into a session state. Reserved: registering a
+ * real session under this id is refused by the audit append path.
+ */
+export const ADMIN_AUDIT_SESSION_ID = "admin-audit";
 
 export type EventType = (typeof EVENT_TYPES)[number];
 

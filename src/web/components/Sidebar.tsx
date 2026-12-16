@@ -52,7 +52,9 @@ export function Sidebar({
     route.page === "system" || route.page === "system_hooks" || route.page === "system_storage";
   const isTokens = route.page === "tokens";
   const isAccount = route.page === "account";
+  const isAdmin = route.page === "admin";
   const showSystem = accountKind !== "tenant";
+  const showAdmin = accountKind === "operator";
 
   const themeLabel =
     themePref === "dark" ? "Theme: Dark" : themePref === "light" ? "Theme: Light" : "Theme: Auto";
@@ -182,6 +184,24 @@ export function Sidebar({
                 <span className="sidebar-label-text">Storage</span>
               </a>
             </div>
+          </div>
+        )}
+        {showAdmin && (
+          <div className="sidebar-group-item">
+            <a
+              id="nav-admin"
+              href="/admin"
+              className={`sidebar-group${isAdmin ? " active" : ""}`}
+              aria-current={isAdmin ? "page" : undefined}
+              aria-label="Admin"
+              title="Admin"
+            >
+              <span className="sidebar-label-text">Admin</span>
+              <SidebarIcon>
+                <path d="M12 3l7 3v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V6l7-3Z" />
+              </SidebarIcon>
+            </a>
+            <div className="sidebar-subgroups" />
           </div>
         )}
         <div className="sidebar-group-item">

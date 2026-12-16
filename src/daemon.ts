@@ -203,6 +203,12 @@ export interface DaemonOptions {
    * The operator vaultEnv path never depends on this.
    */
   secretManager?: SecretManagerLike;
+  /**
+   * GCP project id for the Secret Manager client (ENC-1005 admin status).
+   * Identifier only, retained for the read-only vault status surface;
+   * the client itself never exposes it.
+   */
+  secretManagerProjectId?: string;
   /** Vault DEK memory TTL override in ms (tests). Defaults to VAULT_DEK_TTL_MS. */
   vaultDekTtlMs?: number;
   /**
@@ -377,13 +383,13 @@ export class Daemon {
   private readonly spendObserver?: SpendObserver;
   private readonly rateCard: RateCard;
   private readonly onDeadSessionSettled?: DeadSessionSettledObserver;
-  private readonly tenantEventBudgetBytes: number | null;
   private readonly spriteReaperIntervalMs: number;
   private spriteReaperTimer: NodeJS.Timeout | null = null;
   private readonly spriteReconciler: SpriteReconciler;
   /** Delivered bootstrap-file path per session (shred target at exchange). */
   private vaultDeliveredPaths = new TenantScopedMap<string>();
   private readonly secretManager?: SecretManagerLike;
+  private readonly secretManagerProjectId: string | null;
   private readonly vaultDekTtlMs: number;
   /** Unlocked tenant DEKs in memory only, zeroized on expiry or replacement (ENC-807). */
   private vaultDeks = new Map<string, { dek: Buffer; expiresAt: number }>();
@@ -402,9 +408,9 @@ export class Daemon {
     this.onDeadSessionSettled = opts.onDeadSessionSettled;
     this.spriteReaperIntervalMs = opts.spriteReaper?.intervalMs ?? 60_000;
     this.secretManager = opts.secretManager;
+    this.secretManagerProjectId = opts.secretManagerProjectId ?? null;
     this.vaultDekTtlMs = opts.vaultDekTtlMs ?? VAULT_DEK_TTL_MS;
     this.dataDir = opts.dataDir;
-    this.tenantEventBudgetBytes = opts.storage?.tenantEventBudgetBytes ?? null;
     this.store = new EventStore(join(opts.dataDir, "events.db"), opts.storage ?? {});
     this.broker = opts.broker ?? new LocalBroker(join(opts.dataDir, "broker.db"));
     this.pump = new EventPump(this.broker, this.store);
@@ -602,7 +608,143 @@ export class Daemon {
 
   /** Resolved per-tenant event budget in bytes, or null when unlimited. */
   getTenantEventBudgetBytes(): number | null {
-    return this.tenantEventBudgetBytes;
+    return this.store.getTenantEventBudgetBytes();
+  }
+
+  /**
+   * Set the per-tenant event budget at runtime (ENC-1005 admin surface).
+   * Operator-gating lives in the dashboard routes; this method assumes an
+   * operator caller. Applies immediately, in memory only until restart:
+   * cac.json / env remain the boot source. Null clears the cap. Validates
+   * positive-or-null (throws otherwise, before anything is recorded).
+   *
+   * Audit ordering (ack only after persist): validate, durably append
+   * the admin.audit event, then apply the in-memory change. If the
+   * audit append throws, the budget is never applied and the error
+   * propagates to the caller, so a successful response always means
+   * the change is both applied and on the durable record. The stderr
+   * line below is kept as well for operational visibility in the
+   * operator log; the duplication with the durable event is
+   * intentional (different audiences: log tail vs event record).
+   */
+  setTenantEventBudgetBytes(bytes: number | null): number | null {
+    if (bytes !== null && (!Number.isInteger(bytes) || bytes < 1)) {
+      throw new Error("tenant event budget bytes must be a positive integer or null");
+    }
+    this.store.appendAuditEvent(this.tenantId, {
+      action: bytes === null ? "tenant_event_budget_cleared" : "tenant_event_budget_set",
+      budget_bytes: bytes,
+      actor_tenant_id: this.tenantId,
+    });
+    const applied = this.store.setTenantEventBudgetBytes(bytes);
+    process.stderr.write(
+      `[cac] admin audit: tenant_event_budget_bytes set to ${applied === null ? "null" : String(applied)} by operator tenant ${this.tenantId} at ${new Date().toISOString()}\n`,
+    );
+    return applied;
+  }
+
+  /**
+   * Resolved rate card for the ENC-1005 admin surface: version plus each
+   * provider price converted from per-minute micros to per-hour micros.
+   * Assumes an operator caller (gated at the route layer).
+   */
+  getAdminRateCard(): {
+    version: string;
+    currency: string;
+    providers: { provider: string; micros_per_hour: number }[];
+  } {
+    return {
+      version: this.rateCard.version,
+      currency: this.rateCard.currency,
+      providers: Object.entries(this.rateCard.perMinuteMicros)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([provider, perMinute]) => ({ provider, micros_per_hour: perMinute * 60 })),
+    };
+  }
+
+  /**
+   * Read-only vault / Secret Manager status for the ENC-1005 admin surface.
+   * Assumes an operator caller (gated at the route layer). Config names no
+   * single Fly secret the deployment waits on: service-account material
+   * arrives through several env vars (key JSON, key file, or PEM), so
+   * expected_secret_name reports null and the configured flag plus project
+   * id carry the mechanism. Names and identifiers only, never values.
+   * Per-tenant vault presence is omitted: the catalog cache is a short-TTL
+   * in-memory cache, so its contents would misreport presence.
+   */
+  getVaultStatus(): {
+    secret_manager_configured: boolean;
+    project_id: string | null;
+    expected_secret_name: string | null;
+  } {
+    const configured = Boolean(this.secretManager);
+    const fromClient = (this.secretManager as { projectId?: unknown } | undefined)?.projectId;
+    return {
+      secret_manager_configured: configured,
+      project_id: configured
+        ? (this.secretManagerProjectId ?? (typeof fromClient === "string" && fromClient !== "" ? fromClient : null))
+        : null,
+      expected_secret_name: null,
+    };
+  }
+
+  /** Sprite reconciler status for the ENC-1005 admin surface (thin delegate). */
+  getReconcilerStatus(): {
+    last_run_at: string | null;
+    last_reaped: number;
+    inflight: boolean;
+    candidates: number;
+    recent_reaps: { name: string; tenant_id: string | null; session_id: string | null; reaped_at: string }[];
+  } {
+    return this.spriteReconciler.getStatus();
+  }
+
+  /**
+   * Per-tenant admin rollups for the ENC-1005 admin surface: stored event
+   * counts and payload bytes (the store stats path) plus trailing-30-day
+   * usage totals under the same computation GET /api/usage uses. Assumes an
+   * operator caller (gated at the route layer).
+   */
+  getAdminTenantRollups(): {
+    tenants: {
+      tenant_id: string;
+      events: number;
+      payload_bytes: number;
+      usage: { sessions: number; minutes: number; cost_micros: number; currency: string };
+      rate_card_version: string;
+    }[];
+    budget_bytes: number | null;
+    rate_card: {
+      version: string;
+      currency: string;
+      providers: { provider: string; micros_per_hour: number }[];
+    };
+  } {
+    const storageByTenant = new Map(this.store.getStorageStats().tenants.map((t) => [t.tenantId, t]));
+    const tenantIds = [...new Set([this.tenantId, ...this.store.listTenants(), ...storageByTenant.keys()])].sort();
+    const to = new Date();
+    const from = new Date(to.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const period = { from: from.toISOString(), to: to.toISOString() };
+    return {
+      tenants: tenantIds.map((tenantId) => {
+        const usage = this.getUsageForTenant(tenantId, period);
+        const storage = storageByTenant.get(tenantId);
+        return {
+          tenant_id: tenantId,
+          events: storage?.events ?? 0,
+          payload_bytes: storage?.payloadBytes ?? 0,
+          usage: {
+            sessions: usage.totals.sessions,
+            minutes: usage.totals.minutes,
+            cost_micros: usage.totals.costMicros,
+            currency: usage.currency,
+          },
+          rate_card_version: this.rateCard.version,
+        };
+      }),
+      budget_bytes: this.getTenantEventBudgetBytes(),
+      rate_card: this.getAdminRateCard(),
+    };
   }
 
   /**
@@ -753,6 +895,25 @@ export class Daemon {
     };
     byProvider: { provider: string; sessions: number; lifetimeMs: number; costMicros: number }[];
   } {
+    return this.getUsageForTenant(principal.tenantId, opts);
+  }
+
+  /** Usage computation for one tenant (ENC-1005 admin rollups reuse this). */
+  private getUsageForTenant(tenantId: string, opts?: { from?: string; to?: string }): {
+    tenantId: string;
+    period: { from: string; to: string };
+    rateCardVersion: string;
+    currency: string;
+    totals: {
+      sessions: number;
+      setupSessions: number;
+      verifyRuns: number;
+      lifetimeMs: number;
+      minutes: number;
+      costMicros: number;
+    };
+    byProvider: { provider: string; sessions: number; lifetimeMs: number; costMicros: number }[];
+  } {
     const defaults = defaultUsagePeriod();
     const from = opts?.from ?? defaults.from;
     const to = opts?.to ?? defaults.to;
@@ -767,9 +928,9 @@ export class Daemon {
     // actually parsed here, and the echoed period states that window.
     const fromIso = new Date(fromMs).toISOString();
     const toIso = new Date(toMs).toISOString();
-    const { totals, byProvider } = this.store.queryUsage(principal.tenantId, fromIso, toIso);
+    const { totals, byProvider } = this.store.queryUsage(tenantId, fromIso, toIso);
     return {
-      tenantId: principal.tenantId,
+      tenantId,
       period: { from: fromIso, to: toIso },
       rateCardVersion: this.rateCard.version,
       currency: this.rateCard.currency,
