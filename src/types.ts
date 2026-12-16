@@ -191,6 +191,8 @@ export interface SessionState {
   environment: string | null;
   project: string | null;
   provider: string | null;
+  /** Agent-supplied plain-language name from creation (ENC-1011); null when unnamed. Registry metadata from the sessions row, never folded from events. */
+  title: string | null;
   created_at: string | null;
   /** Timestamp of the most recent event in the log (null if no events yet). */
   last_activity_at: string | null;

@@ -174,20 +174,23 @@ export function SessionTree({ route, refreshTick }: SessionTreeProps) {
     const isActive =
       route.page === "session_detail" && route.sessionId === sess.session_id;
     const shortId = `${sess.session_id.slice(0, 8)}…`;
+    const label = sess.title ? sess.title : shortId;
+    const tooltipBase = zombie ? `${sess.status}: No live VM` : sess.status;
+    const tooltip = sess.title ? `${tooltipBase} (${sess.session_id})` : tooltipBase;
     const relativeTime = formatRelativeTime(sess.last_activity_at || sess.created_at, nowMs);
     return (
       <a
         key={sess.session_id}
         className={`sidebar-tree-row${isActive ? " is-active" : ""}`}
         href={`/sessions/${encodeURIComponent(sess.session_id)}`}
-        title={zombie ? `${sess.status}: No live VM` : sess.status}
+        title={tooltip}
         aria-current={isActive ? "page" : undefined}
       >
         <span
           className={`sidebar-tree-dot st-${sess.status}${zombie ? " is-zombie" : ""}`}
           aria-hidden="true"
         />
-        <span className="mono sidebar-tree-id">{shortId}</span>
+        <span className="mono sidebar-tree-id">{label}</span>
         {zombie && <span className="sidebar-tree-zombie">No live VM</span>}
         {relativeTime && <span className="sidebar-tree-time">{relativeTime}</span>}
       </a>
