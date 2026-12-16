@@ -174,6 +174,9 @@ function sessionSummary(s: SessionState, daemon: Daemon, principal: Principal): 
     environment: s.environment,
     project: s.project,
     provider: s.provider,
+    // Title convention (ENC-1011): always present, null when unnamed,
+    // matching the other nullable fields in this summary.
+    title: s.title ?? null,
     created_at: s.created_at,
     last_activity_at: s.last_activity_at,
     event_count: s.event_count,

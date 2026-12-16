@@ -13,6 +13,7 @@ import { App } from "../src/web/App.js";
 import { SessionTree } from "../src/web/components/SessionTree.js";
 import { Sidebar } from "../src/web/components/Sidebar.js";
 import { DashboardActionsContext } from "../src/web/context.js";
+import { SessionsPage } from "../src/web/pages/SessionsPage.js";
 import { AccountPage } from "../src/web/pages/AccountPage.js";
 import { AdminPage } from "../src/web/pages/AdminPage.js";
 import { SystemHooksPage, SystemOverviewPage, SystemStoragePage } from "../src/web/pages/SystemPage.js";
@@ -2718,6 +2719,83 @@ test("sidebar tree rows trail relative time; zombie rows keep No live VM before 
       childClasses.indexOf("sidebar-tree-zombie") < childClasses.indexOf("sidebar-tree-time"),
       "No live VM label sits before the trailing time",
     );
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("sidebar tree row shows the session title instead of the short id, with the id in the tooltip (ENC-1011)", { timeout: 30_000 }, async () => {
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/sessions") {
+        return {
+          ok: true,
+          json: async () => [
+            { session_id: "aaaa11112222", title: "Fix the login page", project: "alpha", environment: "env-one", status: "running", live: true, last_activity_at: "2026-12-06T12:00:00Z", event_count: 3 },
+            { session_id: "bbbb22223333", title: null, project: "alpha", environment: "env-one", status: "done", last_activity_at: "2026-12-06T11:00:00Z", event_count: 3 },
+          ],
+        };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const view = dom.render(
+      React.createElement(SessionTree, { route: { page: "sessions" as const, sessionId: null }, refreshTick: 0 }),
+    );
+    await dom.flush(30);
+
+    const titledRow = view.container.querySelector('a[href="/sessions/aaaa11112222"]')!;
+    assert.ok(titledRow, "titled session row renders");
+    const titledLabel = titledRow.querySelector(".sidebar-tree-id");
+    assert.equal(titledLabel?.textContent, "Fix the login page", "tree row shows the title text");
+    assert.equal(titledRow.textContent?.includes("aaaa1111\u2026"), false, "tree row does not show the short id when titled");
+    assert.ok((titledRow.getAttribute("title") || "").includes("aaaa11112222"), "tooltip includes the full session id when a title shows");
+    assert.ok((titledRow.getAttribute("title") || "").includes("running"), "tooltip still exposes the status");
+    assert.ok(titledRow.querySelector(".sidebar-tree-dot"), "status dot kept");
+    assert.ok(titledRow.querySelector(".sidebar-tree-time"), "trailing time kept");
+
+    const untitledRow = view.container.querySelector('a[href="/sessions/bbbb22223333"]')!;
+    const untitledLabel = untitledRow.querySelector(".sidebar-tree-id");
+    assert.equal(untitledLabel?.textContent, "bbbb2222\u2026", "untitled row falls back to the short id");
+    assert.equal(untitledRow.getAttribute("title"), "done", "untitled tooltip is the bare status as before");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("sessions table session cell shows the title instead of the short id, keeping href and title attribute (ENC-1011)", { timeout: 30_000 }, async () => {
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/sessions") {
+        return {
+          ok: true,
+          json: async () => [
+            { session_id: "aaaa11112222", title: "Fix the login page", kind: "run", project: "alpha", environment: "env-one", provider: "local", status: "running", live: true, created_at: "2026-12-06T12:00:00Z", last_activity_at: "2026-12-06T12:00:00Z", event_count: 3 },
+            { session_id: "bbbb22223333", title: null, kind: "run", project: "beta", environment: "env-one", provider: "local", status: "done", created_at: "2026-12-06T11:00:00Z", last_activity_at: "2026-12-06T11:00:00Z", event_count: 3 },
+          ],
+        };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const view = dom.render(
+      React.createElement(SessionsPage, { urlSearch: "", refreshTick: 0, onWaitingCountChange: () => {} }),
+    );
+    await dom.flush(30);
+
+    const titledCell = view.container.querySelector('.col-session a[href="/sessions/aaaa11112222"]')!;
+    assert.ok(titledCell, "titled session cell link renders");
+    assert.equal(titledCell.textContent, "Fix the login page", "cell shows the title text");
+    assert.equal(titledCell.getAttribute("title"), "aaaa11112222", "title attribute still carries the full session id");
+
+    const untitledCell = view.container.querySelector('.col-session a[href="/sessions/bbbb22223333"]')!;
+    assert.ok(untitledCell, "untitled session cell link renders");
+    assert.equal(untitledCell.textContent, "bbbb2222\u2026", "untitled cell falls back to the short id");
+    assert.equal(untitledCell.getAttribute("title"), "bbbb22223333", "untitled title attribute is the session id as before");
   } finally {
     await dom.cleanup();
   }

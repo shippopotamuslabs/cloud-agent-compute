@@ -12,6 +12,7 @@ import { EventPump } from "./pump.js";
 import { makeBootstrapFile, PUBLISH_STRATEGY, runBootstrapScript } from "./env-bootstrap.js";
 import { assertScriptHasNoSecrets, redactSecrets, validateSetupScriptSize } from "./script-safety.js";
 import { EventStore, sha256Hex, type StorageBudgetOptions, type StorageStats } from "./store.js";
+import { normalizeSessionTitle } from "./session-title.js";
 import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
   DEFAULT_TENANT,
@@ -1059,6 +1060,8 @@ export class Daemon {
     environment?: string;
     project?: string;
     provider?: string;
+    /** Agent-supplied plain-language name for the work (ENC-1011); normalized, null when unnamed. */
+    title?: string | null;
     /**
      * Acting principal. Required: the tenant for every store, provider,
      * outbox, and vault call in this operation comes from it. Transports
@@ -1075,6 +1078,8 @@ export class Daemon {
     status: "provisioning" | "running";
     /** Guest path of the vault bootstrap token file (path only, never the token), or null when delivery failed. */
     vault_bootstrap_file: string | null;
+    /** Normalized agent-supplied name (ENC-1011), present only when the session was named. */
+    title?: string;
   }> {
     // Entitlement gate first, before any VM or provider work. Every
     // tenant below comes from the acting principal (ENC-801); no tenant
@@ -1085,6 +1090,7 @@ export class Daemon {
 
     const environment = args.environment ?? "default";
     const project = args.project ?? "default";
+    const title = normalizeSessionTitle(args.title);
 
     // Named environments use Clean-Room Verified Script Replay: validate the
     // published script, hash, and provider BEFORE creating any VM, provision
@@ -1137,6 +1143,7 @@ export class Daemon {
         provider_ref: providerSession.provider_ref,
         workdir: providerSession.channel.workdir,
         kind: "run",
+        title,
       });
     } catch (err) {
       await provider.destroySession(providerSession).catch(() => undefined);
@@ -1208,6 +1215,7 @@ export class Daemon {
       workdir: providerSession.channel.workdir,
       status: isAsyncBootstrap ? "provisioning" : "running",
       vault_bootstrap_file: vaultBootstrapFile,
+      ...(title !== null ? { title } : {}),
     };
   }
 

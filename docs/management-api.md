@@ -228,7 +228,9 @@ order. Each element is a session summary: `session_id`, `kind`,
 `status`, `live`, `archived`, `archived_at`, `environment`,
 `project`, `provider`, `created_at`, `last_activity_at`,
 `event_count`, `waiting_question`, `todo_progress` (`{done, total}`),
-`last_error`, and `completion_summary`. Errors: 401.
+`last_error`, `completion_summary`, and `title` (the agent-supplied
+plain-language session name, or null when the session is unnamed).
+Errors: 401.
 
 #### GET /api/sessions/:id
 
