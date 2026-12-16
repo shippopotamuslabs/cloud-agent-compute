@@ -9,6 +9,9 @@ import { Daemon } from "../src/daemon.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { hashPassword } from "../src/password.js";
 import { App } from "../src/web/App.js";
+import { DashboardActionsContext } from "../src/web/context.js";
+import { AccountPage } from "../src/web/pages/AccountPage.js";
+import { SystemHooksPage, SystemOverviewPage, SystemStoragePage } from "../src/web/pages/SystemPage.js";
 import { setupReactDomEnv } from "./helpers/react-dom-env.js";
 
 function collectWebSources(dir: string): string[] {
@@ -391,15 +394,21 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
       "no Approve button while publishing (stepper step label is not a button)",
     );
 
-    // 3. Click "System" nav link -> client-side route to /system, renders ONLY System
+    // 3. Click "System" nav link -> client-side route to /system overview panels
     fetchedPaths.length = 0;
     dom.fireEvent.click(navSystem);
     await dom.flush(25);
     assert.equal(dom.win.location.pathname, "/system");
     assert.deepEqual(fetchedPaths, ["/api/system"]);
-    assert.deepEqual(sectionTitles(), ["System"]);
+    assert.deepEqual(sectionTitles(), ["System overview", "Sprites", "Dead-letter queue"]);
     assert.equal(navSystem.classList.contains("active"), true);
-    assert.equal(navSystem.getAttribute("aria-current"), "page");
+    assert.equal(navSystem.getAttribute("aria-current"), null, "group carries no aria-current; the subgroup does");
+    const navSystemOverview = view.container.querySelector("#nav-system-overview")!;
+    assert.ok(navSystemOverview, "System overview subgroup rendered");
+    assert.equal(navSystemOverview.classList.contains("active"), true);
+    assert.equal(navSystemOverview.getAttribute("aria-current"), "page");
+    assert.ok(view.container.querySelector("#nav-system-hooks"), "System hooks subgroup rendered");
+    assert.ok(view.container.querySelector("#nav-system-storage"), "System storage subgroup rendered");
 
     // Ctrl+click is NOT intercepted by client router
     let ctrlDefaultPrevented: boolean | null = null;
@@ -479,7 +488,7 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     pendingResponses[0].resolve(dataForPath("/api/sessions"));
     await dom.flush(20);
     assert.equal(dom.win.location.pathname, "/system");
-    assert.deepEqual(sectionTitles(), ["System"]);
+    assert.deepEqual(sectionTitles(), ["System overview", "Sprites", "Dead-letter queue"]);
   } finally {
     await dom.cleanup();
   }
@@ -828,7 +837,7 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
   }
 });
 
-test("dashboard environments management, detail page history, and system overview/providers/wakes", { timeout: 30_000 }, async () => {
+test("dashboard environments management, detail page history, and system overview/providers", { timeout: 30_000 }, async () => {
   const posts: Array<{ url: string; body: unknown }> = [];
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/environments",
@@ -967,14 +976,15 @@ test("dashboard environments management, detail page history, and system overvie
     assert.ok(detailText.includes("rev 1"));
     assert.ok(detailText.includes("demo"));
 
-    // Navigate to /system -> Overview (.stats-grid), Compute providers, Wake feed, DLQ
+    // Navigate to /system -> Overview (.stats-grid), Compute providers, DLQ.
+    // The wake feed moved to System hooks (phase B), off this page.
     dom.fireEvent.click(view.container.querySelector("#nav-system")!);
     await dom.flush(30);
     const sysText = mainEl.textContent || "";
     assert.ok(view.container.querySelector(".stats-grid"), "renders .stats-grid on System page");
     assert.ok(sysText.includes("Cloudflare Queues"));
     assert.ok(sysText.includes("sprites") && sysText.includes("disabled in service mode"));
-    assert.ok(sysText.includes("session.waiting"));
+    assert.equal(sysText.includes("session.waiting"), false, "wake feed no longer renders on the overview");
     assert.ok(sysText.includes("Dead-letter queue is empty. Every published event landed in the log."));
   } finally {
     await dom.cleanup();
@@ -1394,6 +1404,9 @@ test("tenant account view: /system shows Account, System nav entries stay absent
     assert.ok(mainText.includes("Entitled"));
     assert.ok(mainText.includes("Manage MCP tokens"));
     assert.equal(view.container.querySelector("#nav-system"), null, "desktop System nav absent for tenant");
+    assert.equal(view.container.querySelector("#nav-system-overview"), null, "System overview subgroup absent for tenant");
+    assert.equal(view.container.querySelector("#nav-system-hooks"), null, "System hooks subgroup absent for tenant");
+    assert.equal(view.container.querySelector("#nav-system-storage"), null, "System storage subgroup absent for tenant");
     assert.equal(view.container.querySelector("#mnav-system"), null, "mobile System nav absent for tenant");
     assert.equal(view.container.querySelector("#nav-badge-system"), null, "DLQ badge absent for tenant");
     assert.ok(view.container.querySelector("#nav-account"), "Account nav present");
@@ -1432,6 +1445,433 @@ test("account view: failed /api/account fetch renders the unavailable state, nev
     assert.ok(mainText.includes("Account details are unavailable right now."), "failed account fetch renders the error state");
     assert.ok(mainText.includes("The rest of the dashboard keeps working."));
     assert.equal(mainText.includes("Loading..."), false, "resolved failure never sits on Loading");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("system overview: sprite quota counts and holders, full warning, providers, and DLQ (ENC-1004)", { timeout: 30_000 }, async () => {
+  const payload = {
+    dlq_count: 1,
+    dlq: [
+      {
+        type: "session.started",
+        session_id: "sess-deadletter1",
+        seq: 7,
+        attempts: 3,
+        dead_lettered_at: "2026-12-06T11:00:00Z",
+        last_error: "example validation failure",
+      },
+    ],
+    version: "1.2.3",
+    broker: "local",
+    uptime_ms: 62000,
+    sse_clients: 2,
+    providers: [
+      { name: "sprites", available: true, reason: null },
+      { name: "local", available: false, reason: "local provider disabled" },
+    ],
+    sprites_quota: {
+      limit: 3,
+      in_use: 3,
+      holders: [
+        { name: "cac-sean-aaaaaaaaaaaaaaaa", session_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" },
+        { name: "cac-sean-bbbbbbbbbbbbbbbb", session_id: null },
+        { name: "cac-sean-cccccccccccccccc", session_id: "cccccccc-dddd-4eee-8fff-000000000000" },
+      ],
+    },
+    webhook: { configured: true },
+    counts: {
+      sessions_total: 9,
+      sessions_live: 4,
+      sessions_waiting: 1,
+      environments_pending_approval: 2,
+    },
+    wakes: { pending: 5, total: 12, recent: [] },
+  };
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/system",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/system") return { ok: true, json: async () => payload };
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const dlqCounts: number[] = [];
+    const view = dom.render(
+      React.createElement(SystemOverviewPage, {
+        refreshTick: 0,
+        onDlqCountChange: (count: number) => dlqCounts.push(count),
+      }),
+    );
+    await dom.flush(30);
+    const text = view.container.textContent || "";
+    assert.ok(text.includes("Sprites in use"), "quota panel label");
+    assert.ok(text.includes("3 of 3"), "quota big number counts holders against the limit");
+    assert.ok(
+      text.includes("Quota full. New environments and sessions will fail until a sprite finishes or is reaped (Sessions page)."),
+      "full quota warning copy",
+    );
+    assert.ok(text.includes("cac-sean-aaaaaaaaaaaaaaaa"), "holder sprite name listed");
+    assert.ok(text.includes("cac-sean-bbbbbbbbbbbbbbbb"), "holder without a session still listed");
+    const sessionLink = view.container.querySelector('a[href="/sessions/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"]');
+    assert.ok(sessionLink, "holder with a session links to the session");
+    assert.equal(
+      view.container.querySelector('a[href="/sessions/null"]'),
+      null,
+      "holder without a session renders no session link",
+    );
+    assert.ok(text.includes("sprites"), "provider name listed");
+    assert.ok(text.includes("available"), "provider availability badge listed");
+    assert.ok(text.includes("local provider disabled"), "provider reason listed");
+    assert.ok(text.includes("Dead-letter queue"), "DLQ panel listed");
+    assert.ok(text.includes("example validation failure"), "DLQ error listed");
+    assert.deepEqual(dlqCounts, [1], "onDlqCountChange fires with the DLQ length");
+    assert.equal(dom.win.document.title, "CAC: System overview");
+    assert.equal(text.includes("Wake feed"), false, "wake feed moved out of the overview page");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("system storage: per-tenant table, database and file rows, volume free, and budget (ENC-1004)", { timeout: 30_000 }, async () => {
+  const payload = {
+    dlq_count: 0,
+    dlq: [],
+    storage: {
+      tenants: [
+        { tenantId: "tenant-a", events: 42, payloadBytes: 1536 },
+        { tenantId: "tenant-b", events: 7, payloadBytes: 512 },
+      ],
+      database: { bytes: 1048576, freelistBytes: 1024 },
+      files: { eventsDbBytes: 2097152, eventsDbWalBytes: 2048 },
+      dataDirFreeBytes: null,
+      tenant_event_budget_bytes: 10485760,
+    },
+  };
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/system/storage",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/system") return { ok: true, json: async () => payload };
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const view = dom.render(React.createElement(SystemStoragePage, { refreshTick: 0 }));
+    await dom.flush(30);
+    const text = view.container.textContent || "";
+    assert.ok(text.includes("Per-tenant event log"), "tenant table heading");
+    const rows = Array.from(view.container.querySelectorAll(".system-table tbody tr"));
+    assert.equal(rows.length, 2, "one row per tenant");
+    assert.ok((rows[0].textContent || "").includes("tenant-a"));
+    assert.ok((rows[0].textContent || "").includes("42"));
+    assert.ok((rows[0].textContent || "").includes("1.5 KB"), "payload bytes formatted");
+    assert.ok((rows[1].textContent || "").includes("512 B"), "small payload bytes formatted");
+    assert.ok(text.includes("Database bytes"), "database row");
+    assert.ok(text.includes("1 MB"), "database bytes formatted");
+    assert.ok(text.includes("Freelist bytes"), "freelist row");
+    assert.ok(text.includes("events.db file"), "events db file row");
+    assert.ok(text.includes("2 MB"), "events db file bytes formatted");
+    assert.ok(text.includes("events.db-wal file"), "wal file row");
+    assert.ok(text.includes("Volume free"), "volume free row");
+    assert.ok(text.includes("unavailable"), "null volume free renders unavailable");
+    assert.ok(text.includes("Tenant event budget"), "budget row");
+    assert.ok(text.includes("10 MB per tenant"), "budget value formatted");
+    assert.equal(dom.win.document.title, "CAC: System storage");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("tenant account view: /system/storage lands on Account and never polls /api/system (ENC-1004)", { timeout: 30_000 }, async () => {
+  const fetchedPaths: string[] = [];
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/system/storage",
+    fetchImpl: async (url: string) => {
+      fetchedPaths.push(url);
+      if (url === "/api/account") {
+        return {
+          ok: true,
+          json: async () => ({ tenantId: "tenant-a", kind: "tenant", entitlement: "entitled" }),
+        };
+      }
+      if (url === "/api/sessions") {
+        return { ok: true, json: async () => [] };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const view = dom.render(React.createElement(App, { hashMode: false }));
+    await dom.flush(30);
+    const mainText = view.container.querySelector("main")!.textContent || "";
+    assert.ok(mainText.includes("Tenant account"), "tenant on a System subpath sees the Account page");
+    assert.equal(view.container.querySelector("#nav-system-storage"), null, "storage subgroup absent for tenant");
+    assert.equal(fetchedPaths.includes("/api/system"), false, "tenant view never polls /api/system");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("system hooks: wake feed labels, session links, per-record mark delivered, and webhook configured (ENC-1004)", { timeout: 30_000 }, async () => {
+  interface WakeRow {
+    id: number;
+    condition: string;
+    session_id: string;
+    event_seq: number;
+    created_at: string;
+    delivered: boolean;
+  }
+  const all: WakeRow[] = [
+    { id: 1, condition: "session.completed", session_id: "11111111-aaaa-4bbb-8ccc-dddddddddddd", event_seq: 3, created_at: "2026-12-06T10:00:00Z", delivered: false },
+    { id: 2, condition: "session.waiting", session_id: "22222222-bbbb-4ccc-8ddd-eeeeeeeeeeee", event_seq: 5, created_at: "2026-12-06T12:00:00Z", delivered: false },
+    { id: 3, condition: "env.published", session_id: "33333333-cccc-4ddd-8eee-ffffffffffff", event_seq: 9, created_at: "2026-12-06T09:00:00Z", delivered: true },
+  ];
+  const deliveredIds = new Set<number>([3]);
+  const posts: Array<{ url: string; method: string }> = [];
+  let wakeGets = 0;
+  const withDelivered = (r: WakeRow): WakeRow => ({ ...r, delivered: deliveredIds.has(r.id) });
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/system/hooks",
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      if (url === "/api/wake") {
+        wakeGets += 1;
+        return { ok: true, json: async () => all.filter((r) => !deliveredIds.has(r.id)).map(withDelivered) };
+      }
+      if (url === "/api/system") {
+        return {
+          ok: true,
+          json: async () => ({
+            dlq_count: 0,
+            dlq: [],
+            webhook: { configured: true },
+            wakes: { pending: all.filter((r) => !deliveredIds.has(r.id)).length, total: all.length, recent: [...all].map(withDelivered).reverse() },
+          }),
+        };
+      }
+      const deliveredMatch = url.match(/^\/api\/wake\/(\d+)\/delivered$/);
+      if (deliveredMatch && init?.method === "POST") {
+        posts.push({ url, method: init.method });
+        deliveredIds.add(Number.parseInt(deliveredMatch[1], 10));
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const toasts: Array<{ message: string; tone?: string }> = [];
+    const view = dom.render(
+      React.createElement(
+        DashboardActionsContext.Provider,
+        {
+          value: {
+            navigate: () => {},
+            showToast: (message: string, tone?: string) => toasts.push({ message, tone }),
+            triggerRefresh: () => {},
+          },
+        },
+        React.createElement(SystemHooksPage, { refreshTick: 0 }),
+      ),
+    );
+    await dom.flush(30);
+    const text = view.container.textContent || "";
+    assert.ok(text.includes("Hooks"), "hooks heading rendered");
+    assert.ok(text.includes("Session finished"), "session.completed rendered as a sentence");
+    assert.ok(text.includes("Session needs an answer"), "session.waiting rendered as a sentence");
+    assert.ok(text.includes("Environment published"), "env.published rendered as a sentence");
+    assert.equal(text.includes("session.completed"), false, "raw condition never rendered");
+    assert.equal(text.includes("session.waiting"), false, "raw condition never rendered");
+    assert.equal(text.includes("env.published"), false, "raw condition never rendered");
+    assert.ok(text.includes("Webhook outgoing: configured."), "webhook configured status rendered");
+    assert.ok(dom.win.document.title === "CAC: System hooks", "hooks title set");
+
+    const rows = Array.from(view.container.querySelectorAll(".system-table tbody tr"));
+    assert.equal(rows.length, 3, "merged feed dedupes pending and recent by id");
+    assert.ok((rows[0].textContent || "").includes("Session needs an answer"), "newest pending record first");
+    assert.ok((rows[1].textContent || "").includes("Session finished"), "older pending record second");
+    assert.ok((rows[2].textContent || "").includes("Environment published"), "delivered record after pending records");
+    const sessionLink = view.container.querySelector('a[href="/sessions/22222222-bbbb-4ccc-8ddd-eeeeeeeeeeee"]');
+    assert.ok(sessionLink, "session cell links to the session");
+    assert.ok((sessionLink!.textContent || "").includes("22222222"), "session link shows the short id");
+
+    const markButtons = Array.from(view.container.querySelectorAll("button")).filter(
+      (b) => b.textContent === "Mark delivered",
+    );
+    assert.equal(markButtons.length, 2, "one mark-delivered button per pending record");
+    const wakeGetsBefore = wakeGets;
+    dom.fireEvent.click(markButtons[0]);
+    await dom.flush(30);
+    assert.deepEqual(posts, [{ url: "/api/wake/2/delivered", method: "POST" }], "per-record action posts to the delivered route");
+    assert.ok(wakeGets > wakeGetsBefore, "feed refetches after marking delivered");
+    assert.ok(
+      toasts.some((t) => t.message === "Marked delivered." && t.tone === "ok"),
+      "per-record success toast fires",
+    );
+    const buttonsAfter = Array.from(view.container.querySelectorAll("button")).filter(
+      (b) => b.textContent === "Mark delivered",
+    );
+    assert.equal(buttonsAfter.length, 1, "marked record no longer offers mark delivered");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("system hooks: mark all delivered posts each pending record and reports partial failure; webhook absent states (ENC-1004)", { timeout: 30_000 }, async () => {
+  const pending = [
+    { id: 11, condition: "process.failed", session_id: "aaaaaaaa-1111-4111-8111-111111111111", event_seq: 1, created_at: "2026-12-06T10:00:00Z", delivered: false },
+    { id: 12, condition: "intent.note_left", session_id: "bbbbbbbb-2222-4222-8222-222222222222", event_seq: 2, created_at: "2026-12-06T11:00:00Z", delivered: false },
+    { id: 13, condition: "session.failed", session_id: "cccccccc-3333-4333-8333-333333333333", event_seq: 3, created_at: "2026-12-06T12:00:00Z", delivered: false },
+  ];
+  const posts: string[] = [];
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/system/hooks",
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      if (url === "/api/wake") return { ok: true, json: async () => pending };
+      if (url === "/api/system") {
+        return { ok: true, json: async () => ({ dlq_count: 0, dlq: [], webhook: { configured: false }, wakes: { pending: 3, total: 3, recent: pending } }) };
+      }
+      const deliveredMatch = url.match(/^\/api\/wake\/(\d+)\/delivered$/);
+      if (deliveredMatch && init?.method === "POST") {
+        posts.push(url);
+        if (deliveredMatch[1] === "12") return { ok: false, status: 404, json: async () => ({ error: "no undelivered wake record 12" }) };
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const toasts: Array<{ message: string; tone?: string }> = [];
+    const view = dom.render(
+      React.createElement(
+        DashboardActionsContext.Provider,
+        {
+          value: {
+            navigate: () => {},
+            showToast: (message: string, tone?: string) => toasts.push({ message, tone }),
+            triggerRefresh: () => {},
+          },
+        },
+        React.createElement(SystemHooksPage, { refreshTick: 0 }),
+      ),
+    );
+    await dom.flush(30);
+    const text = view.container.textContent || "";
+    assert.ok(text.includes("Background process failed"), "process.failed rendered as a sentence");
+    assert.ok(text.includes("Note left on a session"), "intent.note_left rendered as a sentence");
+    assert.ok(text.includes("Session failed"), "session.failed rendered as a sentence");
+    assert.ok(
+      text.includes("No outgoing webhook configured. Wake records wait here until collected or marked delivered."),
+      "webhook not-configured copy rendered",
+    );
+    const markAll = Array.from(view.container.querySelectorAll("button")).find((b) => b.textContent === "Mark all delivered");
+    assert.ok(markAll, "mark all button rendered");
+    dom.fireEvent.click(markAll!);
+    await dom.flush(30);
+    assert.deepEqual(
+      posts,
+      ["/api/wake/13/delivered", "/api/wake/12/delivered", "/api/wake/11/delivered"],
+      "mark all posts every pending record newest first",
+    );
+    assert.ok(
+      toasts.some((t) => t.message === "Marked 2 delivered. 1 could not be marked delivered." && t.tone === "err"),
+      "partial failure toast summarizes marked and failed counts",
+    );
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("system hooks: empty feed copy (ENC-1004)", { timeout: 30_000 }, async () => {
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/system/hooks",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/wake") return { ok: true, json: async () => [] };
+      if (url === "/api/system") {
+        return { ok: true, json: async () => ({ dlq_count: 0, dlq: [], webhook: { configured: false }, wakes: { pending: 0, total: 0, recent: [] } }) };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const view = dom.render(React.createElement(SystemHooksPage, { refreshTick: 0 }));
+    await dom.flush(30);
+    const text = view.container.textContent || "";
+    assert.ok(text.includes("No wake records yet."), "empty feed copy rendered");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("account usage: provider rows, rate card version, and period from the usage payload (ENC-1004)", { timeout: 30_000 }, async () => {
+  const fetchedPaths: string[] = [];
+  const payload = {
+    tenantId: "tenant-a",
+    period: { from: "2026-11-17T00:00:00.000Z", to: "2026-12-17T00:00:00.000Z" },
+    rateCardVersion: "v1-10c-per-hour",
+    currency: "USD",
+    totals: { sessions: 3, setupSessions: 0, verifyRuns: 0, lifetimeMs: 5_400_000, minutes: 90, costMicros: 2_500_000 },
+    byProvider: [
+      { provider: "sprites", sessions: 2, lifetimeMs: 3_600_000, costMicros: 1_500_000 },
+      { provider: "local", sessions: 1, lifetimeMs: 1_800_000, costMicros: 0 },
+    ],
+  };
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/account",
+    fetchImpl: async (url: string) => {
+      fetchedPaths.push(url);
+      if (url.startsWith("/api/usage?")) return { ok: true, json: async () => payload };
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const view = dom.render(
+      React.createElement(AccountPage, {
+        account: { tenantId: "tenant-a", kind: "tenant", entitlement: "entitled", managementApiVersion: 1 },
+        accountResolved: true,
+      }),
+    );
+    await dom.flush(30);
+    const text = view.container.textContent || "";
+    assert.ok(text.includes("Usage (last 30 days)"), "usage panel heading rendered");
+    assert.ok(text.includes("v1-10c-per-hour"), "rate card version named verbatim");
+    assert.ok(text.includes("sprites"), "provider row rendered");
+    assert.ok(text.includes("60 min"), "provider minutes rendered");
+    assert.ok(text.includes("$1.50"), "provider cost rendered");
+    assert.ok(text.includes("local"), "second provider row rendered");
+    assert.ok(text.includes("$0.00"), "zero cost rendered");
+    assert.ok(text.includes("Total"), "totals row rendered");
+    assert.ok(text.includes("90 min"), "total minutes rendered");
+    assert.ok(text.includes("$2.50"), "total cost rendered");
+    assert.equal(text.includes("arrives with metering"), false, "stale metering line removed");
+    assert.ok(text.includes("Manage MCP tokens"), "tokens link unchanged");
+    assert.ok(
+      fetchedPaths.some((p) => p.startsWith("/api/usage?from=") && p.includes("&to=")),
+      "usage fetch requests the trailing period",
+    );
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("account usage: fetch failure degrades quietly and the account page keeps working (ENC-1004)", { timeout: 30_000 }, async () => {
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/account",
+    fetchImpl: async () => {
+      throw new Error("usage fetch failed");
+    },
+  });
+  try {
+    const view = dom.render(
+      React.createElement(AccountPage, {
+        account: { tenantId: "tenant-a", kind: "tenant", entitlement: "entitled", managementApiVersion: 1 },
+        accountResolved: true,
+      }),
+    );
+    await dom.flush(30);
+    const text = view.container.textContent || "";
+    assert.ok(text.includes("Usage is unavailable right now."), "quiet usage error rendered");
+    assert.ok(text.includes("Tenant account"), "identity cards still render after usage failure");
+    assert.ok(text.includes("Manage MCP tokens"), "tokens link still renders after usage failure");
   } finally {
     await dom.cleanup();
   }

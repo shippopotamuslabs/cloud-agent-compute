@@ -79,9 +79,9 @@ import {
   projectCuratedEnvironment,
   type PublishedEnvironmentSnapshot,
 } from "./curated-envs.js";
-import type { BootstrapFile, ComputeProvider, ProviderSession } from "./providers/index.js";
+import type { BootstrapFile, ComputeProvider, ProviderSession, ProviderVmRef } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
-import { SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
+import { parseSessionSpriteName, SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
 import { FlyMachinesProvider, type FlyMachinesOptions } from "./providers/fly-machines.js";
 import {
   SpriteReconciler,
@@ -93,6 +93,20 @@ export type { DeadSessionSettlement, DeadSessionSettledObserver } from "./sprite
 
 /** Sprites provider name; the single literal passed to the reconciler/deps (ENC-809). */
 const SPRITES_PROVIDER_NAME = "sprites";
+
+/** Fly Sprites free plan cap; move to config when plans vary. */
+export const SPRITES_FREE_PLAN_LIMIT = 3;
+
+export interface SpriteQuotaHolder {
+  name: string;
+  session_id: string | null;
+}
+
+export interface SpriteQuota {
+  limit: number;
+  in_use: number;
+  holders: SpriteQuotaHolder[];
+}
 
 /** Published Management API version carried on /api/account (ENC-805). */
 export const MANAGEMENT_API_VERSION = 1;
@@ -363,6 +377,7 @@ export class Daemon {
   private readonly spendObserver?: SpendObserver;
   private readonly rateCard: RateCard;
   private readonly onDeadSessionSettled?: DeadSessionSettledObserver;
+  private readonly tenantEventBudgetBytes: number | null;
   private readonly spriteReaperIntervalMs: number;
   private spriteReaperTimer: NodeJS.Timeout | null = null;
   private readonly spriteReconciler: SpriteReconciler;
@@ -389,6 +404,7 @@ export class Daemon {
     this.secretManager = opts.secretManager;
     this.vaultDekTtlMs = opts.vaultDekTtlMs ?? VAULT_DEK_TTL_MS;
     this.dataDir = opts.dataDir;
+    this.tenantEventBudgetBytes = opts.storage?.tenantEventBudgetBytes ?? null;
     this.store = new EventStore(join(opts.dataDir, "events.db"), opts.storage ?? {});
     this.broker = opts.broker ?? new LocalBroker(join(opts.dataDir, "broker.db"));
     this.pump = new EventPump(this.broker, this.store);
@@ -541,6 +557,52 @@ export class Daemon {
       available: p.available(),
       reason: p.unavailableReason(),
     }));
+  }
+
+  /**
+   * Sprite quota snapshot for the operator system surface: session
+   * sprites currently listed by the Sprites provider against the free
+   * plan cap. A holder's session_id comes from the session registry's
+   * exact provider_ref row; names that do not parse as session sprites
+   * (or have no registry row) report session_id null and still count.
+   * Provider unavailable, uncapable, or a failed listing all report
+   * the stable empty shape so the surface never breaks on this read.
+   */
+  async listSpriteQuota(): Promise<SpriteQuota> {
+    const empty: SpriteQuota = { limit: SPRITES_FREE_PLAN_LIMIT, in_use: 0, holders: [] };
+    const sprites = this.providers.get(SPRITES_PROVIDER_NAME);
+    if (!sprites?.available()) return empty;
+    const { listSessionVms } = sprites;
+    if (!listSessionVms) return empty;
+    let vms: ProviderVmRef[];
+    try {
+      vms = await listSessionVms.call(sprites);
+    } catch {
+      return empty;
+    }
+    const refs = new Map<string, string>();
+    for (const row of this.store.listSessionProviderRefs(SPRITES_PROVIDER_NAME)) {
+      refs.set(row.provider_ref, row.session_id);
+    }
+    const holders = vms.map((vm) => {
+      const name = vm.label ?? vm.provider_ref;
+      const parsed = parseSessionSpriteName(name);
+      return {
+        name,
+        session_id: parsed ? (refs.get(vm.provider_ref) ?? refs.get(name) ?? null) : null,
+      };
+    });
+    return { limit: SPRITES_FREE_PLAN_LIMIT, in_use: holders.length, holders };
+  }
+
+  /** Whether a wake webhook target is configured (never the URL itself). */
+  isWakeWebhookConfigured(): boolean {
+    return Boolean(this.wakeWebhookOpts?.url);
+  }
+
+  /** Resolved per-tenant event budget in bytes, or null when unlimited. */
+  getTenantEventBudgetBytes(): number | null {
+    return this.tenantEventBudgetBytes;
   }
 
   /**

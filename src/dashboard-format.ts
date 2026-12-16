@@ -88,6 +88,65 @@ export function formatDuration(ms: number | null | undefined): string {
   return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
 }
 
+/**
+ * Format a byte count as a concise human-readable string ("512 B",
+ * "1.5 KB", "2 MB"). Returns "unavailable" for missing, negative, or
+ * non-finite values so storage surfaces can render one label for a
+ * measurement the daemon could not take.
+ */
+export function formatBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "unavailable";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  if (unit === 0) return `${Math.round(value)} B`;
+  const text = value.toFixed(1).replace(/\.0$/, "");
+  return `${text} ${units[unit]}`;
+}
+
+/**
+ * Plain-language label for a wake condition. Known conditions (the
+ * WakeCondition union in types.ts, emitted by the wake engine) map to
+ * sentences; unknown conditions are humanized by splitting on dots and
+ * underscores and capitalizing the first letter, so a raw snake_case or
+ * dot-case value never reaches the page.
+ */
+export function wakeConditionLabel(condition: string | null | undefined): string {
+  const known: Record<string, string> = {
+    "session.completed": "Session finished",
+    "session.failed": "Session failed",
+    "session.waiting": "Session needs an answer",
+    "intent.note_left": "Note left on a session",
+    "process.failed": "Background process failed",
+    "env.published": "Environment published",
+    "env.publish_failed": "Environment publish failed",
+  };
+  const raw = typeof condition === "string" ? condition.trim() : "";
+  if (!raw) return "Wake update";
+  const mapped = known[raw];
+  if (mapped) return mapped;
+  const words = raw.split(/[._]+/).filter((w) => w.length > 0);
+  if (!words.length) return "Wake update";
+  const joined = words.join(" ");
+  return joined.charAt(0).toUpperCase() + joined.slice(1);
+}
+
+/**
+ * Format integer micro-units of currency as a cost string ("$2.50" for
+ * 2,500,000 micros in USD; "<CODE> 2.50" for other currencies). Returns
+ * "unavailable" for missing, negative, or non-finite values.
+ */
+export function formatCostMicros(costMicros: number | null | undefined, currency?: string | null): string {
+  if (typeof costMicros !== "number" || !Number.isFinite(costMicros) || costMicros < 0) return "unavailable";
+  const amount = (costMicros / 1_000_000).toFixed(2);
+  const code = typeof currency === "string" && currency.trim() ? currency.trim() : "USD";
+  return code === "USD" ? `$${amount}` : `${code} ${amount}`;
+}
+
 export interface ActivitySortable {
   session_id?: string;
   last_activity_at?: string | null;
@@ -114,7 +173,16 @@ export function sortSessionsByActivity<T extends ActivitySortable>(sessions: rea
 }
 
 export interface DashboardRoute {
-  page: "sessions" | "session_detail" | "environments" | "environment_detail" | "system" | "tokens" | "account";
+  page:
+    | "sessions"
+    | "session_detail"
+    | "environments"
+    | "environment_detail"
+    | "system"
+    | "system_hooks"
+    | "system_storage"
+    | "tokens"
+    | "account";
   sessionId: string | null;
   envName?: string | null;
 }
@@ -128,6 +196,8 @@ export function resolveDashboardRoute(pathname: string | null | undefined): Dash
   if (path === "/") return { page: "sessions", sessionId: null };
   if (path === "/environments") return { page: "environments", sessionId: null };
   if (path === "/system") return { page: "system", sessionId: null };
+  if (path === "/system/hooks") return { page: "system_hooks", sessionId: null };
+  if (path === "/system/storage") return { page: "system_storage", sessionId: null };
   if (path === "/tokens") return { page: "tokens", sessionId: null };
   if (path === "/account") return { page: "account", sessionId: null };
   const envMatch = path.match(/^\/environments\/([^/]+)$/);

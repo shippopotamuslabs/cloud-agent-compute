@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createServer, type Server } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +9,7 @@ import { ownerBreakglassPrincipal } from "../src/principal.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { hashPassword } from "../src/password.js";
+import { spriteNameFor } from "../src/providers/sprites.js";
 
 function parseTool(result: any): any {
   const text = result.content?.[0]?.text ?? "";
@@ -179,6 +181,16 @@ test("dashboard management API: session stop, reconcile, archive/unarchive, even
     assert.equal(sys.counts.sessions_total, 2);
     assert.equal(sys.counts.sessions_live, 0);
     assert.ok(sys.wakes && typeof sys.wakes.total === "number" && Array.isArray(sys.wakes.recent));
+    // ENC-1004 enrichments: sprite quota, webhook status, storage budget.
+    assert.equal(sys.sprites_quota.limit, 3);
+    assert.equal(typeof sys.sprites_quota.in_use, "number");
+    assert.ok(Array.isArray(sys.sprites_quota.holders));
+    for (const holder of sys.sprites_quota.holders) {
+      assert.equal(typeof holder.name, "string");
+      assert.ok(holder.session_id === null || typeof holder.session_id === "string");
+    }
+    assert.deepEqual(sys.webhook, { configured: false });
+    assert.equal(sys.storage.tenant_event_budget_bytes, null);
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();
@@ -457,6 +469,89 @@ test("dashboard reap: zombie reaped with sprite destroy, live/young/terminal/unk
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("dashboard management API: /api/system enrichments carry sprite quota holders, webhook flag, and storage budget", { timeout: 60_000 }, async () => {
+  const registeredSessionId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const orphanSessionId = "ffffffff-1111-4222-8333-444444444444";
+  const registeredName = spriteNameFor({
+    tenant_id: "test-tenant",
+    session_id: registeredSessionId,
+    environment: "default",
+    project: "quota",
+  });
+  const orphanName = spriteNameFor({
+    tenant_id: "test-tenant",
+    session_id: orphanSessionId,
+    environment: "default",
+    project: "quota",
+  });
+  const spritesServer: Server = createServer((req, res) => {
+    const url = new URL(req.url!, "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname === "/v1/sprites") {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({
+        sprites: [
+          { id: "spr-a", name: registeredName },
+          { id: "spr-b", name: orphanName },
+          { id: "spr-c", name: "unrelated-sprite" },
+        ],
+        org: { name: "test-org" },
+      }));
+      return;
+    }
+    res.statusCode = 204;
+    res.end();
+  });
+  await new Promise<void>((r) => spritesServer.listen(0, "127.0.0.1", r));
+  const spritesPort = (spritesServer.address() as { port: number }).port;
+
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-mgmt-quota-"));
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "test-tenant",
+    sprites: { token: "fake-sprites-token", baseUrl: `http://127.0.0.1:${spritesPort}` },
+    wakeWebhook: { url: "https://hooks.example.invalid/wake?token=do-not-leak" },
+    storage: { tenantEventBudgetBytes: 12345 },
+  });
+  daemon.start();
+  let dash: RunningDashboard | null = null;
+  try {
+    daemon.store.registerSession({
+      tenant_id: "test-tenant",
+      session_id: registeredSessionId,
+      environment: "default",
+      project: "quota",
+      provider: "sprites",
+      provider_ref: registeredName,
+      workdir: "/tmp/quota-workdir",
+    });
+    dash = await startDashboard(daemon, { token: "quota-tok", port: 0 });
+    const base = `http://127.0.0.1:${dash.port}`;
+    const authed = { authorization: "Bearer quota-tok" };
+
+    const sysRes = await fetch(`${base}/api/system`, { headers: authed });
+    assert.equal(sysRes.status, 200);
+    const rawText = await sysRes.text();
+    const sys = JSON.parse(rawText) as any;
+    assert.deepEqual(sys.sprites_quota, {
+      limit: 3,
+      in_use: 2,
+      holders: [
+        { name: registeredName, session_id: registeredSessionId },
+        { name: orphanName, session_id: null },
+      ],
+    });
+    assert.deepEqual(sys.webhook, { configured: true });
+    assert.equal(rawText.includes("hooks.example.invalid"), false, "webhook URL never reaches the payload");
+    assert.equal(rawText.includes("do-not-leak"), false, "webhook URL query never reaches the payload");
+    assert.equal(sys.storage.tenant_event_budget_bytes, 12345);
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    spritesServer.close();
     rmSync(dataDir, { recursive: true, force: true });
   }
 });

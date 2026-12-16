@@ -195,7 +195,7 @@ test("dashboard: /environments and /system routes serve HTML behind auth and sta
     const base = `http://127.0.0.1:${dash.port}`;
     const authed = { authorization: `Bearer ${TOKEN}` };
 
-    for (const pagePath of ["/environments", "/system"]) {
+    for (const pagePath of ["/environments", "/system", "/system/hooks", "/system/storage"]) {
       const noTok = await fetch(base + pagePath);
       assert.equal(noTok.status, 401, `${pagePath} without token -> 401`);
       await noTok.text();
@@ -206,6 +206,9 @@ test("dashboard: /environments and /system routes serve HTML behind auth and sta
       assert.ok(pageHtml.includes('id="nav-sessions" href="/"'));
       assert.ok(pageHtml.includes('id="nav-envs" href="/environments"'));
       assert.ok(pageHtml.includes('id="nav-system" href="/system"'));
+      assert.ok(pageHtml.includes('id="nav-system-overview" href="/system"'), "shell carries System overview subgroup");
+      assert.ok(pageHtml.includes('id="nav-system-hooks" href="/system/hooks"'), "shell carries System hooks subgroup");
+      assert.ok(pageHtml.includes('id="nav-system-storage" href="/system/storage"'), "shell carries System storage subgroup");
 
       const cleanRedir = await fetch(`${base}${pagePath}?token=${TOKEN}`, { redirect: "manual" });
       assert.equal(cleanRedir.status, 302, `${pagePath}?token= redirects cleanly`);

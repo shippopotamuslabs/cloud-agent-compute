@@ -629,16 +629,23 @@ the acting principal:
   spend.
 - `GET /api/system` belongs to the operator view. Owner break-glass
   principals receive the full payload (version, broker, uptime, live
-  stream count, providers, tenant counts, wakes, and dead letters).
+  stream count, providers, sprite quota (`sprites_quota` with limit,
+  in_use, and holders), wake webhook status (`webhook.configured`),
+  storage numbers (including `tenant_event_budget_bytes`), tenant
+  counts, wakes, and dead letters).
   Tenant principals receive `404 {"error": "not found"}`, the same
   answer an unknown API route receives.
 - Tenant view: Sessions, Environments, Tokens, and Account entries fill
-  the header and the mobile bar, and a visit to `/system` shows the
-  Account page. The Account page shows tenant id, account type, and
+  the header and the mobile bar, and a visit to `/system` or a System
+  subpage shows the Account page. The Account page shows tenant id, account type, and
   entitlement state in plain words, with a link to the Tokens page.
   Usage reporting is `GET /api/usage` (below).
-- Operator view: the System page runs exactly as before, plus an
-  Account nav entry showing the operator account.
+- Operator view: the System section splits into Overview (`/system`:
+  overview cards, sprite quota, compute providers, dead-letter queue),
+  Hooks (`/system/hooks`), and Storage (`/system/storage`: per-tenant
+  event log sizes, database and file sizes, volume free space, and the
+  tenant event budget), plus an Account nav entry showing the operator
+  account.
 
 The wake feed keeps its own credential domain in both views. The wake
 token still opens only the wake routes and acts as the owner break-glass

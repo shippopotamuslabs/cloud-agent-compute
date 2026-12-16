@@ -6,6 +6,81 @@
     "entitlement": "entitled",
     "managementApiVersion": 1
   },
+  "GET /api/system": {
+    "dlq_count": 0,
+    "dlq": [
+      {
+        "type": "session.started",
+        "tenant_id": "example-tenant-id",
+        "session_id": "example-session-id",
+        "seq": 1,
+        "payload": {},
+        "attempts": 3,
+        "dead_lettered_at": "2026-01-01T00:00:09.000Z",
+        "last_error": "example validation error"
+      }
+    ],
+    "version": "0.0.0",
+    "tenant_id": "example-tenant-id",
+    "started_at": "2026-01-01T00:00:00.000Z",
+    "uptime_ms": 60000,
+    "broker": "local",
+    "sse_clients": 1,
+    "providers": [
+      {
+        "name": "sprites",
+        "available": true,
+        "reason": null
+      }
+    ],
+    "sprites_quota": {
+      "limit": 3,
+      "in_use": 1,
+      "holders": [
+        {
+          "name": "cac-example-0123456789abcdef",
+          "session_id": "example-session-id"
+        }
+      ]
+    },
+    "webhook": {
+      "configured": false
+    },
+    "storage": {
+      "tenants": [
+        {
+          "tenantId": "example-tenant-id",
+          "events": 42,
+          "payloadBytes": 4096
+        }
+      ],
+      "database": {
+        "bytes": 8192,
+        "freelistBytes": 0
+      },
+      "files": {
+        "eventsDbBytes": 8192,
+        "eventsDbWalBytes": 1024
+      },
+      "dataDirFreeBytes": 1073741824,
+      "tenant_event_budget_bytes": null
+    },
+    "counts": {
+      "sessions_total": 1,
+      "sessions_live": 0,
+      "sessions_waiting": 0,
+      "sessions_archived": 0,
+      "environments_total": 1,
+      "environments_pending_approval": 0,
+      "environments_publishing": 0,
+      "environments_archived": 0
+    },
+    "wakes": {
+      "pending": 0,
+      "total": 0,
+      "recent": []
+    }
+  },
   "GET /api/usage": {
     "tenantId": "example-tenant-id",
     "period": {

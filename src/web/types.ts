@@ -65,6 +65,20 @@ export interface SystemWakeRecord {
   delivered: boolean;
 }
 
+export interface SystemSpriteQuota {
+  limit: number;
+  in_use: number;
+  holders: { name: string; session_id: string | null }[];
+}
+
+export interface SystemStorageStats {
+  tenants: { tenantId: string; events: number; payloadBytes: number }[];
+  database: { bytes: number; freelistBytes: number };
+  files: { eventsDbBytes: number; eventsDbWalBytes: number } | null;
+  dataDirFreeBytes: number | null;
+  tenant_event_budget_bytes?: number | null;
+}
+
 export interface SystemPayload {
   dlq_count: number;
   dlq: SystemDlqItem[];
@@ -75,6 +89,9 @@ export interface SystemPayload {
   broker?: string;
   sse_clients?: number;
   providers?: SystemProviderInfo[];
+  sprites_quota?: SystemSpriteQuota;
+  webhook?: { configured: boolean };
+  storage?: SystemStorageStats;
   counts?: {
     sessions_total: number;
     sessions_live: number;
@@ -90,6 +107,29 @@ export interface SystemPayload {
     total: number;
     recent?: SystemWakeRecord[];
   };
+}
+
+export interface UsageProviderRow {
+  provider: string;
+  sessions: number;
+  lifetimeMs: number;
+  costMicros: number;
+}
+
+export interface UsagePayload {
+  tenantId: string;
+  period: { from: string; to: string };
+  rateCardVersion: string;
+  currency: string;
+  totals: {
+    sessions: number;
+    setupSessions: number;
+    verifyRuns: number;
+    lifetimeMs: number;
+    minutes: number;
+    costMicros: number;
+  };
+  byProvider: UsageProviderRow[];
 }
 
 export interface AccountInfo {
