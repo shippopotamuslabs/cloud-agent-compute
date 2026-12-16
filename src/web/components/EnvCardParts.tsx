@@ -153,11 +153,15 @@ export function EnvScripts({ env }: { env: EnvironmentView }) {
 export interface EnvManagementControlsProps {
   env: EnvironmentView;
   onRequestArchiveConfirm: (envName: string) => void;
+  // List rows sit in the title row: buttons only, no explanatory spans.
+  // The detail page keeps the full copy by omitting this prop.
+  compact?: boolean;
 }
 
 export function EnvManagementControls({
   env,
   onRequestArchiveConfirm,
+  compact = false,
 }: EnvManagementControlsProps) {
   const { showToast, triggerRefresh } = useDashboardActions();
   const [decisionBusy, setDecisionBusy] = useState(false);
@@ -257,9 +261,11 @@ export function EnvManagementControls({
             Reject
           </button>
           <span className="muted small">{decisionStatus}</span>
-          <span className="muted small">
-            Appends one decision event. Tensor publishes the verified environment separately.
-          </span>
+          {!compact && (
+            <span className="muted small">
+              Appends one decision event. Tensor publishes the verified environment separately.
+            </span>
+          )}
         </div>
       )}
 
@@ -275,9 +281,11 @@ export function EnvManagementControls({
           >
             {env.last_publish_error ? "Retry publish" : "Publish"}
           </button>
-          <span className="muted small">
-            Runs clean-room verification on a fresh VM for this approved script.
-          </span>
+          {!compact && (
+            <span className="muted small">
+              Runs clean-room verification on a fresh VM for this approved script.
+            </span>
+          )}
         </div>
       )}
 

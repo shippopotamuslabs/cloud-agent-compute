@@ -900,10 +900,76 @@ export const DASHBOARD_CSS = `
     margin-bottom: 20px;
     padding: 14px 16px;
   }
-  .env-page .env-card .meta { line-height: 1.6; }
   .env-page .env-actions { gap: 10px; margin-top: 10px; }
+  .env-page .env-card-head { align-items: center; }
+  .env-page .env-card-title-block { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .env-page .env-card-name {
+    font-family: var(--font-sans);
+    font-size: 18px;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--text-primary);
+    text-decoration: none;
+    overflow-wrap: anywhere;
+  }
+  .env-page .env-card-name:hover { color: var(--text-primary); text-decoration: underline; }
+  .env-page .env-card-meta {
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--text-tertiary);
+  }
+  .env-page .env-meta-link { color: inherit; text-decoration: none; }
+  .env-page .env-meta-link:hover { color: var(--accent-base); text-decoration: underline; }
+  .env-page .env-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-left: auto; }
+  .env-page .env-card-actions .env-actions { margin-top: 0; }
+  .env-page .env-details-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--border-default);
+    border-radius: 9999px;
+    font-family: var(--font-sans);
+    font-weight: 500;
+    line-height: 1.25;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .env-page .env-details-link:hover {
+    background: var(--surface-2);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+    text-decoration: none;
+  }
+  .env-page .env-card .env-stepper { margin-top: 12px; }
+  .env-page .env-card .env-stepper-track { gap: 16px; }
+  .env-page .env-card .env-step {
+    padding: 5px 2px;
+    border-color: transparent;
+    background: transparent;
+  }
+  .env-page .env-card .env-step.is-done { color: var(--text-secondary); }
+  .env-page .env-card .env-step.is-todo { color: var(--text-tertiary); }
+  .env-page .env-card .env-step.is-current {
+    padding: 5px 12px;
+    border-color: var(--accent-border-subtle);
+    background: var(--accent-muted-bg);
+    color: var(--accent-tinted-text);
+    font-weight: 600;
+  }
   .env-page .env-actions a.small,
   .env-detail-section .env-actions a.small { font-size: 14px; line-height: 1.4; padding: 6px 8px; border-radius: 6px; }
+  .env-detail-section .mgmt-row a.small { font-size: 14px; }
+  .env-detail-section .env-sess-table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+  .env-detail-section .env-sess-table th { text-align: left; font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-tertiary); padding: 4px 16px 10px 4px; border-bottom: 1px solid var(--border-default); }
+  .env-detail-section .env-sess-table td { padding: 14px 16px 14px 4px; border-bottom: 1px solid var(--border-subtle); vertical-align: middle; font-size: 14px; }
+  .env-detail-section .env-sess-table tbody tr:last-child td { border-bottom: none; }
+  .env-detail-section .env-sess-table td:nth-child(1) { width: 120px; }
+  .env-detail-section .env-sess-table td:nth-child(2) { width: 170px; }
+  .env-detail-section .env-sess-table td:nth-child(4) { width: 240px; }
+  .env-detail-section .env-sess-table .env-sess-project { color: var(--text-secondary); overflow-wrap: anywhere; }
+  .env-detail-section .env-sess-table .env-sess-time { text-align: right; color: var(--text-tertiary); font-size: 13px; white-space: nowrap; }
+  .env-detail-section .env-sess-table th.env-sess-time { text-align: right; padding-right: 4px; }
   .env-detail-topbar {
     border-bottom: 1px solid var(--border-subtle);
     padding: 10px 0 14px;
