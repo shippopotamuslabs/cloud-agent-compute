@@ -85,7 +85,7 @@ What binds this repo:
 The `cac-rekey-tenant` operator tool (ENC-802) is the one named
 exception to the append-only rule above. It rewrites only the
 `tenant_id` column, a primary key component, on existing rows in the
-five events store tables and in the local broker tables when present.
+six events store tables and in the local broker tables when present.
 Event payloads, sequence numbers, timestamps, and row order stay
 unchanged, so folds under the new tenant match folds under the old
 tenant. Preconditions hold on every run: a full backup comes first,
