@@ -7,21 +7,35 @@
 // the daemon's tool surface (all state lives in the event store, keyed by
 // session_id arguments, not by transport connections).
 //
-// Auth is a dedicated bearer password (CAC_MCP_PASSWORD, or deprecated
-// CAC_MCP_TOKEN), deliberately separate from the dashboard password: the
-// dashboard credential can only look, the MCP credential can drive.
-// Constant-time comparison, and a rejection logs shapes only, never values.
+// Auth order per request: (a) the legacy bearer password
+// (CAC_MCP_PASSWORD, or deprecated CAC_MCP_TOKEN) resolves to the owner
+// break-glass principal, exactly as before; (b) a per-user MCP token
+// (ENC-803) resolves to its owning tenant principal through the
+// injected resolver; (c) anything else gets the same 401. Both domains
+// stay separate from the dashboard credential: the dashboard credential
+// can only look, an MCP credential can drive. Constant-time comparison
+// for the legacy bearer, and a rejection logs shapes only, never values.
 
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { McpServer } from "./mcp.js";
+import type { Principal } from "./principal.js";
 import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
+
+export interface McpHttpAuthOptions {
+  /** Per-user token resolution (ENC-803): presented bearer -> tenant principal, or null. */
+  resolveTokenPrincipal?: (presented: string) => Principal | null;
+}
+
+function presentedBearer(req: IncomingMessage): string | null {
+  const header = req.headers.authorization ?? "";
+  return header.startsWith("Bearer ") ? header.slice("Bearer ".length) : null;
+}
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 function bearerMatches(req: IncomingMessage, expected: string): boolean {
-  const header = req.headers.authorization ?? "";
-  const provided = header.startsWith("Bearer ") ? header.slice("Bearer ".length) : null;
+  const provided = presentedBearer(req);
   if (!provided) return false;
   const a = Buffer.from(provided);
   const b = Buffer.from(expected);
@@ -36,16 +50,27 @@ function sendJson(res: ServerResponse, status: number, value: unknown): void {
 
 export async function handleMcpHttpRequest(
   mcp: McpServer,
-  token: string,
+  token: string | null,
   req: IncomingMessage,
   res: ServerResponse,
   throttle?: AuthThrottle,
+  authOptions?: McpHttpAuthOptions,
 ): Promise<void> {
   if (req.method !== "POST") {
     sendJson(res, 405, { error: "method not allowed: the MCP endpoint takes POST" });
     return;
   }
-  if (!bearerMatches(req, token)) {
+  // (a) Legacy bearer -> owner break-glass, exactly as before. (b) Per-user
+  // token -> its tenant principal. The resolver digests the presented value
+  // and stamps last_used_at on a hit; it never logs the value.
+  let actingPrincipal: Principal | null = null;
+  if (token && bearerMatches(req, token)) {
+    actingPrincipal = mcp.defaultPrincipal();
+  } else if (authOptions?.resolveTokenPrincipal) {
+    const presented = presentedBearer(req);
+    if (presented) actingPrincipal = authOptions.resolveTokenPrincipal(presented);
+  }
+  if (!actingPrincipal) {
     // Log only the PRESENTED header's shape; the expected credential's
     // fingerprint would be an offline brute-force oracle (audit F5).
     const fp = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 8);
@@ -86,13 +111,12 @@ export async function handleMcpHttpRequest(
     return;
   }
 
-  // Break-glass: MCP bearer success above is a legacy credential success,
-  // so the request acts as the owner break-glass principal. Firebase
-  // tokens are not accepted here (per-user MCP tokens are ENC-803); a
-  // Firebase bearer fails bearerMatches and never reaches this line.
+  // Legacy bearer success acts as the owner break-glass principal;
+  // per-user token success acts as the token owner's tenant principal.
+  // Firebase ID tokens are accepted on neither path and never reach here.
   const out = await mcp.handleJsonRpc(
     parsed as Parameters<McpServer["handleJsonRpc"]>[0],
-    mcp.defaultPrincipal(),
+    actingPrincipal,
   );
   if (out === null) {
     // Notification: accepted, no body (Streamable HTTP contract).

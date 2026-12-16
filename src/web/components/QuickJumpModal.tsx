@@ -14,6 +14,7 @@ interface QuickJumpItem {
 const STATIC_PAGES: QuickJumpItem[] = [
   { kind: "Page", title: "Sessions", sub: "/", href: "/" },
   { kind: "Page", title: "Environments", sub: "/environments", href: "/environments" },
+  { kind: "Page", title: "Tokens", sub: "/tokens", href: "/tokens" },
   { kind: "Page", title: "System", sub: "/system", href: "/system" },
 ];
 

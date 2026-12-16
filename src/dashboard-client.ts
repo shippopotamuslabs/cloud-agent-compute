@@ -75,6 +75,7 @@ ${DASHBOARD_CSS}
   <nav aria-label="Primary">
     <a id="nav-sessions" href="/">Sessions<span id="nav-badge-sessions" class="nav-badge" hidden></span></a>
     <a id="nav-envs" href="/environments">Environments<span id="nav-badge-envs" class="nav-badge" hidden></span></a>
+    <a id="nav-tokens" href="/tokens">Tokens</a>
     <a id="nav-system" href="/system">System<span id="nav-badge-system" class="nav-badge danger" hidden></span></a>
   </nav>
   <div class="header-right">
@@ -88,6 +89,7 @@ ${DASHBOARD_CSS}
 <nav class="bottom-nav" aria-label="Mobile navigation">
   <a id="mnav-sessions" href="/">Sessions</a>
   <a id="mnav-envs" href="/environments">Environments</a>
+  <a id="mnav-tokens" href="/tokens">Tokens</a>
   <a id="mnav-system" href="/system">System</a>
 </nav>
 <div id="toast-host" class="toast-host" aria-live="polite"></div>

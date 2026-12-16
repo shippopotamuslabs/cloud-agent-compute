@@ -5,8 +5,9 @@
 /**
  * Who a request is acting as.
  *
- * - "tenant" principals come only from verified Firebase claims, and the
- *   tenant id is the verified uid.
+ * - "tenant" principals are built only through tenantPrincipal(), from
+ *   verified Firebase claims or from verified per-user MCP token
+ *   resolution, with uid === tenantId enforced in that one constructor.
  * - "owner-breakglass" principals come only from legacy credential success
  *   (dashboard password, dashboard legacy token, MCP bearer) or the stdio
  *   local transport. Break-glass means the operator's own path, kept alive
@@ -25,4 +26,14 @@ export type Principal =
  */
 export function ownerBreakglassPrincipal(tenantId: string): Principal {
   return { kind: "owner-breakglass", tenantId };
+}
+
+/**
+ * Tenant construction site. Call this only with a verified tenant id:
+ * from verified Firebase claims, or from verified per-user MCP token
+ * resolution. The tenant id is the verified uid, so uid === tenantId
+ * holds by construction here and nowhere else needs to enforce it.
+ */
+export function tenantPrincipal(tenantId: string): Principal {
+  return { kind: "tenant", tenantId, uid: tenantId };
 }

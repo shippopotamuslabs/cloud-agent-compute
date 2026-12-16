@@ -136,7 +136,13 @@ if (dashboardPassword || dashboardPasswordHash) {
     wakeToken: cfg.wake.token,
     port,
     host,
-    mcp: mcpPassword ? { server: mcpServer, token: mcpPassword } : undefined,
+    // MCP HTTP accepts the legacy bearer and per-user tokens. Per-user
+    // token resolution is DB-backed on the daemon store (wired in the
+    // dashboard), so the surface stays enabled whenever the dashboard runs.
+    mcp: {
+      server: mcpServer,
+      token: mcpPassword || undefined,
+    },
     brokerLabel,
     version: packageVersion,
     firebaseVerifier,
@@ -145,9 +151,7 @@ if (dashboardPassword || dashboardPasswordHash) {
     `[cac] dashboard: http://${host ?? "127.0.0.1"}:${dashboard.port}/ (${dashboardPasswordHash ? "login form (hashed password)" : "password auth"}, session & environment management)\n`,
   );
   process.stderr.write(
-    mcpPassword
-      ? `[cac] mcp http: http://${host ?? "127.0.0.1"}:${dashboard.port}/mcp (bearer auth)\n`
-      : "[cac] mcp http: disabled (CAC_MCP_PASSWORD not set)\n",
+    `[cac] mcp http: http://${host ?? "127.0.0.1"}:${dashboard.port}/mcp (bearer auth: per-user tokens${mcpPassword ? " and legacy owner break-glass" : ""})\n`,
   );
 } else {
   process.stderr.write("[cac] dashboard: disabled (neither CAC_DASHBOARD_PASSWORD nor CAC_DASHBOARD_PASSWORD_HASH set)\n");
