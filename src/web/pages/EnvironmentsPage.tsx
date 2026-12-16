@@ -108,45 +108,62 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
             (env.live_session_count || 0) > 0 ? ` (${env.live_session_count} live)` : ""
           }`
         : null;
+    const hasMetaText = metaParts.some(Boolean);
     return (
       <div key={env.name} className="call env-card">
         <div className="env-card-head">
-          <div className="env-card-title">
-            <a className="tool" href={`/environments/${encodeURIComponent(env.name)}`}>
-              {environmentDisplayName(env)}
-            </a>
-            <StatusBadge status={env.status} />
-            {isCuratedDefaultEnvironment(env) && <CuratedBadge />}
-            {env.archived && <span className="tag tag-archived">Archived</span>}
-            <span className="meta">
+          <div className="env-card-title-block">
+            <div className="env-card-title">
+              <a className="env-card-name" href={`/environments/${encodeURIComponent(env.name)}`}>
+                {environmentDisplayName(env)}
+              </a>
+              <StatusBadge status={env.status} />
+              {isCuratedDefaultEnvironment(env) && <CuratedBadge />}
+              {env.archived && <span className="tag tag-archived">Archived</span>}
+            </div>
+            <div className="env-card-meta">
               {metaParts.filter(Boolean).join(" · ")}
+              {envTs && hasMetaText ? " · " : null}
               {envTs && (
                 <>
-                  {env.updated_at ? " · updated " : " · created "}
+                  {env.updated_at ? "updated " : "created "}
                   <TimeDisplay iso={envTs} includeRelative />
                 </>
               )}
-            </span>
+              {(sessLabel || env.setup_session_id) && (hasMetaText || envTs) ? " · " : null}
+              {sessLabel && (
+                <a className="env-meta-link" href={`/?env=${encodeURIComponent(env.name)}`}>
+                  {sessLabel}
+                </a>
+              )}
+              {sessLabel && env.setup_session_id ? " · " : null}
+              {env.setup_session_id && (
+                <a
+                  className="env-meta-link"
+                  href={`/sessions/${encodeURIComponent(env.setup_session_id)}`}
+                >
+                  {env.setup_session_live ? "Setup session (live)" : "Setup session"}
+                </a>
+              )}
+            </div>
           </div>
-          <div className="env-actions">
-            {sessLabel && (
-              <a className="small" href={`/?env=${encodeURIComponent(env.name)}`}>
-                {sessLabel}
-              </a>
-            )}
-            {env.setup_session_id && (
-              <a className="small" href={`/sessions/${encodeURIComponent(env.setup_session_id)}`}>
-                {env.setup_session_live ? "Setup session (live)" : "Setup session"}
-              </a>
-            )}
-            <a className="small" href={`/environments/${encodeURIComponent(env.name)}`}>
+          <div className="env-card-actions">
+            <EnvManagementControls
+              env={env}
+              compact
+              onRequestArchiveConfirm={(name) => setArchiveTarget(name)}
+            />
+            <a
+              className="btn-ghost btn-sm env-details-link"
+              href={`/environments/${encodeURIComponent(env.name)}`}
+            >
               Details
+              <span aria-hidden="true">→</span>
             </a>
           </div>
         </div>
         <EnvPublishStepper env={env} />
         <EnvStatusBanners env={env} />
-        <EnvManagementControls env={env} onRequestArchiveConfirm={(name) => setArchiveTarget(name)} />
       </div>
     );
   }
