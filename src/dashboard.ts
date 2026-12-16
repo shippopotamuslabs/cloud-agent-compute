@@ -73,6 +73,7 @@ import {
   type FirebaseIdTokenVerifierLike,
 } from "./firebase-auth.js";
 import { ownerBreakglassPrincipal, type Principal } from "./principal.js";
+import { McpTokenValidationError } from "./mcp-tokens.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
@@ -99,8 +100,17 @@ export interface DashboardOptions {
   wakeToken?: string;
   port: number;
   host?: string;
-  /** MCP-over-HTTP mount on /mcp, gated by its OWN bearer credential (never the dashboard password). */
-  mcp?: { server: McpServer; token: string };
+  /**
+   * MCP-over-HTTP mount on /mcp, gated by its OWN bearer credentials
+   * (never the dashboard password): the legacy bearer (token) and, when
+   * resolveTokenPrincipal is supplied, per-user MCP tokens (ENC-803).
+   * The mount is enabled when either credential path exists.
+   */
+  mcp?: {
+    server: McpServer;
+    token?: string;
+    resolveTokenPrincipal?: (presented: string) => Principal | null;
+  };
   /** Broker label shown on the System page (e.g. "cloudflare-queues" or "local"). */
   brokerLabel?: string;
   /** Daemon version shown on the System page. */
@@ -376,7 +386,14 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           sendJson(res, 404, { error: "not found" });
           return;
         }
-        await handleMcpHttpRequest(opts.mcp.server, opts.mcp.token, req, res, throttle);
+        // Per-user token resolution is DB-backed on the daemon store, so a
+        // mounted MCP surface resolves tokens even without an explicit
+        // resolver or a legacy bearer. The disabled case is a missing mount.
+        const resolveTokenPrincipal =
+          opts.mcp.resolveTokenPrincipal ?? ((presented: string) => daemon.resolveMcpTokenPrincipal(presented));
+        await handleMcpHttpRequest(opts.mcp.server, opts.mcp.token ?? null, req, res, throttle, {
+          resolveTokenPrincipal,
+        });
         return;
       }
 
@@ -937,11 +954,58 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
 
+        // ---- per-user MCP tokens (ENC-803) ----
+        // Mint, list, and revoke under the acting principal's tenant.
+        // The plaintext token appears only in the mint response.
+        if (req.method === "GET" && path === "/api/mcp-tokens") {
+          sendJson(res, 200, { tokens: daemon.listMcpTokens(principal) });
+          return;
+        }
+        if (req.method === "POST" && path === "/api/mcp-tokens") {
+          const body = await readRequestBody(req, res, "mcp token body too large");
+          if (body === null) return;
+          let label: unknown;
+          try {
+            const raw = JSON.parse(body) as unknown;
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not an object");
+            label = (raw as { label?: unknown }).label;
+          } catch {
+            sendJson(res, 400, { error: "body must be JSON: {\"label\": \"...\"}" });
+            return;
+          }
+          try {
+            const minted = daemon.createMcpToken(principal, label);
+            sendJson(res, 201, {
+              id: minted.id,
+              label: minted.label,
+              createdAt: minted.createdAt,
+              token: minted.token,
+            });
+          } catch (err) {
+            if (err instanceof McpTokenValidationError) {
+              sendJson(res, 400, { error: err.message });
+              return;
+            }
+            throw err;
+          }
+          return;
+        }
+        const mcpTokenRevoke = path.match(/^\/api\/mcp-tokens\/([^/]+)\/revoke$/);
+        if (req.method === "POST" && mcpTokenRevoke) {
+          const tokenId = decodeURIComponent(mcpTokenRevoke[1]);
+          if (!daemon.revokeMcpToken(principal, tokenId)) {
+            sendJson(res, 404, { error: "unknown mcp token" });
+            return;
+          }
+          sendJson(res, 200, { ok: true, id: tokenId });
+          return;
+        }
+
         // ---- nothing else exists in this surface ----
         if (path.startsWith("/api/") || isDashboardHtmlPath(path)) {
           sendJson(res, 405, {
             error:
-              "method not allowed: permitted writes are POST /api/sessions/:id/(notes|stop|archive|unarchive), POST /api/environments/:name/(approve|reject|publish|archive|unarchive), POST /api/environments/:name/vault-secrets/(bind|unbind), and POST /api/wake/:id/delivered",
+              "method not allowed: permitted writes are POST /api/sessions/:id/(notes|stop|archive|unarchive), POST /api/environments/:name/(approve|reject|publish|archive|unarchive), POST /api/environments/:name/vault-secrets/(bind|unbind), POST /api/wake/:id/delivered, POST /api/mcp-tokens, and POST /api/mcp-tokens/:id/revoke",
           });
           return;
         }

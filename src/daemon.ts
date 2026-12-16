@@ -36,6 +36,14 @@ import {
   vaultBootstrapPath,
   type VaultPullResult,
 } from "./vault.js";
+import {
+  createMcpToken as mintMcpTokenForTenant,
+  listMcpTokens as listMcpTokensForTenant,
+  resolveMcpTokenPrincipal as resolveMcpTokenPrincipalFromStore,
+  revokeMcpToken as revokeMcpTokenForTenant,
+  type MintedMcpToken,
+} from "./mcp-tokens.js";
+import type { McpTokenSummary } from "./store.js";
 import { EntitlementGate } from "./entitlement.js";
 import { type Principal } from "./principal.js";
 import type { BootstrapFile, ComputeProvider, ProviderSession } from "./providers/index.js";
@@ -1938,6 +1946,30 @@ export class Daemon {
   /** Dead-lettered broker messages for the tenant (dashboard system section). */
   async listDlq(principal: Principal): Promise<DlqEntry[]> {
     return this.broker.listDlq(principal.tenantId);
+  }
+
+  // ---- per-user MCP tokens (ENC-803) ----
+
+  createMcpToken(principal: Principal, label: unknown): MintedMcpToken {
+    return mintMcpTokenForTenant(this.store, principal.tenantId, label);
+  }
+
+  listMcpTokens(principal: Principal): McpTokenSummary[] {
+    return listMcpTokensForTenant(this.store, principal.tenantId);
+  }
+
+  /** True only when this call revoked the token under the acting tenant. */
+  revokeMcpToken(principal: Principal, tokenId: string): boolean {
+    return revokeMcpTokenForTenant(this.store, principal.tenantId, tokenId);
+  }
+
+  /**
+   * Resolve a presented per-user MCP token to its tenant principal, or
+   * null for unknown or revoked tokens. The presented value itself is
+   * never logged; resolution stamps last_used_at on a hit.
+   */
+  resolveMcpTokenPrincipal(presented: string): Principal | null {
+    return resolveMcpTokenPrincipalFromStore(this.store, presented);
   }
 
   /** Pump until every published event is persisted (tests / graceful paths). */

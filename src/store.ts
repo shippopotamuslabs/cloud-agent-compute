@@ -28,6 +28,14 @@ import {
   type WakeRecord,
 } from "./types.js";
 
+export interface McpTokenSummary {
+  id: string;
+  label: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+}
+
 export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
@@ -114,6 +122,16 @@ export class EventStore {
         exchanged_at TEXT,
         PRIMARY KEY (tenant_id, session_id)
       );
+      CREATE TABLE IF NOT EXISTS mcp_tokens (
+        tenant_id   TEXT NOT NULL,
+        token_id    TEXT NOT NULL,
+        digest      TEXT NOT NULL,
+        label       TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        last_used_at TEXT,
+        revoked_at  TEXT,
+        PRIMARY KEY (tenant_id, token_id)
+      );
       CREATE TABLE IF NOT EXISTS wake_records (
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
         tenant_id   TEXT NOT NULL,
@@ -127,6 +145,7 @@ export class EventStore {
         UNIQUE (tenant_id, session_id, event_seq)
       );
     `);
+    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_tokens_digest ON mcp_tokens (digest);`);
     // Migration for stores created before Phase 3: sessions gain a kind
     // column ('run' | 'setup'). Fresh databases already have it above.
     const cols = this.db.prepare(`PRAGMA table_info(sessions)`).all() as unknown as { name: string }[];
@@ -371,6 +390,70 @@ export class EventStore {
       .prepare(`SELECT tenant_id FROM session_vault_credentials WHERE credential_hash = ?`)
       .get(credentialHash) as { tenant_id: string } | undefined;
     return row?.tenant_id ?? null;
+  }
+
+  // ---- per-user MCP tokens (ENC-803) ----
+  // Digests only at rest: the plaintext token never reaches this store.
+
+  createMcpToken(tenantId: string, tokenId: string, digest: string, label: string): string {
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO mcp_tokens (tenant_id, token_id, digest, label, created_at, last_used_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, NULL, NULL)`,
+      )
+      .run(tenantId, tokenId, digest, label, createdAt);
+    return createdAt;
+  }
+
+  listMcpTokens(tenantId: string): McpTokenSummary[] {
+    const rows = this.db
+      .prepare(
+        `SELECT token_id, label, created_at, last_used_at, revoked_at FROM mcp_tokens
+         WHERE tenant_id = ? ORDER BY created_at ASC, token_id ASC`,
+      )
+      .all(tenantId) as unknown as {
+      token_id: string;
+      label: string;
+      created_at: string;
+      last_used_at: string | null;
+      revoked_at: string | null;
+    }[];
+    return rows.map((r) => ({
+      id: r.token_id,
+      label: r.label,
+      createdAt: r.created_at,
+      lastUsedAt: r.last_used_at,
+      revokedAt: r.revoked_at,
+    }));
+  }
+
+  /** True only when this call revoked the token (absent or already revoked yields false). */
+  revokeMcpToken(tenantId: string, tokenId: string): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE mcp_tokens SET revoked_at = ? WHERE tenant_id = ? AND token_id = ? AND revoked_at IS NULL`,
+      )
+      .run(new Date().toISOString(), tenantId, tokenId);
+    return Number(res.changes) === 1;
+  }
+
+  /** Resolve a token digest to its owner. Revoked rows never resolve. */
+  resolveMcpTokenDigest(digest: string): { tenantId: string; tokenId: string } | null {
+    const row = this.db
+      .prepare(
+        `SELECT tenant_id, token_id FROM mcp_tokens WHERE digest = ? AND revoked_at IS NULL`,
+      )
+      .get(digest) as { tenant_id: string; token_id: string } | undefined;
+    return row ? { tenantId: row.tenant_id, tokenId: row.token_id } : null;
+  }
+
+  touchMcpToken(tenantId: string, tokenId: string, atIso: string): void {
+    this.db
+      .prepare(
+        `UPDATE mcp_tokens SET last_used_at = ? WHERE tenant_id = ? AND token_id = ? AND revoked_at IS NULL`,
+      )
+      .run(atIso, tenantId, tokenId);
   }
 
   listSessions(tenantId: string): string[] {

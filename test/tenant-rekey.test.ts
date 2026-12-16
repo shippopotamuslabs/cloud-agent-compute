@@ -132,6 +132,8 @@ async function seed(opts: { targetSession?: boolean } = {}): Promise<SeedResult>
     bootstrap_hash: BOOTSTRAP_HASH,
     expires_at: new Date(Date.now() + 3_600_000).toISOString(),
   });
+  store.createMcpToken(FROM, "tok-seed-1", "fake-mcp-token-digest", "seed token");
+  store.createMcpToken(OTHER, "tok-seed-other", "fake-other-token-digest", "other token");
   store.insertWakeRecord({
     tenant_id: FROM,
     session_id: RUN_SID,
@@ -172,6 +174,7 @@ async function seed(opts: { targetSession?: boolean } = {}): Promise<SeedResult>
       sessions: 2,
       events: 4,
       session_vault_credentials: 1,
+      mcp_tokens: 1,
       wake_records: 1,
     },
     expectedBroker: { queue: 1, dlq: 1 },
@@ -200,7 +203,7 @@ test("dry run reports counts and moves no rows", async () => {
     assert.equal(report.dryRun, true);
     assert.deepEqual(report.events, seeded.expectedEvents);
     assert.deepEqual(report.broker, seeded.expectedBroker);
-    assert.equal(report.totalRows, 12);
+    assert.equal(report.totalRows, 13);
     assert.equal(report.resumed, false);
     assert.equal(report.postChecks.zeroRowsRemainUnderFrom, null);
     assert.equal(report.postChecks.noStaleTenantPaths, null);
@@ -231,7 +234,7 @@ test("real run moves every table; folds under the new tenant match the old tenan
     const report = rekeyTenant(rekeyArgs(seeded, false));
     assert.deepEqual(report.events, seeded.expectedEvents);
     assert.deepEqual(report.broker, seeded.expectedBroker);
-    assert.equal(report.totalRows, 12);
+    assert.equal(report.totalRows, 13);
     assert.equal(report.resumed, false);
     assert.deepEqual(report.postChecks, {
       zeroRowsRemainUnderFrom: true,
@@ -357,7 +360,7 @@ test("missing events DB refuses; missing broker DB is skipped", async () => {
     const report = rekeyTenant(rekeyArgs(seeded, false));
     assert.equal(report.broker, null, "absent broker DB reported as null");
     assert.deepEqual(report.events, seeded.expectedEvents);
-    assert.equal(report.totalRows, 10);
+    assert.equal(report.totalRows, 11);
   } finally {
     cleanup(seeded);
   }
@@ -469,7 +472,7 @@ test("broker update failure rolls back the events database too", async () => {
     rawCleanup.exec(`DROP TRIGGER fail_rekey_queue;`);
     rawCleanup.close();
     const report = rekeyTenant(rekeyArgs(seeded, false));
-    assert.equal(report.totalRows, 12, "re-run succeeds after the failure is cleared");
+    assert.equal(report.totalRows, 13, "re-run succeeds after the failure is cleared");
   } finally {
     cleanup(seeded);
   }
@@ -491,7 +494,7 @@ test("rename failure after commit attaches the report; a re-run resumes the rena
     assert.ok(caught instanceof RekeyError, "rename failure throws RekeyError");
     assert.match(caught.message, /renaming the workspace directory failed/);
     assert.match(caught.message, /resume the rename/);
-    assert.equal(caught.report?.totalRows, 12, "partial report attached to the error");
+    assert.equal(caught.report?.totalRows, 13, "partial report attached to the error");
     assert.equal(caught.report?.workspaces?.moved, false);
 
     const store = new EventStore(seeded.eventsDbPath);
@@ -503,7 +506,7 @@ test("rename failure after commit attaches the report; a re-run resumes the rena
 
     const resumed = rekeyTenant(rekeyArgs(seeded, false));
     assert.equal(resumed.resumed, true, "second run is the resume path, not an empty-source refusal");
-    assert.equal(resumed.totalRows, 12);
+    assert.equal(resumed.totalRows, 13);
     assert.equal(resumed.workspaces?.moved, true);
     assert.equal(resumed.workspaces?.resumed, true);
     assert.deepEqual(resumed.postChecks, {
@@ -567,7 +570,7 @@ test("a stored path ending exactly in the tenant segment is rewritten", async ()
     store.close();
 
     const report = rekeyTenant(rekeyArgs(seeded, false));
-    assert.equal(report.totalRows, 13);
+    assert.equal(report.totalRows, 14);
     assert.equal(report.workspaces?.pathsUpdated, 2, "middle-segment and trailing-segment rows both rewritten");
     assert.equal(report.postChecks.noStaleTenantPaths, true);
 
