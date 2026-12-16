@@ -11,19 +11,26 @@ interface QuickJumpItem {
   href: string;
 }
 
-const STATIC_PAGES: QuickJumpItem[] = [
-  { kind: "Page", title: "Sessions", sub: "/", href: "/" },
-  { kind: "Page", title: "Environments", sub: "/environments", href: "/environments" },
-  { kind: "Page", title: "Tokens", sub: "/tokens", href: "/tokens" },
-  { kind: "Page", title: "System", sub: "/system", href: "/system" },
-];
+function staticPages(accountKind: "tenant" | "operator" | null): QuickJumpItem[] {
+  const pages: QuickJumpItem[] = [
+    { kind: "Page", title: "Sessions", sub: "/", href: "/" },
+    { kind: "Page", title: "Environments", sub: "/environments", href: "/environments" },
+    { kind: "Page", title: "Tokens", sub: "/tokens", href: "/tokens" },
+    { kind: "Page", title: "Account", sub: "/account", href: "/account" },
+  ];
+  if (accountKind !== "tenant") {
+    pages.push({ kind: "Page", title: "System", sub: "/system", href: "/system" });
+  }
+  return pages;
+}
 
 export interface QuickJumpModalProps {
   open: boolean;
   onClose: () => void;
+  accountKind: "tenant" | "operator" | null;
 }
 
-export function QuickJumpModal({ open, onClose }: QuickJumpModalProps) {
+export function QuickJumpModal({ open, onClose, accountKind }: QuickJumpModalProps) {
   const { navigate } = useDashboardActions();
   const [query, setQuery] = useState("");
   const [selIndex, setSelIndex] = useState(0);
@@ -75,7 +82,7 @@ export function QuickJumpModal({ open, onClose }: QuickJumpModalProps) {
     };
   }, [open]);
 
-  const allItems = useMemo(() => [...STATIC_PAGES, ...remoteItems], [remoteItems]);
+  const allItems = useMemo(() => [...staticPages(accountKind), ...remoteItems], [remoteItems, accountKind]);
 
   const visibleItems = useMemo(() => {
     const q = query.trim().toLowerCase();

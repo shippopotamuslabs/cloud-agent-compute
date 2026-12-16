@@ -645,7 +645,18 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         // ---- JSON API (folds of the persisted log) ----
         if (req.method === "GET" && path === "/api/vault/secrets") {
           // Vault secret names present on the daemon (names only).
+          // Operator-global catalog (ENC-804 route audit): tenant
+          // principals receive the unknown-route 404 answer.
+          if (principal.kind === "tenant") {
+            sendJson(res, 404, { error: "not found" });
+            return;
+          }
           sendJson(res, 200, { names: daemon.listVaultSecretNames() });
+          return;
+        }
+        // ---- account surface (ENC-804): acting identity + entitlement verdict ----
+        if (req.method === "GET" && path === "/api/account") {
+          sendJson(res, 200, await daemon.getAccount(principal));
           return;
         }
         if (req.method === "GET" && path === "/api/sessions") {
@@ -716,6 +727,14 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         }
 
         // ---- Phase 4: system section data (broker DLQ, providers, wakes) ----
+        // Operator-only (ENC-804): the payload mixes principal-scoped counts
+        // with global operator data (uptime, broker, live-stream count,
+        // providers). Tenant principals receive the same 404 answer as an
+        // unknown route, so the surface reads as absent.
+        if (req.method === "GET" && path === "/api/system" && principal.kind === "tenant") {
+          sendJson(res, 404, { error: "not found" });
+          return;
+        }
         if (req.method === "GET" && path === "/api/system") {
           const dlq = await daemon.listDlq(principal);
           const sessions = daemon.listSessionStates(principal);
@@ -975,7 +994,18 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         }
 
         // ---- nothing else exists in this surface ----
-        if (path.startsWith("/api/") || isDashboardHtmlPath(path)) {
+        // An unknown GET under /api/ reads as absent (404, same answer a
+        // tenant receives for the operator-only system route, ENC-804).
+        // Known routes reached with the wrong method stay 405.
+        if (isDashboardHtmlPath(path)) {
+          sendJson(res, 405, { error: "method not allowed on this route" });
+          return;
+        }
+        if (path.startsWith("/api/")) {
+          if (req.method === "GET") {
+            sendJson(res, 404, { error: "not found" });
+            return;
+          }
           sendJson(res, 405, { error: "method not allowed on this route" });
           return;
         }

@@ -345,8 +345,8 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     const navEnvs = view.container.querySelector("#nav-envs")!;
     const navSystem = view.container.querySelector("#nav-system")!;
 
-    // 1. Initial route "/" renders ONLY Sessions
-    assert.deepEqual(fetchedPaths, ["/api/sessions"]);
+    // 1. Initial route "/" renders ONLY Sessions (account fetched once at app level, ENC-804)
+    assert.deepEqual(fetchedPaths, ["/api/sessions", "/api/account"]);
     assert.deepEqual(sectionTitles(), ["Sessions"]);
     assert.equal(navSessions.classList.contains("active"), true);
     assert.equal(navSessions.getAttribute("aria-current"), "page");
@@ -995,6 +995,53 @@ test("sessions table shows 5 default columns, expandable details, more-vert menu
     await dom.flush(25);
     assert.equal(dom.win.location.pathname, "/");
     assert.ok(view.container.querySelector("table.sessions-table"));
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("tenant account view: /system shows Account, System nav entries stay absent (ENC-804)", { timeout: 30_000 }, async () => {
+  const fetchedPaths: string[] = [];
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/system",
+    fetchImpl: async (url: string) => {
+      fetchedPaths.push(url);
+      if (url === "/api/account") {
+        return {
+          ok: true,
+          json: async () => ({ tenantId: "tenant-a", kind: "tenant", entitlement: "entitled" }),
+        };
+      }
+      if (url === "/api/sessions") {
+        return { ok: true, json: async () => [] };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+
+  try {
+    const view = dom.render(React.createElement(App, { hashMode: false }));
+    await dom.flush(30);
+
+    const mainEl = view.container.querySelector("main")!;
+    const mainText = mainEl.textContent || "";
+    assert.ok(mainText.includes("Account"), "direct /system visit renders the Account page for a tenant");
+    assert.ok(mainText.includes("tenant-a"));
+    assert.ok(mainText.includes("Tenant account"));
+    assert.ok(mainText.includes("Entitled"));
+    assert.ok(mainText.includes("Manage MCP tokens"));
+    assert.equal(view.container.querySelector("#nav-system"), null, "desktop System nav absent for tenant");
+    assert.equal(view.container.querySelector("#mnav-system"), null, "mobile System nav absent for tenant");
+    assert.equal(view.container.querySelector("#nav-badge-system"), null, "DLQ badge absent for tenant");
+    assert.ok(view.container.querySelector("#nav-account"), "Account nav present");
+    assert.ok(view.container.querySelector("#mnav-account"), "mobile Account nav present");
+    assert.equal(fetchedPaths.includes("/api/system"), false, "tenant view never polls /api/system");
+
+    // Account nav entry reaches the same page by client-side route.
+    dom.fireEvent.click(view.container.querySelector("#nav-account")!);
+    await dom.flush(30);
+    assert.equal(dom.win.location.pathname, "/account");
+    assert.ok((view.container.querySelector("main")!.textContent || "").includes("tenant-a"));
   } finally {
     await dom.cleanup();
   }

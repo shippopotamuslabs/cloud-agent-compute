@@ -44,7 +44,7 @@ import {
   type MintedMcpToken,
 } from "./mcp-tokens.js";
 import type { McpTokenSummary } from "./store.js";
-import { EntitlementGate } from "./entitlement.js";
+import { EntitlementGate, type EntitlementStatus } from "./entitlement.js";
 import { type Principal } from "./principal.js";
 import type { BootstrapFile, ComputeProvider, ProviderSession } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
@@ -292,6 +292,29 @@ export class Daemon {
     for (const engine of this.wakeByTenant.values()) engine.stop();
     this.broker.close();
     this.store.close();
+  }
+
+  /**
+   * Account surface for the acting principal (ENC-804): identity kind
+   * plus the entitlement gate verdict. Read-only: a tenant status read
+   * consults the override list, the definitive-only cache, and the
+   * client exactly like a spend check, and mutates nothing beyond the
+   * cache entries a definitive answer already records. Break-glass
+   * principals report "operator" and bypass the gate by design.
+   */
+  async getAccount(principal: Principal): Promise<{
+    tenantId: string;
+    kind: "tenant" | "operator";
+    entitlement: EntitlementStatus;
+  }> {
+    if (principal.kind === "owner-breakglass") {
+      return { tenantId: principal.tenantId, kind: "operator", entitlement: "operator" };
+    }
+    return {
+      tenantId: principal.tenantId,
+      kind: "tenant",
+      entitlement: await this.entitlementGate.status(principal),
+    };
   }
 
   providerStatus(): { name: string; available: boolean; reason: string | null }[] {
@@ -1353,13 +1376,16 @@ export class Daemon {
   getEnvironmentState(name: string, principal: Principal): EnvironmentState | null {
     const tenantId = principal.tenantId;
     const state = this.store.foldEnvironmentState(tenantId, name);
-    if (state) state.vault_secret_names = this.listVaultSecretNames();
+    // The available-name catalog is operator-global daemon configuration
+    // (ENC-804 route audit): owner break-glass sees the full catalog,
+    // tenant principals see their own bindings only (folded per tenant).
+    if (state) state.vault_secret_names = principal.kind === "owner-breakglass" ? this.listVaultSecretNames() : [];
     return state;
   }
 
   listEnvironmentStates(principal: Principal): EnvironmentState[] {
     const tenantId = principal.tenantId;
-    const names = this.listVaultSecretNames();
+    const names = principal.kind === "owner-breakglass" ? this.listVaultSecretNames() : [];
     return this.store.listEnvironmentStates(tenantId).map((s) => {
       s.vault_secret_names = names;
       return s;
@@ -1368,7 +1394,7 @@ export class Daemon {
 
   // ---- vault (GitHub App auth plan, 2026-12-06) ----
 
-  /** Names of the vault secrets present on the daemon (CAC_VAULT_ prefix). Names only, always safe to display. */
+  /** Names of the vault secrets present on the daemon (CAC_VAULT_ prefix). Names only; the catalog is operator-global (ENC-804). */
   listVaultSecretNames(): string[] {
     return listVaultSecretNames(this.vaultEnv);
   }
