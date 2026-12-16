@@ -337,6 +337,7 @@ export function App({ hashMode = false }: AppProps) {
           hashMode={hashMode}
           collapsed={sidebarCollapsed}
           onToggleCollapsed={toggleSidebarCollapsed}
+          refreshTick={refreshTick}
         />
         <div className="main-column">
         <main id="main" tabIndex={-1}>
