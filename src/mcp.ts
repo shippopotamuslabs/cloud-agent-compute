@@ -22,13 +22,14 @@ const TOOLS = [
   {
     name: "session.create",
     description:
-      "Start a session on a named environment, in a named project. Returns the session_id and initial status ('running' for default, 'provisioning' while a named environment script replays asynchronously).",
+      "Start a session on a named environment, in a named project. Returns the session_id and initial status ('running' for default, 'provisioning' while a named environment script replays asynchronously). Pass title with a short plain-language name for the work (shown in the dashboard instead of the raw session id).",
     inputSchema: {
       type: "object",
       properties: {
         environment: { type: "string", description: "Environment name (default: 'default')" },
         project: { type: "string", description: "Project name (default: 'default')" },
         provider: { type: "string", description: "Provider override: 'local' or 'sprites'" },
+        title: { type: "string", description: "Short plain-language name for the work (default: unnamed)" },
       },
     },
   },
@@ -265,6 +266,7 @@ export class McpServer {
             environment: args.environment as string | undefined,
             project: args.project as string | undefined,
             provider: args.provider as string | undefined,
+            title: args.title as string | undefined,
             principal: acting,
           });
           return textResult(r);
@@ -348,6 +350,7 @@ export class McpServer {
             environment: s.environment,
             project: s.project,
             provider: s.provider,
+            title: s.title ?? null,
             created_at: s.created_at,
             last_activity_at: s.last_activity_at,
             event_count: s.event_count,

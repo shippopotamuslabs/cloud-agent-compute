@@ -845,7 +845,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
                               href={`/sessions/${encodeURIComponent(sess.session_id)}`}
                               title={sess.session_id}
                             >
-                              {`${shortId}…`}
+                              {sess.title ? sess.title : `${shortId}…`}
                             </a>
                           </td>
                           <td data-label="Last activity" className="muted small col-activity">

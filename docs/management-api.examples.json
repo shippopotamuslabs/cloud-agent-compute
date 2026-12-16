@@ -126,7 +126,8 @@
         "total": 2
       },
       "last_error": null,
-      "completion_summary": null
+      "completion_summary": null,
+      "title": null
     }
   ],
   "GET /api/sessions/:id": {
@@ -185,7 +186,8 @@
     "archived_at": null,
     "last_seq": 8,
     "event_count": 8,
-    "live": false
+    "live": false,
+    "title": null
   },
   "GET /api/sessions/:id/events": {
     "session_id": "example-session-id",

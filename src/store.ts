@@ -28,8 +28,10 @@ import {
 } from "./types.js";
 import type { MeteringRecord } from "./metering.js";
 import { FoldCache, applySessionEvent, materializeSession, type SessionFoldAcc } from "./fold-cache.js";
+import { normalizeSessionTitle } from "./session-title.js";
 
 export { normalizeTodo } from "./fold-cache.js";
+export { normalizeSessionTitle } from "./session-title.js";
 
 export interface McpTokenSummary {
   id: string;
@@ -151,6 +153,7 @@ export class EventStore {
         provider_ref TEXT,
         workdir     TEXT,
         kind        TEXT NOT NULL DEFAULT 'run',
+        title       TEXT,
         created_at  TEXT NOT NULL,
         PRIMARY KEY (tenant_id, session_id)
       );
@@ -227,6 +230,13 @@ export class EventStore {
     const cols = this.db.prepare(`PRAGMA table_info(sessions)`).all() as unknown as { name: string }[];
     if (!cols.some((c) => c.name === "kind")) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'run'`);
+    }
+    // Migration for stores created before ENC-1011: sessions gain a
+    // nullable title column (the agent-supplied plain-language name).
+    // Existing rows stay NULL (unnamed); there is no backfill. Fresh
+    // databases already have the column above.
+    if (!cols.some((c) => c.name === "title")) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN title TEXT`);
     }
     // Seed usage counters now, at construction/boot — after the DDL
     // above guarantees the events table exists, and before the daemon
@@ -315,11 +325,13 @@ export class EventStore {
     provider_ref: string | null;
     workdir: string | null;
     kind?: "run" | "setup";
+    /** Agent-supplied plain-language name (ENC-1011); normalized here, null when unnamed. */
+    title?: string | null;
   }): void {
     this.db
       .prepare(
-        `INSERT INTO sessions (tenant_id, session_id, environment, project, provider, provider_ref, workdir, kind, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO sessions (tenant_id, session_id, environment, project, provider, provider_ref, workdir, kind, title, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         row.tenant_id,
@@ -330,6 +342,7 @@ export class EventStore {
         row.provider_ref,
         row.workdir,
         row.kind ?? "run",
+        normalizeSessionTitle(row.title),
         new Date().toISOString(),
       );
   }
@@ -350,11 +363,12 @@ export class EventStore {
     project: string | null;
     kind: SessionKind;
     provider: string;
+    title: string | null;
     created_at: string;
   } | null {
     const row = this.db
       .prepare(
-        `SELECT session_id, environment, project, kind, provider, created_at FROM sessions WHERE tenant_id = ? AND session_id = ?`,
+        `SELECT session_id, environment, project, kind, provider, title, created_at FROM sessions WHERE tenant_id = ? AND session_id = ?`,
       )
       .get(tenantId, sessionId) as
       | {
@@ -363,6 +377,7 @@ export class EventStore {
           project: string | null;
           kind: string;
           provider: string;
+          title: string | null;
           created_at: string;
         }
       | undefined;
@@ -373,6 +388,7 @@ export class EventStore {
       project: row.project,
       kind: row.kind === "setup" ? "setup" : "run",
       provider: row.provider,
+      title: row.title ?? null,
       created_at: row.created_at,
     };
   }
@@ -1129,8 +1145,8 @@ export class EventStore {
     }
     if (!this.sessionExists(tenantId, sessionId)) return null;
     const reg = this.db
-      .prepare(`SELECT environment, project, provider, created_at, kind FROM sessions WHERE tenant_id = ? AND session_id = ?`)
-      .get(tenantId, sessionId) as { environment: string | null; project: string | null; provider: string; created_at: string; kind: string };
+      .prepare(`SELECT environment, project, provider, title, created_at, kind FROM sessions WHERE tenant_id = ? AND session_id = ?`)
+      .get(tenantId, sessionId) as { environment: string | null; project: string | null; provider: string; title: string | null; created_at: string; kind: string };
 
     const state: SessionState = {
       tenant_id: tenantId,
@@ -1140,6 +1156,11 @@ export class EventStore {
       environment: reg.environment,
       project: reg.project,
       provider: reg.provider,
+      // Title is registry metadata seeded from the sessions row (like
+      // environment/project/provider above), never folded from events.
+      // The fold cache stores this accumulator, so cached folds carry
+      // the title too; it never changes after creation.
+      title: reg.title ?? null,
       created_at: reg.created_at,
       last_activity_at: null,
       todos: [],

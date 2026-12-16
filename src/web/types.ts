@@ -13,6 +13,8 @@ export interface SessionSummary {
   environment?: string | null;
   project?: string | null;
   provider?: string | null;
+  /** Agent-supplied plain-language name from creation (ENC-1011); null or absent when unnamed. */
+  title?: string | null;
   created_at?: string | null;
   last_activity_at?: string | null;
   event_count: number;
