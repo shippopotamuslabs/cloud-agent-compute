@@ -1,3 +1,4 @@
+import type { MANAGEMENT_API_VERSION } from "../daemon.js";
 import type { MintedMcpToken } from "../mcp-tokens.js";
 import type { McpTokenSummary } from "../store.js";
 import type { EnvironmentState, SessionState } from "../types.js";
@@ -93,6 +94,7 @@ export interface AccountInfo {
   tenantId: string;
   kind: "tenant" | "operator";
   entitlement: "entitled" | "not-entitled" | "unavailable" | "operator";
+  managementApiVersion: typeof MANAGEMENT_API_VERSION;
 }
 
 export type McpTokenInfo = McpTokenSummary;

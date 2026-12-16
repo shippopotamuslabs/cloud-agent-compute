@@ -597,6 +597,22 @@ The wake feed keeps its own credential domain in both views. The wake
 token still opens only the wake routes and acts as the owner break-glass
 principal there.
 
+### Management API contract for app clients
+
+The Enclave Android app and the Omni desktop app consume a fixed
+subset of the dashboard `/api/*` routes. The contract is
+[`docs/management-api.md`](docs/management-api.md): version 1,
+authenticated with a Firebase ID token Bearer credential, scoped to
+the caller's tenant. It covers account (`GET /api/account`, which
+carries `managementApiVersion: 1`), sessions, environments, MCP
+tokens, and the SSE event stream, plus error shapes and the v1
+pagination rule (complete lists, no cursor parameters). Canonical
+example responses live in `docs/management-api.examples.json`, and
+`test/management-contract.test.ts` fails on any drift between the
+live server, the doc, and the fixture. Usage reporting is reserved
+at `/api/usage` and arrives with metering (ENC-810); in v1 the path
+answers the standard 404.
+
 ### Re-keying the tenant id (one-shot)
 
 `cac-rekey-tenant` rewrites every `tenant_id` in the local database
