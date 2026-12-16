@@ -3,6 +3,7 @@ import type { LiveConnectionState, NavBadges, ThemePref } from "../types.js";
 
 export interface HeaderProps {
   route: DashboardRoute;
+  accountKind: "tenant" | "operator" | null;
   badges: NavBadges;
   themePref: ThemePref;
   onCycleTheme: () => void;
@@ -14,6 +15,7 @@ export interface HeaderProps {
 
 export function Header({
   route,
+  accountKind,
   badges,
   themePref,
   onCycleTheme,
@@ -26,6 +28,8 @@ export function Header({
   const isEnvs = route.page === "environments" || route.page === "environment_detail";
   const isSys = route.page === "system";
   const isTokens = route.page === "tokens";
+  const isAccount = route.page === "account";
+  const showSystem = accountKind !== "tenant";
 
   const themeLabel =
     themePref === "dark" ? "Theme: Dark" : themePref === "light" ? "Theme: Light" : "Theme: Auto";
@@ -77,20 +81,30 @@ export function Header({
           Tokens
         </a>
         <a
-          id="nav-system"
-          href="/system"
-          className={isSys ? "active" : undefined}
-          aria-current={isSys ? "page" : undefined}
+          id="nav-account"
+          href="/account"
+          className={isAccount ? "active" : undefined}
+          aria-current={isAccount ? "page" : undefined}
         >
-          System
-          <span
-            id="nav-badge-system"
-            className="nav-badge danger"
-            hidden={badges.systemDlq <= 0}
-          >
-            {badges.systemDlq > 0 ? String(badges.systemDlq) : ""}
-          </span>
+          Account
         </a>
+        {showSystem && (
+          <a
+            id="nav-system"
+            href="/system"
+            className={isSys ? "active" : undefined}
+            aria-current={isSys ? "page" : undefined}
+          >
+            System
+            <span
+              id="nav-badge-system"
+              className="nav-badge danger"
+              hidden={badges.systemDlq <= 0}
+            >
+              {badges.systemDlq > 0 ? String(badges.systemDlq) : ""}
+            </span>
+          </a>
+        )}
       </nav>
       <div className="header-right">
         <button
@@ -127,11 +141,19 @@ export function Header({
   );
 }
 
-export function BottomNav({ route }: { route: DashboardRoute }) {
+export function BottomNav({
+  route,
+  accountKind,
+}: {
+  route: DashboardRoute;
+  accountKind: "tenant" | "operator" | null;
+}) {
   const isSessions = route.page === "sessions" || route.page === "session_detail";
   const isEnvs = route.page === "environments" || route.page === "environment_detail";
   const isSys = route.page === "system";
   const isTokens = route.page === "tokens";
+  const isAccount = route.page === "account";
+  const showSystem = accountKind !== "tenant";
 
   return (
     <nav className="bottom-nav" aria-label="Mobile navigation">
@@ -160,13 +182,23 @@ export function BottomNav({ route }: { route: DashboardRoute }) {
         Tokens
       </a>
       <a
-        id="mnav-system"
-        href="/system"
-        className={isSys ? "active" : undefined}
-        aria-current={isSys ? "page" : undefined}
+        id="mnav-account"
+        href="/account"
+        className={isAccount ? "active" : undefined}
+        aria-current={isAccount ? "page" : undefined}
       >
-        System
+        Account
       </a>
+      {showSystem && (
+        <a
+          id="mnav-system"
+          href="/system"
+          className={isSys ? "active" : undefined}
+          aria-current={isSys ? "page" : undefined}
+        >
+          System
+        </a>
+      )}
     </nav>
   );
 }

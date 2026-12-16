@@ -140,6 +140,8 @@ test("resolveDashboardRoute resolves /, /environments, /environments/:name, /sys
   assert.equal(resolveDashboardRoute("/environments/"), null);
   assert.equal(resolveDashboardRoute("/environments/a/b"), null);
   assert.deepEqual(resolveDashboardRoute("/system"), { page: "system", sessionId: null });
+  assert.deepEqual(resolveDashboardRoute("/tokens"), { page: "tokens", sessionId: null });
+  assert.deepEqual(resolveDashboardRoute("/account"), { page: "account", sessionId: null });
   assert.deepEqual(resolveDashboardRoute("/sessions/abc-123"), { page: "session_detail", sessionId: "abc-123" });
   assert.deepEqual(resolveDashboardRoute("/sessions/id%20with%20space"), {
     page: "session_detail",

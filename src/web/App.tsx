@@ -3,7 +3,9 @@ import { resolveDashboardRoute } from "../dashboard-format.js";
 import { BottomNav, Header } from "./components/Header.js";
 import { QuickJumpModal } from "./components/QuickJumpModal.js";
 import { ToastHost } from "./components/ToastHost.js";
+import { api } from "./api.js";
 import { DashboardActionsContext, NowContext } from "./context.js";
+import { AccountPage } from "./pages/AccountPage.js";
 import { EnvironmentDetailPage } from "./pages/EnvironmentDetailPage.js";
 import { EnvironmentsPage } from "./pages/EnvironmentsPage.js";
 import { SessionDetailPage } from "./pages/SessionDetailPage.js";
@@ -11,6 +13,7 @@ import { SessionsPage } from "./pages/SessionsPage.js";
 import { SystemPage } from "./pages/SystemPage.js";
 import { TokensPage } from "./pages/TokensPage.js";
 import type {
+  AccountInfo,
   LiveConnectionState,
   NavBadges,
   ThemePref,
@@ -63,6 +66,8 @@ export function App({ hashMode = false }: AppProps) {
     envsPending: 0,
     systemDlq: 0,
   });
+  const [account, setAccount] = useState<AccountInfo | null>(null);
+  const [accountResolved, setAccountResolved] = useState(false);
 
   const toastSeqRef = useRef(0);
   const toastTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
@@ -78,6 +83,27 @@ export function App({ hashMode = false }: AppProps) {
   useEffect(() => {
     applyThemeToRoot(themePref);
   }, [themePref]);
+
+  // Account fetch once at app level (ENC-804): drives the operator/tenant
+  // split (nav, DLQ badge surface, and the /system route gate). A failed
+  // fetch leaves the operator defaults in place; the server still gates
+  // /api/system per principal.
+  useEffect(() => {
+    let active = true;
+    void api<AccountInfo>("/api/account")
+      .then((res) => {
+        if (!active) return;
+        setAccount(res);
+        setAccountResolved(true);
+      })
+      .catch(() => {
+        if (!active) return;
+        setAccountResolved(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const cycleTheme = useCallback(() => {
     setThemePref((prev) => {
@@ -267,6 +293,7 @@ export function App({ hashMode = false }: AppProps) {
         </a>
         <Header
           route={route}
+          accountKind={account?.kind ?? null}
           badges={badges}
           themePref={themePref}
           onCycleTheme={cycleTheme}
@@ -291,8 +318,14 @@ export function App({ hashMode = false }: AppProps) {
               refreshTick={refreshTick}
               onPendingCountChange={handlePendingCount}
             />
+          ) : route.page === "system" && account?.kind === "tenant" ? (
+            <AccountPage account={account} />
+          ) : route.page === "system" && !accountResolved ? (
+            <p className="muted">Loading...</p>
           ) : route.page === "system" ? (
             <SystemPage refreshTick={refreshTick} onDlqCountChange={handleDlqCount} />
+          ) : route.page === "account" ? (
+            <AccountPage account={account} />
           ) : route.page === "tokens" ? (
             <TokensPage refreshTick={refreshTick} />
           ) : (
@@ -303,9 +336,13 @@ export function App({ hashMode = false }: AppProps) {
             />
           )}
         </main>
-        <BottomNav route={route} />
+        <BottomNav route={route} accountKind={account?.kind ?? null} />
         <ToastHost toasts={toasts} />
-        <QuickJumpModal open={quickJumpOpen} onClose={() => setQuickJumpOpen(false)} />
+        <QuickJumpModal
+          open={quickJumpOpen}
+          onClose={() => setQuickJumpOpen(false)}
+          accountKind={account?.kind ?? null}
+        />
       </NowContext.Provider>
     </DashboardActionsContext.Provider>
   );

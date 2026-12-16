@@ -89,6 +89,12 @@ export interface SystemPayload {
   };
 }
 
+export interface AccountInfo {
+  tenantId: string;
+  kind: "tenant" | "operator";
+  entitlement: "entitled" | "not-entitled" | "unavailable" | "operator";
+}
+
 export type McpTokenInfo = McpTokenSummary;
 
 export type MintedMcpTokenInfo = MintedMcpToken;

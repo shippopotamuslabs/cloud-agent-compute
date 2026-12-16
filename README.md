@@ -568,6 +568,35 @@ principal's tenant owns; per-tenant vault scoping is ENC-807), the wake
 webhook URL and secret, provider credentials, and the entitlement
 endpoint configuration. Per-user MCP tokens carry their owning tenant (see "Per-user MCP tokens" above).
 
+### Operator and tenant dashboard views
+
+The dashboard splits into an operator view and a tenant view, keyed by
+the acting principal:
+
+- `GET /api/account` returns the acting identity as
+  `{"tenantId": "...", "kind": "tenant" | "operator", "entitlement": ...}`.
+  Tenant principals carry the entitlement gate verdict (`entitled`,
+  `not-entitled`, or `unavailable`); owner break-glass principals carry
+  `kind: "operator"` with `entitlement: "operator"`. The route reads
+  identity and gate state only. It starts no session and records no
+  spend.
+- `GET /api/system` belongs to the operator view. Owner break-glass
+  principals receive the full payload (version, broker, uptime, live
+  stream count, providers, tenant counts, wakes, and dead letters).
+  Tenant principals receive `404 {"error": "not found"}`, the same
+  answer an unknown API route receives.
+- Tenant view: Sessions, Environments, Tokens, and Account entries fill
+  the header and the mobile bar, and a visit to `/system` shows the
+  Account page. The Account page shows tenant id, account type, and
+  entitlement state in plain words, with a link to the Tokens page.
+  Usage reporting arrives with metering.
+- Operator view: the System page runs exactly as before, plus an
+  Account nav entry showing the operator account.
+
+The wake feed keeps its own credential domain in both views. The wake
+token still opens only the wake routes and acts as the owner break-glass
+principal there.
+
 ### Re-keying the tenant id (one-shot)
 
 `cac-rekey-tenant` rewrites every `tenant_id` in the local database
