@@ -22,7 +22,8 @@ import { existsSync, readFileSync, rmSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
-import { ownerBreakglassPrincipal } from "../src/principal.js";
+import { ownerBreakglassPrincipal, tenantPrincipal } from "../src/principal.js";
+import type { SessionEvent } from "../src/types.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import {
@@ -443,6 +444,172 @@ test("end to end: create, exchange once, pull, mint, HTTP surface", { timeout: 1
     await badBind.text();
   } finally {
     if (dash) await dash.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("tenant setVaultBinding rejects identically for existing, missing, and malformed names (no oracle)", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-vault-tenant-bind-"));
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "test-tenant",
+    vaultEnv: { CAC_VAULT_ALPHA: "alpha-value", SPRITES_TOKEN: "daemon-only" },
+  });
+  daemon.start();
+  const mcp = new McpServer(daemon);
+  try {
+    parseTool(await mcp.callTool("env.setup_start", { environment: "bind-env" }));
+    const tenant = tenantPrincipal(daemon.tenantId);
+
+    const messages: string[] = [];
+    for (const [name, bound] of [
+      ["CAC_VAULT_ALPHA", true],
+      ["CAC_VAULT_MISSING", true],
+      ["SPRITES_TOKEN", true],
+      ["CAC_VAULT_lowercase", true],
+      ["CAC_VAULT_ALPHA", false],
+    ] as const) {
+      let caught: unknown = null;
+      try {
+        await daemon.setVaultBinding("bind-env", name, bound, tenant);
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof VaultValidationError, `${name} bound=${bound} rejects with VaultValidationError`);
+      messages.push((caught as Error).message);
+    }
+    assert.ok(messages.every((m) => m === messages[0]), "identical message for every name class: no existence oracle");
+    assert.equal(messages[0], "vault bindings are operator-managed");
+
+    // Nothing was folded for the tenant attempt.
+    assert.deepEqual(daemon.store.foldEnvironmentState(daemon.tenantId, "bind-env")?.vault_secrets, []);
+
+    // Owner semantics unchanged: the same names still validate and bind.
+    await assert.rejects(
+      () => daemon.setVaultBinding("bind-env", "CAC_VAULT_MISSING", true, ownerBreakglassPrincipal(daemon.tenantId)),
+      VaultValidationError,
+    );
+    const bound = await daemon.setVaultBinding("bind-env", "CAC_VAULT_ALPHA", true, ownerBreakglassPrincipal(daemon.tenantId));
+    assert.equal(bound.changed, true);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("pull gate: a non-owner tenant session with folded bindings receives no values and no GitHub token", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-vault-pull-gate-"));
+  const { privatePem } = makeKeypair();
+  const ghCalls: RecordedCall[] = [];
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "owner-tenant",
+    vaultEnv: {
+      CAC_VAULT_ALPHA: "alpha-value",
+      [GITHUB_APP_KEY_SECRET]: privatePem,
+    },
+    github: {
+      appId: "123456",
+      installationId: "987",
+      apiUrl: "https://github.fake",
+      environmentRepos: { "owner-env": "shippopotamuslabs/stratum", "tenant-env": "shippopotamuslabs/stratum" },
+      fetchFn: fakeGitHub(ghCalls),
+    },
+  });
+  daemon.start();
+  const mcp = new McpServer(daemon);
+  try {
+    // Owner env: bindings folded through the daemon's own operator path.
+    parseTool(await mcp.callTool("env.setup_start", { environment: "owner-env" }));
+    await daemon.setVaultBinding("owner-env", "CAC_VAULT_ALPHA", true, ownerBreakglassPrincipal(daemon.tenantId));
+    await daemon.setVaultBinding("owner-env", GITHUB_APP_KEY_SECRET, true, ownerBreakglassPrincipal(daemon.tenantId));
+
+    // Tenant env: seed the folded binding directly in the store, the way
+    // a pre-gate binding would sit there (upserted environment plus
+    // env.secret_bound events on its setup-session log). The daemon
+    // gate must refuse delivery even though the fold carries them.
+    daemon.store.upsertEnvironment("tenant-a", "tenant-env", "local");
+    daemon.store.registerSession({
+      tenant_id: "tenant-a",
+      session_id: "tenant-setup-session",
+      environment: "tenant-env",
+      project: "shippopotamuslabs/stratum",
+      provider: "local",
+      provider_ref: "seeded",
+      workdir: dataDir,
+      kind: "setup",
+    });
+    let seq = 0;
+    for (const secret_name of ["CAC_VAULT_ALPHA", GITHUB_APP_KEY_SECRET]) {
+      seq += 1;
+      const ev: SessionEvent = {
+        tenant_id: "tenant-a",
+        session_id: "tenant-setup-session",
+        seq,
+        type: "env.secret_bound",
+        ts: new Date().toISOString(),
+        payload: { environment: "tenant-env", secret_name, source: "dashboard" },
+      };
+      daemon.store.appendEvent(ev);
+    }
+    assert.deepEqual(daemon.store.foldEnvironmentState("tenant-a", "tenant-env")?.vault_secrets, [
+      "CAC_VAULT_ALPHA",
+      GITHUB_APP_KEY_SECRET,
+    ]);
+
+    // Seed run sessions in the store (same way the pull-scoping test
+    // does), then exchange their bootstrap tokens once.
+    const seedSession = async (tenantId: string, sessionId: string, environment: string): Promise<string> => {
+      daemon.store.registerSession({
+        tenant_id: tenantId,
+        session_id: sessionId,
+        environment,
+        project: "shippopotamuslabs/stratum",
+        provider: "local",
+        provider_ref: "seeded",
+        workdir: dataDir,
+        kind: "run",
+      });
+      const token = newVaultToken();
+      daemon.store.putVaultBootstrap({
+        tenant_id: tenantId,
+        session_id: sessionId,
+        environment,
+        bootstrap_hash: hashVaultToken(token),
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+      });
+      const principal = tenantId === daemon.tenantId ? ownerBreakglassPrincipal(tenantId) : tenantPrincipal(tenantId);
+      const exchanged = await daemon.exchangeVaultBootstrap(sessionId, token, principal);
+      return exchanged.credential;
+    };
+
+    const tenantCred = await seedSession("tenant-a", "tenant-run-session", "tenant-env");
+    const tenantPull = await daemon.pullVaultSecrets(tenantCred, tenantPrincipal("tenant-a"));
+    assert.deepEqual(tenantPull.secrets, {}, "non-owner tenant receives no operator vault values");
+    assert.equal(tenantPull.github_installation_token, null, "no GitHub token is minted for a non-owner tenant");
+    assert.deepEqual(tenantPull.unavailable, [
+      { name: "CAC_VAULT_ALPHA", reason: "vault delivery is operator-managed" },
+      { name: GITHUB_APP_KEY_SECRET, reason: "vault delivery is operator-managed" },
+    ]);
+    const tenantPullJson = JSON.stringify(tenantPull);
+    assert.ok(!tenantPullJson.includes("alpha-value"), "no secret value in the tenant pull");
+    assert.ok(!tenantPullJson.includes("PRIVATE KEY"), "no key material in the tenant pull");
+    assert.equal(ghCalls.length, 0, "GitHub minting is never called for a non-owner tenant");
+
+    // The credential-resolved HTTP entry gates identically.
+    const tenantPullByCred = await daemon.pullVaultSecretsByCredential(tenantCred);
+    assert.deepEqual(tenantPullByCred.secrets, {});
+    assert.equal(tenantPullByCred.github_installation_token, null);
+    assert.deepEqual(tenantPullByCred.unavailable, tenantPull.unavailable);
+    assert.equal(ghCalls.length, 0);
+
+    // Owner-tenant pull unchanged: values delivered, token minted.
+    const ownerCred = await seedSession("owner-tenant", "owner-run-session", "owner-env");
+    const ownerPull = await daemon.pullVaultSecrets(ownerCred, ownerBreakglassPrincipal(daemon.tenantId));
+    assert.deepEqual(ownerPull.secrets, { CAC_VAULT_ALPHA: "alpha-value" });
+    assert.equal(ownerPull.github_installation_token?.token, "fake-minted-token");
+    assert.deepEqual(ownerPull.unavailable, []);
+    assert.equal(ghCalls.length, 3, "owner pull still mints through the fake GitHub API");
+  } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }
 });

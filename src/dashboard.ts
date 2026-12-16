@@ -72,7 +72,7 @@ import {
   principalFromFirebaseClaims,
   type FirebaseIdTokenVerifierLike,
 } from "./firebase-auth.js";
-import { ownerBreakglassPrincipal, type Principal } from "./principal.js";
+import { isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
 import { handleDashboardMcpTokens } from "./dashboard-mcp-tokens.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
@@ -647,7 +647,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           // Vault secret names present on the daemon (names only).
           // Operator-global catalog (ENC-804 route audit): tenant
           // principals receive the unknown-route 404 answer.
-          if (principal.kind === "tenant") {
+          if (isTenantPrincipal(principal)) {
             sendJson(res, 404, { error: "not found" });
             return;
           }
@@ -731,7 +731,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         // with global operator data (uptime, broker, live-stream count,
         // providers). Tenant principals receive the same 404 answer as an
         // unknown route, so the surface reads as absent.
-        if (req.method === "GET" && path === "/api/system" && principal.kind === "tenant") {
+        if (req.method === "GET" && path === "/api/system" && isTenantPrincipal(principal)) {
           sendJson(res, 404, { error: "not found" });
           return;
         }
@@ -939,6 +939,14 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         // env.secret_bound / env.secret_unbound event. Names only.
         const vaultBind = path.match(/^\/api\/environments\/([^/]+)\/vault-secrets\/(bind|unbind)$/);
         if (req.method === "POST" && vaultBind) {
+          // Operator-only until per-tenant vault scoping lands (ENC-807,
+          // the ticket that reopens vault binding per tenant): tenant
+          // principals receive the unknown-route 404 before the body is
+          // read, so the surface reads as absent.
+          if (isTenantPrincipal(principal)) {
+            sendJson(res, 404, { error: "not found" });
+            return;
+          }
           const envName = decodeURIComponent(vaultBind[1]);
           const bound = vaultBind[2] === "bind";
           const body = await readRequestBody(req, res, "vault binding body too large");

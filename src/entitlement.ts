@@ -26,7 +26,7 @@
 // Override uids (operator allowlist) are consulted before the client and
 // the cache and never expire.
 
-import type { Principal } from "./principal.js";
+import { isOperatorPrincipal, type Principal } from "./principal.js";
 
 export type EntitlementResult = "entitled" | "not-entitled" | "unavailable";
 
@@ -151,7 +151,7 @@ export class EntitlementGate {
    * an override uid, or a definitive entitled answer (live or cached).
    */
   async assertEntitled(principal: Principal): Promise<void> {
-    if (principal.kind === "owner-breakglass") return;
+    if (isOperatorPrincipal(principal)) return;
     const result = await this.evaluateTenant(principal);
     if (result === "entitled") return;
     throw new EntitlementDeniedError(result, result === "unavailable" && !this.client ? "not configured" : undefined);
@@ -165,7 +165,7 @@ export class EntitlementGate {
    * Break-glass principals report "operator" and never reach the client.
    */
   async status(principal: Principal): Promise<EntitlementStatus> {
-    if (principal.kind === "owner-breakglass") return "operator";
+    if (isOperatorPrincipal(principal)) return "operator";
     return this.evaluateTenant(principal);
   }
 
