@@ -247,27 +247,12 @@ export function SessionDetailPage({
 
   return (
     <>
+      <div className="session-detail-topbar">
+        <a className="session-detail-back" href="/">
+          ← All sessions
+        </a>
+      </div>
       <div className="session-header">
-        <nav className="breadcrumb" aria-label="Breadcrumb">
-          <a href="/">Sessions</a>
-          <span className="breadcrumb-sep" aria-hidden="true">/</span>
-          {st.project && (
-            <>
-              <a
-                className="breadcrumb-item"
-                href={`/?q=${encodeURIComponent(st.project)}`}
-                title={`Filter sessions by project ${st.project}`}
-              >
-                {st.project}
-              </a>
-              <span className="breadcrumb-sep" aria-hidden="true">/</span>
-            </>
-          )}
-          <span className="breadcrumb-current mono" aria-current="page" title={sessionId}>
-            {sessionId.slice(0, 8)}
-          </span>
-        </nav>
-
         <div className="session-pills">
           <StatusBadge status={st.status} />
           {st.live ? (

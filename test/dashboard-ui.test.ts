@@ -108,7 +108,7 @@ test("dashboard and login page apply dark/light gospel palette, glass sidebar, p
     assert.match(dashHtml, /backdrop-filter:\s*blur\(24px\)/);
     assert.match(dashHtml, /min-height:\s*64px/);
 
-    // Layout & density CSS checks: wide container, fixed 5-col + actions Sessions table, detail panel, popup menu, breadcrumb header, System grid
+    // Layout & density CSS checks: wide container, fixed 5-col + actions Sessions table, detail panel, popup menu, session-detail top bar, System grid
     assert.match(dashHtml, /main\s*\{[^}]*max-width:\s*none/, "full-width main column");
     assert.match(dashHtml, /table\.sessions-table\s*\{\s*table-layout:\s*fixed/, "fixed sessions table layout");
     for (const cls of [
@@ -118,7 +118,7 @@ test("dashboard and login page apply dark/light gospel palette, glass sidebar, p
       "col.col-session",
       "col.col-activity",
       "col.col-actions",
-      ".breadcrumb",
+      ".session-detail-topbar",
       ".session-pills",
       ".row-menu-popup",
       ".session-detail-panel",
@@ -752,7 +752,7 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     assert.ok((mainEl.textContent || "").includes("session.created"));
 
     // Zombie detail: No live VM pill, Reap (not Stop) in the header, rail recent-events tail
-    dom.fireEvent.click(mainEl.querySelector('.breadcrumb a[href="/"]')!);
+    dom.fireEvent.click(mainEl.querySelector('.session-detail-topbar a[href="/"]')!);
     await dom.flush(30);
     dom.fireEvent.click(view.container.querySelector('a[href="/sessions/zombie-4444"]')!);
     await dom.flush(30);
@@ -941,7 +941,7 @@ test("dashboard environments management, detail page history, and system overvie
   }
 });
 
-test("sessions table shows 5 default columns, expandable details, more-vert menu, and clean session header breadcrumb", { timeout: 30_000 }, async () => {
+test("sessions table shows 5 default columns, expandable details, more-vert menu, and clean session header with top bar", { timeout: 30_000 }, async () => {
   const posts: string[] = [];
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/",
@@ -1078,21 +1078,20 @@ test("sessions table shows 5 default columns, expandable details, more-vert menu
     assert.deepEqual(posts, ["/api/sessions/done-proj-87654321/archive"]);
     assert.equal(view.container.querySelector('[role="menu"]'), null);
 
-    // 4. Session detail page header: breadcrumb, no "All sessions", no duplicate project/env links, labeled metadata, unclipped pills
+    // 4. Session detail page header: top-bar back link, no breadcrumb, labeled metadata, unclipped pills
     dom.fireEvent.click(view.container.querySelector('a[href="/sessions/setup-fail-12345678"]')!);
     await dom.flush(30);
 
     const mainEl = view.container.querySelector("main")!;
     const headerEl = mainEl.querySelector(".session-header")!;
     assert.ok(headerEl, "renders .session-header");
-    assert.equal((mainEl.textContent || "").includes("All sessions"), false, "no All sessions link");
+    assert.equal(headerEl.querySelector('nav[aria-label="Breadcrumb"]'), null, "no breadcrumb nav");
 
-    const breadcrumb = headerEl.querySelector('nav[aria-label="Breadcrumb"]')!;
-    assert.ok(breadcrumb, "renders breadcrumb nav");
-    assert.deepEqual(
-      Array.from(breadcrumb.children).map((el) => (el.textContent || "").trim()),
-      ["Sessions", "/", "cac-live-test", "/", "setup-fa"],
-    );
+    const topbar = mainEl.querySelector(".session-detail-topbar")!;
+    assert.ok(topbar, "renders the session-detail top bar");
+    const backLink = topbar.querySelector('a.session-detail-back[href="/"]')!;
+    assert.ok(backLink, "top bar has the back link to /");
+    assert.equal((backLink.textContent || "").trim(), "← All sessions");
 
     const pills = headerEl.querySelector(".session-pills")!;
     assert.ok(pills);
@@ -1103,8 +1102,8 @@ test("sessions table shows 5 default columns, expandable details, more-vert menu
     const headerText = headerEl.textContent || "";
     assert.ok(headerText.includes("Environment: cac-live-test"));
     assert.ok(headerText.includes("Provider: sprites"));
-    // Project name appears in breadcrumb, Project: label, and Environment: label (3 total, not bare links)
-    assert.equal(headerText.match(/cac-live-test/g)?.length, 3);
+    // Project name appears in Project: label and Environment: label (2 total, not bare links)
+    assert.equal(headerText.match(/cac-live-test/g)?.length, 2);
     assert.ok(headerText.includes("Project: cac-live-test"), "header shows the project field");
     assert.ok(headerText.includes("Started"), "header shows the start time");
     assert.ok(headerText.includes("Finished"), "header shows the finish time");
@@ -1123,8 +1122,8 @@ test("sessions table shows 5 default columns, expandable details, more-vert menu
     assert.ok(railText.includes("Recent events"), "rail shows recent events");
     assert.ok(mainEl.querySelector("#session-event-log"), "full event log section keeps its anchor id");
 
-    // Breadcrumb "Sessions" navigates back to "/"
-    dom.fireEvent.click(breadcrumb.querySelector('a[href="/"]')!);
+    // Top-bar "All sessions" link navigates back to "/"
+    dom.fireEvent.click(backLink);
     await dom.flush(25);
     assert.equal(dom.win.location.pathname, "/");
     assert.ok(view.container.querySelector("table.sessions-table"));
