@@ -392,6 +392,85 @@ export function isZombieSession(
   return nowMs - ms > ZOMBIE_STALE_MS;
 }
 
+export type SessionTreeGroupBy = "project" | "environment" | "status" | "none";
+
+export interface TreeGroupableSession {
+  session_id?: string;
+  status?: string | null;
+  live?: boolean;
+  archived?: boolean;
+  environment?: string | null;
+  project?: string | null;
+  created_at?: string | null;
+  last_activity_at?: string | null;
+}
+
+export interface SessionTreeGroup<T extends TreeGroupableSession> {
+  key: string;
+  label: string;
+  sessions: T[];
+}
+
+export interface GroupSessionsForTreeOptions {
+  showArchived?: boolean;
+  /** Accepted for call-site symmetry with zombie checks; grouping itself is time-independent. */
+  now?: number;
+}
+
+/**
+ * ENC-1007: group sessions for the sidebar session tree. Archived sessions
+ * are dropped unless showArchived. Sessions sit newest-first inside each
+ * folder (last_activity_at desc, created_at fallback, via
+ * sortSessionsByActivity), and folders are ordered by their newest
+ * session's activity, newest first. Project folders key on
+ * session.project, falling back to "default" (the daemon creation
+ * default; the Sessions table cell itself shows "-" for a missing
+ * project). Environment folders key on session.environment, falling back
+ * to "-" to mirror the Sessions table cell. Status folders use the
+ * ENC-1002 category id and label. "none" returns one flat group
+ * { key: "all", label: "" } so callers can render rows with no folder
+ * header. Empty input (or everything filtered out) returns [] in every
+ * mode. Pure and non-mutating.
+ */
+export function groupSessionsForTree<T extends TreeGroupableSession>(
+  sessions: readonly T[],
+  by: SessionTreeGroupBy,
+  opts?: GroupSessionsForTreeOptions,
+): SessionTreeGroup<T>[] {
+  if (!Array.isArray(sessions)) return [];
+  const showArchived = Boolean(opts && opts.showArchived);
+  const visible = sessions.filter((s) => Boolean(s) && (showArchived || !s.archived));
+  const sorted = sortSessionsByActivity(visible);
+  if (sorted.length === 0) return [];
+  if (by === "none") return [{ key: "all", label: "", sessions: sorted }];
+  const groups: SessionTreeGroup<T>[] = [];
+  const indexByKey = new Map<string, number>();
+  for (const s of sorted) {
+    let key: string;
+    let label: string;
+    if (by === "environment") {
+      key = s.environment || "-";
+      label = key;
+    } else if (by === "status") {
+      const cat = sessionStatusCategory(s.status);
+      key = cat;
+      const entry = SESSION_STATUS_CATEGORIES.find((c) => c.id === cat);
+      label = entry ? entry.label : cat;
+    } else {
+      key = s.project || "default";
+      label = key;
+    }
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx === undefined) {
+      indexByKey.set(key, groups.length);
+      groups.push({ key, label, sessions: [s] });
+    } else {
+      groups[existingIdx].sessions.push(s);
+    }
+  }
+  return groups;
+}
+
 export interface SessionCounts {
   total: number;
   active: number;
