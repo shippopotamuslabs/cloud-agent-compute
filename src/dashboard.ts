@@ -102,14 +102,14 @@ export interface DashboardOptions {
   host?: string;
   /**
    * MCP-over-HTTP mount on /mcp, gated by its OWN bearer credentials
-   * (never the dashboard password): the legacy bearer (token) and, when
-   * resolveTokenPrincipal is supplied, per-user MCP tokens (ENC-803).
-   * The mount is enabled when either credential path exists.
+   * (never the dashboard password): the legacy bearer (token) and
+   * per-user MCP tokens (ENC-803). Per-user token resolution is
+   * DB-backed on the daemon store, so the mount is enabled whenever
+   * it is present.
    */
   mcp?: {
     server: McpServer;
     token?: string;
-    resolveTokenPrincipal?: (presented: string) => Principal | null;
   };
   /** Broker label shown on the System page (e.g. "cloudflare-queues" or "local"). */
   brokerLabel?: string;
@@ -387,12 +387,10 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
         // Per-user token resolution is DB-backed on the daemon store, so a
-        // mounted MCP surface resolves tokens even without an explicit
-        // resolver or a legacy bearer. The disabled case is a missing mount.
-        const resolveTokenPrincipal =
-          opts.mcp.resolveTokenPrincipal ?? ((presented: string) => daemon.resolveMcpTokenPrincipal(presented));
+        // mounted MCP surface always resolves per-user tokens. The disabled
+        // case is a missing mount.
         await handleMcpHttpRequest(opts.mcp.server, opts.mcp.token ?? null, req, res, throttle, {
-          resolveTokenPrincipal,
+          resolveTokenPrincipal: (presented) => daemon.resolveMcpTokenPrincipal(presented),
         });
         return;
       }
