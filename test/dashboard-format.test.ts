@@ -19,6 +19,8 @@ import {
   filterEnvironments,
   filterSessions,
   filterToolCalls,
+  formatBytes,
+  formatCostMicros,
   formatDuration,
   formatLocalTime,
   formatRelativeTime,
@@ -32,6 +34,7 @@ import {
   sessionStatusCategory,
   sortSessions,
   sortSessionsByActivity,
+  wakeConditionLabel,
   ZOMBIE_STALE_MS,
 } from "../src/dashboard-format.js";
 import {
@@ -108,6 +111,50 @@ test("formatDuration formats ms, seconds, and minutes cleanly", () => {
   assert.equal(formatDuration(undefined), "");
 });
 
+test("formatBytes formats bytes through KB/MB/GB and reports unavailable for missing values", () => {
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytes(1024), "1 KB");
+  assert.equal(formatBytes(1536), "1.5 KB");
+  assert.equal(formatBytes(1048576), "1 MB");
+  assert.equal(formatBytes(1073741824), "1 GB");
+  assert.equal(formatBytes(null), "unavailable");
+  assert.equal(formatBytes(undefined), "unavailable");
+  assert.equal(formatBytes(-1), "unavailable");
+  assert.equal(formatBytes(Number.NaN), "unavailable");
+});
+
+test("wakeConditionLabel maps known conditions to sentences and humanizes unknown values", () => {
+  assert.equal(wakeConditionLabel("session.completed"), "Session finished");
+  assert.equal(wakeConditionLabel("session.failed"), "Session failed");
+  assert.equal(wakeConditionLabel("session.waiting"), "Session needs an answer");
+  assert.equal(wakeConditionLabel("intent.note_left"), "Note left on a session");
+  assert.equal(wakeConditionLabel("process.failed"), "Background process failed");
+  assert.equal(wakeConditionLabel("env.published"), "Environment published");
+  assert.equal(wakeConditionLabel("env.publish_failed"), "Environment publish failed");
+  assert.equal(wakeConditionLabel("custom_event.happened_now"), "Custom event happened now");
+  assert.equal(wakeConditionLabel("plain_unknown"), "Plain unknown");
+  assert.equal(wakeConditionLabel(""), "Wake update");
+  assert.equal(wakeConditionLabel(null), "Wake update");
+  assert.equal(wakeConditionLabel(undefined), "Wake update");
+  for (const value of ["session.completed", "intent.note_left", "custom_event.happened_now", "plain_unknown"]) {
+    const label = wakeConditionLabel(value);
+    assert.equal(label.includes("_"), false, `no underscore survives for ${value}`);
+    assert.equal(label.includes("."), false, `no dot survives for ${value}`);
+  }
+});
+
+test("formatCostMicros formats micro-USD and reports unavailable for missing values", () => {
+  assert.equal(formatCostMicros(0), "$0.00");
+  assert.equal(formatCostMicros(1_500_000), "$1.50");
+  assert.equal(formatCostMicros(2_500_000, "USD"), "$2.50");
+  assert.equal(formatCostMicros(2_500_000, "EUR"), "EUR 2.50");
+  assert.equal(formatCostMicros(null), "unavailable");
+  assert.equal(formatCostMicros(undefined), "unavailable");
+  assert.equal(formatCostMicros(-1), "unavailable");
+  assert.equal(formatCostMicros(Number.NaN), "unavailable");
+});
+
 test("sortSessionsByActivity sorts descending by last_activity_at with created_at fallback and non-mutation", () => {
   const input = [
     { session_id: "b", last_activity_at: null, created_at: "2026-12-06T01:00:00Z" },
@@ -153,6 +200,11 @@ test("resolveDashboardRoute resolves /, /environments, /environments/:name, /sys
   assert.equal(resolveDashboardRoute("/environments/"), null);
   assert.equal(resolveDashboardRoute("/environments/a/b"), null);
   assert.deepEqual(resolveDashboardRoute("/system"), { page: "system", sessionId: null });
+  assert.deepEqual(resolveDashboardRoute("/system/hooks"), { page: "system_hooks", sessionId: null });
+  assert.deepEqual(resolveDashboardRoute("/system/storage"), { page: "system_storage", sessionId: null });
+  assert.equal(resolveDashboardRoute("/system/junk"), null);
+  assert.equal(resolveDashboardRoute("/system/hooks/extra"), null);
+  assert.equal(resolveDashboardRoute("/system/"), null);
   assert.deepEqual(resolveDashboardRoute("/tokens"), { page: "tokens", sessionId: null });
   assert.deepEqual(resolveDashboardRoute("/account"), { page: "account", sessionId: null });
   assert.deepEqual(resolveDashboardRoute("/sessions/abc-123"), { page: "session_detail", sessionId: "abc-123" });

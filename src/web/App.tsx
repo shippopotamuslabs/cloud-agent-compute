@@ -11,7 +11,11 @@ import { EnvironmentDetailPage } from "./pages/EnvironmentDetailPage.js";
 import { EnvironmentsPage } from "./pages/EnvironmentsPage.js";
 import { SessionDetailPage } from "./pages/SessionDetailPage.js";
 import { SessionsPage } from "./pages/SessionsPage.js";
-import { SystemPage } from "./pages/SystemPage.js";
+import {
+  SystemHooksPage,
+  SystemOverviewPage,
+  SystemStoragePage,
+} from "./pages/SystemPage.js";
 import { TokensPage } from "./pages/TokensPage.js";
 import type {
   AccountInfo,
@@ -350,12 +354,22 @@ export function App({ hashMode = false }: AppProps) {
               refreshTick={refreshTick}
               onPendingCountChange={handlePendingCount}
             />
-          ) : route.page === "system" && account?.kind === "tenant" ? (
+          ) : (route.page === "system" ||
+              route.page === "system_hooks" ||
+              route.page === "system_storage") &&
+            account?.kind === "tenant" ? (
             <AccountPage account={account} accountResolved={accountResolved} />
-          ) : route.page === "system" && !accountResolved ? (
+          ) : (route.page === "system" ||
+              route.page === "system_hooks" ||
+              route.page === "system_storage") &&
+            !accountResolved ? (
             <p className="muted">Loading...</p>
           ) : route.page === "system" ? (
-            <SystemPage refreshTick={refreshTick} onDlqCountChange={handleDlqCount} />
+            <SystemOverviewPage refreshTick={refreshTick} onDlqCountChange={handleDlqCount} />
+          ) : route.page === "system_hooks" ? (
+            <SystemHooksPage refreshTick={refreshTick} />
+          ) : route.page === "system_storage" ? (
+            <SystemStoragePage refreshTick={refreshTick} />
           ) : route.page === "account" ? (
             <AccountPage account={account} accountResolved={accountResolved} />
           ) : route.page === "tokens" ? (
