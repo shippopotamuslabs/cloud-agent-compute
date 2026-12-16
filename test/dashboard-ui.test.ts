@@ -21,7 +21,7 @@ function collectWebSources(dir: string): string[] {
   return files;
 }
 
-test("dashboard and login page apply dark/light gospel palette, glass header, pill-morph buttons, wide layout, and gated bundle", { timeout: 30_000 }, async () => {
+test("dashboard and login page apply dark/light gospel palette, glass sidebar, pill-morph buttons, wide layout, and gated bundle", { timeout: 30_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-ui-"));
   const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
   daemon.start();
@@ -103,13 +103,13 @@ test("dashboard and login page apply dark/light gospel palette, glass header, pi
       assert.equal(src.includes("dangerouslySetInnerHTML"), false, `${file}: no dangerouslySetInnerHTML`);
     }
 
-    // GLASS-BARS-GOSPEL.md: sticky glazed top bar
+    // GLASS-BARS-GOSPEL.md: sticky glazed sidebar
     assert.match(dashHtml, /position:\s*sticky/);
     assert.match(dashHtml, /backdrop-filter:\s*blur\(24px\)/);
     assert.match(dashHtml, /min-height:\s*64px/);
 
     // Layout & density CSS checks: wide container, fixed 5-col + actions Sessions table, detail panel, popup menu, breadcrumb header, System grid
-    assert.match(dashHtml, /max-width:\s*1600px/, "wide viewport max-width");
+    assert.match(dashHtml, /main\s*\{[^}]*max-width:\s*none/, "full-width main column");
     assert.match(dashHtml, /table\.sessions-table\s*\{\s*table-layout:\s*fixed/, "fixed sessions table layout");
     for (const cls of [
       "col.col-status",
@@ -190,7 +190,7 @@ test("dashboard and login page apply dark/light gospel palette, glass header, pi
     assert.ok(dashHtml.includes("bottom-nav") && dashHtml.includes("blur(20px)"), "mobile bottom glass nav bar");
     assert.ok(dashHtml.includes('id="toast-host"'), "toast host container");
     assert.ok(dashHtml.includes('action="/logout"') && dashHtml.includes("Sign out"), "hash mode renders Sign out button");
-    assert.ok(dashHtml.includes('<span class="sub">Session log</span>'), "clean Wumbo subtitle");
+    assert.ok(dashHtml.includes('<span class="sub sidebar-label-text">Session log</span>'), "clean Wumbo subtitle");
 
     // Legacy token mode omits Sign out button
     const legacyDash = await startDashboard(daemon, { token: "legacy-ui-tok", port: 0 });

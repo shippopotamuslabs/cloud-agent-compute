@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { resolveDashboardRoute } from "../dashboard-format.js";
-import { BottomNav, Header } from "./components/Header.js";
+import { BottomNav } from "./components/Header.js";
+import { Sidebar } from "./components/Sidebar.js";
 import { QuickJumpModal } from "./components/QuickJumpModal.js";
 import { ToastHost } from "./components/ToastHost.js";
 import { api } from "./api.js";
@@ -34,6 +35,17 @@ function readThemePref(): ThemePref {
   return "auto";
 }
 
+function readSidebarCollapsed(): boolean {
+  try {
+    if (typeof localStorage !== "undefined") {
+      return localStorage.getItem("cac_sidebar_collapsed") === "1";
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return false;
+}
+
 function applyThemeToRoot(mode: ThemePref): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
@@ -57,6 +69,9 @@ export function App({ hashMode = false }: AppProps) {
   const [refreshTick, setRefreshTick] = useState(0);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [themePref, setThemePref] = useState<ThemePref>(() => readThemePref());
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
+    readSidebarCollapsed(),
+  );
   const [liveState, setLiveState] = useState<LiveConnectionState>("connecting");
   const [liveText, setLiveText] = useState("Connecting...");
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
@@ -110,6 +125,20 @@ export function App({ hashMode = false }: AppProps) {
       const next: ThemePref = prev === "auto" ? "dark" : prev === "dark" ? "light" : "auto";
       try {
         if (typeof localStorage !== "undefined") localStorage.setItem("cac_theme", next);
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem("cac_sidebar_collapsed", next ? "1" : "0");
+        }
       } catch {
         // ignore storage errors
       }
@@ -291,7 +320,7 @@ export function App({ hashMode = false }: AppProps) {
         <a className="skip-link" href="#main">
           Skip to content
         </a>
-        <Header
+        <Sidebar
           route={route}
           accountKind={account?.kind ?? null}
           badges={badges}
@@ -301,7 +330,10 @@ export function App({ hashMode = false }: AppProps) {
           liveState={liveState}
           liveText={liveText}
           hashMode={hashMode}
+          collapsed={sidebarCollapsed}
+          onToggleCollapsed={toggleSidebarCollapsed}
         />
+        <div className="main-column">
         <main id="main" tabIndex={-1}>
           {route.page === "session_detail" && route.sessionId ? (
             <SessionDetailPage
@@ -336,6 +368,7 @@ export function App({ hashMode = false }: AppProps) {
             />
           )}
         </main>
+        </div>
         <BottomNav route={route} accountKind={account?.kind ?? null} />
         <ToastHost toasts={toasts} />
         <QuickJumpModal
