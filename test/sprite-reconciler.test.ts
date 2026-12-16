@@ -742,3 +742,51 @@ test("overlap guard: concurrent ticks share one in-flight run", { timeout: 30_00
     }
   });
 });
+
+test("ENC-1005 status ring: a reap is recorded newest-first with last run retained", { timeout: 30_000 }, async () => {
+  const { SpriteReconciler } = await import("../src/sprite-reconciler.js");
+  const sessionId = "dddddddd-eeee-4fff-8000-111122223333";
+  const name = nameFor("tenant-a", sessionId);
+  const fixedNow = 1_700_000_000_000;
+  const destroyed: string[] = [];
+  const reconciler = new SpriteReconciler({
+    store: {
+      listSessionProviderRefs: () => [],
+      listTenants: () => ["tenant-a"],
+    },
+    provider: () => ({
+      listSessionVms: async () => [{ provider_ref: name }],
+      destroyByRef: async (ref: string) => {
+        destroyed.push(ref);
+      },
+    }),
+    providerName: "sprites",
+    ownerTenantId: "owner-tenant",
+    liveRefs: () => new Set<string>(),
+    liveTenants: () => [],
+    now: () => fixedNow,
+    graceMs: 0,
+    enabled: true,
+  });
+
+  assert.deepEqual(reconciler.getStatus(), {
+    last_run_at: null,
+    last_reaped: 0,
+    inflight: false,
+    candidates: 0,
+    recent_reaps: [],
+  });
+
+  const result = await reconciler.reconcileOnce();
+  assert.equal(result.reaped, 1);
+  assert.deepEqual(destroyed, [name]);
+
+  const status = reconciler.getStatus();
+  assert.equal(status.last_run_at, new Date(fixedNow).toISOString());
+  assert.equal(status.last_reaped, 1);
+  assert.equal(status.inflight, false);
+  assert.equal(status.candidates, 0);
+  assert.deepEqual(status.recent_reaps, [
+    { name, tenant_id: "tenant-a", session_id: null, reaped_at: new Date(fixedNow).toISOString() },
+  ]);
+});

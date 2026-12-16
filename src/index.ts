@@ -123,6 +123,7 @@ const daemon = new Daemon({
   },
   entitlementGate,
   secretManager,
+  secretManagerProjectId: cfg.gcp.secretManagerProjectId,
   rateCard: cfg.metering,
   storage: cfg.storage,
 });

@@ -52,6 +52,8 @@ export interface TestHarnessOptions {
   spendObserver?: SpendObserver;
   /** ENC-807 tenant vault store for the daemon under test. */
   secretManager?: SecretManagerLike;
+  /** ENC-1005 retained Secret Manager project id for the daemon under test. */
+  secretManagerProjectId?: string;
   /** ENC-808 GitHub App minting config for the daemon under test. */
   github?: DaemonOptions["github"];
   /** ENC-810 rate card for the daemon under test. */
@@ -78,6 +80,7 @@ export async function makeTestHarness(opts: TestHarnessOptions): Promise<TestDas
     ...(opts.vaultEnv ? { vaultEnv: opts.vaultEnv } : {}),
     ...(opts.spendObserver ? { spendObserver: opts.spendObserver } : {}),
     ...(opts.secretManager ? { secretManager: opts.secretManager } : {}),
+    ...(opts.secretManagerProjectId ? { secretManagerProjectId: opts.secretManagerProjectId } : {}),
     ...(opts.github ? { github: opts.github } : {}),
     ...(opts.rateCard ? { rateCard: opts.rateCard } : {}),
   });

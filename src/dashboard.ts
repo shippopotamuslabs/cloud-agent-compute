@@ -647,6 +647,14 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
 
       try {
         // ---- HTML shell (sessions, detail, environments, system share one shell; React routes by path) ----
+        // The Admin shell is operator-only (ENC-1005): a tenant principal
+        // receives the same 404 answer an unknown HTML path receives, so
+        // the surface reads as absent. The daemon gate here is the security
+        // boundary; the React route guard is only a courtesy.
+        if (req.method === "GET" && path === "/admin" && isTenantPrincipal(principal)) {
+          sendJson(res, 404, { error: "not found" });
+          return;
+        }
         if (req.method === "GET" && resolveDashboardRoute(path) !== null) {
           res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
           res.end(buildDashboardPage({ hashMode }));
@@ -894,6 +902,48 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
               recent: recentWakes,
             },
           });
+          return;
+        }
+
+        // ---- Admin section (ENC-1005): operator-only, like /api/system.
+        // Tenant principals fall through to the final 404 handler below, so
+        // every admin API path reads as absent (GET: 404 not found, the same
+        // bytes an unknown API route receives; POST budget: 405, the same
+        // answer an unknown POST API path receives). ----
+        if (req.method === "GET" && path === "/api/admin/tenants" && !isTenantPrincipal(principal)) {
+          sendJson(res, 200, daemon.getAdminTenantRollups());
+          return;
+        }
+        if (req.method === "GET" && path === "/api/admin/rate-card" && !isTenantPrincipal(principal)) {
+          sendJson(res, 200, daemon.getAdminRateCard());
+          return;
+        }
+        if (req.method === "GET" && path === "/api/admin/vault-status" && !isTenantPrincipal(principal)) {
+          sendJson(res, 200, daemon.getVaultStatus());
+          return;
+        }
+        if (req.method === "GET" && path === "/api/admin/reconciler" && !isTenantPrincipal(principal)) {
+          sendJson(res, 200, daemon.getReconcilerStatus());
+          return;
+        }
+        if (req.method === "POST" && path === "/api/admin/budget" && !isTenantPrincipal(principal)) {
+          const body = await readRequestBody(req, res, "admin budget body too large");
+          if (body === null) return;
+          const parsed = parseJsonObject(body, res, 'body must be JSON: {"bytes": 12345}');
+          if (!parsed) return;
+          if (!("bytes" in parsed) || (parsed.bytes !== null && (typeof parsed.bytes !== "number" || !Number.isInteger(parsed.bytes) || parsed.bytes < 1))) {
+            sendJson(res, 400, { error: "bytes must be a positive integer or null" });
+            return;
+          }
+          try {
+            const budgetBytes = daemon.setTenantEventBudgetBytes(parsed.bytes as number | null);
+            sendJson(res, 200, { ok: true, budget_bytes: budgetBytes });
+          } catch (err) {
+            // Validation already returned 400 above; a throw here is the
+            // durable audit append failing, in which case the budget was
+            // not applied (audit-first ordering in the daemon setter).
+            sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+          }
           return;
         }
 

@@ -178,36 +178,6 @@ export function SystemOverviewPage({ refreshTick, onDlqCountChange }: SystemOver
         </section>
       )}
 
-      <section className={`system-panel${dlq.length ? " dlq-alert" : ""}`}>
-        <h2>Dead-letter queue</h2>
-        <div className="body">
-          {!dlq.length ? (
-            <p className="muted">
-              Dead-letter queue is empty. Every published event landed in the log.
-            </p>
-          ) : (
-            <>
-              <p className="err">
-                {`${dlq.length} dead-lettered ${dlq.length === 1 ? "message" : "messages"}. ${
-                  dlq.length === 1 ? "This event" : "These events"
-                } failed validation and stayed out of the log.`}
-              </p>
-              {dlq.map((m, idx) => (
-                <div key={`${m.session_id}:${m.seq}:${idx}`} className="call">
-                  <span className="tool">{m.type}</span>
-                  <span className="meta">
-                    {`  · session ${String(m.session_id).slice(0, 8)}… · seq ${
-                      m.seq
-                    } · attempts ${m.attempts} · dead-lettered `}
-                    <TimeDisplay iso={m.dead_lettered_at} includeRelative />
-                  </span>
-                  {m.last_error && <div className="err small">{m.last_error}</div>}
-                </div>
-              ))}
-            </>
-          )}
-        </div>
-      </section>
     </>
   );
 }

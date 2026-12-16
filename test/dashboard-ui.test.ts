@@ -11,6 +11,7 @@ import { hashPassword } from "../src/password.js";
 import { App } from "../src/web/App.js";
 import { DashboardActionsContext } from "../src/web/context.js";
 import { AccountPage } from "../src/web/pages/AccountPage.js";
+import { AdminPage } from "../src/web/pages/AdminPage.js";
 import { SystemHooksPage, SystemOverviewPage, SystemStoragePage } from "../src/web/pages/SystemPage.js";
 import { setupReactDomEnv } from "./helpers/react-dom-env.js";
 
@@ -393,7 +394,7 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     await dom.flush(25);
     assert.equal(dom.win.location.pathname, "/system");
     assert.deepEqual(fetchedPaths, ["/api/system"]);
-    assert.deepEqual(sectionTitles(), ["System overview", "Sprites", "Dead-letter queue"]);
+    assert.deepEqual(sectionTitles(), ["System overview", "Sprites"]);
     assert.equal(navSystem.classList.contains("active"), true);
     assert.equal(navSystem.getAttribute("aria-current"), null, "group carries no aria-current; the subgroup does");
     const navSystemOverview = view.container.querySelector("#nav-system-overview")!;
@@ -481,7 +482,7 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     pendingResponses[0].resolve(dataForPath("/api/sessions"));
     await dom.flush(20);
     assert.equal(dom.win.location.pathname, "/system");
-    assert.deepEqual(sectionTitles(), ["System overview", "Sprites", "Dead-letter queue"]);
+    assert.deepEqual(sectionTitles(), ["System overview", "Sprites"]);
   } finally {
     await dom.cleanup();
   }
@@ -943,7 +944,8 @@ test("dashboard environments management, detail page history, and system overvie
     assert.ok(sysText.includes("Cloudflare Queues"));
     assert.ok(sysText.includes("sprites") && sysText.includes("disabled in service mode"));
     assert.equal(sysText.includes("session.waiting"), false, "wake feed no longer renders on the overview");
-    assert.ok(sysText.includes("Dead-letter queue is empty. Every published event landed in the log."));
+    assert.ok(sysText.includes("Dead letters"), "overview keeps the Dead letters count card (DLQ list moved to Admin, ENC-1005)");
+    assert.equal(sysText.includes("Dead-letter queue is empty. Every published event landed in the log."), false, "DLQ list no longer renders on the overview");
   } finally {
     await dom.cleanup();
   }
@@ -1408,7 +1410,7 @@ test("account view: failed /api/account fetch renders the unavailable state, nev
   }
 });
 
-test("system overview: sprite quota counts and holders, full warning, providers, and DLQ (ENC-1004)", { timeout: 30_000 }, async () => {
+test("system overview: sprite quota counts and holders, full warning, providers, and DLQ count card (ENC-1004, DLQ list moved ENC-1005)", { timeout: 30_000 }, async () => {
   const payload = {
     dlq_count: 1,
     dlq: [
@@ -1482,8 +1484,9 @@ test("system overview: sprite quota counts and holders, full warning, providers,
     assert.ok(text.includes("sprites"), "provider name listed");
     assert.ok(text.includes("available"), "provider availability badge listed");
     assert.ok(text.includes("local provider disabled"), "provider reason listed");
-    assert.ok(text.includes("Dead-letter queue"), "DLQ panel listed");
-    assert.ok(text.includes("example validation failure"), "DLQ error listed");
+    assert.ok(text.includes("Dead letters"), "Dead letters count card listed on the overview");
+    assert.equal(text.includes("Dead-letter queue"), false, "DLQ list moved to the Admin page (ENC-1005)");
+    assert.equal(text.includes("example validation failure"), false, "DLQ error no longer listed on the overview");
     assert.deepEqual(dlqCounts, [1], "onDlqCountChange fires with the DLQ length");
     assert.equal(dom.win.document.title, "CAC: System overview");
     assert.equal(text.includes("Wake feed"), false, "wake feed moved out of the overview page");
@@ -1830,6 +1833,205 @@ test("account usage: fetch failure degrades quietly and the account page keeps w
     assert.ok(text.includes("Usage is unavailable right now."), "quiet usage error rendered");
     assert.ok(text.includes("Tenant account"), "identity cards still render after usage failure");
     assert.ok(text.includes("Manage MCP tokens"), "tokens link still renders after usage failure");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("admin page: operator sees Admin group and panels, budget set and clear confirm flow, DLQ list, reconciler rows (ENC-1005)", { timeout: 30_000 }, async () => {
+  const rateCard = {
+    version: "rc-2026-01",
+    currency: "USD",
+    providers: [
+      { provider: "sprites", micros_per_hour: 100000 },
+      { provider: "local", micros_per_hour: 0 },
+    ],
+  };
+  let budgetBytes: number | null = null;
+  let tenantsGets = 0;
+  const budgetPosts: Array<{ bytes: number | null }> = [];
+  const fetchedPaths: string[] = [];
+  const tenantRow = {
+    tenant_id: "tenant-alpha-12345",
+    events: 120,
+    payload_bytes: 1048576,
+    usage: { sessions: 4, minutes: 60, cost_micros: 2500000, currency: "USD" },
+    rate_card_version: "rc-2026-01",
+  };
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/admin",
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      fetchedPaths.push(url);
+      if (url === "/api/account") {
+        return { ok: true, json: async () => ({ tenantId: "operator-tenant", kind: "operator", entitlement: "operator" }) };
+      }
+      if (url === "/api/admin/tenants") {
+        tenantsGets += 1;
+        return { ok: true, json: async () => ({ tenants: [tenantRow], budget_bytes: budgetBytes, rate_card: rateCard }) };
+      }
+      if (url === "/api/admin/budget" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body || "{}")) as { bytes: number | null };
+        budgetPosts.push(body);
+        budgetBytes = body.bytes;
+        return { ok: true, json: async () => ({ ok: true, budget_bytes: budgetBytes }) };
+      }
+      if (url === "/api/admin/rate-card") return { ok: true, json: async () => rateCard };
+      if (url === "/api/admin/vault-status") {
+        return { ok: true, json: async () => ({ secret_manager_configured: true, project_id: "cac-prod", expected_secret_name: null }) };
+      }
+      if (url === "/api/admin/reconciler") {
+        return {
+          ok: true,
+          json: async () => ({
+            last_run_at: "2026-12-06T11:55:00Z",
+            last_reaped: 1,
+            inflight: false,
+            candidates: 2,
+            recent_reaps: [
+              { name: "cac-sean-aaa", tenant_id: "tenant-alpha-12345", session_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", reaped_at: "2026-12-06T11:50:00Z" },
+            ],
+          }),
+        };
+      }
+      if (url === "/api/system") {
+        return {
+          ok: true,
+          json: async () => ({
+            dlq_count: 1,
+            dlq: [
+              { type: "session.started", session_id: "sess-deadletter1", seq: 7, attempts: 3, dead_lettered_at: "2026-12-06T11:00:00Z", last_error: "example validation failure" },
+            ],
+          }),
+        };
+      }
+      if (url === "/api/sessions") return { ok: true, json: async () => [] };
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const view = dom.render(React.createElement(App, { hashMode: false }));
+    await dom.flush(30);
+    const byText = (label: string) =>
+      Array.from(view.container.querySelectorAll("button")).find((b) => b.textContent === label);
+    const sectionTitles = () =>
+      Array.from(view.container.querySelectorAll("main section > h2")).map((el) => el.textContent || "");
+
+    const navAdmin = view.container.querySelector("#nav-admin");
+    assert.ok(navAdmin, "operator sees the Admin sidebar group");
+    assert.equal(navAdmin!.getAttribute("href"), "/admin");
+    assert.equal(navAdmin!.classList.contains("active"), true);
+    assert.ok(view.container.querySelector("#mnav-admin"), "mobile Admin nav rendered");
+    assert.equal(dom.win.document.title, "CAC: Admin");
+    assert.deepEqual(sectionTitles(), ["Tenants & budgets", "Rate card", "Vault & Secret Manager", "Dead-letter queue", "Reconciler"]);
+
+    const mainText = view.container.querySelector("main")!.textContent || "";
+    assert.ok(mainText.includes("tenant-alpha…"), "tenant id truncated in the rollups table");
+    assert.ok(mainText.includes("1 MB"), "payload bytes formatted");
+    assert.ok(mainText.includes("60 min"), "30d minutes formatted");
+    assert.ok(mainText.includes("$2.50"), "30d cost formatted from micros");
+    assert.ok(mainText.includes("No budget set (unlimited)."), "unlimited budget display");
+    assert.ok(mainText.includes("Rate card version rc-2026-01"), "rate card version named verbatim");
+    assert.ok(mainText.includes("$0.10/hour"), "per-hour cost formatted from micros per hour");
+    assert.ok(mainText.includes("100000"), "raw micros per hour shown");
+    assert.ok(mainText.includes("Secret Manager is configured for project cac-prod."), "vault configured sentence");
+    assert.ok(mainText.includes("session.started"), "DLQ panel renders the moved list type");
+    assert.ok(mainText.includes("attempts 3"), "DLQ panel renders attempts");
+    assert.ok(mainText.includes("example validation failure"), "DLQ panel renders the error");
+    assert.ok(mainText.includes("cac-sean-aaa"), "reconciler reap name listed");
+    assert.ok(mainText.includes("2 candidates"), "reconciler candidates shown");
+    assert.ok(view.container.querySelector('a[href="/sessions/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"]'), "reap with a session links to it");
+
+    const input = view.container.querySelector("#admin-budget-input") as HTMLInputElement;
+    assert.ok(input, "budget input rendered");
+    assert.equal(byText("Clear budget"), undefined, "no Clear action while no budget is set");
+    dom.fireEvent.change(input, { target: { value: "1048576" } });
+    dom.fireEvent.click(byText("Set budget")!);
+    await dom.flush(30);
+    const afterAsk = view.container.querySelector("main")!.textContent || "";
+    assert.ok(afterAsk.includes("Set the per-tenant event budget to 1048576 bytes?"), "set confirm prompt names the value");
+    assert.ok(afterAsk.includes("cac.json"), "set confirm names cac.json boot persistence");
+    assert.ok(afterAsk.includes("CAC_TENANT_EVENT_BUDGET_BYTES"), "set confirm names the env boot persistence");
+    assert.equal(budgetPosts.length, 0, "no POST before the confirm action");
+    const tenantsGetsBeforeSet = tenantsGets;
+    dom.fireEvent.click(byText("Set budget")!);
+    await dom.flush(30);
+    assert.deepEqual(budgetPosts, [{ bytes: 1048576 }], "set posts the plain byte number");
+    assert.ok((view.container.querySelector("#toast-host")!.textContent || "").includes("Per-tenant event budget set to 1048576 bytes."), "set success toast");
+    assert.ok(tenantsGets > tenantsGetsBeforeSet, "tenants refetched after set");
+    const afterSet = view.container.querySelector("main")!.textContent || "";
+    assert.ok(afterSet.includes("1 MB"), "budget display updates after set");
+    assert.ok(byText("Clear budget"), "Clear action appears once a budget is set");
+
+    dom.fireEvent.click(byText("Clear budget")!);
+    await dom.flush(30);
+    assert.ok((view.container.querySelector("main")!.textContent || "").includes("Clear the per-tenant event budget?"), "clear confirm prompt");
+    dom.fireEvent.click(byText("Clear budget")!);
+    await dom.flush(30);
+    assert.deepEqual(budgetPosts, [{ bytes: 1048576 }, { bytes: null }], "clear posts null bytes");
+    assert.ok((view.container.querySelector("#toast-host")!.textContent || "").includes("Per-tenant event budget cleared."), "clear success toast");
+    assert.ok((view.container.querySelector("main")!.textContent || "").includes("No budget set (unlimited)."), "budget display returns to unlimited after clear");
+    assert.ok(fetchedPaths.includes("/api/admin/tenants"), "tenants endpoint fetched");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("admin page: vault waiting state, DLQ empty state, and reconciler empty state (ENC-1005)", { timeout: 30_000 }, async () => {
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/admin",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/admin/tenants") {
+        return { ok: true, json: async () => ({ tenants: [], budget_bytes: null, rate_card: { version: "rc-1", currency: "USD", providers: [] } }) };
+      }
+      if (url === "/api/admin/rate-card") {
+        return { ok: true, json: async () => ({ version: "rc-1", currency: "USD", providers: [] }) };
+      }
+      if (url === "/api/admin/vault-status") {
+        return { ok: true, json: async () => ({ secret_manager_configured: false, project_id: null, expected_secret_name: "CAC_GCP_SA_KEY" }) };
+      }
+      if (url === "/api/admin/reconciler") {
+        return { ok: true, json: async () => ({ last_run_at: null, last_reaped: 0, inflight: false, candidates: 0, recent_reaps: [] }) };
+      }
+      if (url === "/api/system") return { ok: true, json: async () => ({ dlq_count: 0, dlq: [] }) };
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const view = dom.render(React.createElement(AdminPage));
+    await dom.flush(30);
+    const text = view.container.textContent || "";
+    assert.ok(text.includes("Waiting on Fly secret CAC_GCP_SA_KEY."), "vault waiting sentence names the expected secret");
+    assert.ok(text.includes("Secret Manager is not configured yet."), "vault unconfigured sentence");
+    assert.ok(text.includes("Dead-letter queue is empty. Every published event landed in the log."), "DLQ empty state");
+    assert.ok(text.includes("No sprites reaped yet."), "reconciler empty state");
+    assert.ok(text.includes("The reconciler has not run yet."), "reconciler never-run line");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("tenant account view: /admin shows Not found, Admin nav stays absent, admin APIs never fetched (ENC-1005)", { timeout: 30_000 }, async () => {
+  const fetchedPaths: string[] = [];
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/admin",
+    fetchImpl: async (url: string) => {
+      fetchedPaths.push(url);
+      if (url === "/api/account") {
+        return { ok: true, json: async () => ({ tenantId: "tenant-a", kind: "tenant", entitlement: "entitled" }) };
+      }
+      if (url === "/api/sessions") return { ok: true, json: async () => [] };
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const view = dom.render(React.createElement(App, { hashMode: false }));
+    await dom.flush(30);
+    const mainText = view.container.querySelector("main")!.textContent || "";
+    assert.ok(mainText.includes("Not found."), "tenant on /admin sees the plain Not found guard");
+    assert.equal(view.container.querySelector("#nav-admin"), null, "desktop Admin nav absent for tenant");
+    assert.equal(view.container.querySelector("#mnav-admin"), null, "mobile Admin nav absent for tenant");
+    assert.equal(fetchedPaths.some((p) => p.startsWith("/api/admin/")), false, "tenant view never fetches admin APIs");
+    assert.equal(fetchedPaths.includes("/api/system"), false, "tenant admin guard never polls /api/system");
   } finally {
     await dom.cleanup();
   }
