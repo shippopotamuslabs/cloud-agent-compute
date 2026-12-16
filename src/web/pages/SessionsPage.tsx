@@ -1,7 +1,9 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  computeSessionCounts,
+  SESSION_STATUS_CATEGORIES,
   filterSessions,
+  isZombieSession,
+  sessionStatusCategory,
   sortSessions,
   sortSessionsByActivity,
 } from "../../dashboard-format.js";
@@ -16,29 +18,80 @@ function isTerminalStatus(status: string): boolean {
   return status === "done" || status === "failed" || status === "stopped";
 }
 
+const ALL_STATUS_CATEGORIES = SESSION_STATUS_CATEGORIES.map((c) => c.id as string);
+
+function splitParam(raw: string | null): string[] | null {
+  if (raw === null) return null;
+  return raw.split(",").map((x) => x.trim()).filter(Boolean);
+}
+
+/**
+ * URL encoding (ENC-1002): q is the search text; status is a comma list
+ * of category ids (absent = all five, "status=" = none); archived=include
+ * or archived=only (only = archived with no status categories, the legacy
+ * only-archived view); env is a comma list (absent = all environments,
+ * "env=" = none); kind is run/setup; sort is activity-desc, project-asc,
+ * and similar key-direction pairs. Legacy single-value status/env/sort
+ * params still parse.
+ */
 export function parseSessionsFilterFromSearch(search: string): SessionsFilterState {
   const p = new URLSearchParams(search || "");
   const arch = p.get("archived");
+  let statusCategories: string[];
+  let includeArchived = false;
+  const statusRaw = p.get("status");
+  if (statusRaw === "all" || statusRaw === null) {
+    statusCategories = [...ALL_STATUS_CATEGORIES];
+  } else if (statusRaw === "") {
+    statusCategories = [];
+  } else if (statusRaw === "active" || statusRaw === "waiting" || statusRaw === "done" || statusRaw === "failed" || statusRaw === "stopped") {
+    statusCategories = [statusRaw];
+  } else {
+    statusCategories = splitParam(statusRaw)!.filter((id) => ALL_STATUS_CATEGORIES.includes(id));
+  }
+  if (arch === "include") {
+    includeArchived = true;
+  } else if (arch === "only") {
+    includeArchived = true;
+    if (statusRaw === null || statusRaw === "all") statusCategories = [];
+  }
+  const envRaw = p.get("env");
+  const environments =
+    envRaw === null || envRaw === "all" ? null : splitParam(envRaw) ?? [];
+  const sortRaw = p.get("sort") || "activity";
+  let sortBy = "activity";
+  let sortDir: "asc" | "desc" = "desc";
+  const dashIdx = sortRaw.lastIndexOf("-");
+  if (dashIdx > 0 && (sortRaw.endsWith("-asc") || sortRaw.endsWith("-desc"))) {
+    sortBy = sortRaw.slice(0, dashIdx);
+    sortDir = sortRaw.endsWith("-asc") ? "asc" : "desc";
+  } else if (sortRaw === "project") {
+    sortBy = "project";
+    sortDir = "asc";
+  } else if (sortRaw) {
+    sortBy = sortRaw;
+    sortDir = "desc";
+  }
   return {
     query: p.get("q") || "",
-    status: p.get("status") || "all",
-    environment: p.get("env") || "all",
-    provider: p.get("provider") || "all",
+    statusCategories,
+    includeArchived,
+    environments,
     kind: p.get("kind") || "all",
-    sortBy: p.get("sort") || "activity",
-    archivedMode: arch === "only" ? "only" : arch === "include" ? "include" : "exclude",
+    sortBy,
+    sortDir,
   };
 }
 
-function buildSearchFromSessionsFilter(f: SessionsFilterState): string {
+export function buildSearchFromSessionsFilter(f: SessionsFilterState): string {
   const p = new URLSearchParams();
   if (f.query) p.set("q", f.query);
-  if (f.status !== "all") p.set("status", f.status);
-  if (f.environment !== "all") p.set("env", f.environment);
-  if (f.provider !== "all") p.set("provider", f.provider);
+  const cats = ALL_STATUS_CATEGORIES.filter((id) => f.statusCategories.includes(id));
+  if (cats.length !== ALL_STATUS_CATEGORIES.length) p.set("status", cats.join(","));
+  if (f.includeArchived) p.set("archived", cats.length === 0 ? "only" : "include");
+  if (f.environments !== null) p.set("env", f.environments.join(","));
   if (f.kind !== "all") p.set("kind", f.kind);
-  if (f.sortBy !== "activity") p.set("sort", f.sortBy);
-  if (f.archivedMode !== "exclude") p.set("archived", f.archivedMode);
+  if (!(f.sortBy === "activity" && f.sortDir === "desc")) p.set("sort", `${f.sortBy}-${f.sortDir}`);
   const qs = p.toString();
   return qs ? `/?${qs}` : "/";
 }
@@ -46,28 +99,58 @@ function buildSearchFromSessionsFilter(f: SessionsFilterState): string {
 function isSessionsFiltered(f: SessionsFilterState): boolean {
   return (
     Boolean(f.query) ||
-    f.status !== "all" ||
-    f.environment !== "all" ||
-    f.provider !== "all" ||
+    f.statusCategories.length !== ALL_STATUS_CATEGORIES.length ||
+    f.includeArchived ||
+    f.environments !== null ||
     f.kind !== "all" ||
     f.sortBy !== "activity" ||
-    f.archivedMode !== "exclude"
+    f.sortDir !== "desc"
   );
 }
 
 const DEFAULT_FILTER: SessionsFilterState = {
   query: "",
-  status: "all",
-  environment: "all",
-  provider: "all",
+  statusCategories: [...ALL_STATUS_CATEGORIES],
+  includeArchived: false,
+  environments: null,
   kind: "all",
   sortBy: "activity",
-  archivedMode: "exclude",
+  sortDir: "desc",
 };
+
+function applySessionsFilter(
+  sessions: readonly SessionSummary[],
+  f: SessionsFilterState,
+): SessionSummary[] {
+  return filterSessions(sessions, {
+    query: f.query,
+    categories: [...f.statusCategories, ...(f.includeArchived ? ["archived"] : [])],
+    includeArchived: f.includeArchived,
+    environments: f.environments,
+    kind: f.kind,
+  });
+}
+
+function FunnelIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        d="M3 5h18l-7 8v5l-4 2v-7L3 5z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
 
 type PendingConfirm =
   | { kind: "stop"; sessionId: string }
+  | { kind: "reap"; sessionId: string }
   | { kind: "bulk_archive"; sessionIds: string[] };
+
+type HeaderMenuId = "status" | "environment";
 
 export interface SessionsPageProps {
   urlSearch: string;
@@ -85,6 +168,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [openMenuSessionId, setOpenMenuSessionId] = useState<string | null>(null);
   const [menuOpenUp, setMenuOpenUp] = useState(false);
+  const [openHeaderMenu, setOpenHeaderMenu] = useState<HeaderMenuId | null>(null);
   const reqSeqRef = useRef(0);
 
   const toggleExpanded = useCallback((sessionId: string) => {
@@ -151,6 +235,27 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
   );
 
   useEffect(() => {
+    if (openHeaderMenu === null) return;
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest("[data-filter-menu]")) {
+        setOpenHeaderMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpenHeaderMenu(null);
+      }
+    };
+    document.addEventListener("click", onDocClick);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("click", onDocClick);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openHeaderMenu]);
+
+  useEffect(() => {
     setFilter(parseSessionsFilterFromSearch(urlSearch));
   }, [urlSearch]);
 
@@ -191,52 +296,106 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
     updateFilter(() => ({ ...DEFAULT_FILTER }));
   }, [updateFilter]);
 
-  const counts = useMemo(() => computeSessionCounts(sessions || []), [sessions]);
   const waitingSessions = useMemo(
     () => (sessions || []).filter((x) => !x.archived && x.status === "waiting"),
     [sessions],
   );
+  const nowMs = useMemo(() => Date.now(), [sessions]);
   const filtered = useMemo(
-    () => sortSessions(filterSessions(sessions || [], filter), filter.sortBy),
+    () => sortSessions(applySessionsFilter(sessions || [], filter), filter.sortBy, { direction: filter.sortDir }),
     [sessions, filter],
   );
   const archivable = useMemo(
     () =>
-      filterSessions(sessions || [], filter).filter(
+      applySessionsFilter(sessions || [], filter).filter(
         (x) => !x.archived && !x.live && isTerminalStatus(x.status),
       ),
     [sessions, filter],
   );
 
-  const envOptions = useMemo(() => {
-    const seen = new Set<string>();
-    const opts: Array<[string, string]> = [["all", "All environments"]];
-    for (const x of sessions || []) {
-      if (x.environment && !seen.has(x.environment)) {
-        seen.add(x.environment);
-        opts.push([x.environment, x.environment]);
-      }
+  // Menu counts are computed over the loaded sessions respecting the
+  // search query (and kind), before status/environment filtering applies.
+  const countBase = useMemo(
+    () =>
+      filterSessions(sessions || [], {
+        query: filter.query,
+        kind: filter.kind,
+        archivedMode: "include",
+      }),
+    [sessions, filter.query, filter.kind],
+  );
+  const statusCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const c of SESSION_STATUS_CATEGORIES) counts[c.id] = 0;
+    let archived = 0;
+    for (const x of countBase) {
+      if (x.archived) archived += 1;
+      else counts[sessionStatusCategory(x.status)] = (counts[sessionStatusCategory(x.status)] || 0) + 1;
     }
-    if (filter.environment !== "all" && !seen.has(filter.environment)) {
-      opts.push([filter.environment, filter.environment]);
-    }
-    return opts;
-  }, [sessions, filter.environment]);
+    return { byCategory: counts, archived };
+  }, [countBase]);
 
-  const provOptions = useMemo(() => {
-    const seen = new Set<string>();
-    const opts: Array<[string, string]> = [["all", "All providers"]];
-    for (const x of sessions || []) {
-      if (x.provider && !seen.has(x.provider)) {
-        seen.add(x.provider);
-        opts.push([x.provider, x.provider]);
+  const envMenuOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const x of countBase) {
+      if (x.environment) counts.set(x.environment, (counts.get(x.environment) || 0) + 1);
+    }
+    if (filter.environments) {
+      for (const env of filter.environments) {
+        if (!counts.has(env)) counts.set(env, 0);
       }
     }
-    if (filter.provider !== "all" && !seen.has(filter.provider)) {
-      opts.push([filter.provider, filter.provider]);
-    }
-    return opts;
-  }, [sessions, filter.provider]);
+    return [...counts.entries()]
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .map(([name, count]) => ({ name, count }));
+  }, [countBase, filter.environments]);
+
+  const allStatusChecked = filter.statusCategories.length === ALL_STATUS_CATEGORIES.length;
+  const statusFilterActive = !allStatusChecked || filter.includeArchived;
+  const envFilterActive = filter.environments !== null;
+  const allEnvsChecked =
+    filter.environments === null ||
+    envMenuOptions.every((o) => filter.environments!.includes(o.name));
+
+  const toggleStatusCategory = useCallback(
+    (id: string) => {
+      updateFilter((prev) => {
+        const statusCategories = prev.statusCategories.includes(id)
+          ? prev.statusCategories.filter((c) => c !== id)
+          : [...prev.statusCategories, id];
+        return {
+          ...prev,
+          statusCategories: ALL_STATUS_CATEGORIES.filter((c) => statusCategories.includes(c)),
+        };
+      });
+    },
+    [updateFilter],
+  );
+
+  const toggleEnvironment = useCallback(
+    (name: string) => {
+      updateFilter((prev) => {
+        const current = prev.environments ?? envMenuOptions.map((o) => o.name);
+        const next = current.includes(name)
+          ? current.filter((e) => e !== name)
+          : [...current, name];
+        return { ...prev, environments: envMenuOptions.every((o) => next.includes(o.name)) && next.length >= envMenuOptions.length ? null : next };
+      });
+    },
+    [updateFilter, envMenuOptions],
+  );
+
+  const toggleSort = useCallback(
+    (sortBy: string) => {
+      updateFilter((prev) => {
+        if (prev.sortBy !== sortBy) {
+          return { ...prev, sortBy, sortDir: sortBy === "project" ? "asc" : "desc" };
+        }
+        return { ...prev, sortDir: prev.sortDir === "asc" ? "desc" : "asc" };
+      });
+    },
+    [updateFilter],
+  );
 
   const handleArchiveToggle = async (sessionId: string, archive: boolean) => {
     setBusySessionId(sessionId);
@@ -281,87 +440,6 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
           </div>
         )}
 
-        <div className="kpi-strip">
-          <button
-            type="button"
-            className={`kpi-pill${
-              filter.archivedMode === "exclude" && filter.status === "all" ? " active" : ""
-            }`}
-            onClick={() =>
-              updateFilter((prev) => ({ ...prev, archivedMode: "exclude", status: "all" }))
-            }
-          >
-            {`All (${counts.total})`}
-          </button>
-          <button
-            type="button"
-            className={`kpi-pill${
-              filter.archivedMode === "exclude" && filter.status === "active" ? " active" : ""
-            }`}
-            onClick={() =>
-              updateFilter((prev) => ({
-                ...prev,
-                archivedMode: "exclude",
-                status: prev.status === "active" ? "all" : "active",
-              }))
-            }
-          >
-            {`Active (${counts.active}${counts.live > 0 ? `, ${counts.live} live` : ""})`}
-          </button>
-          <button
-            type="button"
-            className={`kpi-pill${
-              filter.archivedMode === "exclude" && filter.status === "waiting" ? " active" : ""
-            }${counts.waiting > 0 ? " warn" : ""}`}
-            onClick={() =>
-              updateFilter((prev) => ({
-                ...prev,
-                archivedMode: "exclude",
-                status: prev.status === "waiting" ? "all" : "waiting",
-              }))
-            }
-          >
-            {`Waiting (${counts.waiting})`}
-          </button>
-          {(
-            [
-              ["done", "Done", counts.done],
-              ["failed", "Failed", counts.failed],
-              ["stopped", "Stopped", counts.stopped],
-            ] as const
-          ).map(([stKey, stLabel, stCount]) => (
-            <button
-              key={stKey}
-              type="button"
-              className={`kpi-pill${
-                filter.archivedMode === "exclude" && filter.status === stKey ? " active" : ""
-              }`}
-              onClick={() =>
-                updateFilter((prev) => ({
-                  ...prev,
-                  archivedMode: "exclude",
-                  status: prev.status === stKey ? "all" : stKey,
-                }))
-              }
-            >
-              {`${stLabel} (${stCount})`}
-            </button>
-          ))}
-          <button
-            type="button"
-            className={`kpi-pill${filter.archivedMode === "only" ? " active" : ""}`}
-            onClick={() =>
-              updateFilter((prev) => ({
-                ...prev,
-                archivedMode: prev.archivedMode === "only" ? "exclude" : "only",
-                status: "all",
-              }))
-            }
-          >
-            {`Archived (${counts.archived})`}
-          </button>
-        </div>
-
         <div className="toolbar">
           <input
             id="sess-search"
@@ -371,32 +449,6 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
             value={filter.query}
             onChange={(e) => updateFilter((prev) => ({ ...prev, query: e.target.value }))}
           />
-          <select
-            id="sess-env-filter"
-            className="filter-select"
-            aria-label="Environment"
-            value={filter.environment}
-            onChange={(e) => updateFilter((prev) => ({ ...prev, environment: e.target.value }))}
-          >
-            {envOptions.map(([val, text]) => (
-              <option key={val} value={val}>
-                {text}
-              </option>
-            ))}
-          </select>
-          <select
-            id="sess-prov-filter"
-            className="filter-select"
-            aria-label="Provider"
-            value={filter.provider}
-            onChange={(e) => updateFilter((prev) => ({ ...prev, provider: e.target.value }))}
-          >
-            {provOptions.map(([val, text]) => (
-              <option key={val} value={val}>
-                {text}
-              </option>
-            ))}
-          </select>
           <select
             id="sess-kind-filter"
             className="filter-select"
@@ -408,18 +460,6 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
             <option value="run">Run</option>
             <option value="setup">Setup</option>
           </select>
-          <select
-            id="sess-sort"
-            className="filter-select"
-            aria-label="Sort order"
-            value={filter.sortBy}
-            onChange={(e) => updateFilter((prev) => ({ ...prev, sortBy: e.target.value }))}
-          >
-            <option value="activity">Last activity</option>
-            <option value="created">Newest</option>
-            <option value="events">Most events</option>
-            <option value="project">Project A-Z</option>
-          </select>
           <button
             type="button"
             className="btn-ghost btn-sm"
@@ -428,7 +468,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
           >
             Clear filters
           </button>
-          {filter.archivedMode !== "only" && archivable.length > 0 && (
+          {!(filter.includeArchived && filter.statusCategories.length === 0) && archivable.length > 0 && (
             <button
               type="button"
               className="btn-ghost btn-sm"
@@ -489,6 +529,25 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
               }}
             />
           )}
+          {pendingConfirm?.kind === "reap" && (
+            <InlineConfirm
+              promptText={`Reaps session ${pendingConfirm.sessionId.slice(
+                0,
+                8,
+              )}. The stale VM is destroyed and the session is marked stopped. Its event log stays here.`}
+              confirmLabel="Confirm reap"
+              confirmClassName="btn-danger"
+              onCancel={() => setPendingConfirm(null)}
+              onConfirm={async () => {
+                await api(`/api/sessions/${encodeURIComponent(pendingConfirm.sessionId)}/reap`, {
+                  method: "POST",
+                });
+                setPendingConfirm(null);
+                showToast("Session reaped.", "ok");
+                triggerRefresh();
+              }}
+            />
+          )}
         </div>
 
         <div>
@@ -514,11 +573,159 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
                 </colgroup>
                 <thead>
                   <tr>
-                    <th className="col-status">Status</th>
-                    <th className="col-project">Project</th>
-                    <th className="col-env">Environment</th>
+                    <th className="col-status col-with-menu">
+                      <span className="col-head">
+                        Status
+                        <span className="filter-menu-wrap" data-filter-menu>
+                          <button
+                            type="button"
+                            className={`col-filter-btn${statusFilterActive ? " is-active" : ""}`}
+                            aria-label="Filter by status"
+                            aria-haspopup="menu"
+                            aria-expanded={openHeaderMenu === "status"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setOpenHeaderMenu(openHeaderMenu === "status" ? null : "status");
+                            }}
+                          >
+                            <FunnelIcon />
+                          </button>
+                          {openHeaderMenu === "status" && (
+                            <span className="filter-menu-pop" role="menu" aria-label="Filter by status">
+                              <label className="filter-menu-item">
+                                <input
+                                  type="checkbox"
+                                  checked={allStatusChecked}
+                                  onChange={(e) =>
+                                    updateFilter((prev) => ({
+                                      ...prev,
+                                      statusCategories: e.target.checked ? [...ALL_STATUS_CATEGORIES] : [],
+                                    }))
+                                  }
+                                />
+                                <span>All</span>
+                              </label>
+                              {SESSION_STATUS_CATEGORIES.map((c) => (
+                                <label key={c.id} className="filter-menu-item">
+                                  <input
+                                    type="checkbox"
+                                    checked={filter.statusCategories.includes(c.id)}
+                                    onChange={() => toggleStatusCategory(c.id)}
+                                  />
+                                  <span>{`${c.label} (${statusCounts.byCategory[c.id] || 0})`}</span>
+                                </label>
+                              ))}
+                              <label className="filter-menu-item">
+                                <input
+                                  type="checkbox"
+                                  checked={filter.includeArchived}
+                                  onChange={(e) =>
+                                    updateFilter((prev) => ({ ...prev, includeArchived: e.target.checked }))
+                                  }
+                                />
+                                <span>{`Archived (${statusCounts.archived})`}</span>
+                              </label>
+                            </span>
+                          )}
+                        </span>
+                      </span>
+                    </th>
+                    <th
+                      className="col-project"
+                      aria-sort={
+                        filter.sortBy === "project"
+                          ? filter.sortDir === "asc"
+                            ? "ascending"
+                            : "descending"
+                          : undefined
+                      }
+                    >
+                      <button
+                        type="button"
+                        className={`col-sort-btn${filter.sortBy === "project" ? " is-active" : ""}`}
+                        aria-label="Sort by project"
+                        onClick={() => toggleSort("project")}
+                      >
+                        Project
+                        {filter.sortBy === "project" && (
+                          <span className="col-sort-arrow" aria-hidden="true">{filter.sortDir === "asc" ? "↑" : "↓"}</span>
+                        )}
+                      </button>
+                    </th>
+                    <th className="col-env col-with-menu">
+                      <span className="col-head">
+                        Environment
+                        <span className="filter-menu-wrap" data-filter-menu>
+                          <button
+                            type="button"
+                            className={`col-filter-btn${envFilterActive ? " is-active" : ""}`}
+                            aria-label="Filter by environment"
+                            aria-haspopup="menu"
+                            aria-expanded={openHeaderMenu === "environment"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setOpenHeaderMenu(
+                                openHeaderMenu === "environment" ? null : "environment",
+                              );
+                            }}
+                          >
+                            <FunnelIcon />
+                          </button>
+                          {openHeaderMenu === "environment" && (
+                            <span className="filter-menu-pop" role="menu" aria-label="Filter by environment">
+                              <label className="filter-menu-item">
+                                <input
+                                  type="checkbox"
+                                  checked={allEnvsChecked}
+                                  onChange={(e) =>
+                                    updateFilter((prev) => ({
+                                      ...prev,
+                                      environments: e.target.checked ? null : [],
+                                    }))
+                                  }
+                                />
+                                <span>All</span>
+                              </label>
+                              {envMenuOptions.map((o) => (
+                                <label key={o.name} className="filter-menu-item">
+                                  <input
+                                    type="checkbox"
+                                    checked={
+                                      filter.environments === null || filter.environments.includes(o.name)
+                                    }
+                                    onChange={() => toggleEnvironment(o.name)}
+                                  />
+                                  <span>{`${o.name} (${o.count})`}</span>
+                                </label>
+                              ))}
+                            </span>
+                          )}
+                        </span>
+                      </span>
+                    </th>
                     <th className="col-session">Session</th>
-                    <th className="col-activity">Last activity</th>
+                    <th
+                      className="col-activity"
+                      aria-sort={
+                        filter.sortBy === "activity"
+                          ? filter.sortDir === "asc"
+                            ? "ascending"
+                            : "descending"
+                          : undefined
+                      }
+                    >
+                      <button
+                        type="button"
+                        className={`col-sort-btn${filter.sortBy === "activity" ? " is-active" : ""}`}
+                        aria-label="Sort by last activity"
+                        onClick={() => toggleSort("activity")}
+                      >
+                        Last activity
+                        {filter.sortBy === "activity" && (
+                          <span className="col-sort-arrow" aria-hidden="true">{filter.sortDir === "asc" ? "↑" : "↓"}</span>
+                        )}
+                      </button>
+                    </th>
                     <th className="col-actions">
                       <span className="sr-only">Actions</span>
                     </th>
@@ -593,6 +800,9 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
                               <div className="status-stack">
                                 <StatusBadge status={sess.status} />
                                 {sess.live && <span className="tag tag-live">Live VM</span>}
+                                {!sess.live && isZombieSession(sess, nowMs) && (
+                                  <span className="tag tag-zombie">No live VM</span>
+                                )}
                                 {sess.kind === "setup" && <span className="tag tag-setup">Setup</span>}
                                 {sess.archived && <span className="tag tag-archived">Archived</span>}
                               </div>
@@ -676,7 +886,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
                                   >
                                     Copy ID
                                   </button>
-                                  {sess.live || !isTerminalStatus(sess.status) ? (
+                                  {sess.live && (
                                     <button
                                       type="button"
                                       role="menuitem"
@@ -688,7 +898,21 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
                                     >
                                       Stop
                                     </button>
-                                  ) : !sess.archived ? (
+                                  )}
+                                  {!sess.live && isZombieSession(sess, nowMs) && (
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className="row-menu-item row-menu-item-danger"
+                                      onClick={() => {
+                                        setOpenMenuSessionId(null);
+                                        setPendingConfirm({ kind: "reap", sessionId: sess.session_id });
+                                      }}
+                                    >
+                                      Reap
+                                    </button>
+                                  )}
+                                  {!sess.live && !isZombieSession(sess, nowMs) && isTerminalStatus(sess.status) && !sess.archived && (
                                     <button
                                       type="button"
                                       role="menuitem"
@@ -701,7 +925,8 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
                                     >
                                       Archive
                                     </button>
-                                  ) : (
+                                  )}
+                                  {!sess.live && sess.archived && (
                                     <button
                                       type="button"
                                       role="menuitem"

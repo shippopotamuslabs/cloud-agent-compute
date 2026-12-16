@@ -64,6 +64,7 @@ test("dashboard management API: session stop, reconcile, archive/unarchive, even
     for (const [method, path] of [
       ["GET", `/api/sessions/${s1.session_id}/events`],
       ["POST", `/api/sessions/${s1.session_id}/stop`],
+      ["POST", `/api/sessions/${s1.session_id}/reap`],
       ["POST", `/api/sessions/${s1.session_id}/archive`],
       ["POST", `/api/sessions/${s1.session_id}/unarchive`],
       ["POST", "/api/environments/default/archive"],
@@ -294,6 +295,128 @@ test("dashboard management API: environment publish, archive/unarchive, and crea
     const htmlRes = await fetch(`${base}/environments/mgmt-env`, { headers: authed });
     assert.equal(htmlRes.status, 200);
     await htmlRes.text();
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("dashboard reap: zombie reaped with sprite destroy, live/young/terminal/unknown rejected", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-reap-"));
+  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
+  daemon.start();
+  let dash: RunningDashboard | null = null;
+  try {
+    const pass = "dash-reap-password";
+    dash = await startDashboard(daemon, {
+      passwordHash: await hashPassword(pass),
+      port: 0,
+      brokerLabel: "local",
+      version: "0.9.9-test",
+    });
+    const base = `http://127.0.0.1:${dash.port}`;
+    const authed = { authorization: `Bearer ${pass}`, "content-type": "application/json" };
+    const owner = ownerBreakglassPrincipal(daemon.tenantId);
+
+    const destroyed: string[] = [];
+    let failDestroy = false;
+    const local = (daemon as any).providers.get("local");
+    local.destroyByRef = async (ref: string) => {
+      if (failDestroy) throw new Error("destroy boom");
+      destroyed.push(ref);
+    };
+
+    const registerStale = (sessionId: string, tsIso: string, providerRef: string) => {
+      daemon.store.registerSession({
+        tenant_id: "test-tenant",
+        session_id: sessionId,
+        environment: "default",
+        project: "reap-proj",
+        provider: "local",
+        provider_ref: providerRef,
+        workdir: "/tmp/nonexistent",
+        kind: "run",
+      });
+      daemon.store.appendEvent({
+        tenant_id: "test-tenant",
+        session_id: sessionId,
+        seq: 1,
+        type: "session.created",
+        ts: tsIso,
+        payload: { environment: "default", project: "reap-proj", provider: "local" },
+      });
+    };
+    const reap = (id: string) => fetch(`${base}/api/sessions/${id}/reap`, { method: "POST", headers: authed });
+    const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+
+    // Live session: reap is a conflict, no destroy, no event appended.
+    const live = await daemon.createSession({ principal: owner, environment: "default", project: "live-proj" });
+    const liveEventsBefore = daemon.getSessionEvents(live.session_id, owner)!.length;
+    const liveReap = await reap(live.session_id);
+    assert.equal(liveReap.status, 409);
+    await liveReap.text();
+    assert.deepEqual(destroyed, [], "live session VM must not be destroyed by reap");
+    assert.equal(daemon.getSessionEvents(live.session_id, owner)!.length, liveEventsBefore, "no event appended for live reap");
+    assert.equal(daemon.isSessionLive(live.session_id, owner), true);
+
+    // Young handle-less session: conflict, no event, no destroy.
+    registerStale("young-orphan", new Date().toISOString(), "/tmp/young-ref");
+    const youngReap = await reap("young-orphan");
+    assert.equal(youngReap.status, 409);
+    await youngReap.text();
+    assert.equal(daemon.getSessionEvents("young-orphan", owner)!.length, 1);
+    assert.deepEqual(destroyed, []);
+
+    // Destroy failure: error propagates, nothing appended, still reappable.
+    registerStale("flaky-zombie", twoDaysAgo, "/tmp/flaky-ref");
+    failDestroy = true;
+    const flakyReap = await reap("flaky-zombie");
+    assert.equal(flakyReap.status, 400);
+    const flakyBody = (await flakyReap.json()) as any;
+    assert.match(flakyBody.error, /destroy boom/);
+    assert.equal(daemon.getSessionEvents("flaky-zombie", owner)!.length, 1, "destroy failure appends nothing");
+    assert.notEqual(daemon.getState("flaky-zombie", owner)?.status, "stopped");
+
+    failDestroy = false;
+    const flakyRetry = await reap("flaky-zombie");
+    assert.equal(flakyRetry.status, 200);
+    await flakyRetry.text();
+    assert.deepEqual(destroyed, ["/tmp/flaky-ref"]);
+
+    // Zombie: reaped, sprite destroyed first, terminal event appended, metering settled.
+    destroyed.length = 0;
+    registerStale("zombie-sess", twoDaysAgo, "/tmp/zombie-ref");
+    const zombieReap = await reap("zombie-sess");
+    assert.equal(zombieReap.status, 200);
+    const zombieBody = (await zombieReap.json()) as any;
+    assert.equal(zombieBody.ok, true);
+    assert.equal(zombieBody.session_id, "zombie-sess");
+    assert.equal(zombieBody.reaped, true);
+    assert.equal(zombieBody.destroyed_sprite, true);
+    assert.equal(zombieBody.status, "stopped");
+    assert.deepEqual(destroyed, ["/tmp/zombie-ref"], "provider destroy ran for the zombie VM ref");
+    const zombieEvents = daemon.getSessionEvents("zombie-sess", owner)!;
+    const terminal = zombieEvents[zombieEvents.length - 1];
+    assert.equal(terminal.type, "session.state_changed");
+    assert.equal(terminal.payload.status, "stopped");
+    assert.equal(terminal.payload.source, "reconciler");
+    assert.equal(terminal.payload.reason, "reaped zombie session");
+    assert.equal(daemon.getState("zombie-sess", owner)?.status, "stopped");
+    const settled = daemon.store.listMeteringRecords("test-tenant").filter((r) => r.sessionId === "zombie-sess");
+    assert.equal(settled.length, 1, "reap settles metering exactly once");
+    assert.equal(settled[0]?.source, "reconcile");
+
+    // Terminal session: reap again is a conflict with no further event.
+    const againReap = await reap("zombie-sess");
+    assert.equal(againReap.status, 409);
+    await againReap.text();
+    assert.equal(daemon.getSessionEvents("zombie-sess", owner)!.length, zombieEvents.length);
+
+    // Unknown session: 404.
+    const missingReap = await reap("does-not-exist");
+    assert.equal(missingReap.status, 404);
+    await missingReap.text();
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();

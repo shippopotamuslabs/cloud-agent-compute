@@ -924,7 +924,23 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
 
-        // ---- session management: stop, archive, unarchive ----
+        // ---- session management: stop, reap, archive, unarchive ----
+        const sessionReap = path.match(/^\/api\/sessions\/([^/]+)\/reap$/);
+        if (req.method === "POST" && sessionReap) {
+          const sessionId = decodeURIComponent(sessionReap[1]);
+          try {
+            const result = await daemon.reapSessionFromDashboard(sessionId, principal);
+            sendJson(res, 200, { ok: true, session_id: sessionId, ...result });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const status =
+              err instanceof SessionManagementConflictError ? 409
+              : msg.startsWith("unknown session") ? 404
+              : 400;
+            sendJson(res, status, { error: msg });
+          }
+          return;
+        }
         const sessionStop = path.match(/^\/api\/sessions\/([^/]+)\/stop$/);
         if (req.method === "POST" && sessionStop) {
           const sessionId = decodeURIComponent(sessionStop[1]);

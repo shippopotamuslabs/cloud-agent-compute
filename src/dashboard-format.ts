@@ -226,6 +226,81 @@ export interface SessionFilterOptions {
   provider?: string;
   kind?: string;
   archivedMode?: "exclude" | "only" | "include";
+  /**
+   * Multi-select status categories (ENC-1002). When set, each session's
+   * statusCategory must be listed; archived sessions additionally need
+   * includeArchived (or "archived" in categories), and an empty category
+   * list with includeArchived shows archived sessions of every status.
+   */
+  categories?: readonly string[];
+  includeArchived?: boolean;
+  /** Multi-select environments; null/undefined means unfiltered. */
+  environments?: readonly string[] | null;
+}
+
+/**
+ * ENC-999 zombie threshold: a session with no live handle whose last
+ * activity is older than this is a zombie (both run and setup kinds).
+ * The daemon reap path uses the same 24h threshold.
+ */
+export const ZOMBIE_STALE_MS = 24 * 60 * 60 * 1000;
+
+export type SessionStatusCategoryId = "active" | "waiting" | "done" | "failed" | "stopped";
+export type SessionFilterCategoryId = SessionStatusCategoryId | "archived";
+
+export const SESSION_STATUS_CATEGORIES: readonly { id: SessionStatusCategoryId; label: string }[] = [
+  { id: "active", label: "Active" },
+  { id: "waiting", label: "Waiting" },
+  { id: "done", label: "Done" },
+  { id: "failed", label: "Failed" },
+  { id: "stopped", label: "Stopped" },
+];
+
+/**
+ * Map a raw session status to its filter category. SessionStatus values
+ * are provisioning, running, idle, waiting, done, failed, stopped:
+ * waiting, done, failed, and stopped are their own categories, and every
+ * other status (provisioning, running, idle, a publishing-shaped value,
+ * or any future non-terminal status) falls in Active.
+ */
+export function sessionStatusCategory(status: string | null | undefined): SessionStatusCategoryId {
+  if (status === "waiting") return "waiting";
+  if (status === "done") return "done";
+  if (status === "failed") return "failed";
+  if (status === "stopped") return "stopped";
+  return "active";
+}
+
+/** Filter category for a session: Archived when archived, else its status category. */
+export function sessionFilterCategory(s: FilterableSession | null | undefined): SessionFilterCategoryId {
+  if (s && s.archived) return "archived";
+  return sessionStatusCategory(s ? s.status : undefined);
+}
+
+export interface ZombieLikeSession {
+  status?: string | null;
+  live?: boolean;
+  archived?: boolean;
+  last_activity_at?: string | null;
+  created_at?: string | null;
+}
+
+/**
+ * ENC-999 zombie definition: folded status is non-terminal (not done,
+ * failed, or stopped), there is no live handle, and last_activity_at
+ * (falling back to created_at) is older than ZOMBIE_STALE_MS. An
+ * unparseable timestamp cannot prove staleness, so it is not a zombie.
+ */
+export function isZombieSession(
+  s: ZombieLikeSession | null | undefined,
+  now?: number | Date,
+): boolean {
+  if (!s || s.live) return false;
+  if (s.status === "done" || s.status === "failed" || s.status === "stopped") return false;
+  const ms = Date.parse((s.last_activity_at || s.created_at) || "");
+  if (Number.isNaN(ms)) return false;
+  const nowMs = now instanceof Date ? now.getTime() : typeof now === "number" ? now : Date.now();
+  return nowMs - ms > ZOMBIE_STALE_MS;
 }
 
 export interface SessionCounts {
@@ -259,17 +334,30 @@ export function filterSessions<T extends FilterableSession>(
   return sessions.filter((s) => {
     if (!s) return false;
     const isArch = Boolean(s.archived);
-    if (archivedMode === "exclude" && isArch) return false;
-    if (archivedMode === "only" && !isArch) return false;
-
-    if (status === "active") {
-      if (s.status !== "provisioning" && s.status !== "running" && s.status !== "idle" && s.status !== "waiting") {
+    if (Array.isArray(o.categories)) {
+      const includeArchived = o.includeArchived ?? o.categories.includes("archived");
+      const statusCats = o.categories.filter((c) => c !== "archived");
+      const cat = sessionStatusCategory(s.status);
+      if (isArch) {
+        if (!includeArchived) return false;
+        if (statusCats.length > 0 && !statusCats.includes(cat)) return false;
+      } else if (!statusCats.includes(cat)) {
         return false;
       }
-    } else if (status !== "all" && s.status !== status) {
-      return false;
+    } else {
+      if (archivedMode === "exclude" && isArch) return false;
+      if (archivedMode === "only" && !isArch) return false;
+
+      if (status === "active") {
+        if (s.status !== "provisioning" && s.status !== "running" && s.status !== "idle" && s.status !== "waiting") {
+          return false;
+        }
+      } else if (status !== "all" && s.status !== status) {
+        return false;
+      }
     }
 
+    if (Array.isArray(o.environments) && !o.environments.includes(s.environment || "")) return false;
     if (environment !== "all" && (s.environment || "") !== environment) return false;
     if (provider !== "all" && (s.provider || "") !== provider) return false;
     if (kind !== "all" && (s.kind || "run") !== kind) return false;
@@ -295,15 +383,24 @@ export function filterSessions<T extends FilterableSession>(
 
 /**
  * Sort sessions by activity (default), created time, event count, or project name.
+ * opts.direction flips the primary key ("desc" keeps the historical
+ * newest-first for activity/created/events and reverses project A-Z;
+ * "asc" does the opposite). Tie-breaking stays session_id ascending.
  */
-export function sortSessions<T extends FilterableSession>(sessions: readonly T[], sortBy?: string): T[] {
+export function sortSessions<T extends FilterableSession>(
+  sessions: readonly T[],
+  sortBy?: string,
+  opts?: { direction?: "asc" | "desc" },
+): T[] {
+  const dir = opts && opts.direction ? opts.direction : undefined;
   if (sortBy === "created") {
+    const flip = dir === "asc" ? -1 : 1;
     return [...sessions].sort((a, b) => {
       const ta = Date.parse((a && a.created_at) || "");
       const tb = Date.parse((b && b.created_at) || "");
       const av = !Number.isNaN(ta);
       const bv = !Number.isNaN(tb);
-      if (av && bv && ta !== tb) return tb - ta;
+      if (av && bv && ta !== tb) return flip * (tb - ta);
       if (av !== bv) return av ? -1 : 1;
       const sa = String((a && a.session_id) || "");
       const sb = String((b && b.session_id) || "");
@@ -311,10 +408,11 @@ export function sortSessions<T extends FilterableSession>(sessions: readonly T[]
     });
   }
   if (sortBy === "events") {
+    const flip = dir === "asc" ? -1 : 1;
     return [...sessions].sort((a, b) => {
       const ea = typeof a.event_count === "number" ? a.event_count : 0;
       const eb = typeof b.event_count === "number" ? b.event_count : 0;
-      if (ea !== eb) return eb - ea;
+      if (ea !== eb) return flip * (eb - ea);
       const ta = Date.parse((a && (a.last_activity_at || a.created_at)) || "");
       const tb = Date.parse((b && (b.last_activity_at || b.created_at)) || "");
       if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) return tb - ta;
@@ -324,13 +422,27 @@ export function sortSessions<T extends FilterableSession>(sessions: readonly T[]
     });
   }
   if (sortBy === "project") {
+    const flip = dir === "desc" ? -1 : 1;
     return [...sessions].sort((a, b) => {
       const pa = String((a && a.project) || "").toLowerCase();
       const pb = String((b && b.project) || "").toLowerCase();
-      if (pa !== pb) return pa < pb ? -1 : 1;
+      if (pa !== pb) return flip * (pa < pb ? -1 : 1);
       const ta = Date.parse((a && (a.last_activity_at || a.created_at)) || "");
       const tb = Date.parse((b && (b.last_activity_at || b.created_at)) || "");
       if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) return tb - ta;
+      const sa = String((a && a.session_id) || "");
+      const sb = String((b && b.session_id) || "");
+      return sa < sb ? -1 : sa > sb ? 1 : 0;
+    });
+  }
+  if (dir === "asc") {
+    return [...sessions].sort((a, b) => {
+      const ta = Date.parse((a && (a.last_activity_at || a.created_at)) || "");
+      const tb = Date.parse((b && (b.last_activity_at || b.created_at)) || "");
+      const aValid = !Number.isNaN(ta);
+      const bValid = !Number.isNaN(tb);
+      if (aValid && bValid && ta !== tb) return ta - tb;
+      if (aValid !== bValid) return aValid ? -1 : 1;
       const sa = String((a && a.session_id) || "");
       const sb = String((b && b.session_id) || "");
       return sa < sb ? -1 : sa > sb ? 1 : 0;

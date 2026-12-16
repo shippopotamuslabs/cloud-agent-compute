@@ -122,6 +122,8 @@ test("dashboard and login page apply dark/light gospel palette, glass sidebar, p
       ".session-pills",
       ".row-menu-popup",
       ".session-detail-panel",
+      ".session-detail-layout",
+      ".session-detail-rail",
     ]) {
       assert.ok(dashHtml.includes(cls), `sessions/detail CSS includes ${cls}`);
     }
@@ -418,7 +420,8 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     assert.ok(sessLink);
     dom.fireEvent.click(sessLink);
     await dom.flush(25);
-    assert.deepEqual(fetchedPaths, ["/api/sessions/sess-11112222"]);
+    // Detail fetch plus the one-time event-log preload that feeds the rail recent-events tail.
+    assert.deepEqual(fetchedPaths, ["/api/sessions/sess-11112222", "/api/sessions/sess-11112222/events"]);
     assert.equal(navSessions.classList.contains("active"), true);
     assert.equal(sectionTitles().includes("Environments"), false);
     assert.equal(sectionTitles().includes("System"), false);
@@ -523,6 +526,18 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
               last_activity_at: "2026-12-06T10:00:00Z",
               event_count: 2,
             },
+            {
+              session_id: "zombie-4444",
+              kind: "run",
+              status: "running",
+              live: false,
+              archived: false,
+              environment: "android",
+              project: "zombie-proj",
+              provider: "sprites",
+              last_activity_at: "2026-12-01T10:00:00Z",
+              event_count: 3,
+            },
           ],
         };
       }
@@ -562,6 +577,41 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
             ],
             processes: [],
             intent_notes: [],
+          }),
+        };
+      }
+      if (url === "/api/sessions/zombie-4444") {
+        return {
+          ok: true,
+          json: async () => ({
+            session_id: "zombie-4444",
+            kind: "run",
+            status: "running",
+            live: false,
+            archived: false,
+            environment: "android",
+            project: "zombie-proj",
+            provider: "sprites",
+            created_at: "2026-12-01T10:00:00Z",
+            last_activity_at: "2026-12-01T10:05:00Z",
+            event_count: 2,
+            todos: [],
+            messages: [],
+            tool_calls: [],
+            processes: [],
+            intent_notes: [],
+          }),
+        };
+      }
+      if (url === "/api/sessions/zombie-4444/events") {
+        return {
+          ok: true,
+          json: async () => ({
+            session_id: "zombie-4444",
+            events: [
+              { seq: 1, type: "session.created", ts: "2026-12-01T10:00:00Z", payload: {} },
+              { seq: 2, type: "tool_call.started", ts: "2026-12-01T10:05:00Z", payload: {} },
+            ],
           }),
         };
       }
@@ -613,8 +663,14 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     await dom.flush(220);
     assert.equal(dom.win.document.activeElement, searchInput, "search input keeps focus across SSE refresh");
     assert.equal(searchInput.value, "stratum", "search input value preserved");
-    assert.ok(view.getByRole("button", { name: "Waiting (0)" }), "tab counts stay consistent with live SSE");
-    assert.ok(view.getByRole("button", { name: "Done (2)" }), "done tab count increments");
+    assert.equal(view.container.querySelector(".kpi-pill"), null, "filter chip row is gone");
+    assert.equal(view.container.querySelector("#sess-env-filter"), null, "environment select is gone");
+    assert.equal(view.container.querySelector("#sess-prov-filter"), null, "provider select is gone");
+    dom.fireEvent.click(view.getByRole("button", { name: "Filter by status" }));
+    assert.ok(view.getByRole("checkbox", { name: "Waiting (0)" }), "status menu counts stay consistent with live SSE");
+    assert.ok(view.getByRole("checkbox", { name: "Done (1)" }), "done count increments in the status menu (search-respecting counts)");
+    dom.fireEvent.click(view.getByRole("button", { name: "Filter by status" }));
+    assert.equal(view.container.querySelector('[aria-label="Filter by status"]')?.getAttribute("aria-expanded"), "false");
     assert.equal((mainEl.textContent || "").includes("Ship release?"), false, "waiting banner clears");
 
     dom.fireEvent.click(view.getByRole("button", { name: "Clear filters" }));
@@ -626,15 +682,48 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     });
     await dom.flush(220);
 
-    // Click Archived (1) KPI pill shows only old-proj in the table
-    dom.fireEvent.click(view.getByRole("button", { name: "Archived (1)" }));
+    // Zombie row shows honest treatment, never the live tag
+    const mainTextNow = mainEl.textContent || "";
+    assert.ok(mainTextNow.includes("No live VM"), "zombie row is marked as having no live VM");
+    assert.ok(mainTextNow.includes("zombie-proj"));
+
+    // Environment funnel menu lists distinct environments with counts
+    dom.fireEvent.click(view.getByRole("button", { name: "Filter by environment" }));
+    assert.ok(view.getByRole("checkbox", { name: "android (2)" }), "environment menu counts android sessions");
+    assert.ok(view.getByRole("checkbox", { name: "default (2)" }), "environment menu counts default sessions");
+    dom.fireEvent.click(view.getByRole("button", { name: "Filter by environment" }));
+
+    // Archived-only via the status funnel shows only old-proj in the table
+    dom.fireEvent.click(view.getByRole("button", { name: "Filter by status" }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: "Archived (1)" }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: "All" }));
+    dom.fireEvent.click(view.getByRole("button", { name: "Filter by status" }));
     const archTable = view.container.querySelector("table")!;
     assert.ok(archTable);
     assert.ok((archTable.textContent || "").includes("old-proj"));
     assert.equal((archTable.textContent || "").includes("stratum"), false);
 
-    // Switch back to All (2) and trigger Stop via Actions menu -> Confirm stop
-    dom.fireEvent.click(view.getByRole("button", { name: "All (2)" }));
+    // Switch back to all statuses with archived excluded
+    dom.fireEvent.click(view.getByRole("button", { name: "Filter by status" }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: "All" }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: "Archived (1)" }));
+    dom.fireEvent.click(view.getByRole("button", { name: "Filter by status" }));
+    assert.ok((view.container.querySelector("table")?.textContent || "").includes("stratum"), "back to the default view");
+
+    // Project header sorts ascending
+    dom.fireEvent.click(view.getByRole("button", { name: "Sort by project" }));
+    const sortedTable = view.container.querySelector("table")!;
+    assert.ok((sortedTable.textContent || "").indexOf("bloviate") < (sortedTable.textContent || "").indexOf("stratum"), "project sort ascending");
+    dom.fireEvent.click(view.getByRole("button", { name: "Sort by last activity" }));
+
+    // Reap the zombie via its Actions menu -> Confirm reap
+    dom.fireEvent.click(view.getByRole("button", { name: "Actions for session zombie-4" }));
+    dom.fireEvent.click(view.getByRole("menuitem", { name: "Reap" }));
+    dom.fireEvent.click(view.getByRole("button", { name: "Confirm reap" }));
+    await dom.flush(30);
+    assert.ok(posts.includes("/api/sessions/zombie-4444/reap"));
+
+    // Trigger Stop via Actions menu -> Confirm stop
     dom.fireEvent.click(view.getByRole("button", { name: "Actions for session run-live" }));
     dom.fireEvent.click(view.getByRole("menuitem", { name: "Stop" }));
     dom.fireEvent.click(view.getByRole("button", { name: "Confirm stop" }));
@@ -654,6 +743,26 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     dom.fireEvent.click(view.getByRole("button", { name: "Load event log" }));
     await dom.flush(30);
     assert.ok((mainEl.textContent || "").includes("session.created"));
+
+    // Zombie detail: No live VM pill, Reap (not Stop) in the header, rail recent-events tail
+    dom.fireEvent.click(mainEl.querySelector('.breadcrumb a[href="/"]')!);
+    await dom.flush(30);
+    dom.fireEvent.click(view.container.querySelector('a[href="/sessions/zombie-4444"]')!);
+    await dom.flush(30);
+    const zombieHeader = mainEl.querySelector(".session-header")!;
+    assert.ok((zombieHeader.textContent || "").includes("No live VM"), "zombie detail shows the No live VM tag");
+    assert.ok(view.getByRole("button", { name: "Reap session" }), "zombie detail offers Reap session");
+    const buttonLabels = Array.from(view.container.querySelectorAll("button")).map((b) => b.textContent || "");
+    assert.equal(buttonLabels.includes("Stop session"), false, "zombie detail hides Stop session");
+    const zombieRail = mainEl.querySelector(".session-detail-rail")!;
+    assert.ok((zombieRail.textContent || "").includes("tool_call.started"), "rail tail shows the newest event type");
+    dom.fireEvent.click(view.getByRole("link", { name: "Open full event log" }));
+    await dom.flush(30);
+    assert.ok(view.getByRole("button", { name: "Hide event log" }), "rail link opens the full event log");
+    dom.fireEvent.click(view.getByRole("button", { name: "Reap session" }));
+    dom.fireEvent.click(view.getByRole("button", { name: "Confirm reap" }));
+    await dom.flush(30);
+    assert.ok(posts.includes("/api/sessions/zombie-4444/reap"), "detail Reap posts to /reap");
 
     // Quick-jump modal opens, loads sessions & environments, and navigates
     dom.fireEvent.click(view.container.querySelector("#qj-open")!);
@@ -902,7 +1011,7 @@ test("sessions table shows 5 default columns, expandable details, more-vert menu
     const thTexts = Array.from(view.container.querySelectorAll("table.sessions-table thead th")).map((th) =>
       (th.textContent || "").trim(),
     );
-    assert.deepEqual(thTexts, ["Status", "Project", "Environment", "Session", "Last activity", "Actions"]);
+    assert.deepEqual(thTexts, ["Status", "Project", "Environment", "Session", "Last activity↓", "Actions"]);
 
     // Default collapsed rows omit Provider and Event count cells
     const tableTextBefore = view.container.querySelector("table.sessions-table")?.textContent || "";
@@ -987,8 +1096,25 @@ test("sessions table shows 5 default columns, expandable details, more-vert menu
     const headerText = headerEl.textContent || "";
     assert.ok(headerText.includes("Environment: cac-live-test"));
     assert.ok(headerText.includes("Provider: sprites"));
-    // Project name appears once in breadcrumb; environment appears once in Environment: label (2 total, not 3 bare links)
-    assert.equal(headerText.match(/cac-live-test/g)?.length, 2);
+    // Project name appears in breadcrumb, Project: label, and Environment: label (3 total, not bare links)
+    assert.equal(headerText.match(/cac-live-test/g)?.length, 3);
+    assert.ok(headerText.includes("Project: cac-live-test"), "header shows the project field");
+    assert.ok(headerText.includes("Started"), "header shows the start time");
+    assert.ok(headerText.includes("Finished"), "header shows the finish time");
+    assert.ok(headerText.includes("Runtime 10m"), "header shows runtime from created and failure timestamps");
+    assert.ok(view.getByRole("button", { name: "Archive session" }), "terminal detail offers Archive session in the header");
+
+    // Two-column detail layout: timeline main column plus rail with todos, details, vault, recent events
+    assert.ok(mainEl.querySelector(".session-detail-layout"), "renders the detail layout grid");
+    assert.ok(mainEl.querySelector(".session-detail-main"), "renders the timeline main column");
+    const railEl = mainEl.querySelector(".session-detail-rail")!;
+    assert.ok(railEl, "renders the detail rail");
+    const railText = railEl.textContent || "";
+    assert.ok(railText.includes("Todos"), "rail shows todos");
+    assert.ok(railText.includes("Session details"), "rail shows session details");
+    assert.ok(railText.includes("Vault secrets"), "rail shows vault secrets");
+    assert.ok(railText.includes("Recent events"), "rail shows recent events");
+    assert.ok(mainEl.querySelector("#session-event-log"), "full event log section keeps its anchor id");
 
     // Breadcrumb "Sessions" navigates back to "/"
     dom.fireEvent.click(breadcrumb.querySelector('a[href="/"]')!);
