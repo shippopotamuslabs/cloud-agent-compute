@@ -80,6 +80,124 @@ function SidebarIcon({ children }: { children: ReactNode }) {
   );
 }
 
+function SendIcon() {
+  return (
+    <SidebarIcon>
+      <path d="M22 2L11 13" />
+      <path d="M22 2l-7 20-4-9-9-4 20-7Z" />
+    </SidebarIcon>
+  );
+}
+
+function ListIcon() {
+  return (
+    <SidebarIcon>
+      <path d="M8 6h13M8 12h13M8 18h13" />
+      <circle cx="4" cy="6" r="1" fill="currentColor" stroke="none" />
+      <circle cx="4" cy="12" r="1" fill="currentColor" stroke="none" />
+      <circle cx="4" cy="18" r="1" fill="currentColor" stroke="none" />
+    </SidebarIcon>
+  );
+}
+
+function CubeIcon() {
+  return (
+    <SidebarIcon>
+      <path d="M12 3 20 7.5v9L12 21l-8-4.5v-9L12 3Z" />
+      <path d="m4 7.5 8 4.5 8-4.5M12 12v9" />
+    </SidebarIcon>
+  );
+}
+
+function SearchIcon() {
+  return (
+    <SidebarIcon>
+      <circle cx="11" cy="11" r="8" />
+      <path d="m21 21-4.35-4.35" />
+    </SidebarIcon>
+  );
+}
+
+function GearIcon() {
+  return (
+    <SidebarIcon>
+      <circle cx="12" cy="12" r="3.2" />
+      <path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1" />
+    </SidebarIcon>
+  );
+}
+
+function ShieldIcon() {
+  return (
+    <SidebarIcon>
+      <path d="M12 3l7 3v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V6l7-3Z" />
+    </SidebarIcon>
+  );
+}
+
+function AccountIcon() {
+  return (
+    <SidebarIcon>
+      <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+      <circle cx="12" cy="7" r="4" />
+    </SidebarIcon>
+  );
+}
+
+function KeyIcon() {
+  return (
+    <SidebarIcon>
+      <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4" />
+    </SidebarIcon>
+  );
+}
+
+function OverviewIcon() {
+  return (
+    <SidebarIcon>
+      <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" />
+    </SidebarIcon>
+  );
+}
+
+function HooksIcon() {
+  return (
+    <SidebarIcon>
+      <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+      <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+    </SidebarIcon>
+  );
+}
+
+function StorageIcon() {
+  return (
+    <SidebarIcon>
+      <ellipse cx="12" cy="5" rx="8" ry="3" />
+      <path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5" />
+      <path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3" />
+    </SidebarIcon>
+  );
+}
+
+function ThemeIcon() {
+  return (
+    <SidebarIcon>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" stroke="none" />
+    </SidebarIcon>
+  );
+}
+
+function ExitIcon() {
+  return (
+    <SidebarIcon>
+      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+      <path d="M16 17l5-5-5-5" />
+      <path d="M21 12H9" />
+    </SidebarIcon>
+  );
+}
+
 export interface SidebarProps {
   route: DashboardRoute;
   accountKind: "tenant" | "operator" | null;
@@ -116,6 +234,7 @@ export function Sidebar({
   const isTokens = route.page === "tokens";
   const isAccount = route.page === "account";
   const isAdmin = route.page === "admin";
+  const settingsActive = isSys || isTokens || isAccount || isAdmin;
   const showSystem = accountKind !== "tenant";
   const showAdmin = accountKind === "operator";
 
@@ -127,11 +246,12 @@ export function Sidebar({
 
   const [collapsedSections, setCollapsedSections] = useState<string[]>(() => readCollapsedSections());
 
-  const sectionExpanded = (id: string, belongsToRoute: boolean) =>
-    belongsToRoute || !collapsedSections.includes(id);
+  const sectionExpanded = (id: string) => !collapsedSections.includes(id);
 
-  const toggleSection = (id: string, belongsToRoute: boolean) => {
-    const expanded = sectionExpanded(id, belongsToRoute);
+  const sessionsExpanded = sectionExpanded("sessions");
+
+  const toggleSection = (id: string) => {
+    const expanded = sectionExpanded(id);
     setCollapsedSections((prev) => {
       const next = expanded
         ? prev.includes(id)
@@ -143,23 +263,31 @@ export function Sidebar({
     });
   };
 
-  const renderSectionToggle = (id: string, label: string, belongsToRoute: boolean) => {
-    const expanded = sectionExpanded(id, belongsToRoute);
-    return (
-      <button
-        type="button"
-        className="sidebar-section-toggle"
-        data-section={id}
-        aria-expanded={expanded}
-        aria-label={`${expanded ? "Collapse" : "Expand"} ${label} section`}
-        onClick={() => toggleSection(id, belongsToRoute)}
-      >
-        <span className={`sidebar-section-chevron${expanded ? " is-open" : ""}`} aria-hidden="true">
-          ›
-        </span>
-      </button>
-    );
-  };
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsWrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setSettingsOpen(false);
+  }, [route]);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      const wrap = settingsWrapRef.current;
+      if (wrap && e.target instanceof Node && !wrap.contains(e.target)) {
+        setSettingsOpen(false);
+      }
+    };
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setSettingsOpen(false);
+    };
+    document.addEventListener("click", onDocClick);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("click", onDocClick);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [settingsOpen]);
 
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => readSidebarWidth());
   const [isDragging, setIsDragging] = useState(false);
@@ -231,7 +359,10 @@ export function Sidebar({
       <div className="sidebar-head">
         <div className="sidebar-brand">
           <span className="brand">CAC</span>
-          <span className="sub sidebar-label-text">Session log</span>
+          <span className={liveClass} id="live" aria-live="polite" title={liveText}>
+            <span className="live-dot" aria-hidden="true" />
+            <span id="live-text">{liveText}</span>
+          </span>
         </div>
         <button
           type="button"
@@ -247,229 +378,224 @@ export function Sidebar({
         </button>
       </div>
       <nav id="sidebar-nav" className="sidebar-nav" aria-label="Primary">
-        <div
-          className={`sidebar-group-item sidebar-group-item-sessions${sectionExpanded("sessions", isSessions) ? "" : " is-section-collapsed"}`}
+        <a
+          id="nav-envs"
+          href="/environments"
+          className={`sidebar-group${isEnvs ? " active" : ""}`}
+          aria-label="Environments"
+          title="Environments"
+          aria-current={isEnvs ? "page" : undefined}
         >
-          <div className="sidebar-group-head">
-            <a
-              id="nav-sessions"
-              href="/"
-              className={`sidebar-group${isSessions ? " active" : ""}`}
-              aria-label="Sessions"
-              title="Sessions"
-              aria-current={isSessions ? "page" : undefined}
-            >
-              <SidebarIcon>
-                <path d="M8 6h13M8 12h13M8 18h13" />
-                <circle cx="4" cy="6" r="1" fill="currentColor" stroke="none" />
-                <circle cx="4" cy="12" r="1" fill="currentColor" stroke="none" />
-                <circle cx="4" cy="18" r="1" fill="currentColor" stroke="none" />
-              </SidebarIcon>
-              <span className="sidebar-label-text">Sessions</span>
-              <span
-                id="nav-badge-sessions"
-                className="nav-badge"
-                hidden={badges.sessionsWaiting <= 0}
-              >
-                {badges.sessionsWaiting > 0 ? String(badges.sessionsWaiting) : ""}
-              </span>
-            </a>
-            {renderSectionToggle("sessions", "Sessions", isSessions)}
-          </div>
-          {sectionExpanded("sessions", isSessions) && (
-            <SessionTree route={route} refreshTick={refreshTick} />
-          )}
-        </div>
-        <div className="sidebar-group-item">
-          <div className="sidebar-group-head">
-            <a
-              id="nav-envs"
-              href="/environments"
-              className={`sidebar-group${isEnvs ? " active" : ""}`}
-              aria-label="Environments"
-              title="Environments"
-              aria-current={isEnvs ? "page" : undefined}
-            >
-              <SidebarIcon>
-                <path d="M12 3 20 7.5v9L12 21l-8-4.5v-9L12 3Z" />
-                <path d="m4 7.5 8 4.5 8-4.5M12 12v9" />
-              </SidebarIcon>
-              <span className="sidebar-label-text">Environments</span>
-              <span
-                id="nav-badge-envs"
-                className="nav-badge"
-                hidden={badges.envsPending <= 0}
-              >
-                {badges.envsPending > 0 ? String(badges.envsPending) : ""}
-              </span>
-            </a>
-            {renderSectionToggle("environments", "Environments", isEnvs)}
-          </div>
-          {sectionExpanded("environments", isEnvs) && <div className="sidebar-subgroups" />}
-        </div>
-        {showSystem && (
-          <div className="sidebar-group-item">
-            <div className="sidebar-group-head">
-              <a
-                id="nav-system"
-                href="/system"
-                className={`sidebar-group${isSys ? " active" : ""}`}
-                aria-label="System"
-                title="System"
-              >
-                <SidebarIcon>
-                  <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" />
-                </SidebarIcon>
-                <span className="sidebar-label-text">System</span>
-                <span
-                  id="nav-badge-system"
-                  className="nav-badge danger"
-                  hidden={badges.systemDlq <= 0}
-                >
-                  {badges.systemDlq > 0 ? String(badges.systemDlq) : ""}
-                </span>
-              </a>
-              {renderSectionToggle("system", "System", isSys)}
-            </div>
-            {sectionExpanded("system", isSys) && (
-              <div className="sidebar-subgroups">
-              <a
-                id="nav-system-overview"
-                href="/system"
-                className={`sidebar-subgroup${route.page === "system" ? " active" : ""}`}
-                aria-current={route.page === "system" ? "page" : undefined}
-              >
-                <span className="sidebar-label-text">Overview</span>
-              </a>
-              <a
-                id="nav-system-hooks"
-                href="/system/hooks"
-                className={`sidebar-subgroup${route.page === "system_hooks" ? " active" : ""}`}
-                aria-current={route.page === "system_hooks" ? "page" : undefined}
-              >
-                <span className="sidebar-label-text">Hooks</span>
-              </a>
-              <a
-                id="nav-system-storage"
-                href="/system/storage"
-                className={`sidebar-subgroup${route.page === "system_storage" ? " active" : ""}`}
-                aria-current={route.page === "system_storage" ? "page" : undefined}
-              >
-                <span className="sidebar-label-text">Storage</span>
-              </a>
-              </div>
-            )}
-          </div>
-        )}
-        {showAdmin && (
-          <div className="sidebar-group-item">
-            <div className="sidebar-group-head">
-              <a
-                id="nav-admin"
-                href="/admin"
-                className={`sidebar-group${isAdmin ? " active" : ""}`}
-                aria-label="Admin"
-                title="Admin"
-                aria-current={isAdmin ? "page" : undefined}
-              >
-                <SidebarIcon>
-                  <path d="M12 3l7 3v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V6l7-3Z" />
-                </SidebarIcon>
-                <span className="sidebar-label-text">Admin</span>
-              </a>
-              {renderSectionToggle("admin", "Admin", isAdmin)}
-            </div>
-            {sectionExpanded("admin", isAdmin) && <div className="sidebar-subgroups" />}
-          </div>
-        )}
-        <div className="sidebar-group-item">
-          <div className="sidebar-group-head">
-            <a
-              id="nav-tokens"
-              href="/tokens"
-              className={`sidebar-group${isTokens ? " active" : ""}`}
-              aria-label="Tokens"
-              title="Tokens"
-              aria-current={isTokens ? "page" : undefined}
-            >
-              <SidebarIcon>
-                <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4" />
-              </SidebarIcon>
-              <span className="sidebar-label-text">Tokens</span>
-            </a>
-            {renderSectionToggle("tokens", "Tokens", isTokens)}
-          </div>
-          {sectionExpanded("tokens", isTokens) && <div className="sidebar-subgroups" />}
-        </div>
-        <div className="sidebar-group-item">
-          <div className="sidebar-group-head">
-            <a
-              id="nav-account"
-              href="/account"
-              className={`sidebar-group${isAccount ? " active" : ""}`}
-              aria-label="Account"
-              title="Account"
-              aria-current={isAccount ? "page" : undefined}
-            >
-              <SidebarIcon>
-                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
-                <circle cx="12" cy="7" r="4" />
-              </SidebarIcon>
-              <span className="sidebar-label-text">Account</span>
-            </a>
-            {renderSectionToggle("account", "Account", isAccount)}
-          </div>
-          {sectionExpanded("account", isAccount) && <div className="sidebar-subgroups" />}
-        </div>
-      </nav>
-      <div className="sidebar-footer">
+          <CubeIcon />
+          <span className="sidebar-label-text">Environments</span>
+          <span id="nav-badge-envs" className="nav-badge" hidden={badges.envsPending <= 0}>
+            {badges.envsPending > 0 ? String(badges.envsPending) : ""}
+          </span>
+        </a>
         <button
           type="button"
           id="qj-open"
-          className="btn-ghost btn-sm sidebar-footer-btn"
+          className="sidebar-group sidebar-action-row"
           title="Quick jump (Ctrl+K)"
           aria-label="Search"
           onClick={onOpenQuickJump}
         >
+          <SearchIcon />
           <span className="sidebar-label-text">Search</span>
-          <SidebarIcon>
-            <circle cx="11" cy="11" r="8" />
-            <path d="m21 21-4.35-4.35" />
-          </SidebarIcon>
+          <span className="sidebar-shortcut-hint sidebar-label-text" aria-hidden="true">
+            Ctrl+K
+          </span>
         </button>
+        {collapsed ? (
+          <a
+            id="nav-sessions"
+            href="/"
+            className={`sidebar-group${isSessions ? " active" : ""}`}
+            aria-label="Sessions"
+            title="Sessions"
+            aria-label="Dashboard"
+            aria-current={isSessions ? "page" : undefined}
+          >
+            <ListIcon />
+            <span className="sidebar-label-text">Dashboard</span>
+          </a>
+        ) : (
+          <div
+            className={`sidebar-group-item-sessions${sessionsExpanded ? "" : " is-section-collapsed"}`}
+          >
+            <button
+              type="button"
+              className="sidebar-section-caption"
+              data-section="sessions"
+              aria-expanded={sessionsExpanded}
+              aria-label={`${sessionsExpanded ? "Collapse" : "Expand"} Sessions section`}
+              onClick={() => toggleSection("sessions")}
+            >
+              <SendIcon />
+              <span className="sidebar-label-text">Sessions</span>
+              <span
+                className={`sidebar-section-caption-chevron${sessionsExpanded ? " is-open" : ""}`}
+                aria-hidden="true"
+              >
+                ›
+              </span>
+            </button>
+            {sessionsExpanded && (
+              <>
+                <a
+                  id="nav-sessions"
+                  href="/"
+                  className={`sidebar-all-sessions${route.page === "sessions" ? " active" : ""}`}
+                  aria-current={route.page === "sessions" ? "page" : undefined}
+                  aria-label="Sessions"
+                  title="Sessions"
+                >
+                  <ListIcon />
+                  <span className="sidebar-label-text">Dashboard</span>
+                  <span
+                    id="nav-badge-sessions"
+                    className="nav-badge"
+                    hidden={badges.sessionsWaiting <= 0}
+                  >
+                    {badges.sessionsWaiting > 0 ? String(badges.sessionsWaiting) : ""}
+                  </span>
+                </a>
+                <SessionTree route={route} refreshTick={refreshTick} />
+              </>
+            )}
+          </div>
+        )}
+      </nav>
+      <div className="sidebar-settings-wrap" ref={settingsWrapRef}>
+        {settingsOpen && (
+          <div className="sidebar-settings-menu" role="menu" aria-label="Settings">
+            {showSystem && (
+              <>
+                <div className="sidebar-settings-caption">System</div>
+                <a
+                  id="nav-system-overview"
+                  href="/system"
+                  role="menuitem"
+                  className={`sidebar-settings-item${route.page === "system" ? " active" : ""}`}
+                  aria-current={route.page === "system" ? "page" : undefined}
+                >
+                  <OverviewIcon />
+                  <span className="sidebar-settings-item-label">Overview</span>
+                </a>
+                <a
+                  id="nav-system-hooks"
+                  href="/system/hooks"
+                  role="menuitem"
+                  className={`sidebar-settings-item${route.page === "system_hooks" ? " active" : ""}`}
+                  aria-current={route.page === "system_hooks" ? "page" : undefined}
+                >
+                  <HooksIcon />
+                  <span className="sidebar-settings-item-label">Hooks</span>
+                </a>
+                <a
+                  id="nav-system-storage"
+                  href="/system/storage"
+                  role="menuitem"
+                  className={`sidebar-settings-item${route.page === "system_storage" ? " active" : ""}`}
+                  aria-current={route.page === "system_storage" ? "page" : undefined}
+                >
+                  <StorageIcon />
+                  <span className="sidebar-settings-item-label">Storage</span>
+                </a>
+                <div className="sidebar-settings-divider" role="separator" />
+              </>
+            )}
+            {showAdmin && (
+              <a
+                id="nav-admin"
+                href="/admin"
+                role="menuitem"
+                className={`sidebar-settings-item${isAdmin ? " active" : ""}`}
+                aria-current={isAdmin ? "page" : undefined}
+                aria-label="Admin"
+                title="Admin"
+              >
+                <ShieldIcon />
+                <span className="sidebar-settings-item-label">Admin</span>
+              </a>
+            )}
+            <a
+              id="nav-account"
+              href="/account"
+              role="menuitem"
+              className={`sidebar-settings-item${isAccount ? " active" : ""}`}
+              aria-current={isAccount ? "page" : undefined}
+              aria-label="Account"
+              title="Account"
+            >
+              <AccountIcon />
+              <span className="sidebar-settings-item-label">Account</span>
+            </a>
+            <a
+              id="nav-tokens"
+              href="/tokens"
+              role="menuitem"
+              className={`sidebar-settings-item${isTokens ? " active" : ""}`}
+              aria-current={isTokens ? "page" : undefined}
+              aria-label="Tokens"
+              title="Tokens"
+            >
+              <KeyIcon />
+              <span className="sidebar-settings-item-label">Tokens</span>
+            </a>
+            <div className="sidebar-settings-divider" role="separator" />
+            <button
+              type="button"
+              id="theme-toggle"
+              role="menuitem"
+              className="sidebar-settings-item"
+              aria-label={themeLabel}
+              onClick={onCycleTheme}
+            >
+              <ThemeIcon />
+              <span className="sidebar-settings-item-label">{themeLabel}</span>
+            </button>
+            {hashMode && (
+              <>
+                <div className="sidebar-settings-divider" role="separator" />
+                <form method="post" action="/logout" className="sidebar-settings-signout-form">
+                <button
+                  type="submit"
+                  role="menuitem"
+                  className="sidebar-settings-item"
+                  aria-label="Sign out"
+                >
+                  <ExitIcon />
+                  <span className="sidebar-settings-item-label">Sign out</span>
+                </button>
+                </form>
+              </>
+            )}
+          </div>
+        )}
         <button
           type="button"
-          id="theme-toggle"
-          className="btn-ghost btn-sm sidebar-footer-btn"
-          title="Switch color theme"
-          aria-label={themeLabel}
-          onClick={onCycleTheme}
+          id="nav-settings"
+          className={`sidebar-group sidebar-action-row sidebar-settings-btn${settingsActive ? " active" : ""}`}
+          aria-haspopup="menu"
+          aria-expanded={settingsOpen}
+          onClick={() => setSettingsOpen((prev) => !prev)}
         >
-          <span className="sidebar-label-text">{themeLabel}</span>
-          <SidebarIcon>
-            <circle cx="12" cy="12" r="9" />
-            <path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" stroke="none" />
-          </SidebarIcon>
-        </button>
-        <span className={liveClass} id="live" aria-live="polite" title={liveText}>
-          <span className="live-dot" aria-hidden="true" />
-          <span id="live-text">{liveText}</span>
-        </span>
-        {hashMode && (
-          <form method="post" action="/logout" className="logout-form">
-            <button
-              type="submit"
-              className="btn-ghost btn-sm sidebar-footer-btn"
-              aria-label="Sign out"
+          <GearIcon />
+          <span className="sidebar-label-text">Settings</span>
+          {showSystem && (
+            <span
+              id="nav-badge-system"
+              className="nav-badge danger"
+              hidden={badges.systemDlq <= 0}
             >
-              <span className="sidebar-label-text">Sign out</span>
-              <SidebarIcon>
-                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-                <path d="m16 17 5-5-5-5M21 12H9" />
-              </SidebarIcon>
-            </button>
-          </form>
-        )}
+              {badges.systemDlq > 0 ? String(badges.systemDlq) : ""}
+            </span>
+          )}
+          <span className="sidebar-settings-caret sidebar-label-text" aria-hidden="true">
+            ›
+          </span>
+        </button>
       </div>
       <div
         className={`sidebar-resize-handle${isDragging ? " is-dragging" : ""}`}
@@ -487,3 +613,5 @@ export function Sidebar({
     </aside>
   );
 }
+
+

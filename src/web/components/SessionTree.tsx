@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  formatRelativeTime,
   groupSessionsForTree,
   isZombieSession,
   type DashboardRoute,
@@ -66,8 +67,17 @@ export interface SessionTreeProps {
   refreshTick: number;
 }
 
+const SKEL_FOLDERS: readonly { label: number; rows: readonly number[] }[] = [
+  { label: 118, rows: [76, 64, 84] },
+  { label: 96, rows: [72, 88] },
+  { label: 132, rows: [80, 68, 76] },
+  { label: 104, rows: [70, 92, 66] },
+  { label: 124, rows: [84, 72] },
+];
+
 export function SessionTree({ route, refreshTick }: SessionTreeProps) {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [loading, setLoading] = useState(true);
   const [groupBy, setGroupBy] = useState<SessionTreeGroupBy>(() => readGroupBy());
   const [showArchived, setShowArchived] = useState<boolean>(() => readShowArchived());
   const [collapsedKeys, setCollapsedKeys] = useState<string[]>(() => readCollapsedKeys());
@@ -76,6 +86,7 @@ export function SessionTree({ route, refreshTick }: SessionTreeProps) {
 
   useEffect(() => {
     let active = true;
+    setLoading(true);
     void api<SessionSummary[]>("/api/sessions")
       .then((res) => {
         if (active) {
@@ -89,10 +100,14 @@ export function SessionTree({ route, refreshTick }: SessionTreeProps) {
                 )
               : [],
           );
+          setLoading(false);
         }
       })
       .catch(() => {
-        if (active) setSessions([]);
+        if (active) {
+          setSessions([]);
+          setLoading(false);
+        }
       });
     return () => {
       active = false;
@@ -127,7 +142,8 @@ export function SessionTree({ route, refreshTick }: SessionTreeProps) {
   );
   const collapsedSet = useMemo(() => new Set(collapsedKeys), [collapsedKeys]);
 
-  if (sessions.length === 0) return null;
+  const showSkeleton = loading && sessions.length === 0;
+  if (sessions.length === 0 && !loading) return null;
 
   const selectGroupBy = (next: SessionTreeGroupBy) => {
     setGroupBy(next);
@@ -158,6 +174,7 @@ export function SessionTree({ route, refreshTick }: SessionTreeProps) {
     const isActive =
       route.page === "session_detail" && route.sessionId === sess.session_id;
     const shortId = `${sess.session_id.slice(0, 8)}…`;
+    const relativeTime = formatRelativeTime(sess.last_activity_at || sess.created_at, nowMs);
     return (
       <a
         key={sess.session_id}
@@ -172,6 +189,7 @@ export function SessionTree({ route, refreshTick }: SessionTreeProps) {
         />
         <span className="mono sidebar-tree-id">{shortId}</span>
         {zombie && <span className="sidebar-tree-zombie">No live VM</span>}
+        {relativeTime && <span className="sidebar-tree-time">{relativeTime}</span>}
       </a>
     );
   };
@@ -233,8 +251,33 @@ export function SessionTree({ route, refreshTick }: SessionTreeProps) {
           </div>
         )}
       </div>
-      <div className="sidebar-tree-scroll">
-        {groupBy === "none"
+      <div className="sidebar-tree-scroll" aria-busy={showSkeleton || undefined}>
+        {showSkeleton ? (
+          <div className="sidebar-tree-skel" aria-hidden="true">
+            {SKEL_FOLDERS.map((folder, fi) => (
+              <div key={fi} className="sidebar-tree-skel-folder">
+                <div className="sidebar-tree-skel-head">
+                  <span className="sidebar-tree-skel-bar sidebar-tree-skel-chevron" />
+                  <span
+                    className="sidebar-tree-skel-bar sidebar-tree-skel-label"
+                    style={{ width: folder.label }}
+                  />
+                  <span className="sidebar-tree-skel-bar sidebar-tree-skel-count" />
+                </div>
+                {folder.rows.map((width, ri) => (
+                  <div key={ri} className="sidebar-tree-skel-row">
+                    <span className="sidebar-tree-skel-bar sidebar-tree-skel-dot" />
+                    <span
+                      className="sidebar-tree-skel-bar sidebar-tree-skel-id"
+                      style={{ width }}
+                    />
+                    <span className="sidebar-tree-skel-bar sidebar-tree-skel-time" />
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
+        ) : groupBy === "none"
           ? groups.flatMap((g) => g.sessions.map(renderRow))
           : groups.map((g) => {
               const folderKey = `${groupBy}:${g.key}`;

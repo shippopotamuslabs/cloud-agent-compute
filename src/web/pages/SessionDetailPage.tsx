@@ -249,7 +249,7 @@ export function SessionDetailPage({
     <>
       <div className="session-detail-topbar">
         <a className="session-detail-back" href="/">
-          ← All sessions
+          ← Dashboard
         </a>
       </div>
       <div className="session-header">
