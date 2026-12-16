@@ -255,6 +255,56 @@ test("account804 system gate: tenant 404 byte-identical to unknown route; operat
   }
 });
 
+test("account804 vault bind gate: tenant bind/unbind 404 byte-identical to unknown route, no event folded", { timeout: 60_000 }, async () => {
+  const h = await makeHarness(fakeGate("entitled"));
+  try {
+    h.daemon.store.upsertEnvironment("tenant-a", "shared", "local");
+
+    const unknownTenant = await fetch(h.base + "/api/definitely-not-a-route-enc804", { headers: h.asA });
+    const unknownTenantBody = await unknownTenant.text();
+    assert.equal(unknownTenant.status, 404);
+
+    for (const action of ["bind", "unbind"]) {
+      const res = await fetch(`${h.base}/api/environments/shared/vault-secrets/${action}`, {
+        method: "POST",
+        headers: { ...h.asA, "content-type": "application/json" },
+        body: JSON.stringify({ secret_name: "CAC_VAULT_ALPHA" }),
+      });
+      const body = await res.text();
+      assert.equal(res.status, 404, `tenant ${action} reads as absent`);
+      assert.equal(body, unknownTenantBody, `tenant ${action} answer is byte-identical to an unknown route`);
+      assert.equal(body, JSON.stringify({ error: "not found" }));
+    }
+
+    // The gate answers before the body is read: even a malformed body 404s.
+    const malformed = await fetch(`${h.base}/api/environments/shared/vault-secrets/bind`, {
+      method: "POST",
+      headers: { ...h.asA, "content-type": "application/json" },
+      body: "not json",
+    });
+    assert.equal(malformed.status, 404);
+    assert.equal(await malformed.text(), unknownTenantBody);
+
+    // No env.secret_bound (or unbound) event was folded for the tenant env.
+    assert.deepEqual(h.daemon.store.foldEnvironmentState("tenant-a", "shared")?.vault_secrets, []);
+    assert.equal(
+      h.daemon.store.getEnvironmentEvents("tenant-a").filter((e) => e.type === "env.secret_bound" || e.type === "env.secret_unbound").length,
+      0,
+    );
+
+    // Wake-token domain unchanged on the bind route: still 401.
+    const wakeRes = await fetch(`${h.base}/api/environments/shared/vault-secrets/bind`, {
+      method: "POST",
+      headers: { ...h.asWake, "content-type": "application/json" },
+      body: JSON.stringify({ secret_name: "CAC_VAULT_ALPHA" }),
+    });
+    assert.equal(wakeRes.status, 401, "wake token on the vault bind route stays 401");
+    await wakeRes.text();
+  } finally {
+    await cleanup(h);
+  }
+});
+
 test("account804 account route: tenant verdicts and operator shape", { timeout: 60_000 }, async () => {
   // Entitled tenant via stubbed client; identity stays inside its own tenant.
   const entitled = await makeHarness(fakeGate("entitled"));

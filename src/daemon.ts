@@ -45,7 +45,7 @@ import {
 } from "./mcp-tokens.js";
 import type { McpTokenSummary } from "./store.js";
 import { EntitlementGate, type EntitlementStatus } from "./entitlement.js";
-import { type Principal } from "./principal.js";
+import { isOperatorPrincipal, type Principal } from "./principal.js";
 import type { BootstrapFile, ComputeProvider, ProviderSession } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
 import { SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
@@ -307,7 +307,7 @@ export class Daemon {
     kind: "tenant" | "operator";
     entitlement: EntitlementStatus;
   }> {
-    if (principal.kind === "owner-breakglass") {
+    if (isOperatorPrincipal(principal)) {
       return { tenantId: principal.tenantId, kind: "operator", entitlement: "operator" };
     }
     return {
@@ -1379,13 +1379,13 @@ export class Daemon {
     // The available-name catalog is operator-global daemon configuration
     // (ENC-804 route audit): owner break-glass sees the full catalog,
     // tenant principals see their own bindings only (folded per tenant).
-    if (state) state.vault_secret_names = principal.kind === "owner-breakglass" ? this.listVaultSecretNames() : [];
+    if (state) state.vault_secret_names = isOperatorPrincipal(principal) ? this.listVaultSecretNames() : [];
     return state;
   }
 
   listEnvironmentStates(principal: Principal): EnvironmentState[] {
     const tenantId = principal.tenantId;
-    const names = principal.kind === "owner-breakglass" ? this.listVaultSecretNames() : [];
+    const names = isOperatorPrincipal(principal) ? this.listVaultSecretNames() : [];
     return this.store.listEnvironmentStates(tenantId).map((s) => {
       s.vault_secret_names = names;
       return s;
@@ -1414,6 +1414,13 @@ export class Daemon {
     bound: boolean,
     principal: Principal,
   ): Promise<{ environment: string; secret_name: string; bound: boolean; changed: boolean }> {
+    // Operator-only until per-tenant vault scoping lands (ENC-807, the
+    // ticket that reopens vault binding per tenant). Checked before any
+    // name or value check, so the rejection confirms nothing about any
+    // secret name or value and no existence oracle exists at this layer.
+    if (!isOperatorPrincipal(principal)) {
+      throw new VaultValidationError("vault bindings are operator-managed");
+    }
     const tenantId = principal.tenantId;
     const envState = this.store.foldEnvironmentState(tenantId, environment);
     if (!envState) throw new Error(`unknown environment ${environment}`);
@@ -1587,7 +1594,16 @@ export class Daemon {
       github_installation_token: null,
       unavailable: [],
     };
+    // Operator-only delivery until per-tenant vault scoping lands
+    // (ENC-807, the ticket that reopens vault delivery per tenant):
+    // a non-owner tenant receives no operator vault values and no
+    // minted GitHub token, whatever bindings its environment carries.
+    const operatorDelivery = tenantId === this.tenantId;
     for (const name of bound) {
+      if (!operatorDelivery) {
+        result.unavailable.push({ name, reason: "vault delivery is operator-managed" });
+        continue;
+      }
       if (name === GITHUB_APP_KEY_SECRET) {
         result.github_installation_token = await this.mintGitHubTokenFor(environment, record.project, result);
         continue;
