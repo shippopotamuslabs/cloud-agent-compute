@@ -5,14 +5,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createSign, generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
-import { Daemon } from "../src/daemon.js";
-import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
-import { hashPassword } from "../src/password.js";
-import { FirebaseIdTokenVerifier, type FirebaseJwk } from "../src/firebase-auth.js";
+import { randomUUID } from "node:crypto";
+import type { Daemon } from "../src/daemon.js";
 import { tenantPrincipal } from "../src/principal.js";
 import {
   EntitlementGate,
@@ -20,86 +14,23 @@ import {
   type EntitlementResult,
 } from "../src/entitlement.js";
 import type { SessionEvent } from "../src/types.js";
-
-const PROJECT = "enclave-497101";
-const KID = "test-kid";
-const OWNER_TENANT = "owner-tenant";
-const PASSWORD = "owner-password-123";
-const WAKE_TOKEN = "wake-machine-token-abc";
-
-const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-const jwk: FirebaseJwk = {
-  ...(publicKey.export({ format: "jwk", type: "public" }) as unknown as FirebaseJwk),
-  kid: KID,
-};
-
-function b64url(value: string): string {
-  return Buffer.from(value, "utf8").toString("base64url");
-}
-
-function makeToken(sub: string, opts: { key?: KeyObject } = {}): string {
-  const nowS = Math.floor(Date.now() / 1000);
-  const header = { alg: "RS256", typ: "JWT", kid: KID };
-  const payload = {
-    sub,
-    iss: `https://securetoken.google.com/${PROJECT}`,
-    aud: PROJECT,
-    exp: nowS + 3600,
-    iat: nowS - 10,
-  };
-  const input = `${b64url(JSON.stringify(header))}.${b64url(JSON.stringify(payload))}`;
-  const signer = createSign("RSA-SHA256");
-  signer.update(input, "ascii");
-  return `${input}.${signer.sign(opts.key ?? privateKey).toString("base64url")}`;
-}
-
-interface Harness {
-  daemon: Daemon;
-  dataDir: string;
-  dash: RunningDashboard;
-  base: string;
-  asA: { authorization: string };
-  asB: { authorization: string };
-  asOwner: { authorization: string };
-  asWake: { authorization: string };
-}
+import { TEST_OWNER_TENANT as OWNER_TENANT } from "./helpers/firebase-auth.js";
+import {
+  cleanupTestHarness,
+  makeTestHarness,
+  type TestDashboardHarness as Harness,
+} from "./helpers/dashboard-harness.js";
 
 async function makeHarness(gate: EntitlementGate): Promise<Harness> {
-  const dataDir = mkdtempSync(join(tmpdir(), "cac-account804-"));
-  const daemon = new Daemon({
-    dataDir,
+  return makeTestHarness({
+    dataDirPrefix: "cac-account804-",
     tenantId: OWNER_TENANT,
-    entitlementGate: gate,
+    gate,
     vaultEnv: { CAC_VAULT_ALPHA: "alpha-value" },
   });
-  daemon.start();
-  const verifier = new FirebaseIdTokenVerifier({
-    projectId: PROJECT,
-    fetchJwks: async () => ({ keys: [jwk], maxAgeSec: 3600 }),
-  });
-  const dash = await startDashboard(daemon, {
-    passwordHash: await hashPassword(PASSWORD),
-    wakeToken: WAKE_TOKEN,
-    port: 0,
-    firebaseVerifier: verifier,
-  });
-  return {
-    daemon,
-    dataDir,
-    dash,
-    base: `http://127.0.0.1:${dash.port}`,
-    asA: { authorization: `Bearer ${makeToken("tenant-a")}` },
-    asB: { authorization: `Bearer ${makeToken("tenant-b")}` },
-    asOwner: { authorization: `Bearer ${PASSWORD}` },
-    asWake: { authorization: `Bearer ${WAKE_TOKEN}` },
-  };
 }
 
-async function cleanup(h: Harness): Promise<void> {
-  await h.dash.close();
-  await h.daemon.shutdown();
-  rmSync(h.dataDir, { recursive: true, force: true });
-}
+const cleanup = cleanupTestHarness;
 
 function fakeGate(answer: EntitlementResult): EntitlementGate {
   const client: EntitlementClient = { check: async () => answer };

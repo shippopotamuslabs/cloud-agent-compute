@@ -9,46 +9,24 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSign, generateKeyPairSync, type KeyObject } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { Daemon } from "../src/daemon.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { hashPassword } from "../src/password.js";
-import { FirebaseIdTokenVerifier, type FirebaseJwk } from "../src/firebase-auth.js";
+import {
+  TEST_PASSWORD as PASSWORD,
+  TEST_WAKE_TOKEN as WAKE_TOKEN,
+  makeTestVerifier,
+  makeTokenWithClaims,
+  testJwk,
+} from "./helpers/firebase-auth.js";
 
-const PROJECT = "enclave-497101";
-const KID = "test-kid";
 const UID = "uid-tenant-1";
-const PASSWORD = "owner-password-123";
-const WAKE_TOKEN = "wake-machine-token-abc";
 const MCP_TOKEN = "test-mcp-credential";
 
-const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-const jwk: FirebaseJwk = {
-  ...(publicKey.export({ format: "jwk", type: "public" }) as unknown as FirebaseJwk),
-  kid: KID,
-};
-
-function b64url(value: string): string {
-  return Buffer.from(value, "utf8").toString("base64url");
-}
-
-function makeToken(payloadOverrides: Record<string, unknown> = {}, opts: { key?: KeyObject } = {}): string {
-  const nowS = Math.floor(Date.now() / 1000);
-  const header = { alg: "RS256", typ: "JWT", kid: KID };
-  const payload = {
-    sub: UID,
-    iss: `https://securetoken.google.com/${PROJECT}`,
-    aud: PROJECT,
-    exp: nowS + 3600,
-    iat: nowS - 10,
-    ...payloadOverrides,
-  };
-  const input = `${b64url(JSON.stringify(header))}.${b64url(JSON.stringify(payload))}`;
-  const signer = createSign("RSA-SHA256");
-  signer.update(input, "ascii");
-  return `${input}.${signer.sign(opts.key ?? privateKey).toString("base64url")}`;
+function makeToken(payloadOverrides: Record<string, unknown> = {}): string {
+  return makeTokenWithClaims(payloadOverrides, { sub: UID });
 }
 
 function fakeReq(headers: Record<string, string>): IncomingMessage {
@@ -61,10 +39,7 @@ test("dashboard firebase: exchange binds a tenant cookie session; bearer and pas
   daemon.start();
   let dash: RunningDashboard | null = null;
   try {
-    const verifier = new FirebaseIdTokenVerifier({
-      projectId: PROJECT,
-      fetchJwks: async () => ({ keys: [jwk], maxAgeSec: 3600 }),
-    });
+    const verifier = makeTestVerifier();
     dash = await startDashboard(daemon, {
       passwordHash: await hashPassword(PASSWORD),
       wakeToken: WAKE_TOKEN,
@@ -178,10 +153,7 @@ test("dashboard firebase: credential separation holds on wake, mcp, and vault", 
   daemon.start();
   let dash: RunningDashboard | null = null;
   try {
-    const verifier = new FirebaseIdTokenVerifier({
-      projectId: PROJECT,
-      fetchJwks: async () => ({ keys: [jwk] }),
-    });
+    const verifier = makeTestVerifier(async () => ({ keys: [testJwk] }));
     dash = await startDashboard(daemon, {
       passwordHash: await hashPassword(PASSWORD),
       wakeToken: WAKE_TOKEN,
