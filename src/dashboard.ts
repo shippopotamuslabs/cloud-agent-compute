@@ -77,6 +77,7 @@ import { handleDashboardMcpTokens } from "./dashboard-mcp-tokens.js";
 import { handleDashboardGitHub } from "./dashboard-github.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
+import { curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
 
 export interface DashboardOptions {
@@ -197,11 +198,20 @@ function enrichEnvironment(
     if (daemon.isSessionLive(s.session_id, principal)) liveSessionCount += 1;
   }
   const setupSessionLive = env.setup_session_id ? daemon.isSessionLive(env.setup_session_id, principal) : false;
+  // ENC-1003: operator-owned curated environments carry curated:false in
+  // the fold (only tenant-projected views set curated:true), so derive
+  // curated_default from the ENC-806 slug allowlist for the Curated
+  // defaults section. The curated flag itself stays untouched: vault
+  // and archive gating key off it, and the operator keeps managing
+  // their own curated environments.
+  const curatedSlug = isCuratedEnvironmentSlug(env.name);
   return {
     ...env,
     session_count: sessionCount,
     live_session_count: liveSessionCount,
     setup_session_live: setupSessionLive,
+    curated_default: Boolean(env.curated) || curatedSlug,
+    display_name: env.display_name ?? (curatedSlug ? curatedDisplayName(env.name) ?? null : env.display_name),
   };
 }
 

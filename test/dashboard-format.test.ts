@@ -14,6 +14,7 @@ import {
   computeEnvironmentCounts,
   computeSessionCounts,
   dedupeEnvironments,
+  envPublishStep,
   environmentDisplayName,
   filterEnvironments,
   filterSessions,
@@ -22,7 +23,10 @@ import {
   formatLocalTime,
   formatRelativeTime,
   formatTimestamp,
+  isCuratedDefaultEnvironment,
   isZombieSession,
+  partitionEnvironmentsByCurated,
+  publishErrorMessage,
   resolveDashboardRoute,
   sessionFilterCategory,
   sessionStatusCategory,
@@ -458,6 +462,98 @@ function collectWebSources(dir: string): string[] {
   }
   return files;
 }
+
+test("envPublishStep derives all five statuses plus draft script/no-script branches (ENC-1003)", () => {
+  const labels = ["Setup", "Script set", "Approve", "Publish (verify)", "Published"];
+  const states = (env: Parameters<typeof envPublishStep>[0]) => envPublishStep(env).steps.map((s) => s.state);
+
+  const published = envPublishStep({ status: "published", version: 3 });
+  assert.deepEqual(published.steps.map((s) => s.label), labels);
+  assert.deepEqual(states({ status: "published", version: 3 }), ["done", "done", "done", "done", "done"]);
+  assert.equal(published.currentIndex, 4);
+  assert.equal(published.actorText, "Published v3.");
+
+  const publishing = envPublishStep({ status: "publishing", provider: "sprites" });
+  assert.deepEqual(states({ status: "publishing", provider: "sprites" }), ["done", "done", "done", "current", "todo"]);
+  assert.equal(publishing.currentIndex, 3);
+  assert.equal(publishing.actorText, "Verifying the setup on a Sprites VM...");
+
+  const approved = envPublishStep({ status: "approved" });
+  assert.deepEqual(states({ status: "approved" }), ["done", "done", "done", "current", "todo"]);
+  assert.equal(approved.currentIndex, 3);
+  assert.equal(approved.actorText, "Approved. Publish when ready.");
+
+  const pending = envPublishStep({ status: "pending_approval", pending_script_revision: 7, script_revision: 7 });
+  assert.deepEqual(states({ status: "pending_approval" }), ["done", "done", "current", "todo", "todo"]);
+  assert.equal(pending.currentIndex, 2);
+  assert.equal(pending.actorText, "Waiting for you to approve script rev 7.");
+
+  const draftNoScript = envPublishStep({ status: "draft", current_script: null, script_revision: 0, script_sha256: null });
+  assert.deepEqual(states({ status: "draft" }), ["done", "current", "todo", "todo", "todo"]);
+  assert.equal(draftNoScript.currentIndex, 1);
+  assert.equal(draftNoScript.actorText, "Waiting for the setup session to set a script.");
+
+  const draftWithScript = envPublishStep({ status: "draft", current_script: "echo hi", script_revision: 2 });
+  assert.deepEqual(states({ status: "draft", current_script: "echo hi", script_revision: 2 }), [
+    "done",
+    "done",
+    "current",
+    "todo",
+    "todo",
+  ]);
+  assert.equal(draftWithScript.currentIndex, 2);
+  assert.equal(draftWithScript.actorText, "Script rev 2 set. Waiting for the setup session to submit it for approval.");
+
+  // Revision-only draft (no script body) also counts as script set; null env falls back to draft-no-script.
+  assert.equal(envPublishStep({ status: "draft", script_revision: 1 }).currentIndex, 2);
+  assert.equal(envPublishStep(null).currentIndex, 1);
+  assert.equal(envPublishStep(undefined).actorText, "Waiting for the setup session to set a script.");
+});
+
+test("publishErrorMessage maps quota failures to plain quota copy and never emits raw JSON (ENC-1003)", () => {
+  const quotaRaw = '{"status":402,"code":"free_plan_limit","error":"sprite quota exceeded"}';
+  const quota = publishErrorMessage(quotaRaw);
+  assert.match(quota, /Sprite quota reached/);
+  assert.ok(quota.includes("Free a sprite or wait for one to finish."));
+  assert.ok(quota.includes("free plan slot"));
+  assert.equal(quota.includes("{"), false);
+  assert.equal(quota.includes("free_plan_limit"), false);
+  assert.equal(publishErrorMessage("Provider returned 402 Payment Required"), quota);
+  assert.equal(publishErrorMessage("quota exceeded for this account"), quota);
+
+  assert.equal(publishErrorMessage("Setup script exited with code 3 on the VM."), "Setup script exited with code 3 on the VM.");
+  assert.equal(publishErrorMessage('{"error":"Setup script exited with code 3."}'), "Setup script exited with code 3.");
+  assert.equal(publishErrorMessage("Verification {failed} badly"), "Verification failed badly");
+
+  assert.equal(publishErrorMessage(""), "Publish failed. Try again.");
+  assert.equal(publishErrorMessage("   "), "Publish failed. Try again.");
+  assert.equal(publishErrorMessage(null), "Publish failed. Try again.");
+  assert.equal(publishErrorMessage(undefined), "Publish failed. Try again.");
+});
+
+test("isCuratedDefaultEnvironment and partitionEnvironmentsByCurated split curated from operator-private (ENC-1003)", () => {
+  assert.equal(isCuratedDefaultEnvironment({ curated: true }), true);
+  assert.equal(isCuratedDefaultEnvironment({ curated_default: true, curated: false }), true);
+  assert.equal(isCuratedDefaultEnvironment({ curated: false, curated_default: false }), false);
+  assert.equal(isCuratedDefaultEnvironment({}), false);
+  assert.equal(isCuratedDefaultEnvironment(null), false);
+
+  const partitioned = partitionEnvironmentsByCurated([
+    { name: "enclave", curated_default: false },
+    { name: "python-documents-data", curated_default: true, curated: false },
+    { name: "node-typescript", curated: true },
+    { name: "stratum", curated: false },
+  ]);
+  assert.deepEqual(partitioned.curatedDefaults.map((e) => e.name), ["python-documents-data", "node-typescript"]);
+  assert.deepEqual(partitioned.yourEnvironments.map((e) => e.name), ["enclave", "stratum"]);
+  assert.deepEqual(partitionEnvironmentsByCurated([]), { curatedDefaults: [], yourEnvironments: [] });
+
+  // Operator-owned curated slug (curated_default from enrichment) resolves its display name.
+  assert.equal(
+    environmentDisplayName({ name: "python-documents-data", curated: false, curated_default: true, display_name: "Python (documents & data)" }),
+    "Python (documents & data)",
+  );
+});
 
 test("environmentDisplayName prefers the curated display name and falls back to the slug", () => {
   assert.equal(
