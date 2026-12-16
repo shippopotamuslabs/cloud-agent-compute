@@ -9,6 +9,7 @@ import { EnvironmentsPage } from "./pages/EnvironmentsPage.js";
 import { SessionDetailPage } from "./pages/SessionDetailPage.js";
 import { SessionsPage } from "./pages/SessionsPage.js";
 import { SystemPage } from "./pages/SystemPage.js";
+import { TokensPage } from "./pages/TokensPage.js";
 import type {
   LiveConnectionState,
   NavBadges,
@@ -292,6 +293,8 @@ export function App({ hashMode = false }: AppProps) {
             />
           ) : route.page === "system" ? (
             <SystemPage refreshTick={refreshTick} onDlqCountChange={handleDlqCount} />
+          ) : route.page === "tokens" ? (
+            <TokensPage refreshTick={refreshTick} />
           ) : (
             <SessionsPage
               urlSearch={urlState.search}

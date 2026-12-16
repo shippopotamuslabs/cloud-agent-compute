@@ -87,6 +87,21 @@ export interface SystemPayload {
   };
 }
 
+export interface McpTokenInfo {
+  id: string;
+  label: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+}
+
+export interface MintedMcpTokenInfo {
+  id: string;
+  label: string;
+  createdAt: string;
+  token: string;
+}
+
 export interface SessionsFilterState {
   query: string;
   status: string;

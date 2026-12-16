@@ -25,6 +25,7 @@ export function Header({
   const isSessions = route.page === "sessions" || route.page === "session_detail";
   const isEnvs = route.page === "environments" || route.page === "environment_detail";
   const isSys = route.page === "system";
+  const isTokens = route.page === "tokens";
 
   const themeLabel =
     themePref === "dark" ? "Theme: Dark" : themePref === "light" ? "Theme: Light" : "Theme: Auto";
@@ -66,6 +67,14 @@ export function Header({
           >
             {badges.envsPending > 0 ? String(badges.envsPending) : ""}
           </span>
+        </a>
+        <a
+          id="nav-tokens"
+          href="/tokens"
+          className={isTokens ? "active" : undefined}
+          aria-current={isTokens ? "page" : undefined}
+        >
+          Tokens
         </a>
         <a
           id="nav-system"
@@ -122,6 +131,7 @@ export function BottomNav({ route }: { route: DashboardRoute }) {
   const isSessions = route.page === "sessions" || route.page === "session_detail";
   const isEnvs = route.page === "environments" || route.page === "environment_detail";
   const isSys = route.page === "system";
+  const isTokens = route.page === "tokens";
 
   return (
     <nav className="bottom-nav" aria-label="Mobile navigation">
@@ -140,6 +150,14 @@ export function BottomNav({ route }: { route: DashboardRoute }) {
         aria-current={isEnvs ? "page" : undefined}
       >
         Environments
+      </a>
+      <a
+        id="mnav-tokens"
+        href="/tokens"
+        className={isTokens ? "active" : undefined}
+        aria-current={isTokens ? "page" : undefined}
+      >
+        Tokens
       </a>
       <a
         id="mnav-system"

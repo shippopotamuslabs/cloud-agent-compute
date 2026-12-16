@@ -440,7 +440,7 @@ runtime.
 | `CAC_DASHBOARD_PASSWORD` | `http.dashboardPassword` | dashboard password; unset = no HTTP listener (deprecated alias: `CAC_DASHBOARD_TOKEN`) | unset |
 | `CAC_DASHBOARD_PORT` | `http.port` | dashboard/MCP HTTP port | `8734` |
 | `CAC_DASHBOARD_HOST` | `http.host` | bind address; `0.0.0.0` on Fly, loopback otherwise | loopback |
-| `CAC_MCP_PASSWORD` | `http.mcpPassword` | MCP endpoint password; unset = no `/mcp` route (deprecated alias: `CAC_MCP_TOKEN`) | unset |
+| `CAC_MCP_PASSWORD` | `http.mcpPassword` | Legacy MCP endpoint bearer (owner break-glass); per-user tokens also present on `/mcp` (deprecated alias: `CAC_MCP_TOKEN`) | unset |
 | `CAC_FIREBASE_PROJECT_ID` | `firebase.projectId` | Firebase project id: expected ID-token audience and issuer | `enclave-497101` |
 | `CAC_ENTITLEMENT_URL` | `entitlement.url` | Enclave entitlement endpoint (POST `{uid, tenantId}`); unset keeps tenant spend closed | unset |
 | `CAC_ENTITLEMENT_TOKEN` | `entitlement.token` | Bearer token for the entitlement endpoint (secret) | unset |
@@ -459,8 +459,10 @@ runtime.
 | `CAC_HOOK_INTERVAL_S` | — | `cac-hook`: long-poll interval, seconds | `60` |
 
 Note: the HTTP listener (dashboard + `/mcp`) exists only when
-`CAC_DASHBOARD_PASSWORD` (`http.dashboardPassword`) is set, and `/mcp`
-additionally requires `CAC_MCP_PASSWORD` (`http.mcpPassword`). When both
+`CAC_DASHBOARD_PASSWORD` (`http.dashboardPassword`) is set. On `/mcp`,
+per-user tokens minted in the dashboard present always, and
+`CAC_MCP_PASSWORD` (`http.mcpPassword`) adds the legacy owner
+break-glass bearer. When both
 the new `*_PASSWORD` var and its deprecated `*_TOKEN` alias are set, the
 new name wins; using only the deprecated name logs a one-line deprecation
 warning.
@@ -504,7 +506,37 @@ design and are unaffected. The operator funds break-glass compute
 personally, so the gate does not apply to it. Credential domains stay
 separate throughout: Firebase tokens are not accepted on `/api/wake`
 (wake token only), the vault endpoints (session credentials only), or
-`/mcp`. Per-user MCP tokens land later (ENC-803).
+`/mcp` (per-user `cac_mcp_` tokens resolve their owning tenant there; a Firebase ID token itself stays dashboard-only).
+
+### Per-user MCP tokens
+
+Each tenant mints its own MCP tokens in the dashboard Tokens page.
+Minting asks for a label and returns the plaintext token one time, plus
+the MCP endpoint URL and a ready harness config snippet:
+
+```json
+{
+  "mcpServers": {
+    "cac": {
+      "url": "https://<your-app-name>.fly.dev/mcp",
+      "headers": { "Authorization": "Bearer cac_mcp_..." }
+    }
+  }
+}
+```
+
+The store keeps only the SHA-256 digest of each token. Presenting a
+token as the `Authorization: Bearer` value on `/mcp` resolves the
+token owner's tenant principal, and the daemon stamps the token's
+last-used time. Revoking a token from the Tokens page starts the 401
+answer on the very next MCP request, with the same body an unknown
+token receives. Rotation is mint a fresh token, point the harness at
+it, then revoke the previous token.
+
+`CAC_MCP_PASSWORD` stays the owner break-glass credential on `/mcp`:
+that bearer resolves the owner tenant exactly as before, and per-user
+tokens resolve their owning tenant. A Firebase ID token stays a
+dashboard credential and presents on dashboard routes only.
 
 ### Per-request tenant scoping
 
@@ -534,7 +566,7 @@ Still global by design: the GitHub environment-to-repository bindings
 (`CAC_GITHUB_ENV_REPOS`, read only for sessions and environments the
 principal's tenant owns; per-tenant vault scoping is ENC-807), the wake
 webhook URL and secret, provider credentials, and the entitlement
-endpoint configuration. Per-user MCP tokens are ENC-803.
+endpoint configuration. Per-user MCP tokens carry their owning tenant (see "Per-user MCP tokens" above).
 
 ### Re-keying the tenant id (one-shot)
 
