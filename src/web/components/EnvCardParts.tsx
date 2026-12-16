@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { formatDuration } from "../../dashboard-format.js";
+import { envPublishStep, formatDuration, publishErrorMessage } from "../../dashboard-format.js";
 import { api, ApiError } from "../api.js";
 import { useDashboardActions } from "../context.js";
 import type { EnvironmentView } from "../types.js";
@@ -10,29 +10,51 @@ export function shortSha(sha: string | null | undefined): string {
   return sha ? String(sha).slice(0, 12) : "";
 }
 
+/**
+ * ENC-1003 publish stepper: Setup, Script set, Approve, Publish (verify),
+ * Published. Compact on list rows (step names, checkmarks for done steps,
+ * current step highlighted); the detail page passes withActor to show the
+ * plain-language actor and next-action line under the steps. Derivation
+ * lives in envPublishStep (dashboard-format) so tests pin it purely.
+ */
+export function EnvPublishStepper({
+  env,
+  withActor = false,
+}: {
+  env: EnvironmentView;
+  withActor?: boolean;
+}) {
+  const { steps, currentIndex, actorText } = envPublishStep(env);
+  return (
+    <div className="env-stepper">
+      <ol className="env-stepper-track">
+        {steps.map((step, i) => {
+          const isCurrent = i === currentIndex;
+          return (
+            <li
+              key={step.label}
+              className={`env-step is-${step.state}${isCurrent ? " is-current" : ""}`}
+              aria-current={isCurrent ? "step" : undefined}
+            >
+              <span className="env-step-mark" aria-hidden="true">
+                {step.state === "done" ? "✓" : ""}
+              </span>
+              <span className="env-step-label">{step.label}</span>
+            </li>
+          );
+        })}
+      </ol>
+      <span className="env-stepper-progress">{`Step ${currentIndex + 1} of ${steps.length}: ${steps[currentIndex].label}`}</span>
+      {withActor && <p className="env-stepper-actor">{actorText}</p>}
+    </div>
+  );
+}
+
 export function EnvStatusBanners({ env }: { env: EnvironmentView }) {
+  // Publishing progress now lives in EnvPublishStepper; this banner only
+  // carries the publish failure itself, in plain language.
   return (
     <>
-      {env.status === "publishing" && (
-        <div className="env-publishing">
-          <div>
-            {[
-              "Clean-room verification running",
-              env.publishing?.script_revision != null ? `rev ${env.publishing.script_revision}` : "",
-              env.publishing?.target_version != null ? `v${env.publishing.target_version}` : "",
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-            {env.publishing?.started_at && (
-              <>
-                {" · started "}
-                <TimeDisplay iso={env.publishing.started_at} includeRelative />
-              </>
-            )}
-          </div>
-        </div>
-      )}
-
       {env.last_publish_error && (
         <div className="env-error">
           <div>
@@ -58,7 +80,7 @@ export function EnvStatusBanners({ env }: { env: EnvironmentView }) {
             )}
           </div>
           {env.last_publish_error.message && (
-            <div className="mono">{env.last_publish_error.message}</div>
+            <div>{publishErrorMessage(env.last_publish_error.message)}</div>
           )}
         </div>
       )}
@@ -193,7 +215,7 @@ export function EnvManagementControls({
     } catch (e) {
       setPubBusy(false);
       const msg = e instanceof Error ? e.message : String(e);
-      showToast(`Publish failed (${msg}). Try again.`, "err");
+      showToast(publishErrorMessage(msg), "err");
     }
   };
 

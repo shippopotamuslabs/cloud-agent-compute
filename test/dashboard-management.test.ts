@@ -302,6 +302,43 @@ test("dashboard management API: environment publish, archive/unarchive, and crea
   }
 });
 
+test("dashboard environment enrichment derives curated_default from the ENC-806 slug allowlist (ENC-1003)", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-mgmt-curated-"));
+  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
+  daemon.start();
+  const mcp = new McpServer(daemon);
+  let dash: RunningDashboard | null = null;
+  try {
+    dash = await startDashboard(daemon, { token: "env-curated-tok", port: 0 });
+    const base = `http://127.0.0.1:${dash.port}`;
+    const authed = { authorization: "Bearer env-curated-tok", "content-type": "application/json" };
+
+    // Operator-owned curated slug and an operator-private env, both own folds.
+    parseTool(await mcp.callTool("env.setup_start", { environment: "python-documents-data" }));
+    parseTool(await mcp.callTool("env.setup_start", { environment: "enclave" }));
+
+    const list = (await (await fetch(`${base}/api/environments`, { headers: authed })).json()) as any[];
+    const curated = list.find((e) => e.name === "python-documents-data");
+    const own = list.find((e) => e.name === "enclave");
+    assert.ok(curated, "operator-owned curated slug listed");
+    assert.equal(curated.curated_default, true, "curated slug derives curated_default");
+    assert.equal(curated.curated, false, "fold curated flag stays false for the owner");
+    assert.equal(curated.display_name, "Python (documents & data)", "curated display name enriched");
+    assert.ok(own, "operator-private env listed");
+    assert.equal(own.curated_default, false, "operator-private env is never a curated default");
+    assert.equal(own.display_name, null, "operator-private env keeps a null display name");
+
+    const detail = (await (await fetch(`${base}/api/environments/node-typescript`, { headers: authed })).json()) as any;
+    // node-typescript was never set up here, so the detail route 404s; the
+    // list assertion above is the enrichment contract.
+    assert.equal(detail.error, "unknown environment");
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("dashboard reap: zombie reaped with sprite destroy, live/young/terminal/unknown rejected", { timeout: 60_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-reap-"));
   const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });

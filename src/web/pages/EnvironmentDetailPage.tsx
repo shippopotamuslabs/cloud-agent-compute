@@ -1,9 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { environmentDisplayName, formatDuration, sortSessionsByActivity } from "../../dashboard-format.js";
+import {
+  environmentDisplayName,
+  formatDuration,
+  isCuratedDefaultEnvironment,
+  sortSessionsByActivity,
+} from "../../dashboard-format.js";
 import { api } from "../api.js";
 import { CopyButton } from "../components/CopyButton.js";
 import {
   EnvManagementControls,
+  EnvPublishStepper,
   EnvScripts,
   EnvStatusBanners,
   EnvVaultBindings,
@@ -77,18 +83,20 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
 
   return (
     <>
-      <div className="detail-head">
-        <span className="tool">{environmentDisplayName(env)}</span>
-        <StatusBadge status={env.status} />
-        {env.curated && <CuratedBadge />}
-        {env.archived && <span className="tag tag-archived">Archived</span>}
-        {env.provider && <span className="muted small">{env.provider}</span>}
-        <a className="back-link" href="/environments">
-          All environments
+      <div className="env-detail-topbar">
+        <a className="env-back-link" href="/environments">
+          ← All environments
         </a>
       </div>
+      <div className="detail-head env-detail-head">
+        <span className="tool">{environmentDisplayName(env)}</span>
+        <StatusBadge status={env.status} />
+        {isCuratedDefaultEnvironment(env) && <CuratedBadge />}
+        {env.archived && <span className="tag tag-archived">Archived</span>}
+        {env.provider && <span className="muted small">{env.provider}</span>}
+      </div>
 
-      <section>
+      <section className="env-detail-section">
         <h2>Environment summary</h2>
         <div className="body">
           <div className="kv-grid">
@@ -153,6 +161,7 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
             </div>
           </div>
 
+          <EnvPublishStepper env={env} withActor />
           <EnvStatusBanners env={env} />
           <EnvManagementControls
             env={env}
@@ -180,7 +189,7 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
       </section>
 
       {!env.curated && (
-        <section>
+        <section className="env-detail-section">
           <h2>Vault secrets</h2>
           <div className="body">
             <EnvVaultBindings env={env} />
@@ -188,14 +197,14 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
         </section>
       )}
 
-      <section>
+      <section className="env-detail-section">
         <h2>Setup scripts</h2>
         <div className="body">
           <EnvScripts env={env} />
         </div>
       </section>
 
-      <section>
+      <section className="env-detail-section">
         <h2>Script revision history</h2>
         <div className="body">
           {!history.length ? (
@@ -247,7 +256,7 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
         </div>
       </section>
 
-      <section>
+      <section className="env-detail-section">
         <h2>{`Sessions using this environment (${envSessions.length})`}</h2>
         <div className="body">
           {!envSessions.length ? (
