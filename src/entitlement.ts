@@ -26,9 +26,12 @@
 // Override uids (operator allowlist) are consulted before the client and
 // the cache and never expire.
 
-import type { Principal } from "./principal.js";
+import { isOperatorPrincipal, type Principal } from "./principal.js";
 
 export type EntitlementResult = "entitled" | "not-entitled" | "unavailable";
+
+/** Status read for the account surface: a tenant verdict, or "operator" for break-glass. */
+export type EntitlementStatus = EntitlementResult | "operator";
 
 export interface EntitlementClient {
   check(uid: string, tenantId: string): Promise<EntitlementResult>;
@@ -148,21 +151,34 @@ export class EntitlementGate {
    * an override uid, or a definitive entitled answer (live or cached).
    */
   async assertEntitled(principal: Principal): Promise<void> {
-    if (principal.kind === "owner-breakglass") return;
+    if (isOperatorPrincipal(principal)) return;
+    const result = await this.evaluateTenant(principal);
+    if (result === "entitled") return;
+    throw new EntitlementDeniedError(result, result === "unavailable" && !this.client ? "not configured" : undefined);
+  }
+
+  /**
+   * Non-throwing status read for the account surface (ENC-804). Consults
+   * the same override list, definitive-only cache, and client as
+   * assertEntitled, and caches only definitive answers, so a status read
+   * grants nothing beyond what a spend check would already record.
+   * Break-glass principals report "operator" and never reach the client.
+   */
+  async status(principal: Principal): Promise<EntitlementStatus> {
+    if (isOperatorPrincipal(principal)) return "operator";
+    return this.evaluateTenant(principal);
+  }
+
+  private async evaluateTenant(principal: Extract<Principal, { kind: "tenant" }>): Promise<EntitlementResult> {
     const { uid, tenantId } = principal;
-    if (this.overrideUids.has(uid)) return;
-    if (!this.client) {
-      throw new EntitlementDeniedError("unavailable", "not configured");
-    }
+    if (this.overrideUids.has(uid)) return "entitled";
+    if (!this.client) return "unavailable";
 
     const cacheKey = `${tenantId}\0${uid}`;
     const nowMs = this.now();
     const cached = this.cache.get(cacheKey);
     if (cached) {
-      if (cached.expiresAt > nowMs) {
-        if (cached.result === "entitled") return;
-        throw new EntitlementDeniedError("not-entitled");
-      }
+      if (cached.expiresAt > nowMs) return cached.result;
       this.cache.delete(cacheKey);
     }
 
@@ -170,19 +186,14 @@ export class EntitlementGate {
     try {
       result = await this.client.check(uid, tenantId);
     } catch {
-      // A throwing client is an unavailable client: deny now, retry next call.
-      throw new EntitlementDeniedError("unavailable");
+      // A throwing client is an unavailable client: retry on the next call.
+      return "unavailable";
     }
 
-    if (result === "entitled") {
+    if (result === "entitled" || result === "not-entitled") {
       this.cache.set(cacheKey, { result, expiresAt: this.now() + this.cacheTtlMs });
-      return;
     }
-    if (result === "not-entitled") {
-      this.cache.set(cacheKey, { result, expiresAt: this.now() + this.cacheTtlMs });
-      throw new EntitlementDeniedError("not-entitled");
-    }
-    // Unavailable is never cached: deny now, retry on the next call.
-    throw new EntitlementDeniedError("unavailable");
+    // Unavailable is never cached: retry on the next call.
+    return result;
   }
 }

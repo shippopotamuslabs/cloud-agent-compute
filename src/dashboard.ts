@@ -72,7 +72,7 @@ import {
   principalFromFirebaseClaims,
   type FirebaseIdTokenVerifierLike,
 } from "./firebase-auth.js";
-import { ownerBreakglassPrincipal, type Principal } from "./principal.js";
+import { isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
 import { handleDashboardMcpTokens } from "./dashboard-mcp-tokens.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
@@ -645,7 +645,18 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         // ---- JSON API (folds of the persisted log) ----
         if (req.method === "GET" && path === "/api/vault/secrets") {
           // Vault secret names present on the daemon (names only).
+          // Operator-global catalog (ENC-804 route audit): tenant
+          // principals receive the unknown-route 404 answer.
+          if (isTenantPrincipal(principal)) {
+            sendJson(res, 404, { error: "not found" });
+            return;
+          }
           sendJson(res, 200, { names: daemon.listVaultSecretNames() });
+          return;
+        }
+        // ---- account surface (ENC-804): acting identity + entitlement verdict ----
+        if (req.method === "GET" && path === "/api/account") {
+          sendJson(res, 200, await daemon.getAccount(principal));
           return;
         }
         if (req.method === "GET" && path === "/api/sessions") {
@@ -716,6 +727,14 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         }
 
         // ---- Phase 4: system section data (broker DLQ, providers, wakes) ----
+        // Operator-only (ENC-804): the payload mixes principal-scoped counts
+        // with global operator data (uptime, broker, live-stream count,
+        // providers). Tenant principals receive the same 404 answer as an
+        // unknown route, so the surface reads as absent.
+        if (req.method === "GET" && path === "/api/system" && isTenantPrincipal(principal)) {
+          sendJson(res, 404, { error: "not found" });
+          return;
+        }
         if (req.method === "GET" && path === "/api/system") {
           const dlq = await daemon.listDlq(principal);
           const sessions = daemon.listSessionStates(principal);
@@ -920,6 +939,14 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         // env.secret_bound / env.secret_unbound event. Names only.
         const vaultBind = path.match(/^\/api\/environments\/([^/]+)\/vault-secrets\/(bind|unbind)$/);
         if (req.method === "POST" && vaultBind) {
+          // Operator-only until per-tenant vault scoping lands (ENC-807,
+          // the ticket that reopens vault binding per tenant): tenant
+          // principals receive the unknown-route 404 before the body is
+          // read, so the surface reads as absent.
+          if (isTenantPrincipal(principal)) {
+            sendJson(res, 404, { error: "not found" });
+            return;
+          }
           const envName = decodeURIComponent(vaultBind[1]);
           const bound = vaultBind[2] === "bind";
           const body = await readRequestBody(req, res, "vault binding body too large");
@@ -975,7 +1002,19 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         }
 
         // ---- nothing else exists in this surface ----
-        if (path.startsWith("/api/") || isDashboardHtmlPath(path)) {
+        // Unmatched GET /api/* reads as absent (404, same answer a tenant
+        // receives for an operator-only route, ENC-804), including a GET
+        // on a known POST-only route. Unmatched non-GET /api/* paths and
+        // HTML paths reached here read as 405.
+        if (isDashboardHtmlPath(path)) {
+          sendJson(res, 405, { error: "method not allowed on this route" });
+          return;
+        }
+        if (path.startsWith("/api/")) {
+          if (req.method === "GET") {
+            sendJson(res, 404, { error: "not found" });
+            return;
+          }
           sendJson(res, 405, { error: "method not allowed on this route" });
           return;
         }

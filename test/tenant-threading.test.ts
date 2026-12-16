@@ -447,12 +447,15 @@ test("tenant threading dashboard: lists, objects, notes, management, wake feed, 
     );
     assert.equal((await envPost("vault-secrets/bind", { secret_name: "CAC_VAULT_X" })).status, 404);
 
-    // ---- system section is scoped to the principal tenant ----
+    // ---- system section is operator-only (ENC-804): tenant reads absent ----
     const systemA = await getJson("/api/system", asA);
-    assert.equal(systemA.status, 200);
-    assert.equal(systemA.body.tenant_id, "tenant-a");
-    assert.equal(systemA.body.counts.sessions_total, 1);
-    assert.equal(systemA.body.wakes.total, 1);
+    assert.equal(systemA.status, 404);
+    assert.deepEqual(systemA.body, { error: "not found" });
+    const systemOwner = await getJson("/api/system", asOwner);
+    assert.equal(systemOwner.status, 200);
+    assert.equal(systemOwner.body.tenant_id, OWNER_TENANT);
+    assert.equal(systemOwner.body.counts.sessions_total, 3);
+    assert.equal(systemOwner.body.wakes.total, 1);
 
     // ---- wake feed: wake token acts as owner break-glass (unchanged);
     // tenant Firebase principals stay off this credential domain. ----
