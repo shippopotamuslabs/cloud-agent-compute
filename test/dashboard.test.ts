@@ -205,8 +205,14 @@ test("dashboard: /environments and /system routes serve HTML behind auth and sta
       const pageHtml = await pageRes.text();
       assert.ok(pageHtml.includes('id="nav-sessions" href="/"'));
       assert.ok(pageHtml.includes('id="nav-envs" href="/environments"'));
-      assert.ok(pageHtml.includes('id="nav-system" href="/system"'));
-      assert.ok(pageHtml.includes('id="nav-system-overview" href="/system"'), "shell carries System overview subgroup");
+      assert.equal(pageHtml.includes('id="nav-system" href="/system"'), false, "shell has no standalone System nav link (ENC-1012)");
+      assert.ok(pageHtml.includes('id="nav-settings"'), "shell carries the Settings button");
+      assert.ok(pageHtml.includes('id="nav-badge-system"'), "shell carries the System danger badge on Settings");
+      assert.equal(pageHtml.includes("sidebar-footer"), false, "shell has no sidebar footer (ENC-1012)");
+      assert.equal(pageHtml.includes("Session log"), false, "shell drops the Session log subtitle (ENC-1012)");
+      assert.ok(pageHtml.includes('class="sidebar-brand"') && pageHtml.indexOf('id="live-text"') > pageHtml.indexOf('class="sidebar-brand"'), "shell live indicator sits in the brand block");
+      assert.ok(pageHtml.includes(">Dashboard<"), "shell carries the Dashboard link label");
+      assert.ok(pageHtml.includes('id="nav-system-overview" href="/system"'), "shell carries System overview row in the closed Settings popup");
       assert.ok(pageHtml.includes('id="nav-system-hooks" href="/system/hooks"'), "shell carries System hooks subgroup");
       assert.ok(pageHtml.includes('id="nav-system-storage" href="/system/storage"'), "shell carries System storage subgroup");
 

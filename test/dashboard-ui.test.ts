@@ -180,14 +180,14 @@ test("dashboard and login page apply dark/light gospel palette, glass sidebar, p
     assert.ok(dashHtml.includes('class="skip-link"'), "skip to content link");
     assert.ok(dashHtml.includes('id="nav-sessions" href="/"'), "nav links to Sessions");
     assert.ok(dashHtml.includes('id="nav-envs" href="/environments"'), "nav links to Environments");
-    assert.ok(dashHtml.includes('id="nav-system" href="/system"'), "nav links to System");
-    for (const label of ["Sessions", "Environments", "System", "Tokens", "Account"]) {
-      assert.ok(dashHtml.includes(`aria-label="${label}" title="${label}"`), `shell nav link ${label} has accessible name and tooltip`);
-    }
-    assert.ok(dashHtml.includes('cac_sidebar_collapsed'), "pre-paint script applies saved sidebar state");
+    assert.ok(dashHtml.includes('aria-label="Environments" title="Environments"'), "shell nav link Environments has accessible name and tooltip");
+    assert.ok(dashHtml.includes("cac_sidebar_collapsed"), "pre-paint script applies saved sidebar state");
     assert.ok(dashHtml.includes('data-collapsed","true"'), "pre-paint script sets collapsed before React bundle");
     assert.match(dashHtml, /#live-text\s*\{[^}]*clip:\s*rect\(0, 0, 0, 0\)/, "live text stays in accessibility tree when collapsed");
     assert.match(dashHtml, /\.kpi-pill\s*\{[^}]*border-radius:\s*9999px/, "kpi-pill keeps full-pill resting shape");
+    assert.equal(dashHtml.includes('id="nav-system" href="/system"'), false, "no standalone System nav link (ENC-1012)");
+    assert.ok(dashHtml.includes('id="nav-settings"'), "Settings button links to the system area");
+    assert.ok(dashHtml.includes('id="nav-badge-system"'), "System danger badge rides the Settings button");
 
     // Hash-mode auth redirects /environments and /system to /login, while /api/* returns 401
     for (const pagePath of ["/environments", "/system"]) {
@@ -208,7 +208,9 @@ test("dashboard and login page apply dark/light gospel palette, glass sidebar, p
     assert.ok(dashHtml.includes("bottom-nav") && dashHtml.includes("blur(20px)"), "mobile bottom glass nav bar");
     assert.ok(dashHtml.includes('id="toast-host"'), "toast host container");
     assert.ok(dashHtml.includes('action="/logout"') && dashHtml.includes("Sign out"), "hash mode renders Sign out button");
-    assert.ok(dashHtml.includes('<span class="sub sidebar-label-text">Session log</span>'), "clean Wumbo subtitle");
+    assert.equal(dashHtml.includes("Session log"), false, "brand subtitle removed (ENC-1012)");
+    assert.ok(dashHtml.includes('<span id="live-text">Connecting...</span>'), "live indicator lives in the brand block (ENC-1012)");
+    assert.equal(dashHtml.includes("sidebar-footer"), false, "sidebar footer removed (ENC-1012)");
 
     // Legacy token mode omits Sign out button
     const legacyDash = await startDashboard(daemon, { token: "legacy-ui-tok", port: 0 });
@@ -361,7 +363,7 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
       Array.from(view.container.querySelectorAll("main section > h2")).map((el) => el.textContent || "");
     const navSessions = view.container.querySelector("#nav-sessions")!;
     const navEnvs = view.container.querySelector("#nav-envs")!;
-    const navSystem = view.container.querySelector("#nav-system")!;
+    const navSettings = view.container.querySelector("#nav-settings")!;
 
     // 1. Initial route "/" renders ONLY Sessions (account fetched once at app level, ENC-804)
     // The second /api/sessions call is the sidebar session tree fetch (ENC-1007).
@@ -370,7 +372,7 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     assert.equal(navSessions.classList.contains("active"), true);
     assert.equal(navSessions.getAttribute("aria-current"), "page");
     assert.equal(navEnvs.classList.contains("active"), false);
-    assert.equal(navSystem.classList.contains("active"), false);
+    assert.equal(navSettings.classList.contains("active"), false);
 
     // 2. Click "Environments" nav link -> client-side route to /environments, deduped cards
     fetchedPaths.length = 0;
@@ -401,15 +403,21 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
       "no Approve button while publishing (stepper step label is not a button)",
     );
 
-    // 3. Click "System" nav link -> client-side route to /system overview panels
+    // 3. Open Settings, click its Overview row -> client-side route to /system overview panels (ENC-1012)
     fetchedPaths.length = 0;
-    dom.fireEvent.click(navSystem);
+    assert.equal(view.container.querySelector("#nav-system-overview"), null, "popup rows absent until Settings opens");
+    dom.fireEvent.click(navSettings);
+    await dom.flush(25);
+    dom.fireEvent.click(view.container.querySelector("#nav-system-overview")!);
     await dom.flush(25);
     assert.equal(dom.win.location.pathname, "/system");
     assert.deepEqual(fetchedPaths, ["/api/system"]);
     assert.deepEqual(sectionTitles(), ["System overview", "Sprites"]);
-    assert.equal(navSystem.classList.contains("active"), true);
-    assert.equal(navSystem.getAttribute("aria-current"), null, "group carries no aria-current; the subgroup does");
+    assert.equal(navSettings.classList.contains("active"), true, "Settings button carries the active tint on system pages");
+    assert.equal(navSettings.getAttribute("aria-current"), null, "Settings button carries no aria-current; the popup row does");
+    assert.equal(view.container.querySelector(".sidebar-settings-menu"), null, "popup closes on the route change");
+    dom.fireEvent.click(navSettings);
+    await dom.flush(25);
     const navSystemOverview = view.container.querySelector("#nav-system-overview")!;
     assert.ok(navSystemOverview, "System overview subgroup rendered");
     assert.equal(navSystemOverview.classList.contains("active"), true);
@@ -450,7 +458,11 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     await dom.flush(25);
     // Detail fetch plus the one-time event-log preload that feeds the rail recent-events tail.
     assert.deepEqual(fetchedPaths, ["/api/sessions/sess-11112222", "/api/sessions/sess-11112222/events"]);
-    assert.equal(navSessions.classList.contains("active"), true);
+    assert.equal(
+      view.container.querySelector("#nav-sessions")!.classList.contains("active"),
+      false,
+      "All sessions row is active only on the sessions list route, not session detail (ENC-1012)",
+    );
     assert.equal(sectionTitles().includes("Environments"), false);
     assert.equal(sectionTitles().includes("System"), false);
 
@@ -493,7 +505,9 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     pendingResponses = [];
     dom.fireEvent.click(navSessions);
     await dom.flush(10);
-    dom.fireEvent.click(navSystem);
+    dom.fireEvent.click(navSettings);
+    await dom.flush(10);
+    dom.fireEvent.click(view.container.querySelector("#nav-system-overview")!);
     await dom.flush(10);
     assert.equal(pendingResponses.length, 2);
     pendingResponses[1].resolve(dataForPath("/api/system"));
@@ -991,7 +1005,9 @@ test("dashboard environments management, detail page history, and system overvie
 
     // Navigate to /system -> Overview (.stats-grid), Compute providers, DLQ.
     // The wake feed moved to System hooks (phase B), off this page.
-    dom.fireEvent.click(view.container.querySelector("#nav-system")!);
+    dom.fireEvent.click(view.container.querySelector("#nav-settings")!);
+    await dom.flush(30);
+    dom.fireEvent.click(view.container.querySelector("#nav-system-overview")!);
     await dom.flush(30);
     const sysText = mainEl.textContent || "";
     assert.ok(view.container.querySelector(".stats-grid"), "renders .stats-grid on System page");
@@ -1346,7 +1362,7 @@ test("sessions table shows 5 default columns, expandable details, more-vert menu
     assert.ok(topbar, "renders the session-detail top bar");
     const backLink = topbar.querySelector('a.session-detail-back[href="/"]')!;
     assert.ok(backLink, "top bar has the back link to /");
-    assert.equal((backLink.textContent || "").trim(), "← All sessions");
+    assert.equal((backLink.textContent || "").trim(), "← Dashboard");
 
     const pills = headerEl.querySelector(".session-pills")!;
     assert.ok(pills);
@@ -1377,7 +1393,7 @@ test("sessions table shows 5 default columns, expandable details, more-vert menu
     assert.ok(railText.includes("Recent events"), "rail shows recent events");
     assert.ok(mainEl.querySelector("#session-event-log"), "full event log section keeps its anchor id");
 
-    // Top-bar "All sessions" link navigates back to "/"
+    // Top-bar Dashboard back link navigates to "/"
     dom.fireEvent.click(backLink);
     await dom.flush(25);
     assert.equal(dom.win.location.pathname, "/");
@@ -1418,16 +1434,22 @@ test("tenant account view: /system shows Account, System nav entries stay absent
     assert.ok(mainText.includes("Entitled"));
     assert.ok(mainText.includes("Manage MCP tokens"));
     assert.equal(view.container.querySelector("#nav-system"), null, "desktop System nav absent for tenant");
-    assert.equal(view.container.querySelector("#nav-system-overview"), null, "System overview subgroup absent for tenant");
-    assert.equal(view.container.querySelector("#nav-system-hooks"), null, "System hooks subgroup absent for tenant");
-    assert.equal(view.container.querySelector("#nav-system-storage"), null, "System storage subgroup absent for tenant");
     assert.equal(view.container.querySelector("#mnav-system"), null, "mobile System nav absent for tenant");
     assert.equal(view.container.querySelector("#nav-badge-system"), null, "DLQ badge absent for tenant");
-    assert.ok(view.container.querySelector("#nav-account"), "Account nav present");
     assert.ok(view.container.querySelector("#mnav-account"), "mobile Account nav present");
     assert.equal(fetchedPaths.includes("/api/system"), false, "tenant view never polls /api/system");
 
-    // Account nav entry reaches the same page by client-side route.
+    // Settings popup for a tenant carries Account and Tokens only: no System rows, no Admin (ENC-1012).
+    dom.fireEvent.click(view.container.querySelector("#nav-settings")!);
+    await dom.flush(30);
+    assert.equal(view.container.querySelector("#nav-system-overview"), null, "System overview row absent for tenant");
+    assert.equal(view.container.querySelector("#nav-system-hooks"), null, "System hooks row absent for tenant");
+    assert.equal(view.container.querySelector("#nav-system-storage"), null, "System storage row absent for tenant");
+    assert.equal(view.container.querySelector("#nav-admin"), null, "Admin row absent for tenant");
+    assert.ok(view.container.querySelector("#nav-account"), "Account row present for tenant");
+    assert.ok(view.container.querySelector("#nav-tokens"), "Tokens row present for tenant");
+
+    // Account row reaches the same page by client-side route.
     dom.fireEvent.click(view.container.querySelector("#nav-account")!);
     await dom.flush(30);
     assert.equal(dom.win.location.pathname, "/account");
@@ -2077,8 +2099,11 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     const sectionTitles = () =>
       Array.from(view.container.querySelectorAll("main section > h2")).map((el) => el.textContent || "");
 
+    assert.equal(view.container.querySelector("#nav-admin"), null, "Admin row absent until Settings opens (ENC-1012)");
+    dom.fireEvent.click(view.container.querySelector("#nav-settings")!);
+    await dom.flush(30);
     const navAdmin = view.container.querySelector("#nav-admin");
-    assert.ok(navAdmin, "operator sees the Admin sidebar group");
+    assert.ok(navAdmin, "operator sees the Admin row in the Settings popup");
     assert.equal(navAdmin!.getAttribute("href"), "/admin");
     assert.equal(navAdmin!.classList.contains("active"), true);
     assert.ok(view.container.querySelector("#mnav-admin"), "mobile Admin nav rendered");
@@ -2189,7 +2214,9 @@ test("tenant account view: /admin shows Not found, Admin nav stays absent, admin
     await dom.flush(30);
     const mainText = view.container.querySelector("main")!.textContent || "";
     assert.ok(mainText.includes("Not found."), "tenant on /admin sees the plain Not found guard");
-    assert.equal(view.container.querySelector("#nav-admin"), null, "desktop Admin nav absent for tenant");
+    dom.fireEvent.click(view.container.querySelector("#nav-settings")!);
+    await dom.flush(30);
+    assert.equal(view.container.querySelector("#nav-admin"), null, "Admin row absent from the tenant Settings popup");
     assert.equal(view.container.querySelector("#mnav-admin"), null, "mobile Admin nav absent for tenant");
     assert.equal(fetchedPaths.some((p) => p.startsWith("/api/admin/")), false, "tenant view never fetches admin APIs");
     assert.equal(fetchedPaths.includes("/api/system"), false, "tenant admin guard never polls /api/system");
@@ -2352,7 +2379,9 @@ test("sidebar is the only tree scroller and resizes by drag, keyboard, and doubl
   assert.ok(DASHBOARD_CSS.includes(".sidebar { overflow-y: auto; }"), "short viewports scroll the whole sidebar instead of clipping fixed chrome");
   assert.equal(DASHBOARD_CSS.includes("max-height: 44vh"), false, "tree scroll no longer capped at 44vh");
   assert.match(DASHBOARD_CSS, /\.sidebar-tree-scroll::-webkit-scrollbar\s*\{\s*width:\s*8px/, "themed tree scrollbar width");
-  assert.ok(DASHBOARD_CSS.includes("scrollbar-color: var(--border-strong) transparent"), "Firefox tree scrollbar uses theme tokens");
+  assert.ok(DASHBOARD_CSS.includes("scrollbar-color: transparent transparent"), "tree scrollbar hidden until hover (Firefox)");
+  assert.ok(DASHBOARD_CSS.includes(".sidebar-tree-scroll:hover { scrollbar-color: var(--border-strong) transparent; }"), "tree scrollbar fades in on hover (Firefox)");
+  assert.match(DASHBOARD_CSS, /\.sidebar-tree-scroll:hover::-webkit-scrollbar-thumb\s*\{\s*background:\s*var\(--border-strong\)/, "tree scrollbar thumb appears on container hover");
   assert.match(DASHBOARD_CSS, /\.sidebar-tree-scroll::-webkit-scrollbar-thumb:hover\s*\{\s*background:\s*var\(--text-tertiary\)/, "tree scrollbar hover token");
   assert.ok(
     DASHBOARD_CSS.includes('.sidebar[data-collapsed="true"] .sidebar-resize-handle { display: none; }'),
@@ -2478,14 +2507,31 @@ test("sidebar is the only tree scroller and resizes by drag, keyboard, and doubl
   }
 });
 
-test("sidebar group icons lead headers, tree picker labels its grouping, and sections collapse with auto-expand (ENC-1007 polish)", { timeout: 30_000 }, async () => {
-  assert.match(DASHBOARD_CSS, /\.sidebar-group \.sidebar-icon\s*\{\s*display:\s*block/, "expanded group headers show their leading icon");
-  assert.match(DASHBOARD_CSS, /\.sidebar-icon\s*\{[^}]*width:\s*20px/, "group icon keeps the 20px size");
-  assert.ok(
-    DASHBOARD_CSS.includes('.sidebar[data-collapsed="true"] .sidebar-section-toggle { display: none; }'),
-    "section toggles hidden in the collapsed rail",
+test("sidebar sessions caption is one whole-row button, Dashboard links home, manual toggle wins over route (ENC-1012)", { timeout: 30_000 }, async () => {
+  assert.match(DASHBOARD_CSS, /\.sidebar-group \.sidebar-icon\s*\{\s*display:\s*block/, "expanded utility rows show their leading icon");
+  assert.match(DASHBOARD_CSS, /\.sidebar-icon\s*\{[^}]*width:\s*20px/, "utility icon keeps the 20px size");
+  assert.match(
+    DASHBOARD_CSS,
+    /\.sidebar-section-caption\s*\{[^}]*width:\s*100%[^}]*padding:\s*10px 12px[^}]*border-radius:\s*6px[^}]*font-size:\s*17px/,
+    "sessions caption is a whole-row button in the main-header style",
   );
-  assert.ok(DASHBOARD_CSS.includes(".sidebar .sidebar-section-toggle { display: none; }"), "section toggles hidden in the 760px rail");
+  assert.match(DASHBOARD_CSS, /\.sidebar-section-caption:hover\s*\{[^}]*background:\s*var\(--surface-2\)/, "caption button hover uses surface-2");
+  assert.match(DASHBOARD_CSS, /\.sidebar-section-caption-chevron\.is-open\s*\{\s*transform:\s*rotate\(90deg\)/, "caption caret rotates open");
+  assert.ok(
+    DASHBOARD_CSS.includes('.sidebar[data-collapsed="true"] .sidebar-section-caption { display: none; }'),
+    "sessions caption hidden in the collapsed rail",
+  );
+  assert.ok(DASHBOARD_CSS.includes(".sidebar .sidebar-section-caption { display: none; }"), "sessions caption hidden in the 760px rail");
+  assert.equal(DASHBOARD_CSS.includes("sidebar-section-toggle"), false, "old caret-only section toggles removed");
+  assert.equal(DASHBOARD_CSS.includes("sidebar-group-head"), false, "old group heads removed");
+  assert.equal(DASHBOARD_CSS.includes(".sidebar-footer"), false, "old sidebar footer styles removed");
+  assert.match(DASHBOARD_CSS, /\.sidebar-settings-menu\s*\{[^}]*bottom:\s*calc\(100% \+ 8px\)[^}]*min-width:\s*224px[^}]*border-radius:\s*12px/, "settings popup anchors above its button");
+  assert.ok(
+    DASHBOARD_CSS.includes('.sidebar[data-collapsed="true"] .sidebar-settings-menu { left: calc(100% + 8px); right: auto; bottom: 0; }'),
+    "rail settings popup anchors right of the rail",
+  );
+  assert.match(DASHBOARD_CSS, /\.sidebar-tree-time\s*\{[^}]*margin-left:\s*auto[^}]*font-size:\s*11px/, "tree time trails at 11px");
+  assert.ok(DASHBOARD_CSS.includes('.sidebar[data-collapsed="true"] #live-text { display: none; }'), "rail shows the live dot only");
   assert.match(DASHBOARD_CSS, /\.sidebar-tree-picker\s*\{[^}]*justify-content:\s*space-between[^}]*width:\s*100%/, "picker is a full-width space-between row");
   assert.ok(DASHBOARD_CSS.includes(".sidebar-tree-picker-label"), "picker label style exists");
   assert.match(DASHBOARD_CSS, /\.sidebar-group-item-sessions\.is-section-collapsed\s*\{\s*flex:\s*0 0 auto/, "collapsed sessions section gives up flex growth");
@@ -2522,17 +2568,25 @@ test("sidebar group icons lead headers, tree picker labels its grouping, and sec
     const view = dom.render(React.createElement(Sidebar, sidebarProps));
     await dom.flush(30);
 
-    const toggles = () => Array.from(view.container.querySelectorAll(".sidebar-section-toggle"));
-    const toggleFor = (id: string) => view.container.querySelector(`.sidebar-section-toggle[data-section="${id}"]`)!;
-    assert.deepEqual(
-      toggles().map((t) => t.getAttribute("data-section")),
-      ["sessions", "environments", "system", "admin", "tokens", "account"],
-      "every main group gets a section toggle",
-    );
-    assert.ok(toggles().every((t) => t.getAttribute("aria-expanded") === "true"), "all sections expanded initially");
-    assert.equal(toggleFor("system").getAttribute("aria-label"), "Collapse System section");
+    // The caption is ONE button holding icon, label, and caret in a single click zone.
+    const caption = () => view.container.querySelector(".sidebar-section-caption")!;
+    assert.equal(view.container.querySelectorAll(".sidebar-section-toggle").length, 0, "no caret-only section toggles remain");
+    assert.equal(caption().tagName, "BUTTON", "sessions caption is a button");
+    assert.equal(caption().getAttribute("data-section"), "sessions");
+    assert.ok((caption().textContent || "").includes("Sessions"), "caption carries its label");
+    assert.ok(caption().querySelector(".sidebar-section-caption-chevron"), "caret lives inside the caption button");
+    assert.equal(caption().getAttribute("aria-expanded"), "true", "sessions section expanded initially");
+    assert.equal(caption().getAttribute("aria-label"), "Collapse Sessions section");
     const navSessionsEl = view.container.querySelector("#nav-sessions")!;
-    assert.equal(navSessionsEl.firstElementChild?.classList.contains("sidebar-icon"), true, "Sessions icon leads the header");
+    assert.equal(navSessionsEl.getAttribute("href"), "/", "Dashboard links home");
+    assert.ok((navSessionsEl.textContent || "").includes("Dashboard"), "Dashboard link label");
+    view.rerender(
+      React.createElement(Sidebar, { ...sidebarProps, badges: { sessionsWaiting: 2, envsPending: 0, systemDlq: 0 } }),
+    );
+    await dom.flush(15);
+    const sessionsBadge = view.container.querySelector("#nav-badge-sessions") as HTMLElement;
+    assert.equal(sessionsBadge.textContent, "2", "waiting badge rides the All sessions row");
+    assert.equal(sessionsBadge.hidden, false, "waiting badge visible with a count");
     assert.ok(view.container.querySelector(".sidebar-tree"), "tree renders while sessions section is expanded");
 
     // Picker row states its grouping and follows menu selection.
@@ -2551,43 +2605,284 @@ test("sidebar group icons lead headers, tree picker labels its grouping, and sec
       "picker follows the Environment selection",
     );
 
-    // Collapsing System hides its subgroups and persists.
-    dom.fireEvent.click(toggleFor("system"));
-    await dom.flush(15);
-    assert.equal(toggleFor("system").getAttribute("aria-expanded"), "false");
-    assert.equal(toggleFor("system").getAttribute("aria-label"), "Expand System section");
-    assert.equal(view.container.querySelector("#nav-system-hooks"), null, "collapsed System hides subgroup links");
-    assert.ok(
-      (dom.win.localStorage.getItem("cac_sidebar_sections_collapsed") || "").includes("system"),
-      "collapsed section persisted",
+    // Clicking the caption label text collapses the section (off its route) and persists.
+    view.rerender(
+      React.createElement(Sidebar, {
+        ...sidebarProps,
+        route: { page: "environments" as const, sessionId: null },
+        badges: { sessionsWaiting: 2, envsPending: 0, systemDlq: 0 },
+      }),
     );
-
-    // Auto-expand: routing to Hooks shows System again despite the persisted collapse.
-    view.rerender(React.createElement(Sidebar, { ...sidebarProps, route: { page: "system_hooks" as const, sessionId: null } }));
     await dom.flush(15);
-    assert.equal(toggleFor("system").getAttribute("aria-expanded"), "true", "active route auto-expands its section");
-    assert.ok(view.container.querySelector("#nav-system-hooks"), "Hooks subgroup visible under auto-expand");
-
-    // Manual wins on the active route: the System chevron on the Hooks route
-    // collapses the section instead of being overridden by auto-expand.
-    dom.fireEvent.click(toggleFor("system"));
+    assert.equal(caption().getAttribute("aria-expanded"), "true", "sessions still expanded off-route before the click");
+    dom.fireEvent.click(caption().querySelector(".sidebar-label-text")!);
     await dom.flush(15);
-    assert.equal(toggleFor("system").getAttribute("aria-expanded"), "false", "manual toggle collapses the active-route section");
-    assert.equal(view.container.querySelector("#nav-system-hooks"), null, "manual collapse hides subgroups on the active route");
-    dom.fireEvent.click(toggleFor("system"));
-    await dom.flush(15);
-    assert.equal(toggleFor("system").getAttribute("aria-expanded"), "true", "manual toggle re-expands the active-route section");
-
-    // Collapsing Sessions (off its route) hides the tree but keeps the nav link.
-    dom.fireEvent.click(toggleFor("sessions"));
-    await dom.flush(15);
-    assert.equal(toggleFor("sessions").getAttribute("aria-expanded"), "false");
+    assert.equal(caption().getAttribute("aria-expanded"), "false", "label click collapses the caption button");
+    assert.equal(caption().getAttribute("aria-label"), "Expand Sessions section");
     assert.equal(view.container.querySelector(".sidebar-tree"), null, "collapsed Sessions hides the tree");
-    assert.ok(view.container.querySelector("#nav-sessions"), "Sessions nav link remains");
+    assert.equal(view.container.querySelector("#nav-sessions"), null, "collapsed Sessions hides the All sessions row");
+    assert.ok(
+      (dom.win.localStorage.getItem("cac_sidebar_sections_collapsed") || "").includes("sessions"),
+      "collapsed sessions section persisted",
+    );
     assert.equal(
       view.container.querySelector(".sidebar-group-item-sessions")!.classList.contains("is-section-collapsed"),
       true,
       "collapsed sessions item carries the no-gap class",
+    );
+
+    // Clicking the caret (same button) expands it again.
+    dom.fireEvent.click(caption().querySelector(".sidebar-section-caption-chevron")!);
+    await dom.flush(15);
+    assert.equal(caption().getAttribute("aria-expanded"), "true", "caret click expands the caption button");
+    assert.ok(view.container.querySelector("#nav-sessions"), "All sessions row returns on expand");
+    assert.ok(view.container.querySelector(".sidebar-tree"), "tree returns on expand");
+
+    // Manual toggle wins over the route: collapse, then rerender on a sessions route keeps it collapsed.
+    dom.fireEvent.click(caption().querySelector(".sidebar-label-text")!);
+    await dom.flush(15);
+    assert.equal(caption().getAttribute("aria-expanded"), "false");
+    view.rerender(
+      React.createElement(Sidebar, {
+        ...sidebarProps,
+        badges: { sessionsWaiting: 2, envsPending: 0, systemDlq: 0 },
+      }),
+    );
+    await dom.flush(15);
+    assert.equal(caption().getAttribute("aria-expanded"), "false", "manual collapse persists on the sessions route");
+    assert.equal(view.container.querySelector(".sidebar-tree"), null, "tree stays hidden until toggled");
+    dom.fireEvent.click(caption().querySelector(".sidebar-label-text")!);
+    await dom.flush(15);
+    assert.equal(caption().getAttribute("aria-expanded"), "true", "caption click expands on the sessions route");
+    assert.ok(view.container.querySelector(".sidebar-tree"), "tree returns on toggle");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("sidebar session tree shows shimmer skeleton while sessions load, then swaps to folders (ENC-1012)", { timeout: 30_000 }, async () => {
+  assert.match(DASHBOARD_CSS, /@keyframes cac-skel-shimmer/, "skeleton shimmer keyframes exist");
+  assert.ok(DASHBOARD_CSS.includes("@media (prefers-reduced-motion: reduce) { .sidebar-tree-skel-bar { animation: none; } }"), "skeleton respects reduced motion");
+  let resolveFetch: ((v: { ok: boolean; json: () => Promise<unknown> }) => void) | null = null;
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: (url: string) => {
+      if (url === "/api/sessions") {
+        return new Promise<{ ok: boolean; json: () => Promise<unknown> }>((resolve) => {
+          resolveFetch = resolve;
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const route = { page: "session_detail" as const, sessionId: "aaaa11112222" };
+    const view = dom.render(React.createElement(SessionTree, { route, refreshTick: 0 }));
+    await dom.flush(30);
+    assert.ok(view.container.querySelector(".sidebar-tree-skel"), "skeleton folders render while fetch is pending");
+    assert.ok(view.container.querySelectorAll(".sidebar-tree-skel-folder").length >= 2, "skeleton has multiple folder placeholders");
+    assert.ok(view.container.querySelectorAll(".sidebar-tree-skel-row").length >= 4, "skeleton has session row placeholders");
+    assert.equal(view.container.querySelector(".sidebar-tree-row"), null, "no real rows while loading");
+    assert.equal(
+      view.container.querySelector(".sidebar-tree-scroll")!.getAttribute("aria-busy"),
+      "true",
+      "scroll container is marked busy while loading",
+    );
+    resolveFetch!({
+      ok: true,
+      json: async () => [
+        { session_id: "aaaa11112222", project: "alpha", environment: "env-one", status: "done", event_count: 3 },
+      ],
+    });
+    await dom.flush(30);
+    assert.equal(view.container.querySelector(".sidebar-tree-skel"), null, "skeleton swaps out once sessions arrive");
+    assert.ok(view.container.querySelector(".sidebar-tree-row"), "real rows render after load");
+    assert.equal(view.container.querySelector(".sidebar-tree-scroll")!.getAttribute("aria-busy"), null, "busy clears after load");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("sidebar settings popup holds system rows, theme, and sign out; closes on escape, outside click, and route change (ENC-1012)", { timeout: 30_000 }, async () => {
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/sessions") return { ok: true, json: async () => [] };
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    let themeCycles = 0;
+    let quickJumps = 0;
+    const baseProps = {
+      route: { page: "sessions" as const, sessionId: null },
+      accountKind: "operator" as const,
+      badges: { sessionsWaiting: 0, envsPending: 0, systemDlq: 3 },
+      themePref: "auto" as const,
+      onCycleTheme: () => {
+        themeCycles += 1;
+      },
+      onOpenQuickJump: () => {
+        quickJumps += 1;
+      },
+      liveState: "on" as const,
+      liveText: "Live",
+      hashMode: true,
+      collapsed: false,
+      onToggleCollapsed: () => {},
+      refreshTick: 0,
+    };
+    const view = dom.render(React.createElement(Sidebar, baseProps));
+    await dom.flush(30);
+
+    // Brand head carries the live indicator; there is no footer anymore.
+    assert.equal(view.container.querySelector(".sidebar-footer"), null, "no sidebar footer element");
+    const head = view.container.querySelector(".sidebar-head")!;
+    assert.equal(head.querySelector("#live-text")?.textContent, "Live", "live text sits in the brand head");
+    assert.equal(head.querySelector(".sub"), null, "Session log subtitle gone");
+
+    // Utility rows: Environments link and Search with the existing Ctrl+K hint copy.
+    assert.equal(view.container.querySelector("#nav-envs")?.getAttribute("href"), "/environments");
+    const searchBtn = view.container.querySelector("#qj-open")!;
+    assert.ok((searchBtn.textContent || "").includes("Search"), "search row label");
+    assert.ok((searchBtn.textContent || "").includes("Ctrl+K"), "search row carries the Ctrl+K hint from the old footer title");
+    dom.fireEvent.click(searchBtn);
+    await dom.flush(15);
+    assert.equal(quickJumps, 1, "search row opens quick jump");
+
+    // Settings button: popup closed, danger badge rides the button.
+    const settingsBtn = view.container.querySelector("#nav-settings")!;
+    assert.equal(settingsBtn.getAttribute("aria-haspopup"), "menu");
+    assert.equal(settingsBtn.getAttribute("aria-expanded"), "false");
+    assert.equal(view.container.querySelector(".sidebar-settings-menu"), null, "popup absent while closed");
+    const systemBadge = settingsBtn.querySelector("#nav-badge-system") as HTMLElement;
+    assert.equal(systemBadge.textContent, "3", "DLQ danger badge moved to the Settings button");
+    assert.equal(systemBadge.hidden, false);
+
+    const openSettings = async () => {
+      dom.fireEvent.click(settingsBtn);
+      await dom.flush(15);
+    };
+
+    await openSettings();
+    assert.equal(settingsBtn.getAttribute("aria-expanded"), "true");
+    const menu = view.container.querySelector(".sidebar-settings-menu")!;
+    assert.equal(menu.getAttribute("role"), "menu");
+    assert.ok((menu.querySelector(".sidebar-settings-caption")?.textContent || "").includes("System"), "popup caption");
+    assert.equal(view.container.querySelector("#nav-system-overview")?.getAttribute("href"), "/system");
+    assert.equal(view.container.querySelector("#nav-system-hooks")?.getAttribute("href"), "/system/hooks");
+    assert.equal(view.container.querySelector("#nav-system-storage")?.getAttribute("href"), "/system/storage");
+    assert.equal(view.container.querySelector("#nav-admin")?.getAttribute("href"), "/admin", "operator popup carries Admin");
+    assert.equal(view.container.querySelector("#nav-account")?.getAttribute("href"), "/account");
+    assert.equal(view.container.querySelector("#nav-tokens")?.getAttribute("href"), "/tokens");
+
+    // Theme row cycles the theme and the menu stays open.
+    const themeBtn = view.container.querySelector("#theme-toggle")!;
+    assert.equal((themeBtn.textContent || "").trim(), "Theme: Auto");
+    dom.fireEvent.click(themeBtn);
+    await dom.flush(15);
+    assert.equal(themeCycles, 1, "theme row cycles the theme");
+    assert.ok(view.container.querySelector(".sidebar-settings-menu"), "menu stays open after cycling the theme");
+
+    // Sign out posts to /logout (the only logout route; a GET link would 404).
+    const signOutForm = view.container.querySelector(".sidebar-settings-signout-form")!;
+    assert.equal(signOutForm.getAttribute("action"), "/logout");
+    assert.equal(signOutForm.getAttribute("method"), "post");
+    assert.ok((signOutForm.textContent || "").includes("Sign out"));
+
+    // Escape closes.
+    dom.fireEvent.keyDown(document, { key: "Escape" });
+    await dom.flush(15);
+    assert.equal(view.container.querySelector(".sidebar-settings-menu"), null, "Escape closes the popup");
+
+    // Outside click closes.
+    await openSettings();
+    dom.fireEvent.click(view.container);
+    await dom.flush(15);
+    assert.equal(view.container.querySelector(".sidebar-settings-menu"), null, "outside click closes the popup");
+
+    // Route change closes.
+    await openSettings();
+    view.rerender(
+      React.createElement(Sidebar, { ...baseProps, route: { page: "system_hooks" as const, sessionId: null } }),
+    );
+    await dom.flush(15);
+    assert.equal(view.container.querySelector(".sidebar-settings-menu"), null, "route change closes the popup");
+    assert.equal(settingsBtn.classList.contains("active"), true, "Settings button tinted on a system route");
+
+    // Tenant render: no Admin row, no System rows, no DLQ badge anywhere in the popup.
+    view.rerender(
+      React.createElement(Sidebar, {
+        ...baseProps,
+        accountKind: "tenant" as const,
+        route: { page: "system_hooks" as const, sessionId: null },
+      }),
+    );
+    await dom.flush(15);
+    assert.equal(view.container.querySelector("#nav-badge-system"), null, "no DLQ badge for tenant");
+    await openSettings();
+    assert.equal(view.container.querySelector("#nav-admin"), null, "no Admin row for tenant");
+    assert.equal(view.container.querySelector("#nav-system-overview"), null, "no System rows for tenant");
+    assert.ok(view.container.querySelector("#nav-account"), "tenant popup keeps Account");
+    assert.ok(view.container.querySelector("#nav-tokens"), "tenant popup keeps Tokens");
+    assert.ok(view.container.querySelector("#theme-toggle"), "tenant popup keeps Theme");
+
+    // Collapsed rail: icon link for sessions, gear button still opens the popup.
+    view.rerender(React.createElement(Sidebar, { ...baseProps, collapsed: true }));
+    await dom.flush(15);
+    assert.equal(view.container.querySelector(".sidebar-section-caption"), null, "rail renders no caption button");
+    const railSessions = view.container.querySelector("#nav-sessions")!;
+    assert.equal(railSessions.getAttribute("href"), "/");
+    assert.equal(railSessions.getAttribute("aria-label"), "Dashboard");
+    assert.ok(view.container.querySelector("#nav-envs"), "rail keeps the Environments icon link");
+    assert.ok(view.container.querySelector("#qj-open"), "rail keeps the Search icon button");
+    assert.equal(view.container.querySelector(".sidebar-tree"), null, "rail renders no tree");
+    await openSettings();
+    assert.ok(view.container.querySelector(".sidebar-settings-menu"), "rail gear opens the popup");
+    assert.ok(view.container.querySelector("#nav-admin"), "rail popup carries the operator rows");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("sidebar tree rows trail relative time; zombie rows keep No live VM before the time (ENC-1012)", { timeout: 30_000 }, async () => {
+  const recent = new Date(Date.now() - 5 * 60_000).toISOString();
+  const stale = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/sessions") {
+        return {
+          ok: true,
+          json: async () => [
+            { session_id: "aaaa11112222", project: "alpha", environment: "env-one", status: "running", live: true, last_activity_at: recent, event_count: 3 },
+            { session_id: "cccc33334444", project: "alpha", environment: "env-one", status: "running", last_activity_at: stale, event_count: 3 },
+          ],
+        };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const view = dom.render(
+      React.createElement(SessionTree, { route: { page: "sessions" as const, sessionId: null }, refreshTick: 0 }),
+    );
+    await dom.flush(30);
+
+    const liveRow = view.container.querySelector('a[href="/sessions/aaaa11112222"]')!;
+    const liveTime = liveRow.querySelector(".sidebar-tree-time");
+    assert.ok(liveTime, "live row trails a time span");
+    assert.match(liveTime!.textContent || "", /^\d+m ago$/, "live row shows minutes ago");
+
+    const zombieRow = view.container.querySelector('a[href="/sessions/cccc33334444"]')!;
+    assert.ok(zombieRow.textContent?.includes("No live VM"), "zombie row keeps the No live VM label");
+    const zombieTime = zombieRow.querySelector(".sidebar-tree-time");
+    assert.ok(zombieTime, "zombie row trails a time span");
+    assert.equal(zombieTime!.textContent, "2d ago", "zombie row shows days ago");
+    const childClasses = Array.from(zombieRow.children).map((el) => el.className);
+    assert.ok(
+      childClasses.indexOf("sidebar-tree-zombie") < childClasses.indexOf("sidebar-tree-time"),
+      "No live VM label sits before the trailing time",
     );
   } finally {
     await dom.cleanup();
