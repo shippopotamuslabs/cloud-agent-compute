@@ -1046,3 +1046,30 @@ test("tenant account view: /system shows Account, System nav entries stay absent
     await dom.cleanup();
   }
 });
+
+test("account view: failed /api/account fetch renders the unavailable state, never Loading (ENC-804)", { timeout: 30_000 }, async () => {
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/account",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/account") {
+        throw new Error("account fetch failed");
+      }
+      if (url === "/api/sessions") {
+        return { ok: true, json: async () => [] };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+
+  try {
+    const view = dom.render(React.createElement(App, { hashMode: false }));
+    await dom.flush(30);
+
+    const mainText = view.container.querySelector("main")!.textContent || "";
+    assert.ok(mainText.includes("Account details are unavailable right now."), "failed account fetch renders the error state");
+    assert.ok(mainText.includes("The rest of the dashboard keeps working."));
+    assert.equal(mainText.includes("Loading..."), false, "resolved failure never sits on Loading");
+  } finally {
+    await dom.cleanup();
+  }
+});
