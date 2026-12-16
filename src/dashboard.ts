@@ -1002,9 +1002,10 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         }
 
         // ---- nothing else exists in this surface ----
-        // An unknown GET under /api/ reads as absent (404, same answer a
-        // tenant receives for the operator-only system route, ENC-804).
-        // Known routes reached with the wrong method stay 405.
+        // Unmatched GET /api/* reads as absent (404, same answer a tenant
+        // receives for an operator-only route, ENC-804), including a GET
+        // on a known POST-only route. Unmatched non-GET /api/* paths and
+        // HTML paths reached here read as 405.
         if (isDashboardHtmlPath(path)) {
           sendJson(res, 405, { error: "method not allowed on this route" });
           return;

@@ -3,6 +3,7 @@ import type { AccountInfo } from "../types.js";
 
 export interface AccountPageProps {
   account: AccountInfo | null;
+  accountResolved?: boolean;
 }
 
 function kindLabel(account: AccountInfo): string {
@@ -29,13 +30,20 @@ function entitlementLine(account: AccountInfo): string {
   return "The entitlement check is unavailable right now. Session creation pauses during the check outage and opens when the check answers again.";
 }
 
-export function AccountPage({ account }: AccountPageProps) {
+export function AccountPage({ account, accountResolved = false }: AccountPageProps) {
   useEffect(() => {
     document.title = "CAC: Account";
   }, []);
 
   if (account === null) {
-    return <p className="muted">Loading...</p>;
+    if (!accountResolved) {
+      return <p className="muted">Loading...</p>;
+    }
+    return (
+      <p className="err">
+        Account details are unavailable right now. Reload to try again. The rest of the dashboard keeps working.
+      </p>
+    );
   }
 
   const cards: Array<[string, string]> = [

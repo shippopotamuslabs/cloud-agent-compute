@@ -250,6 +250,12 @@ test("account804 system gate: tenant 404 byte-identical to unknown route; operat
     assert.deepEqual(((await listA.json()) as any[]).map((s) => s.session_id), [sidA]);
     const listB = await fetch(h.base + "/api/sessions", { headers: h.asB });
     assert.deepEqual(await listB.json(), []);
+
+    // Wrong-method GET on a known POST-only route reads as absent (404),
+    // the same uniform answer as any unmatched GET under /api/ (ENC-804).
+    const getNotes = await fetch(`${h.base}/api/sessions/${sidA}/notes`, { headers: h.asOwner });
+    assert.equal(getNotes.status, 404, "GET on the POST-only notes route -> 404");
+    assert.equal(await getNotes.text(), JSON.stringify({ error: "not found" }));
   } finally {
     await cleanup(h);
   }

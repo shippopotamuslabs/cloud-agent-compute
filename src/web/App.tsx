@@ -319,13 +319,13 @@ export function App({ hashMode = false }: AppProps) {
               onPendingCountChange={handlePendingCount}
             />
           ) : route.page === "system" && account?.kind === "tenant" ? (
-            <AccountPage account={account} />
+            <AccountPage account={account} accountResolved={accountResolved} />
           ) : route.page === "system" && !accountResolved ? (
             <p className="muted">Loading...</p>
           ) : route.page === "system" ? (
             <SystemPage refreshTick={refreshTick} onDlqCountChange={handleDlqCount} />
           ) : route.page === "account" ? (
-            <AccountPage account={account} />
+            <AccountPage account={account} accountResolved={accountResolved} />
           ) : route.page === "tokens" ? (
             <TokensPage refreshTick={refreshTick} />
           ) : (
