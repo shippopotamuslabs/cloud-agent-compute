@@ -321,6 +321,7 @@ test("account804 account route: tenant verdicts and operator shape", { timeout: 
       tenantId: "tenant-a",
       kind: "tenant",
       entitlement: "entitled",
+      managementApiVersion: 1,
     });
     const accountB = await fetch(entitled.base + "/api/account", { headers: entitled.asB });
     const bodyB = (await accountB.json()) as any;
@@ -333,6 +334,7 @@ test("account804 account route: tenant verdicts and operator shape", { timeout: 
       tenantId: OWNER_TENANT,
       kind: "operator",
       entitlement: "operator",
+      managementApiVersion: 1,
     });
   } finally {
     await cleanup(entitled);
@@ -347,6 +349,7 @@ test("account804 account route: tenant verdicts and operator shape", { timeout: 
       tenantId: "tenant-a",
       kind: "tenant",
       entitlement: "not-entitled",
+      managementApiVersion: 1,
     });
   } finally {
     await cleanup(denied);
@@ -361,12 +364,14 @@ test("account804 account route: tenant verdicts and operator shape", { timeout: 
       tenantId: "tenant-a",
       kind: "tenant",
       entitlement: "unavailable",
+      managementApiVersion: 1,
     });
     const ownerRes = await fetch(unavailable.base + "/api/account", { headers: unavailable.asOwner });
     assert.deepEqual(await ownerRes.json(), {
       tenantId: OWNER_TENANT,
       kind: "operator",
       entitlement: "operator",
+      managementApiVersion: 1,
     });
   } finally {
     await cleanup(unavailable);
@@ -381,6 +386,7 @@ test("account804 account route: tenant verdicts and operator shape", { timeout: 
       tenantId: "tenant-a",
       kind: "tenant",
       entitlement: "entitled",
+      managementApiVersion: 1,
     });
   } finally {
     await cleanup(override);

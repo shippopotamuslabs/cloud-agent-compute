@@ -1,0 +1,317 @@
+# CAC Management API
+
+Version 1. This document is the client contract for the
+`/api/*` subset that the Enclave Android app and the Omni desktop app
+consume. Client teams code against this document and the canonical
+examples in `docs/management-api.examples.json`. The contract test in
+`test/management-contract.test.ts` holds the live server to this text.
+
+## Scope and non-goals
+
+- View and manage only. Clients list and inspect sessions and
+  environments, stop and archive sessions, approve or reject
+  environments, publish approved environments, and manage per-user
+  MCP tokens.
+- There is no session-create endpoint and no prompt endpoint in this
+  API. Session creation stays on MCP, driven from harnesses. A client
+  creates sessions by talking to MCP, never by calling this API.
+- Operator-only surfaces stay outside this contract. `GET /api/system`
+  and the vault catalog and binding routes (`GET /api/vault/secrets`,
+  `POST /api/environments/:name/vault-secrets/bind|unbind`) answer a
+  tenant caller with the standard 404 body, byte-identical to an
+  unknown route. Tenant clients treat those surfaces as absent.
+
+## Authentication
+
+Every request carries a Firebase ID token as a Bearer credential:
+
+```text
+Authorization: Bearer <firebase-id-token>
+```
+
+- ID tokens expire after 1 hour. The client refreshes the token with
+  Firebase Auth and sends the fresh token on the next request.
+- The caller's tenant id is the verified `uid` claim (the token
+  subject). Every response is scoped to that tenant. Asking for
+  another tenant's object returns the same 404 answer as an object
+  that does not exist.
+- The website exchanges a token for a browser cookie session at
+  `POST /api/auth/firebase` with body `{"idToken": "..."}`. That
+  exchange is a website convenience. App and desktop clients send the
+  Bearer token directly and skip the exchange.
+
+### Credential domains
+
+Each credential in this system unlocks exactly one surface. The
+domains stay separate:
+
+| Credential | Surface it unlocks | This API accepts it? |
+|---|---|---|
+| Firebase ID token (Bearer) | This Management API | Yes, clients use this |
+| Per-user MCP token (`cac_mcp_...`) | `/mcp` only | No, answers 401 here |
+| Wake token (`CAC_WAKE_TOKEN`) | Wake feed (`/api/wake...`) only | No, answers 401 here |
+| Vault session credential | Vault machine endpoints only | No |
+| Legacy dashboard password or token | Owner break-glass (operator path) | Break-glass only, not a client path |
+
+Legacy dashboard credentials bind the owner break-glass principal.
+They keep working for the operator. Client software uses Firebase ID
+tokens only.
+
+## Conventions
+
+- Bodies are JSON. Responses carry `content-type: application/json`
+  and `cache-control: no-store`.
+- Success statuses: 200 for reads and for actions that complete in
+  place (session stop, token revoke), 201 for creates and for actions
+  that append an event (token mint, intent note, archive/unarchive,
+  environment approve/reject/archive/unarchive), and 202 for
+  environment publish, which starts asynchronous verification. The
+  per-endpoint reference lists the exact status for each route.
+- Errors always answer `{"error": "<message>"}` with a string
+  message. Clients read the status code and treat the message as
+  display text.
+
+| Status | Meaning |
+|---|---|
+| 400 | Validation failed: malformed JSON, a missing or blank field, or a value outside its allowed shape |
+| 401 | Unauthenticated: no credential, an expired or invalid Firebase token, or a credential from another domain (MCP token, wake token) |
+| 404 | Unknown route, unknown object, or another tenant's object. The body is byte-identical in all three cases |
+| 405 | Method not allowed on this route. Includes any attempt to create a session through this API (`POST /api/sessions`) |
+| 409 | Conflict with current state: session already stopped or archived, stale approval revision or hash, environment not in the required state |
+| 413 | Request body larger than 16384 bytes |
+| 500 | Internal failure while handling the request |
+| 503 | Event stream limit reached (`GET /api/events` only) |
+
+- An unknown `GET /api/*` path answers 404. An unmatched non-GET
+  `/api/*` path answers 405.
+- Pagination in v1: list endpoints return the complete list in
+  creation order. There are no cursor, limit, or offset parameters in
+  version 1, and clients must read the whole list. The store supplies
+  the order: sessions and environments in creation order, tokens in
+  creation order.
+- Field naming mirrors the domain folds. Session and environment
+  payloads use snake_case keys (`session_id`, `script_sha256`,
+  `todo_progress`). Account and MCP token surfaces use camelCase
+  (`tenantId`, `managementApiVersion`, `createdAt`, `lastUsedAt`).
+  Clients code to the per-endpoint shapes as documented; key casing
+  is part of the v1 contract.
+- Request bodies stay small. The 413 limit is 16384 bytes.
+
+## Compatibility
+
+Within version 1, changes are additive only. New fields may appear in
+responses at any time, and clients must ignore fields they do not
+know. A breaking change (a removed or renamed field, a changed type,
+a changed status) bumps the integer version.
+
+Clients discover the version from `GET /api/account`, which carries
+`managementApiVersion` (a number, currently `1`) for tenant and
+operator callers alike.
+
+## Usage: reserved, unavailable in v1
+
+Usage metering lands with ENC-810. Version 1 has no usage endpoint:
+`GET /api/usage` answers the standard 404 today, and the reserved
+path is `/api/usage` so ENC-810 has a documented home. Clients treat
+usage as unavailable in v1 and render no usage figures. A future
+version adds the usage read; v1 clients break nothing when it
+arrives, because the path currently answers 404 like any unknown
+route.
+
+## Endpoint reference
+
+All endpoints require the Firebase ID token Bearer credential and
+answer inside the caller's tenant. Response examples for every
+endpoint live in `docs/management-api.examples.json`.
+
+### Account
+
+#### GET /api/account
+
+200 with the acting identity and the API version:
+
+```json
+{
+  "tenantId": "example-tenant-id",
+  "kind": "tenant",
+  "entitlement": "entitled",
+  "managementApiVersion": 1
+}
+```
+
+`kind` is `"tenant"` for Firebase callers and `"operator"` for the
+owner break-glass principal. `entitlement` is the gate verdict for
+tenants (`entitled`, `not-entitled`, or `unavailable`) and
+`"operator"` for break-glass. Errors: 401 unauthenticated.
+
+### Sessions
+
+#### GET /api/sessions
+
+200 with the complete list of the caller's sessions in creation
+order. Each element is a session summary: `session_id`, `kind`,
+`status`, `live`, `archived`, `archived_at`, `environment`,
+`project`, `provider`, `created_at`, `last_activity_at`,
+`event_count`, `waiting_question`, `todo_progress` (`{done, total}`),
+`last_error`, and `completion_summary`. Errors: 401.
+
+#### GET /api/sessions/:id
+
+200 with the full folded session state (all summary fields in their
+state form, plus `todos`, `messages`, `tool_calls`, `processes`,
+`intent_notes`, `waiting`, `completion`, `failure`, `last_seq`) and a
+`live` flag. Errors: 401; 404 `{"error": "unknown session"}` for an
+unknown id or another tenant's session, byte-identical either way.
+
+#### GET /api/sessions/:id/events
+
+200 with `{"session_id": "...", "events": [...]}`. Each event carries
+`seq`, `type`, `ts`, and the event `payload` object. Payload keys
+vary by event type. Errors: 401; 404 `{"error": "unknown session"}`
+as above.
+
+#### POST /api/sessions/:id/stop
+
+Stops the session. No request body is required. 200 with
+`{"ok": true, "session_id": "...", "stopped": true, "was_live": <bool>, "status": "<status>"}`.
+Errors: 401; 404 unknown or another tenant's session; 409 when the
+session is already done, failed, or stopped.
+
+#### POST /api/sessions/:id/archive
+
+Archives a terminal session. No request body is required. 201 with
+`{"ok": true, "session_id": "...", "archived": true, "seq": <n>, "type": "session.archived"}`.
+Errors: 401; 404 unknown or another tenant's session; 409 when the
+session is live, still active, or already archived.
+
+#### POST /api/sessions/:id/unarchive
+
+Restores an archived session. No request body is required. 201 with
+`{"ok": true, "session_id": "...", "archived": false, "seq": <n>, "type": "session.unarchived"}`.
+Errors: 401; 404 unknown or another tenant's session; 409 when the
+session holds the conflicting archived state.
+
+#### POST /api/sessions/:id/notes
+
+Appends an intent note to the session log. Body:
+`{"text": "<non-blank string>"}`. 201 with
+`{"ok": true, "seq": <n>, "type": "intent.note_left"}`. Errors: 401;
+400 for a missing, blank, or non-string `text` or malformed JSON;
+404 unknown or another tenant's session; 413 oversized body.
+
+### Environments
+
+#### GET /api/environments
+
+200 with the complete list of the caller's environments in creation
+order. Each element is the full folded environment state plus
+`session_count`, `live_session_count`, and `setup_session_live`.
+Errors: 401.
+
+#### GET /api/environments/:name
+
+200 with one environment in the same enriched shape as the list
+element. Errors: 401; 404 `{"error": "unknown environment"}` for an
+unknown name or another tenant's environment, byte-identical either
+way.
+
+#### POST /api/environments/:name/approve
+
+Approves the exact script revision on screen. Body:
+`{"script_revision": <int >= 1>, "script_sha256": "<64 hex chars>"}`,
+both required and both bound to the pending revision. 201 with
+`{"ok": true, "type": "env.approved", "environment": "...", "script_revision": <n>, "script_sha256": "..."}`.
+Errors: 401; 400 when the revision or hash is missing or malformed;
+404 unknown or another tenant's environment; 409 when the pending
+script changed since it was displayed (reload and review the latest
+script), or the environment sits outside `pending_approval`.
+
+#### POST /api/environments/:name/reject
+
+Rejects the pending script revision. Body is optional; when
+`script_revision` or `script_sha256` is present it must match the
+pending revision. 201 with
+`{"ok": true, "type": "env.rejected", "environment": "...", "script_revision": <n|null>, "script_sha256": "<hex|null>"}`.
+Errors: 401; 404 unknown or another tenant's environment; 409 when
+the environment sits outside `pending_approval` or the supplied
+revision is stale.
+
+#### POST /api/environments/:name/publish
+
+Publishes the approved script revision. Approval binds to one exact
+script revision, and publish starts verification for the approved
+revision only. Body:
+`{"script_revision": <int>, "script_sha256": "<64 hex chars>"}`, both
+required and both matching the approved revision. 202 (accepted,
+verification runs asynchronously) with
+`{"ok": true, "environment": "...", "target_version": <n>, "status": "publishing", "provider": "...", "strategy": "...", "script_revision": <n>, "script_sha256": "..."}`.
+Errors: 401; 400 when the revision or hash is missing or malformed;
+404 unknown or another tenant's environment; 409 when the environment
+is archived, already publishing, or outside the approved state, or
+the approved script changed (reload before publishing).
+
+#### POST /api/environments/:name/archive
+
+Archives the environment. No request body is required. 201 with
+`{"ok": true, "environment": "...", "archived": true, "seq": <n>, "type": "env.archived"}`.
+Errors: 401; 400 for the default environment; 404 unknown or another
+tenant's environment; 409 while publishing or while a session is
+live inside the environment.
+
+#### POST /api/environments/:name/unarchive
+
+Restores an archived environment. No request body is required. 201
+with `{"ok": true, "environment": "...", "archived": false, "seq": <n>, "type": "env.unarchived"}`.
+Errors: 401; 404 unknown or another tenant's environment; 409 when
+the environment holds the conflicting archived state.
+
+### MCP tokens
+
+#### GET /api/mcp-tokens
+
+200 with `{"tokens": [...]}` in creation order. Each token summary
+carries `id`, `label`, `createdAt`, `lastUsedAt`, and `revokedAt`
+(timestamps or null). Summaries carry digests only at rest on the
+server side; the plaintext token value appears solely in the mint
+response. Errors: 401.
+
+#### POST /api/mcp-tokens
+
+Mints a per-user MCP token for the caller's tenant. Body:
+`{"label": "<string>"}`; the label is required, trimmed, and at most
+80 characters. 201 with
+`{"id": "...", "label": "...", "createdAt": "...", "token": "cac_mcp_..."}`.
+The plaintext `token` is shown once, at mint time; store it
+immediately. Errors: 401; 400 for a missing, blank, or over-long
+label or malformed JSON; 413 oversized body.
+
+#### POST /api/mcp-tokens/:id/revoke
+
+Revokes a token. No request body is required. 200 with
+`{"ok": true, "id": "..."}`. Errors: 401; 404
+`{"error": "unknown mcp token"}` for an unknown id, another tenant's
+token, or an already-revoked token.
+
+### Live updates
+
+#### GET /api/events
+
+Server-sent events for live updates. 200 with
+`content-type: text/event-stream`. The stream opens with a
+`: connected` comment. Each frame carries
+`data: {"session_id": "...", "seq": <n>, "type": "...", "ts": "..."}`
+for events persisted under the caller's tenant only, and heartbeat
+comments keep the stream warm. Errors: 401; 503
+`{"error": "too many event streams"}` at the stream limit. Polling
+the GET endpoints above is equally supported; clients pick either
+pattern.
+
+## Worked boundary cases
+
+- `POST /api/sessions` answers 405 `{"error": "method not allowed on
+  this route"}`. Session creation lives on MCP, from harnesses.
+- `GET /api/usage` answers 404 `{"error": "not found"}` in v1 (see
+  Usage above).
+- An MCP token or a wake token presented as a Bearer credential on
+  any endpoint in this document answers 401
+  `{"error": "unauthorized: dashboard auth required"}`.

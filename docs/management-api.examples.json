@@ -1,0 +1,351 @@
+{
+  "description": "Canonical synthetic examples for the CAC Management API v1 (docs/management-api.md). One example response per documented endpoint. All ids, timestamps, names, and tokens are fake. The contract test (test/management-contract.test.ts) requires live responses to carry exactly these key sets and primitive types; change this file and the doc together when the API changes.",
+  "GET /api/account": {
+    "tenantId": "example-tenant-id",
+    "kind": "tenant",
+    "entitlement": "entitled",
+    "managementApiVersion": 1
+  },
+  "GET /api/sessions": [
+    {
+      "session_id": "example-session-id",
+      "kind": "run",
+      "status": "running",
+      "live": false,
+      "archived": false,
+      "archived_at": null,
+      "environment": "example-env",
+      "project": "alpha",
+      "provider": "local",
+      "created_at": "2026-01-01T00:00:01.000Z",
+      "last_activity_at": "2026-01-01T00:00:08.000Z",
+      "event_count": 8,
+      "waiting_question": null,
+      "todo_progress": {
+        "done": 1,
+        "total": 2
+      },
+      "last_error": null,
+      "completion_summary": null
+    }
+  ],
+  "GET /api/sessions/:id": {
+    "tenant_id": "example-tenant-id",
+    "session_id": "example-session-id",
+    "kind": "run",
+    "status": "running",
+    "environment": "example-env",
+    "project": "alpha",
+    "provider": "local",
+    "created_at": "2026-01-01T00:00:01.000Z",
+    "last_activity_at": "2026-01-01T00:00:08.000Z",
+    "todos": [
+      {
+        "text": "step one",
+        "status": "done"
+      }
+    ],
+    "messages": [
+      {
+        "ts": "2026-01-01T00:00:03.000Z",
+        "text": "example message"
+      }
+    ],
+    "tool_calls": [
+      {
+        "call_id": "example-call-id",
+        "tool": "session.read",
+        "target": "README.md",
+        "started_at": "2026-01-01T00:00:04.000Z",
+        "finished_at": "2026-01-01T00:00:05.000Z",
+        "duration_ms": 42,
+        "exit_status": 0
+      }
+    ],
+    "processes": [
+      {
+        "process_id": "example-process-id",
+        "command": "npm test",
+        "pid": 4242,
+        "started_at": "2026-01-01T00:00:06.000Z",
+        "exited_at": "2026-01-01T00:00:07.000Z",
+        "exit_code": 0
+      }
+    ],
+    "intent_notes": [
+      {
+        "ts": "2026-01-01T00:00:08.000Z",
+        "text": "example intent note"
+      }
+    ],
+    "waiting": null,
+    "completion": null,
+    "failure": null,
+    "archived": false,
+    "archived_at": null,
+    "last_seq": 8,
+    "event_count": 8,
+    "live": false
+  },
+  "GET /api/sessions/:id/events": {
+    "session_id": "example-session-id",
+    "events": [
+      {
+        "seq": 1,
+        "type": "session.created",
+        "ts": "2026-01-01T00:00:01.000Z",
+        "payload": {
+          "environment": "example-env",
+          "project": "alpha",
+          "provider": "local",
+          "kind": "run"
+        }
+      },
+      {
+        "seq": 2,
+        "type": "todos.updated",
+        "ts": "2026-01-01T00:00:02.000Z",
+        "payload": {
+          "todos": [
+            {
+              "text": "step one",
+              "status": "done"
+            }
+          ]
+        }
+      },
+      {
+        "seq": 3,
+        "type": "message.posted",
+        "ts": "2026-01-01T00:00:03.000Z",
+        "payload": {
+          "text": "example message"
+        }
+      },
+      {
+        "seq": 4,
+        "type": "tool_call.started",
+        "ts": "2026-01-01T00:00:04.000Z",
+        "payload": {
+          "call_id": "example-call-id",
+          "tool": "session.read",
+          "target": "README.md"
+        }
+      },
+      {
+        "seq": 5,
+        "type": "tool_call.finished",
+        "ts": "2026-01-01T00:00:05.000Z",
+        "payload": {
+          "call_id": "example-call-id",
+          "duration_ms": 42,
+          "exit_status": 0
+        }
+      },
+      {
+        "seq": 6,
+        "type": "process.started",
+        "ts": "2026-01-01T00:00:06.000Z",
+        "payload": {
+          "process_id": "example-process-id",
+          "command": "npm test",
+          "pid": 4242
+        }
+      },
+      {
+        "seq": 7,
+        "type": "process.exited",
+        "ts": "2026-01-01T00:00:07.000Z",
+        "payload": {
+          "process_id": "example-process-id",
+          "exit_code": 0
+        }
+      },
+      {
+        "seq": 8,
+        "type": "intent.note_left",
+        "ts": "2026-01-01T00:00:08.000Z",
+        "payload": {
+          "text": "example intent note"
+        }
+      }
+    ]
+  },
+  "POST /api/sessions/:id/stop": {
+    "ok": true,
+    "session_id": "example-session-id",
+    "stopped": true,
+    "was_live": false,
+    "status": "stopped"
+  },
+  "POST /api/sessions/:id/archive": {
+    "ok": true,
+    "session_id": "example-session-id",
+    "archived": true,
+    "seq": 10,
+    "type": "session.archived"
+  },
+  "POST /api/sessions/:id/unarchive": {
+    "ok": true,
+    "session_id": "example-session-id",
+    "archived": false,
+    "seq": 11,
+    "type": "session.unarchived"
+  },
+  "POST /api/sessions/:id/notes": {
+    "ok": true,
+    "seq": 9,
+    "type": "intent.note_left"
+  },
+  "GET /api/environments": [
+    {
+      "tenant_id": "example-tenant-id",
+      "name": "example-env",
+      "provider": "local",
+      "status": "pending_approval",
+      "version": 0,
+      "checkpoint_ref": null,
+      "current_script": "#!/bin/bash\necho ready\n",
+      "script_revision": 1,
+      "script_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "pending_script_revision": 1,
+      "pending_script_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "approved_script_revision": null,
+      "approved_script_sha256": null,
+      "published_script": null,
+      "published_script_revision": null,
+      "published_script_sha256": null,
+      "published_provider": null,
+      "published_strategy": null,
+      "published_verification_duration_ms": null,
+      "last_publish_error": null,
+      "publishing": null,
+      "script_history": [
+        {
+          "script_revision": 1,
+          "script": "#!/bin/bash\necho ready\n",
+          "script_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "ts": "2026-01-01T00:00:03.000Z",
+          "published_as_version": null
+        }
+      ],
+      "vault_secrets": [],
+      "vault_secret_names": [],
+      "setup_session_id": "example-setup-session-id",
+      "archived": false,
+      "archived_at": null,
+      "created_at": "2026-01-01T00:00:02.000Z",
+      "updated_at": "2026-01-01T00:00:04.000Z",
+      "session_count": 2,
+      "live_session_count": 0,
+      "setup_session_live": false
+    }
+  ],
+  "GET /api/environments/:name": {
+    "tenant_id": "example-tenant-id",
+    "name": "example-env",
+    "provider": "local",
+    "status": "pending_approval",
+    "version": 0,
+    "checkpoint_ref": null,
+    "current_script": "#!/bin/bash\necho ready\n",
+    "script_revision": 1,
+    "script_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "pending_script_revision": 1,
+    "pending_script_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "approved_script_revision": null,
+    "approved_script_sha256": null,
+    "published_script": null,
+    "published_script_revision": null,
+    "published_script_sha256": null,
+    "published_provider": null,
+    "published_strategy": null,
+    "published_verification_duration_ms": null,
+    "last_publish_error": null,
+    "publishing": null,
+    "script_history": [
+      {
+        "script_revision": 1,
+        "script": "#!/bin/bash\necho ready\n",
+        "script_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ts": "2026-01-01T00:00:03.000Z",
+        "published_as_version": null
+      }
+    ],
+    "vault_secrets": [],
+    "vault_secret_names": [],
+    "setup_session_id": "example-setup-session-id",
+    "archived": false,
+    "archived_at": null,
+    "created_at": "2026-01-01T00:00:02.000Z",
+    "updated_at": "2026-01-01T00:00:04.000Z",
+    "session_count": 2,
+    "live_session_count": 0,
+    "setup_session_live": false
+  },
+  "POST /api/environments/:name/approve": {
+    "ok": true,
+    "type": "env.approved",
+    "environment": "example-env",
+    "script_revision": 1,
+    "script_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "POST /api/environments/:name/reject": {
+    "ok": true,
+    "type": "env.rejected",
+    "environment": "example-env",
+    "script_revision": 1,
+    "script_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "POST /api/environments/:name/publish": {
+    "ok": true,
+    "environment": "example-env",
+    "target_version": 1,
+    "status": "publishing",
+    "provider": "local",
+    "strategy": "clean-room-replay",
+    "script_revision": 1,
+    "script_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "POST /api/environments/:name/archive": {
+    "ok": true,
+    "environment": "example-env",
+    "archived": true,
+    "seq": 6,
+    "type": "env.archived"
+  },
+  "POST /api/environments/:name/unarchive": {
+    "ok": true,
+    "environment": "example-env",
+    "archived": false,
+    "seq": 7,
+    "type": "env.unarchived"
+  },
+  "GET /api/mcp-tokens": {
+    "tokens": [
+      {
+        "id": "example-token-id",
+        "label": "laptop harness",
+        "createdAt": "2026-01-01T00:00:09.000Z",
+        "lastUsedAt": null,
+        "revokedAt": null
+      }
+    ]
+  },
+  "POST /api/mcp-tokens": {
+    "id": "example-token-id",
+    "label": "laptop harness",
+    "createdAt": "2026-01-01T00:00:09.000Z",
+    "token": "cac_mcp_FAKE-EXAMPLE-TOKEN-DO-NOT-USE"
+  },
+  "POST /api/mcp-tokens/:id/revoke": {
+    "ok": true,
+    "id": "example-token-id"
+  },
+  "GET /api/events (SSE frame payload)": {
+    "session_id": "example-session-id",
+    "seq": 9,
+    "type": "intent.note_left",
+    "ts": "2026-01-01T00:00:09.000Z"
+  }
+}
