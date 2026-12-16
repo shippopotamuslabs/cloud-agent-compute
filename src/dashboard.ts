@@ -73,7 +73,7 @@ import {
   type FirebaseIdTokenVerifierLike,
 } from "./firebase-auth.js";
 import { ownerBreakglassPrincipal, type Principal } from "./principal.js";
-import { McpTokenValidationError } from "./mcp-tokens.js";
+import { handleDashboardMcpTokens } from "./dashboard-mcp-tokens.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
@@ -373,6 +373,24 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     }
   };
 
+  const parseJsonObject = (
+    body: string,
+    res: ServerResponse,
+    errorMessage: string,
+  ): Record<string, unknown> | null => {
+    try {
+      const raw = JSON.parse(body) as unknown;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        sendJson(res, 400, { error: errorMessage });
+        return null;
+      }
+      return raw as Record<string, unknown>;
+    } catch {
+      sendJson(res, 400, { error: errorMessage });
+      return null;
+    }
+  };
+
   const server = createServer((req, res) => {
     void (async () => {
       const url = new URL(req.url ?? "/", "http://localhost");
@@ -465,15 +483,9 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       if (opts.firebaseVerifier && path === "/api/auth/firebase" && req.method === "POST") {
         const body = await readRequestBody(req, res, "firebase auth body too large");
         if (body === null) return;
-        let idToken: unknown;
-        try {
-          const raw = JSON.parse(body) as unknown;
-          if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not an object");
-          idToken = (raw as { idToken?: unknown }).idToken;
-        } catch {
-          sendJson(res, 400, { error: "body must be JSON: {\"idToken\": \"...\"}" });
-          return;
-        }
+        const parsed = parseJsonObject(body, res, "body must be JSON: {\"idToken\": \"...\"}");
+        if (!parsed) return;
+        const idToken = parsed.idToken;
         if (typeof idToken !== "string" || idToken === "") {
           sendJson(res, 400, { error: "body must be JSON: {\"idToken\": \"...\"}" });
           return;
@@ -524,15 +536,12 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         if (body === null) return;
         try {
           if (path === "/api/vault/exchange") {
-            let parsed: { session_id?: unknown; bootstrap_token?: unknown } = {};
-            try {
-              const raw = JSON.parse(body) as unknown;
-              if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not an object");
-              parsed = raw as { session_id?: unknown; bootstrap_token?: unknown };
-            } catch {
-              sendJson(res, 400, { error: "body must be JSON: {\"session_id\": \"...\", \"bootstrap_token\": \"...\"}" });
-              return;
-            }
+            const parsed = parseJsonObject(
+              body,
+              res,
+              "body must be JSON: {\"session_id\": \"...\", \"bootstrap_token\": \"...\"}",
+            );
+            if (!parsed) return;
             const out = await daemon.exchangeVaultBootstrapByToken(
               typeof parsed.session_id === "string" ? parsed.session_id : "",
               typeof parsed.bootstrap_token === "string" ? parsed.bootstrap_token : "",
@@ -915,15 +924,12 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           const bound = vaultBind[2] === "bind";
           const body = await readRequestBody(req, res, "vault binding body too large");
           if (body === null) return;
-          let parsed: { secret_name?: unknown } = {};
-          try {
-            const raw = JSON.parse(body) as unknown;
-            if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not an object");
-            parsed = raw as { secret_name?: unknown };
-          } catch {
-            sendJson(res, 400, { error: "body must be JSON: {\"secret_name\": \"CAC_VAULT_...\"}" });
-            return;
-          }
+          const parsed = parseJsonObject(
+            body,
+            res,
+            "body must be JSON: {\"secret_name\": \"CAC_VAULT_...\"}",
+          );
+          if (!parsed) return;
           if (typeof parsed.secret_name !== "string" || parsed.secret_name === "") {
             sendJson(res, 400, { error: "secret_name is required" });
             return;
@@ -953,58 +959,24 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         }
 
         // ---- per-user MCP tokens (ENC-803) ----
-        // Mint, list, and revoke under the acting principal's tenant.
-        // The plaintext token appears only in the mint response.
-        if (req.method === "GET" && path === "/api/mcp-tokens") {
-          sendJson(res, 200, { tokens: daemon.listMcpTokens(principal) });
-          return;
-        }
-        if (req.method === "POST" && path === "/api/mcp-tokens") {
-          const body = await readRequestBody(req, res, "mcp token body too large");
-          if (body === null) return;
-          let label: unknown;
-          try {
-            const raw = JSON.parse(body) as unknown;
-            if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not an object");
-            label = (raw as { label?: unknown }).label;
-          } catch {
-            sendJson(res, 400, { error: "body must be JSON: {\"label\": \"...\"}" });
-            return;
-          }
-          try {
-            const minted = daemon.createMcpToken(principal, label);
-            sendJson(res, 201, {
-              id: minted.id,
-              label: minted.label,
-              createdAt: minted.createdAt,
-              token: minted.token,
-            });
-          } catch (err) {
-            if (err instanceof McpTokenValidationError) {
-              sendJson(res, 400, { error: err.message });
-              return;
-            }
-            throw err;
-          }
-          return;
-        }
-        const mcpTokenRevoke = path.match(/^\/api\/mcp-tokens\/([^/]+)\/revoke$/);
-        if (req.method === "POST" && mcpTokenRevoke) {
-          const tokenId = decodeURIComponent(mcpTokenRevoke[1]);
-          if (!daemon.revokeMcpToken(principal, tokenId)) {
-            sendJson(res, 404, { error: "unknown mcp token" });
-            return;
-          }
-          sendJson(res, 200, { ok: true, id: tokenId });
+        if (
+          await handleDashboardMcpTokens({
+            daemon,
+            principal,
+            req,
+            res,
+            path,
+            sendJson,
+            readRequestBody,
+            parseJsonObject,
+          })
+        ) {
           return;
         }
 
         // ---- nothing else exists in this surface ----
         if (path.startsWith("/api/") || isDashboardHtmlPath(path)) {
-          sendJson(res, 405, {
-            error:
-              "method not allowed: permitted writes are POST /api/sessions/:id/(notes|stop|archive|unarchive), POST /api/environments/:name/(approve|reject|publish|archive|unarchive), POST /api/environments/:name/vault-secrets/(bind|unbind), POST /api/wake/:id/delivered, POST /api/mcp-tokens, and POST /api/mcp-tokens/:id/revoke",
-          });
+          sendJson(res, 405, { error: "method not allowed on this route" });
           return;
         }
         sendJson(res, 404, { error: "not found" });

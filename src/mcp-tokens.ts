@@ -8,7 +8,7 @@
 // token value is never logged anywhere in this module.
 
 import { randomBytes } from "node:crypto";
-import type { Principal } from "./principal.js";
+import { tenantPrincipal, type Principal } from "./principal.js";
 import { sha256Hex, type EventStore, type McpTokenSummary } from "./store.js";
 
 export const MCP_TOKEN_PREFIX = "cac_mcp_";
@@ -79,12 +79,11 @@ export function revokeMcpToken(
  * both resolve to null, so callers answer them identically.
  */
 export function resolveMcpTokenPrincipal(
-  store: Pick<EventStore, "resolveMcpTokenDigest" | "touchMcpToken">,
+  store: Pick<EventStore, "resolveAndTouchMcpToken">,
   presented: string,
 ): Principal | null {
   if (!presented) return null;
-  const resolved = store.resolveMcpTokenDigest(sha256Hex(presented));
+  const resolved = store.resolveAndTouchMcpToken(sha256Hex(presented), new Date().toISOString());
   if (!resolved) return null;
-  store.touchMcpToken(resolved.tenantId, resolved.tokenId, new Date().toISOString());
-  return { kind: "tenant", tenantId: resolved.tenantId, uid: resolved.tenantId };
+  return tenantPrincipal(resolved.tenantId);
 }

@@ -438,22 +438,24 @@ export class EventStore {
     return Number(res.changes) === 1;
   }
 
-  /** Resolve a token digest to its owner. Revoked rows never resolve. */
-  resolveMcpTokenDigest(digest: string): { tenantId: string; tokenId: string } | null {
+  /**
+   * Resolve a token digest to its owner and stamp last_used_at in one
+   * method. Revoked rows never resolve and never stamp. Returns null on
+   * a miss.
+   */
+  resolveAndTouchMcpToken(digest: string, atIso: string): { tenantId: string; tokenId: string } | null {
     const row = this.db
       .prepare(
         `SELECT tenant_id, token_id FROM mcp_tokens WHERE digest = ? AND revoked_at IS NULL`,
       )
       .get(digest) as { tenant_id: string; token_id: string } | undefined;
-    return row ? { tenantId: row.tenant_id, tokenId: row.token_id } : null;
-  }
-
-  touchMcpToken(tenantId: string, tokenId: string, atIso: string): void {
+    if (!row) return null;
     this.db
       .prepare(
         `UPDATE mcp_tokens SET last_used_at = ? WHERE tenant_id = ? AND token_id = ? AND revoked_at IS NULL`,
       )
-      .run(atIso, tenantId, tokenId);
+      .run(atIso, row.tenant_id, row.token_id);
+    return { tenantId: row.tenant_id, tokenId: row.token_id };
   }
 
   listSessions(tenantId: string): string[] {
