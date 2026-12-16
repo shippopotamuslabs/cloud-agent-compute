@@ -114,7 +114,7 @@ export function sortSessionsByActivity<T extends ActivitySortable>(sessions: rea
 }
 
 export interface DashboardRoute {
-  page: "sessions" | "session_detail" | "environments" | "environment_detail" | "system" | "tokens";
+  page: "sessions" | "session_detail" | "environments" | "environment_detail" | "system" | "tokens" | "account";
   sessionId: string | null;
   envName?: string | null;
 }
@@ -129,6 +129,7 @@ export function resolveDashboardRoute(pathname: string | null | undefined): Dash
   if (path === "/environments") return { page: "environments", sessionId: null };
   if (path === "/system") return { page: "system", sessionId: null };
   if (path === "/tokens") return { page: "tokens", sessionId: null };
+  if (path === "/account") return { page: "account", sessionId: null };
   const envMatch = path.match(/^\/environments\/([^/]+)$/);
   if (envMatch) {
     let envName = envMatch[1];

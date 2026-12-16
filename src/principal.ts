@@ -37,3 +37,13 @@ export function ownerBreakglassPrincipal(tenantId: string): Principal {
 export function tenantPrincipal(tenantId: string): Principal {
   return { kind: "tenant", tenantId, uid: tenantId };
 }
+
+/** Operator principals are the owner break-glass kind. */
+export function isOperatorPrincipal(principal: Principal): principal is Extract<Principal, { kind: "owner-breakglass" }> {
+  return principal.kind === "owner-breakglass";
+}
+
+/** Tenant principals are the verified tenant kind. */
+export function isTenantPrincipal(principal: Principal): principal is Extract<Principal, { kind: "tenant" }> {
+  return principal.kind === "tenant";
+}
