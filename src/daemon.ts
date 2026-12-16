@@ -51,6 +51,9 @@ import { LocalProvider } from "./providers/local.js";
 import { SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
 import { FlyMachinesProvider, type FlyMachinesOptions } from "./providers/fly-machines.js";
 
+/** Published Management API version carried on /api/account (ENC-805). */
+export const MANAGEMENT_API_VERSION = 1;
+
 export interface DaemonOptions {
   dataDir: string;
   tenantId?: string;
@@ -306,14 +309,21 @@ export class Daemon {
     tenantId: string;
     kind: "tenant" | "operator";
     entitlement: EntitlementStatus;
+    managementApiVersion: typeof MANAGEMENT_API_VERSION;
   }> {
     if (isOperatorPrincipal(principal)) {
-      return { tenantId: principal.tenantId, kind: "operator", entitlement: "operator" };
+      return {
+        tenantId: principal.tenantId,
+        kind: "operator",
+        entitlement: "operator",
+        managementApiVersion: MANAGEMENT_API_VERSION,
+      };
     }
     return {
       tenantId: principal.tenantId,
       kind: "tenant",
       entitlement: await this.entitlementGate.status(principal),
+      managementApiVersion: MANAGEMENT_API_VERSION,
     };
   }
 

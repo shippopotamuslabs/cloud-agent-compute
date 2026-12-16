@@ -5,102 +5,31 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { createSign, generateKeyPairSync, type KeyObject } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { Daemon } from "../src/daemon.js";
-import { McpServer } from "../src/mcp.js";
-import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
-import { hashPassword } from "../src/password.js";
-import { FirebaseIdTokenVerifier, type FirebaseJwk } from "../src/firebase-auth.js";
-import { ownerBreakglassPrincipal, type Principal } from "../src/principal.js";
+import type { Principal } from "../src/principal.js";
 import { sha256Hex } from "../src/store.js";
-import { EntitlementGate, type EntitlementClient } from "../src/entitlement.js";
+import {
+  TEST_WAKE_TOKEN as WAKE_TOKEN,
+  makeToken as makeFirebaseToken,
+} from "./helpers/firebase-auth.js";
+import {
+  cleanupTestHarness,
+  makeTestHarness,
+  type TestDashboardHarness as Harness,
+} from "./helpers/dashboard-harness.js";
 
-const PROJECT = "enclave-497101";
-const KID = "test-kid";
-const OWNER_TENANT = "owner-tenant";
-const PASSWORD = "owner-password-123";
-const WAKE_TOKEN = "wake-machine-token-abc";
 const MCP_LEGACY = "legacy-mcp-credential";
 
 const A: Principal = { kind: "tenant", tenantId: "tenant-a", uid: "tenant-a" };
 const B: Principal = { kind: "tenant", tenantId: "tenant-b", uid: "tenant-b" };
 
-const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-const jwk: FirebaseJwk = {
-  ...(publicKey.export({ format: "jwk", type: "public" }) as unknown as FirebaseJwk),
-  kid: KID,
-};
-
-function b64url(value: string): string {
-  return Buffer.from(value, "utf8").toString("base64url");
-}
-
-function makeFirebaseToken(sub: string, opts: { key?: KeyObject } = {}): string {
-  const nowS = Math.floor(Date.now() / 1000);
-  const input = `${b64url(JSON.stringify({ alg: "RS256", typ: "JWT", kid: KID }))}.${b64url(
-    JSON.stringify({
-      sub,
-      iss: `https://securetoken.google.com/${PROJECT}`,
-      aud: PROJECT,
-      exp: nowS + 3600,
-      iat: nowS - 10,
-    }),
-  )}`;
-  const signer = createSign("RSA-SHA256");
-  signer.update(input, "ascii");
-  return `${input}.${signer.sign(opts.key ?? privateKey).toString("base64url")}`;
-}
-
-interface Harness {
-  daemon: Daemon;
-  dataDir: string;
-  dash: RunningDashboard;
-  base: string;
-  owner: Principal;
-  asA: Record<string, string>;
-  asB: Record<string, string>;
-  asOwner: Record<string, string>;
-}
-
 async function makeHarness(): Promise<Harness> {
-  const dataDir = mkdtempSync(join(tmpdir(), "cac-mcp-tokens-"));
-  const gate = new EntitlementGate({
-    client: { check: async () => "entitled" } satisfies EntitlementClient,
-  });
-  const daemon = new Daemon({ dataDir, tenantId: OWNER_TENANT, entitlementGate: gate });
-  daemon.start();
-  const verifier = new FirebaseIdTokenVerifier({
-    projectId: PROJECT,
-    fetchJwks: async () => ({ keys: [jwk], maxAgeSec: 3600 }),
-  });
-  const dash = await startDashboard(daemon, {
-    passwordHash: await hashPassword(PASSWORD),
-    wakeToken: WAKE_TOKEN,
-    port: 0,
-    firebaseVerifier: verifier,
-    mcp: { server: new McpServer(daemon), token: MCP_LEGACY },
-  });
-  return {
-    daemon,
-    dataDir,
-    dash,
-    base: `http://127.0.0.1:${dash.port}`,
-    owner: ownerBreakglassPrincipal(daemon.tenantId),
-    asA: { authorization: `Bearer ${makeFirebaseToken("tenant-a")}` },
-    asB: { authorization: `Bearer ${makeFirebaseToken("tenant-b")}` },
-    asOwner: { authorization: `Bearer ${PASSWORD}` },
-  };
+  return makeTestHarness({ dataDirPrefix: "cac-mcp-tokens-", mcpToken: MCP_LEGACY });
 }
 
-async function cleanup(h: Harness): Promise<void> {
-  await h.dash.close();
-  await h.daemon.shutdown();
-  rmSync(h.dataDir, { recursive: true, force: true });
-}
+const cleanup = cleanupTestHarness;
 
 async function mintToken(h: Harness, headers: Record<string, string>, label: string) {
   const res = await fetch(h.base + "/api/mcp-tokens", {
