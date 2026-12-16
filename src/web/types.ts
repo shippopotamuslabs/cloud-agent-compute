@@ -1,3 +1,5 @@
+import type { MintedMcpToken } from "../mcp-tokens.js";
+import type { McpTokenSummary } from "../store.js";
 import type { EnvironmentState, SessionState } from "../types.js";
 
 export interface SessionSummary {
@@ -87,20 +89,9 @@ export interface SystemPayload {
   };
 }
 
-export interface McpTokenInfo {
-  id: string;
-  label: string;
-  createdAt: string;
-  lastUsedAt: string | null;
-  revokedAt: string | null;
-}
+export type McpTokenInfo = McpTokenSummary;
 
-export interface MintedMcpTokenInfo {
-  id: string;
-  label: string;
-  createdAt: string;
-  token: string;
-}
+export type MintedMcpTokenInfo = MintedMcpToken;
 
 export interface SessionsFilterState {
   query: string;

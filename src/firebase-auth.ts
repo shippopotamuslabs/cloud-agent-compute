@@ -14,7 +14,7 @@
 // only, never token material.
 
 import { constants, createPublicKey, createVerify } from "node:crypto";
-import type { Principal } from "./principal.js";
+import { tenantPrincipal, type Principal } from "./principal.js";
 
 /** Minimal JWK shape this verifier consumes (RSA public keys from the JWKS). */
 export interface FirebaseJwk {
@@ -65,9 +65,14 @@ export interface FirebaseClaims {
   [key: string]: unknown;
 }
 
-/** The only place a tenant principal is built: from verified Firebase claims. */
+/**
+ * Tenant principal from verified Firebase claims. Tenant principals are
+ * built only through tenantPrincipal(), from verified Firebase claims or
+ * from verified per-user MCP token resolution, with uid === tenantId
+ * enforced in that one constructor.
+ */
 export function principalFromFirebaseClaims(claims: FirebaseClaims): Principal {
-  return { kind: "tenant", tenantId: claims.sub, uid: claims.sub };
+  return tenantPrincipal(claims.sub);
 }
 
 export interface JwksFetchResult {

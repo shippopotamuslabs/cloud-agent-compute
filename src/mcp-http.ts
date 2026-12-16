@@ -35,8 +35,7 @@ function presentedBearer(req: IncomingMessage): string | null {
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 function bearerMatches(req: IncomingMessage, expected: string): boolean {
-  const header = req.headers.authorization ?? "";
-  const provided = header.startsWith("Bearer ") ? header.slice("Bearer ".length) : null;
+  const provided = presentedBearer(req);
   if (!provided) return false;
   const a = Buffer.from(provided);
   const b = Buffer.from(expected);
