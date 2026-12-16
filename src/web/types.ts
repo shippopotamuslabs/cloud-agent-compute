@@ -103,12 +103,15 @@ export type MintedMcpTokenInfo = MintedMcpToken;
 
 export interface SessionsFilterState {
   query: string;
-  status: string;
-  environment: string;
-  provider: string;
+  /** Selected status category ids (active/waiting/done/failed/stopped); all five by default. */
+  statusCategories: string[];
+  /** Archived sessions shown (orthogonal to statusCategories); off by default. */
+  includeArchived: boolean;
+  /** Selected environments; null means all selected (unfiltered). */
+  environments: string[] | null;
   kind: string;
   sortBy: string;
-  archivedMode: "exclude" | "only" | "include";
+  sortDir: "asc" | "desc";
 }
 
 export interface EnvFilterState {

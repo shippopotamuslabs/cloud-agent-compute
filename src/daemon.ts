@@ -245,6 +245,14 @@ export function validateEnvironmentName(name: unknown): string {
 export class EnvDecisionConflictError extends Error {}
 export class EnvDecisionValidationError extends Error {}
 export class SessionManagementConflictError extends Error {}
+
+/**
+ * ENC-999 zombie threshold (shared definition: non-terminal status, no
+ * live handle, last activity older than this). ENC-999 owns the periodic
+ * sweep; reapSessionFromDashboard is the on-demand path and uses the
+ * same 24h threshold from dashboard-format (ZOMBIE_STALE_MS).
+ */
+const ZOMBIE_STALE_MS = 24 * 60 * 60 * 1000;
 export class EnvManagementConflictError extends Error {}
 export class EnvManagementValidationError extends Error {}
 
@@ -2649,6 +2657,79 @@ export class Daemon {
     // ENC-810: the reconcile branch settles with the reconcile event ts.
     this.settleSession(tenantId, sessionId, ev.ts, "reconcile");
     return { stopped: true, was_live: false, status: "stopped" };
+  }
+
+  /**
+   * Reap a zombie session (ENC-999 definition, checked on demand): a
+   * non-terminal session with no live handle whose last activity is
+   * older than ZOMBIE_STALE_MS. Destroys the provider VM first (when the
+   * provider has a ref row and destroyByRef); a destroy failure
+   * propagates and appends nothing, so the session stays reappable.
+   * Live or still-young sessions are conflicts, never reaped here.
+   */
+  async reapSessionFromDashboard(
+    sessionId: string,
+    principal: Principal,
+  ): Promise<{ reaped: true; destroyed_sprite: boolean; status: SessionStatus }> {
+    const tenantId = principal.tenantId;
+    if (!this.store.sessionExists(tenantId, sessionId)) {
+      throw new Error(`unknown session ${sessionId}`);
+    }
+    if (this.live.has(tenantId, sessionId)) {
+      throw new SessionManagementConflictError(`session ${sessionId} is live; stop it instead`);
+    }
+    const state = this.getState(sessionId, principal)!;
+    if (state.status === "done" || state.status === "failed" || state.status === "stopped") {
+      throw new SessionManagementConflictError(`session ${sessionId} is already ${state.status}`);
+    }
+    const lastActivity = state.last_activity_at || state.created_at;
+    const lastMs = Date.parse(lastActivity || "");
+    const ageMs = Number.isNaN(lastMs) ? 0 : Date.now() - lastMs;
+    if (Number.isNaN(lastMs) || ageMs <= ZOMBIE_STALE_MS) {
+      throw new SessionManagementConflictError(
+        `session ${sessionId} is not stale yet; wait until a day has passed since its last activity`,
+      );
+    }
+    // Destroy before appending the terminal event (boot-sweep pattern):
+    // providers without destroyByRef, or sessions with no ref row, have
+    // nothing to destroy and proceed straight to the event.
+    let destroyedSprite = false;
+    let destroyedRef: string | null = null;
+    const providerName = state.provider || this.store.getSessionRecord(tenantId, sessionId)?.provider || null;
+    if (providerName) {
+      const row = this.store
+        .listSessionProviderRefs(providerName)
+        .find((r) => r.tenant_id === tenantId && r.session_id === sessionId);
+      const provider = this.providers.get(providerName);
+      if (row && provider?.destroyByRef) {
+        await provider.destroyByRef(row.provider_ref);
+        destroyedSprite = true;
+        destroyedRef = row.provider_ref;
+      }
+    }
+    await this.pump.drain();
+    const ev: SessionEvent = {
+      tenant_id: tenantId,
+      session_id: sessionId,
+      seq: this.store.lastSeq(tenantId, sessionId) + 1,
+      type: "session.state_changed",
+      ts: new Date().toISOString(),
+      payload: { status: "stopped", source: "reconciler", reason: "reaped zombie session" },
+    };
+    await this.broker.publish(ev);
+    await this.pump.drain();
+    const persisted = this.store
+      .getEvents(tenantId, sessionId)
+      .some((e) => e.seq === ev.seq && e.type === "session.state_changed");
+    if (!persisted) throw new Error("reap event was not persisted (broker delivery failed)");
+    this.settleSession(tenantId, sessionId, ev.ts, "reconcile");
+    const ageHours = Math.round(ageMs / (60 * 60 * 1000));
+    process.stderr.write(
+      `[cac] dashboard reap: session ${sessionId}, idle ${ageHours}h, destroyed ${
+        destroyedRef ?? "no sprite"
+      }\n`,
+    );
+    return { reaped: true, destroyed_sprite: destroyedSprite, status: "stopped" };
   }
 
   /** Archive or unarchive a terminal session via an append-only event. */

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { filterToolCalls, formatDuration } from "../../dashboard-format.js";
+import { filterToolCalls, formatDuration, isZombieSession } from "../../dashboard-format.js";
 import { api } from "../api.js";
 import { CopyButton } from "../components/CopyButton.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
@@ -10,6 +10,28 @@ import type { SessionDetail, SessionEventRow, ToolCallFilterState } from "../typ
 
 function isTerminalStatus(status: string): boolean {
   return status === "done" || status === "failed" || status === "stopped";
+}
+
+/** Compact wall-clock runtime from two timestamps already carried by state. */
+function formatRuntime(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  const units: Array<[number, string]> = [
+    [86400, "d"],
+    [3600, "h"],
+    [60, "m"],
+    [1, "s"],
+  ];
+  const parts: string[] = [];
+  let rest = totalSec;
+  for (const [size, suffix] of units) {
+    const value = Math.floor(rest / size);
+    if (value > 0) {
+      parts.push(`${value}${suffix}`);
+      rest -= value * size;
+      if (parts.length === 2) break;
+    }
+  }
+  return parts.length ? parts.join(" ") : "0s";
 }
 
 export interface SessionDetailPageProps {
@@ -31,6 +53,7 @@ export function SessionDetailPage({
   const [st, setSt] = useState<SessionDetail | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [confirmStop, setConfirmStop] = useState(false);
+  const [confirmReap, setConfirmReap] = useState(false);
   const [archBusy, setArchBusy] = useState(false);
 
   const [tcFilter, setTcFilter] = useState<ToolCallFilterState>(
@@ -52,6 +75,7 @@ export function SessionDetailPage({
     setSt(null);
     setLoadError(null);
     setConfirmStop(false);
+    setConfirmReap(false);
     setTcFilter(toolFilterMap.get(sessionId) || { query: "", status: "all", newestFirst: false });
     setEventsOpen(Boolean(eventLogOpenMap.get(sessionId)));
     setEvents(null);
@@ -103,6 +127,12 @@ export function SessionDetailPage({
     }
   }, [eventsOpen, refreshTick, fetchEventLog]);
 
+  // Preload the log once per session so the rail recent-events tail can
+  // render from the same fetch. Opening the full log reuses this state.
+  useEffect(() => {
+    void fetchEventLog();
+  }, [fetchEventLog]);
+
   const updateTcFilter = useCallback(
     (updater: (prev: ToolCallFilterState) => ToolCallFilterState) => {
       setTcFilter((prev) => {
@@ -118,6 +148,13 @@ export function SessionDetailPage({
     const next = !eventsOpen;
     eventLogOpenMap.set(sessionId, next);
     setEventsOpen(next);
+  };
+
+  const handleOpenFullEventLog = (e: { preventDefault: () => void }) => {
+    e.preventDefault();
+    eventLogOpenMap.set(sessionId, true);
+    setEventsOpen(true);
+    document.getElementById("session-event-log")?.scrollIntoView?.({ behavior: "smooth" });
   };
 
   const handleArchiveToggle = async (archive: boolean) => {
@@ -190,6 +227,24 @@ export function SessionDetailPage({
   if (failedTotal > 0) summaryParts.push(`${failedTotal} failed`);
   if (avgDuration !== null) summaryParts.push(`avg ${formatDuration(avgDuration)}`);
 
+  const zombie = isZombieSession(st);
+  const startMs = st.created_at ? Date.parse(st.created_at) : NaN;
+  // No finished_at exists on SessionState: completion/failure carry the
+  // terminal timestamp, and a stopped session ends at its last activity.
+  const finishIso =
+    st.completion?.at || st.failure?.at || (isTerminalStatus(st.status) ? st.last_activity_at : null);
+  const finishMs = finishIso ? Date.parse(finishIso) : NaN;
+  const runtimeEndMs = Number.isFinite(finishMs)
+    ? finishMs
+    : st.last_activity_at
+      ? Date.parse(st.last_activity_at)
+      : NaN;
+  const runtimeText =
+    Number.isFinite(startMs) && Number.isFinite(runtimeEndMs) && runtimeEndMs >= startMs
+      ? formatRuntime(runtimeEndMs - startMs)
+      : null;
+  const recentEvents = events ? events.slice(-5) : null;
+
   return (
     <>
       <div className="session-header">
@@ -215,9 +270,13 @@ export function SessionDetailPage({
 
         <div className="session-pills">
           <StatusBadge status={st.status} />
-          <span className={st.live ? "tag tag-live" : "tag"}>
-            {st.live ? "Live VM" : "Historical"}
-          </span>
+          {st.live ? (
+            <span className="tag tag-live">Live VM</span>
+          ) : zombie ? (
+            <span className="tag tag-zombie">No live VM</span>
+          ) : (
+            <span className="tag">Historical</span>
+          )}
           {st.kind === "setup" && <span className="tag tag-setup">Setup</span>}
           {st.kind && st.kind !== "run" && st.kind !== "setup" && (
             <span className="tag">{st.kind}</span>
@@ -225,8 +284,17 @@ export function SessionDetailPage({
           {st.archived && <span className="tag tag-archived">Archived</span>}
         </div>
 
-        {(st.environment || st.provider) && (
+        {(st.project || st.environment || st.provider) && (
           <div className="session-meta-row">
+            {st.project && (
+              <span className="session-meta-item">
+                <span className="session-meta-label">Project: </span>
+                <span>{st.project}</span>
+              </span>
+            )}
+            {st.project && (st.environment || st.provider) && (
+              <span className="session-meta-sep" aria-hidden="true">·</span>
+            )}
             {st.environment && (
               <span className="session-meta-item">
                 <span className="session-meta-label">Environment: </span>
@@ -258,24 +326,34 @@ export function SessionDetailPage({
           {st.created_at && (
             <>
               <span>
-                Created <TimeDisplay iso={st.created_at} />
+                Started <TimeDisplay iso={st.created_at} />
               </span>
               <span className="session-meta-sep" aria-hidden="true">·</span>
             </>
           )}
-          <span>
-            Last activity <TimeDisplay iso={st.last_activity_at} includeRelative />
-          </span>
+          {finishIso ? (
+            <span>
+              Finished <TimeDisplay iso={finishIso} includeRelative />
+            </span>
+          ) : (
+            <span>
+              Last activity <TimeDisplay iso={st.last_activity_at} includeRelative />
+            </span>
+          )}
+          {runtimeText && (
+            <>
+              <span className="session-meta-sep" aria-hidden="true">·</span>
+              <span>{`Runtime ${runtimeText}`}</span>
+            </>
+          )}
           <span className="session-meta-sep" aria-hidden="true">·</span>
           <span>{`${st.event_count} events`}</span>
         </div>
-      </div>
 
-      <div>
-        <div className="env-actions mgmt-row">
+        <div className="env-actions session-actions">
           <span className="mono small muted">{sessionId}</span>
           <CopyButton text={sessionId} label="Copy ID" />
-          {st.live || !isTerminalStatus(st.status) ? (
+          {st.live && (
             <button
               type="button"
               className="btn-danger btn-sm"
@@ -283,7 +361,17 @@ export function SessionDetailPage({
             >
               Stop session
             </button>
-          ) : !st.archived ? (
+          )}
+          {!st.live && zombie && (
+            <button
+              type="button"
+              className="btn-danger btn-sm"
+              onClick={() => setConfirmReap(true)}
+            >
+              Reap session
+            </button>
+          )}
+          {!st.archived && isTerminalStatus(st.status) && (
             <button
               type="button"
               className="btn-ghost btn-sm"
@@ -294,7 +382,8 @@ export function SessionDetailPage({
             >
               Archive session
             </button>
-          ) : (
+          )}
+          {st.archived && isTerminalStatus(st.status) && (
             <button
               type="button"
               className="btn-ghost btn-sm"
@@ -321,7 +410,24 @@ export function SessionDetailPage({
             }}
           />
         )}
+        {confirmReap && (
+          <InlineConfirm
+            promptText={`Reaps session ${sessionId.slice(0, 8)}. The stale VM is destroyed and the session is marked stopped. Its event log stays here.`}
+            confirmLabel="Confirm reap"
+            confirmClassName="btn-danger"
+            onCancel={() => setConfirmReap(false)}
+            onConfirm={async () => {
+              await api(`/api/sessions/${encodeURIComponent(sessionId)}/reap`, { method: "POST" });
+              setConfirmReap(false);
+              showToast("Session reaped.", "ok");
+              triggerRefresh();
+            }}
+          />
+        )}
       </div>
+
+      <div className="session-detail-layout">
+        <div className="session-detail-main">
 
       {st.waiting && (
         <section className="waiting">
@@ -336,65 +442,17 @@ export function SessionDetailPage({
         </section>
       )}
 
-      {(st.completion || st.failure) && (
-        <section>
-          <h2>{st.completion ? "Outcome: Completed" : "Outcome: Failed"}</h2>
-          <div className="body">
-            <div>
-              {(st.completion ? st.completion.summary : st.failure?.error) ||
-                "No summary recorded."}
-            </div>
-            <p className="muted small">
-              {st.completion ? "Completed " : "Failed "}
-              <TimeDisplay iso={(st.completion || st.failure)!.at} includeRelative />
-            </p>
-          </div>
-        </section>
-      )}
-
-      <section>
-        <h2>{todoTitle}</h2>
-        <div className="body">
-          {!st.todos.length ? (
-            <p className="muted">No todos yet.</p>
-          ) : (
-            <>
-              <div className="todo-progress">
-                <div
-                  className="todo-progress-bar"
-                  style={{ width: `${Math.round((doneCount / st.todos.length) * 100)}%` }}
-                />
-              </div>
-              <ul className="todo-list">
-                {st.todos.map((t, idx) => {
-                  const isDone = t.status === "done";
-                  const isProg = t.status === "in_progress" || t.status === "in-progress";
-                  const rowCls = isDone
-                    ? "todo-item todo-done"
-                    : isProg
-                      ? "todo-item todo-in-progress"
-                      : "todo-item todo-pending";
-                  return (
-                    <li key={`${idx}:${t.text}`} className={rowCls}>
-                      <span className="todo-ind">{isDone ? "✓" : isProg ? "•" : "○"}</span>
-                      <span
-                        className={`badge st-${isDone ? "done" : isProg ? "waiting" : "idle"}`}
-                      >
-                        {isDone
-                          ? "done"
-                          : isProg
-                            ? "in progress"
-                            : String(t.status || "pending").replace(/_/g, " ")}
-                      </span>
-                      <span className="todo-text">{t.text}</span>
-                    </li>
-                  );
-                })}
-              </ul>
-            </>
-          )}
+      {st.created_at && (
+        <div className="call timeline-start">
+          <TimeDisplay iso={st.created_at} className="ts" />
+          <span className="tool">Session started</span>
+          <span className="meta">
+            {st.project ? `  · ${st.project}` : ""}
+            {st.environment ? `  · ${st.environment}` : ""}
+            {st.provider ? `  · ${st.provider}` : ""}
+          </span>
         </div>
-      </section>
+      )}
 
       <section>
         <h2>Messages</h2>
@@ -544,7 +602,23 @@ export function SessionDetailPage({
         </div>
       </section>
 
-      <section>
+      {(st.completion || st.failure) && (
+        <section>
+          <h2>{st.completion ? "Outcome: Completed" : "Outcome: Failed"}</h2>
+          <div className="body">
+            <div>
+              {(st.completion ? st.completion.summary : st.failure?.error) ||
+                "No summary recorded."}
+            </div>
+            <p className="muted small">
+              {st.completion ? "Completed " : "Failed "}
+              <TimeDisplay iso={(st.completion || st.failure)!.at} includeRelative />
+            </p>
+          </div>
+        </section>
+      )}
+
+      <section id="session-event-log">
         <h2>{`Event log (${st.event_count})`}</h2>
         <div className="body">
           <div className="env-actions">
@@ -590,7 +664,7 @@ export function SessionDetailPage({
       </section>
 
       <section>
-        <h2>Intent notes for Tensor</h2>
+        <h2>Intent notes for Agent</h2>
         <div className="body">
           {(st.intent_notes || []).map((n, idx) => (
             <div key={`${idx}:${n.ts}`} className="note">
@@ -627,6 +701,201 @@ export function SessionDetailPage({
           </div>
         </div>
       </section>
+        </div>
+
+        <aside className="session-detail-rail">
+          <section>
+            <h2>{todoTitle}</h2>
+            <div className="body">
+              {!st.todos.length ? (
+                <p className="muted">No todos yet.</p>
+              ) : (
+                <>
+                  <div className="todo-progress">
+                    <div
+                      className="todo-progress-bar"
+                      style={{ width: `${Math.round((doneCount / st.todos.length) * 100)}%` }}
+                    />
+                  </div>
+                  <ul className="todo-list">
+                    {st.todos.map((t, idx) => {
+                      const isDone = t.status === "done";
+                      const isProg = t.status === "in_progress" || t.status === "in-progress";
+                      const rowCls = isDone
+                        ? "todo-item todo-done"
+                        : isProg
+                          ? "todo-item todo-in-progress"
+                          : "todo-item todo-pending";
+                      return (
+                        <li key={`${idx}:${t.text}`} className={rowCls}>
+                          <span className="todo-ind">{isDone ? "✓" : isProg ? "•" : "○"}</span>
+                          <span
+                            className={`badge st-${isDone ? "done" : isProg ? "waiting" : "idle"}`}
+                          >
+                            {isDone
+                              ? "done"
+                              : isProg
+                                ? "in progress"
+                                : String(t.status || "pending").replace(/_/g, " ")}
+                          </span>
+                          <span className="todo-text">{t.text}</span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </>
+              )}
+            </div>
+          </section>
+
+          <section>
+            <h2>Session details</h2>
+            <div className="body">
+              <dl className="rail-kv">
+                <div className="rail-kv-row">
+                  <dt>Session</dt>
+                  <dd className="mono small">{sessionId}</dd>
+                </div>
+                {st.project && (
+                  <div className="rail-kv-row">
+                    <dt>Project</dt>
+                    <dd>{st.project}</dd>
+                  </div>
+                )}
+                {st.environment && (
+                  <div className="rail-kv-row">
+                    <dt>Environment</dt>
+                    <dd>
+                      {st.environment !== "default" ? (
+                        <a
+                          href={`/environments/${encodeURIComponent(st.environment)}`}
+                          title={`Open environment ${st.environment}`}
+                        >
+                          {st.environment}
+                        </a>
+                      ) : (
+                        <span>{st.environment}</span>
+                      )}
+                    </dd>
+                  </div>
+                )}
+                {st.provider && (
+                  <div className="rail-kv-row">
+                    <dt>Provider</dt>
+                    <dd>{st.provider}</dd>
+                  </div>
+                )}
+                {st.kind && (
+                  <div className="rail-kv-row">
+                    <dt>Kind</dt>
+                    <dd>{st.kind}</dd>
+                  </div>
+                )}
+                <div className="rail-kv-row">
+                  <dt>Status</dt>
+                  <dd>{String(st.status || "").replace(/_/g, " ")}</dd>
+                </div>
+                {st.created_at && (
+                  <div className="rail-kv-row">
+                    <dt>Started</dt>
+                    <dd>
+                      <TimeDisplay iso={st.created_at} includeRelative />
+                    </dd>
+                  </div>
+                )}
+                {finishIso && (
+                  <div className="rail-kv-row">
+                    <dt>Finished</dt>
+                    <dd>
+                      <TimeDisplay iso={finishIso} includeRelative />
+                    </dd>
+                  </div>
+                )}
+                {runtimeText && (
+                  <div className="rail-kv-row">
+                    <dt>Runtime</dt>
+                    <dd>{runtimeText}</dd>
+                  </div>
+                )}
+                <div className="rail-kv-row">
+                  <dt>Last activity</dt>
+                  <dd>
+                    <TimeDisplay iso={st.last_activity_at} includeRelative />
+                  </dd>
+                </div>
+                <div className="rail-kv-row">
+                  <dt>Events</dt>
+                  <dd>{st.event_count}</dd>
+                </div>
+              </dl>
+            </div>
+          </section>
+
+          <section>
+            <h2>Vault secrets</h2>
+            <div className="body">
+              {st.environment ? (
+                <p className="muted small">
+                  Secret names bound to environment{" "}
+                  {st.environment !== "default" ? (
+                    <a
+                      href={`/environments/${encodeURIComponent(st.environment)}`}
+                      title={`Open environment ${st.environment}`}
+                    >
+                      {st.environment}
+                    </a>
+                  ) : (
+                    <span>{st.environment}</span>
+                  )}{" "}
+                  reach this session through the vault pull.
+                </p>
+              ) : (
+                <p className="muted small">No environment is bound to this session.</p>
+              )}
+            </div>
+          </section>
+
+          <section>
+            <h2>Recent events</h2>
+            <div className="body">
+              {eventsError && recentEvents === null ? (
+                <>
+                  <p className="err small">{`Load failed (${eventsError}). Try again.`}</p>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm"
+                    disabled={eventsLoading}
+                    onClick={() => {
+                      void fetchEventLog();
+                    }}
+                  >
+                    Retry recent events
+                  </button>
+                </>
+              ) : recentEvents === null ? (
+                <p className="muted small">Loading recent events...</p>
+              ) : !recentEvents.length ? (
+                <p className="muted small">No events recorded yet.</p>
+              ) : (
+                <>
+                  {recentEvents.map((ev) => (
+                    <div key={ev.seq} className="call">
+                      <span className="meta">{`#${ev.seq} `}</span>
+                      <TimeDisplay iso={ev.ts} className="ts" />
+                      <span className="tool">{ev.type}</span>
+                    </div>
+                  ))}
+                </>
+              )}
+              <p className="small">
+                <a href="#session-event-log" onClick={handleOpenFullEventLog}>
+                  Open full event log
+                </a>
+              </p>
+            </div>
+          </section>
+        </aside>
+      </div>
     </>
   );
 }

@@ -22,10 +22,18 @@ import {
   formatLocalTime,
   formatRelativeTime,
   formatTimestamp,
+  isZombieSession,
   resolveDashboardRoute,
+  sessionFilterCategory,
+  sessionStatusCategory,
   sortSessions,
   sortSessionsByActivity,
+  ZOMBIE_STALE_MS,
 } from "../src/dashboard-format.js";
+import {
+  buildSearchFromSessionsFilter,
+  parseSessionsFilterFromSearch,
+} from "../src/web/pages/SessionsPage.js";
 
 test("formatLocalTime formats ISO UTC timestamps in the requested timezone and handles empty/invalid input", () => {
   const iso = "2026-12-06T01:45:23.283Z";
@@ -284,6 +292,127 @@ test("filterSessions, sortSessions, computeSessionCounts, and filterToolCalls wo
     filterToolCalls(calls, { newestFirst: true }).map((c) => c.target),
     ["sleep 10", "npm test", "README.md"],
   );
+});
+
+test("sessionStatusCategory and sessionFilterCategory map every SessionStatus value", () => {
+  assert.equal(sessionStatusCategory("provisioning"), "active");
+  assert.equal(sessionStatusCategory("running"), "active");
+  assert.equal(sessionStatusCategory("idle"), "active");
+  assert.equal(sessionStatusCategory("publishing"), "active");
+  assert.equal(sessionStatusCategory("some-future-status"), "active");
+  assert.equal(sessionStatusCategory("waiting"), "waiting");
+  assert.equal(sessionStatusCategory("done"), "done");
+  assert.equal(sessionStatusCategory("failed"), "failed");
+  assert.equal(sessionStatusCategory("stopped"), "stopped");
+  assert.equal(sessionFilterCategory({ status: "running", archived: false }), "active");
+  assert.equal(sessionFilterCategory({ status: "running", archived: true }), "archived");
+  assert.equal(sessionFilterCategory({ status: "done", archived: true }), "archived");
+  assert.equal(sessionFilterCategory(null), "active");
+});
+
+test("isZombieSession implements the ENC-999 three-part definition", () => {
+  const now = Date.parse("2026-12-08T12:00:00.000Z");
+  const stale = new Date(now - ZOMBIE_STALE_MS - 1000).toISOString();
+  const young = new Date(now - ZOMBIE_STALE_MS + 1000).toISOString();
+  assert.equal(ZOMBIE_STALE_MS, 24 * 60 * 60 * 1000);
+  assert.equal(isZombieSession({ status: "running", live: false, last_activity_at: stale, created_at: young }, now), true);
+  assert.equal(isZombieSession({ status: "provisioning", live: false, last_activity_at: null, created_at: stale }, now), true);
+  assert.equal(isZombieSession({ status: "waiting", live: false, last_activity_at: stale }, new Date(now)), true);
+  assert.equal(isZombieSession({ status: "running", live: true, last_activity_at: stale }, now), false, "live handle is never a zombie");
+  assert.equal(isZombieSession({ status: "running", live: false, last_activity_at: young }, now), false, "young handle-less session is not a zombie");
+  assert.equal(isZombieSession({ status: "done", live: false, last_activity_at: stale }, now), false);
+  assert.equal(isZombieSession({ status: "failed", live: false, last_activity_at: stale }, now), false);
+  assert.equal(isZombieSession({ status: "stopped", live: false, last_activity_at: stale }, now), false);
+  assert.equal(isZombieSession({ status: "running", live: false, last_activity_at: null, created_at: null }, now), false);
+  assert.equal(isZombieSession({ status: "running", live: false, last_activity_at: "nope", created_at: stale }, now), false, "unparseable activity cannot prove staleness");
+  assert.equal(isZombieSession(null, now), false);
+  assert.equal(isZombieSession(undefined, now), false);
+});
+
+test("filterSessions multi-select categories and environments, and sortSessions direction", () => {
+  const sessions = [
+    { session_id: "s1", status: "running", live: false, archived: false, environment: "android", project: "beta", created_at: "2026-12-06T01:00:00Z", last_activity_at: "2026-12-06T04:00:00Z" },
+    { session_id: "s2", status: "waiting", live: true, archived: false, environment: "ios", project: "alpha", created_at: "2026-12-06T03:00:00Z", last_activity_at: "2026-12-06T02:00:00Z" },
+    { session_id: "s3", status: "done", live: false, archived: true, environment: "android", project: "gamma", created_at: "2026-12-06T02:00:00Z", last_activity_at: "2026-12-06T03:00:00Z" },
+    { session_id: "s4", status: "done", live: false, archived: false, environment: "ios", project: "delta", created_at: "2026-12-06T02:30:00Z", last_activity_at: "2026-12-06T05:00:00Z" },
+  ];
+  assert.deepEqual(
+    filterSessions(sessions, { categories: ["active", "waiting", "done", "failed", "stopped"], includeArchived: false }).map((s) => s.session_id),
+    ["s1", "s2", "s4"],
+    "all five categories with archived excluded matches the default view",
+  );
+  assert.deepEqual(
+    filterSessions(sessions, { categories: ["done"], includeArchived: false }).map((s) => s.session_id),
+    ["s4"],
+  );
+  assert.deepEqual(
+    filterSessions(sessions, { categories: ["done"], includeArchived: true }).map((s) => s.session_id),
+    ["s3", "s4"],
+    "archived sessions follow the selected status categories when included",
+  );
+  assert.deepEqual(
+    filterSessions(sessions, { categories: ["archived"], includeArchived: true }).map((s) => s.session_id),
+    ["s3"],
+    "archived-only shows archived sessions of every status",
+  );
+  assert.deepEqual(
+    filterSessions(sessions, { categories: [], includeArchived: true }).map((s) => s.session_id),
+    ["s3"],
+  );
+  assert.deepEqual(
+    filterSessions(sessions, { categories: ["active", "waiting", "done", "failed", "stopped"], environments: ["android"] }).map((s) => s.session_id),
+    ["s1"],
+  );
+  assert.deepEqual(
+    filterSessions(sessions, { categories: ["active", "waiting", "done", "failed", "stopped"], environments: [] }).map((s) => s.session_id),
+    [],
+  );
+  assert.deepEqual(
+    sortSessions(sessions, "activity", { direction: "asc" }).map((s) => s.session_id),
+    ["s2", "s3", "s1", "s4"],
+  );
+  assert.deepEqual(
+    sortSessions(sessions, "project").map((s) => s.session_id),
+    ["s2", "s1", "s4", "s3"],
+  );
+  assert.deepEqual(
+    sortSessions(sessions, "project", { direction: "desc" }).map((s) => s.session_id),
+    ["s3", "s4", "s1", "s2"],
+  );
+});
+
+test("sessions filter URL encoding round-trips and parses legacy params", () => {
+  const dflt = parseSessionsFilterFromSearch("");
+  assert.deepEqual(dflt.statusCategories, ["active", "waiting", "done", "failed", "stopped"]);
+  assert.equal(dflt.includeArchived, false);
+  assert.equal(dflt.environments, null);
+  assert.equal(dflt.sortBy, "activity");
+  assert.equal(dflt.sortDir, "desc");
+  assert.equal(buildSearchFromSessionsFilter(dflt), "/", "default state builds the bare path");
+
+  const custom = parseSessionsFilterFromSearch("?q=abc&status=active,done&archived=include&env=android,ios&kind=setup&sort=project-asc");
+  assert.equal(custom.query, "abc");
+  assert.deepEqual(custom.statusCategories, ["active", "done"]);
+  assert.equal(custom.includeArchived, true);
+  assert.deepEqual(custom.environments, ["android", "ios"]);
+  assert.equal(custom.kind, "setup");
+  assert.equal(custom.sortBy, "project");
+  assert.equal(custom.sortDir, "asc");
+  const roundTripped = parseSessionsFilterFromSearch(buildSearchFromSessionsFilter(custom).slice(1));
+  assert.deepEqual(roundTripped, custom);
+
+  const none = parseSessionsFilterFromSearch("?status=&archived=only&env=");
+  assert.deepEqual(none.statusCategories, []);
+  assert.equal(none.includeArchived, true);
+  assert.deepEqual(none.environments, []);
+  assert.deepEqual(parseSessionsFilterFromSearch(buildSearchFromSessionsFilter(none).slice(1)), none);
+
+  const legacy = parseSessionsFilterFromSearch("?status=waiting&env=android&archived=only&provider=sprites&sort=project");
+  assert.deepEqual(legacy.statusCategories, ["waiting"]);
+  assert.equal(legacy.includeArchived, true);
+  assert.deepEqual(legacy.environments, ["android"]);
+  assert.equal(legacy.sortBy, "project");
+  assert.equal(legacy.sortDir, "asc");
 });
 
 test("filterEnvironments and computeEnvironmentCounts filter and count purely", () => {
