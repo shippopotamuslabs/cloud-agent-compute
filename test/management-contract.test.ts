@@ -9,66 +9,24 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { createSign, generateKeyPairSync, type KeyObject } from "node:crypto";
-import { Daemon } from "../src/daemon.js";
-import { McpServer } from "../src/mcp.js";
-import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
-import { hashPassword } from "../src/password.js";
-import { FirebaseIdTokenVerifier, type FirebaseJwk } from "../src/firebase-auth.js";
-import { EntitlementGate, type EntitlementClient } from "../src/entitlement.js";
 import { sha256Hex } from "../src/store.js";
 import type { EventType } from "../src/types.js";
+import { TEST_OWNER_TENANT as OWNER_TENANT } from "./helpers/firebase-auth.js";
+import {
+  cleanupTestHarness,
+  makeTestHarness,
+  type TestDashboardHarness as Harness,
+} from "./helpers/dashboard-harness.js";
 
-const PROJECT = "enclave-497101";
-const KID = "test-kid";
-const OWNER_TENANT = "owner-tenant";
-const PASSWORD = "owner-password-123";
-const WAKE_TOKEN = "wake-machine-token-abc";
 const MCP_LEGACY = "legacy-mcp-credential";
 const TENANT_A = "tenant-a";
 const TENANT_B = "tenant-b";
 
-const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-const jwk: FirebaseJwk = {
-  ...(publicKey.export({ format: "jwk", type: "public" }) as unknown as FirebaseJwk),
-  kid: KID,
-};
-
-function b64url(value: string): string {
-  return Buffer.from(value, "utf8").toString("base64url");
-}
-
-function makeToken(sub: string, opts: { key?: KeyObject } = {}): string {
-  const nowS = Math.floor(Date.now() / 1000);
-  const input = `${b64url(JSON.stringify({ alg: "RS256", typ: "JWT", kid: KID }))}.${b64url(
-    JSON.stringify({
-      sub,
-      iss: `https://securetoken.google.com/${PROJECT}`,
-      aud: PROJECT,
-      exp: nowS + 3600,
-      iat: nowS - 10,
-    }),
-  )}`;
-  const signer = createSign("RSA-SHA256");
-  signer.update(input, "ascii");
-  return `${input}.${signer.sign(opts.key ?? privateKey).toString("base64url")}`;
-}
-
 function loadFixture(): Record<string, unknown> {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    join(process.cwd(), "docs", "management-api.examples.json"),
-    join(here, "..", "..", "docs", "management-api.examples.json"),
-    join(here, "..", "docs", "management-api.examples.json"),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return JSON.parse(readFileSync(candidate, "utf8")) as Record<string, unknown>;
-  }
-  throw new Error(`management-api.examples.json not found in ${candidates.join(", ")}`);
+  const fixturePath = fileURLToPath(new URL("../../docs/management-api.examples.json", import.meta.url));
+  return JSON.parse(readFileSync(fixturePath, "utf8")) as Record<string, unknown>;
 }
 
 function typeOf(value: unknown): string {
@@ -82,13 +40,15 @@ function typeOf(value: unknown): string {
  * primitive type at every leaf. Array elements each match the first
  * fixture element (the fixture carries one canonical element); an
  * empty fixture array accepts any array (used for the legitimately
- * empty vault name lists).
+ * empty vault name lists), while a non-empty fixture array requires a
+ * non-empty live array so empty-list regressions fail.
  */
 function assertStructural(expected: unknown, actual: unknown, path = "$"): void {
   assert.equal(typeOf(actual), typeOf(expected), `${path}: expected type ${typeOf(expected)}, got ${typeOf(actual)}`);
   if (Array.isArray(expected)) {
     const actualArray = actual as unknown[];
     if (expected.length === 0) return;
+    assert.ok(actualArray.length > 0, `${path}: expected a non-empty array`);
     for (const element of actualArray) assertStructural(expected[0], element, `${path}[*]`);
     return;
   }
@@ -111,56 +71,21 @@ function assertErrorShape(body: unknown, path: string): void {
   assert.equal(typeof (body as { error: unknown }).error, "string", `${path}: error is a string`);
 }
 
-interface Harness {
-  daemon: Daemon;
-  dataDir: string;
-  dash: RunningDashboard;
-  base: string;
-  asA: Record<string, string>;
-  asB: Record<string, string>;
-  asOwner: Record<string, string>;
-  asWake: Record<string, string>;
-}
-
 const SCRIPT = "#!/bin/bash\necho ready\n";
 const SCRIPT_SHA = sha256Hex(SCRIPT);
 const ts = (seconds: number): string => new Date(Date.parse("2026-01-01T00:00:00.000Z") + seconds * 1000).toISOString();
 
 async function makeHarness(): Promise<Harness> {
-  const dataDir = mkdtempSync(join(tmpdir(), "cac-contract805-"));
-  const gate = new EntitlementGate({
-    client: { check: async () => "entitled" } satisfies EntitlementClient,
+  return makeTestHarness({
+    dataDirPrefix: "cac-contract805-",
+    tenantId: OWNER_TENANT,
+    tenantA: TENANT_A,
+    tenantB: TENANT_B,
+    mcpToken: MCP_LEGACY,
   });
-  const daemon = new Daemon({ dataDir, tenantId: OWNER_TENANT, entitlementGate: gate });
-  daemon.start();
-  const verifier = new FirebaseIdTokenVerifier({
-    projectId: PROJECT,
-    fetchJwks: async () => ({ keys: [jwk], maxAgeSec: 3600 }),
-  });
-  const dash = await startDashboard(daemon, {
-    passwordHash: await hashPassword(PASSWORD),
-    wakeToken: WAKE_TOKEN,
-    port: 0,
-    firebaseVerifier: verifier,
-    mcp: { server: new McpServer(daemon), token: MCP_LEGACY },
-  });
-  return {
-    daemon,
-    dataDir,
-    dash,
-    base: `http://127.0.0.1:${dash.port}`,
-    asA: { authorization: `Bearer ${makeToken(TENANT_A)}` },
-    asB: { authorization: `Bearer ${makeToken(TENANT_B)}` },
-    asOwner: { authorization: `Bearer ${PASSWORD}` },
-    asWake: { authorization: `Bearer ${WAKE_TOKEN}` },
-  };
 }
 
-async function cleanup(h: Harness): Promise<void> {
-  await h.dash.close();
-  await h.daemon.shutdown();
-  rmSync(h.dataDir, { recursive: true, force: true });
-}
+const cleanup = cleanupTestHarness;
 
 function seedEvent(h: Harness, tenantId: string, sessionId: string, seq: number, type: EventType, at: string, payload: Record<string, unknown>): void {
   h.daemon.store.appendEvent({ tenant_id: tenantId, session_id: sessionId, seq, type, ts: at, payload });

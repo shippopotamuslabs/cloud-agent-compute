@@ -10,13 +10,18 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { createSign, generateKeyPairSync, type KeyObject } from "node:crypto";
 import { Daemon } from "../src/daemon.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { hashPassword } from "../src/password.js";
-import { FirebaseIdTokenVerifier, type FirebaseJwk } from "../src/firebase-auth.js";
 import { ownerBreakglassPrincipal, type Principal } from "../src/principal.js";
+import {
+  TEST_OWNER_TENANT as OWNER_TENANT,
+  TEST_PASSWORD as PASSWORD,
+  TEST_WAKE_TOKEN as WAKE_TOKEN,
+  makeTestVerifier,
+  makeToken,
+} from "./helpers/firebase-auth.js";
 import {
   EntitlementDeniedError,
   EntitlementGate,
@@ -26,41 +31,10 @@ import {
 import { VaultAuthError, hashVaultToken, newVaultToken } from "../src/vault.js";
 import type { SessionEvent } from "../src/types.js";
 
-const PROJECT = "enclave-497101";
-const KID = "test-kid";
-const OWNER_TENANT = "owner-tenant";
-const PASSWORD = "owner-password-123";
-const WAKE_TOKEN = "wake-machine-token-abc";
 const MCP_TOKEN = "test-mcp-credential";
 
 const A: Principal = { kind: "tenant", tenantId: "tenant-a", uid: "tenant-a" };
 const B: Principal = { kind: "tenant", tenantId: "tenant-b", uid: "tenant-b" };
-
-const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-const jwk: FirebaseJwk = {
-  ...(publicKey.export({ format: "jwk", type: "public" }) as unknown as FirebaseJwk),
-  kid: KID,
-};
-
-function b64url(value: string): string {
-  return Buffer.from(value, "utf8").toString("base64url");
-}
-
-function makeToken(sub: string, opts: { key?: KeyObject } = {}): string {
-  const nowS = Math.floor(Date.now() / 1000);
-  const header = { alg: "RS256", typ: "JWT", kid: KID };
-  const payload = {
-    sub,
-    iss: `https://securetoken.google.com/${PROJECT}`,
-    aud: PROJECT,
-    exp: nowS + 3600,
-    iat: nowS - 10,
-  };
-  const input = `${b64url(JSON.stringify(header))}.${b64url(JSON.stringify(payload))}`;
-  const signer = createSign("RSA-SHA256");
-  signer.update(input, "ascii");
-  return `${input}.${signer.sign(opts.key ?? privateKey).toString("base64url")}`;
-}
 
 function fakeGate(answer: EntitlementResult): EntitlementGate {
   const client: EntitlementClient = { check: async () => answer };
@@ -346,10 +320,7 @@ test("tenant threading dashboard: lists, objects, notes, management, wake feed, 
     daemon.store.appendEvent(seedEvent("tenant-a", sidA1, 2, "session.completed", { summary: "A1 done" }));
     daemon.store.appendEvent(seedEvent(OWNER_TENANT, sidO[0], 2, "session.completed", { summary: "owner done" }));
 
-    const verifier = new FirebaseIdTokenVerifier({
-      projectId: PROJECT,
-      fetchJwks: async () => ({ keys: [jwk], maxAgeSec: 3600 }),
-    });
+    const verifier = makeTestVerifier();
     dash = await startDashboard(daemon, {
       passwordHash: await hashPassword(PASSWORD),
       wakeToken: WAKE_TOKEN,
