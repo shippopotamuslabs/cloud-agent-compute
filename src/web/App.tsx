@@ -7,6 +7,7 @@ import { ToastHost } from "./components/ToastHost.js";
 import { api } from "./api.js";
 import { DashboardActionsContext, NowContext } from "./context.js";
 import { AccountPage } from "./pages/AccountPage.js";
+import { AdminPage } from "./pages/AdminPage.js";
 import { EnvironmentDetailPage } from "./pages/EnvironmentDetailPage.js";
 import { EnvironmentsPage } from "./pages/EnvironmentsPage.js";
 import { SessionDetailPage } from "./pages/SessionDetailPage.js";
@@ -354,6 +355,10 @@ export function App({ hashMode = false }: AppProps) {
               refreshTick={refreshTick}
               onPendingCountChange={handlePendingCount}
             />
+          ) : route.page === "admin" && account?.kind === "operator" ? (
+            <AdminPage />
+          ) : route.page === "admin" ? (
+            <p className="muted">Not found.</p>
           ) : isSystem && account?.kind === "tenant" ? (
             <AccountPage account={account} accountResolved={accountResolved} />
           ) : isSystem && !accountResolved ? (

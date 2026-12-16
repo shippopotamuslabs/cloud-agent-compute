@@ -13,6 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  ADMIN_AUDIT_SESSION_ID,
   isEventType,
   type EnvironmentState,
   type EnvScriptVersion,
@@ -851,6 +852,69 @@ export class EventStore {
   }
 
   /**
+   * Durably append one operator audit event (ENC-1005) to the audit
+   * stream and return the persisted event. No schema change and no
+   * sessions-table row: the well-known ADMIN_AUDIT_SESSION_ID is used
+   * only as the events.session_id stream key under the operator
+   * tenant, so the stream is excluded from session listings BY
+   * CONSTRUCTION (listSessions/listSessionStates enumerate the
+   * sessions table, and foldSessionState returns null without a row).
+   * Seq is lastSeq(audit key) + 1, assigned synchronously (the store
+   * is single-process), matching appendEvent's per-stream sequencing.
+   *
+   * Deliberate divergences from appendEvent: the sessionExists check
+   * is skipped (there is no row by design; a real registered session
+   * under the reserved id is refused instead of co-mingled), the
+   * tenant budget does not reject the append (auditing a budget clear
+   * must succeed while over budget; the per-event cap still applies)
+   * but payload bytes/events still count in the tenant usage counter,
+   * and neither fold caches nor append listeners are notified (the
+   * audit stream has no fold and is not a session stream for SSE or
+   * wake consumers; applySessionEvent would ignore the type anyway).
+   */
+  appendAuditEvent(tenantId: string, payload: Record<string, unknown>): SessionEvent {
+    if (typeof tenantId !== "string" || tenantId.length === 0)
+      throw new EventValidationError("audit tenant_id missing");
+    if (payload === null || typeof payload !== "object" || Array.isArray(payload))
+      throw new EventValidationError("audit payload must be an object");
+    if (this.sessionExists(tenantId, ADMIN_AUDIT_SESSION_ID))
+      throw new EventValidationError(
+        `session id ${ADMIN_AUDIT_SESSION_ID} is registered as a real session for tenant ${tenantId}; refusing to co-mingle the admin audit stream`,
+      );
+    const payloadJson = JSON.stringify(payload);
+    const payloadBytes = Buffer.byteLength(payloadJson, "utf8");
+    if (this.maxEventBytes !== null && payloadBytes > this.maxEventBytes) {
+      throw new EventBudgetExceededError(
+        `audit payload exceeds maxEventBytes for tenant ${tenantId}: ${payloadBytes} > ${this.maxEventBytes} bytes`,
+      );
+    }
+    const seq = this.lastSeq(tenantId, ADMIN_AUDIT_SESSION_ID) + 1;
+    const ts = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT INTO events (tenant_id, session_id, seq, type, ts, payload) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (tenant_id, session_id, seq) DO NOTHING`,
+      )
+      .run(tenantId, ADMIN_AUDIT_SESSION_ID, seq, "admin.audit", ts, payloadJson);
+    if (Number(res.changes) !== 1) {
+      // Unreachable with synchronous seq assignment on a single-process
+      // store; surfaced loudly rather than silently dropping the audit.
+      throw new Error(`admin audit append conflict for tenant ${tenantId} at seq ${seq}`);
+    }
+    const usage = this.tenantUsage(tenantId);
+    usage.bytes += payloadBytes;
+    usage.events += 1;
+    return {
+      tenant_id: tenantId,
+      session_id: ADMIN_AUDIT_SESSION_ID,
+      seq,
+      type: "admin.audit",
+      ts,
+      payload,
+    };
+  }
+
+  /**
    * Growth budgets (ENC-812), checked after validation and before the
    * INSERT. Payload bytes are computed once and reused for the row and
    * the usage counter. Ordering is load-bearing: an over-budget event
@@ -872,7 +936,12 @@ export class EventStore {
     const payloadJson = JSON.stringify(ev.payload);
     const payloadBytes = Buffer.byteLength(payloadJson, "utf8");
     const budget = this.tenantEventBudgetBytes;
-    const exempt = ev.type === "session.archived" || ev.type === "session.unarchived";
+    // admin.audit is exempt from tenant-budget rejection for the same
+    // reason as archive/unarchive: the audit record of clearing an
+    // over-budget tenant's budget must itself be writable. (The
+    // dedicated audit append below bypasses this check entirely and
+    // only honors the per-event cap; bytes are still counted.)
+    const exempt = ev.type === "session.archived" || ev.type === "session.unarchived" || ev.type === "admin.audit";
     const usage = this.tenantUsage(ev.tenant_id);
     const overBudget = budget !== null && !exempt && usage.bytes + payloadBytes > budget;
     const overPerEvent = this.maxEventBytes !== null && payloadBytes > this.maxEventBytes;

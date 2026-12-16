@@ -196,7 +196,8 @@ export interface DashboardRoute {
     | "system_hooks"
     | "system_storage"
     | "tokens"
-    | "account";
+    | "account"
+    | "admin";
   sessionId: string | null;
   envName?: string | null;
 }
@@ -226,6 +227,7 @@ export function resolveDashboardRoute(pathname: string | null | undefined): Dash
   if (path === "/system/storage") return { page: "system_storage", sessionId: null };
   if (path === "/tokens") return { page: "tokens", sessionId: null };
   if (path === "/account") return { page: "account", sessionId: null };
+  if (path === "/admin") return { page: "admin", sessionId: null };
   const envMatch = path.match(/^\/environments\/([^/]+)$/);
   if (envMatch) {
     let envName = envMatch[1];

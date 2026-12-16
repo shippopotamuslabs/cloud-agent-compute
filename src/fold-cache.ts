@@ -76,6 +76,13 @@ export function normalizeTodo(raw: unknown): TodoItem {
  * so the two paths cannot drift (ENC-812 fold-cache identity).
  */
 export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
+  // ENC-1005: admin.audit is the operator audit stream, never session
+  // activity. Ignore it entirely (no last_seq / event_count /
+  // last_activity_at movement) so an audit event landing on a real
+  // session's log cannot fold into that session's state. The fold
+  // cache still advances its contiguity bookkeeping for the seq (see
+  // noteAppendedEvent), so the next real event folds normally.
+  if (ev.type === "admin.audit") return;
   const state = acc.state;
   state.last_seq = ev.seq;
   state.event_count += 1;

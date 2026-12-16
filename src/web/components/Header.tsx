@@ -12,7 +12,9 @@ export function BottomNav({
   const isSys = isSystemRoute(route.page);
   const isTokens = route.page === "tokens";
   const isAccount = route.page === "account";
+  const isAdmin = route.page === "admin";
   const showSystem = accountKind !== "tenant";
+  const showAdmin = accountKind === "operator";
 
   return (
     <nav className="bottom-nav" aria-label="Mobile navigation">
@@ -56,6 +58,16 @@ export function BottomNav({
           aria-current={isSys ? "page" : undefined}
         >
           System
+        </a>
+      )}
+      {showAdmin && (
+        <a
+          id="mnav-admin"
+          href="/admin"
+          className={isAdmin ? "active" : undefined}
+          aria-current={isAdmin ? "page" : undefined}
+        >
+          Admin
         </a>
       )}
     </nav>
