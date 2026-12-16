@@ -136,13 +136,12 @@ if (dashboardPassword || dashboardPasswordHash) {
     wakeToken: cfg.wake.token,
     port,
     host,
-    // MCP HTTP is enabled by the legacy bearer, a per-user token resolver,
-    // or both. Token resolution is DB-backed on the daemon store, so the
-    // surface stays enabled whenever the dashboard runs.
+    // MCP HTTP accepts the legacy bearer and per-user tokens. Per-user
+    // token resolution is DB-backed on the daemon store (wired in the
+    // dashboard), so the surface stays enabled whenever the dashboard runs.
     mcp: {
       server: mcpServer,
       token: mcpPassword || undefined,
-      resolveTokenPrincipal: (presented) => daemon.resolveMcpTokenPrincipal(presented),
     },
     brokerLabel,
     version: packageVersion,
