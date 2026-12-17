@@ -16,10 +16,12 @@ examples in `docs/management-api.examples.json`. The contract test in
   API. Session creation stays on MCP, driven from harnesses. A client
   creates sessions by talking to MCP, never by calling this API.
 - Operator-only surfaces stay outside this contract. `GET /api/system`
-  and the vault catalog and binding routes (`GET /api/vault/secrets`,
-  `POST /api/environments/:name/vault-secrets/bind|unbind`) answer a
-  tenant caller with the standard 404 body, byte-identical to an
-  unknown route. Tenant clients treat those surfaces as absent.
+  answers a tenant caller with the standard 404 body, byte-identical
+  to an unknown route. The vault surfaces are additive v1 for tenants
+  (ENC-807): a tenant reads only their own vault names, uploads only
+  ciphertext, unlocks only their own vault key in memory, and binds
+  only names present under their own tenant. Operator catalog and
+  binding semantics stay env-sourced for the operator.
 
 ## Authentication
 
@@ -317,6 +319,51 @@ Revokes a token. No request body is required. 200 with
 `{"ok": true, "id": "..."}`. Errors: 401; 404
 `{"error": "unknown mcp token"}` for an unknown id, another tenant's
 token, or an already-revoked token.
+
+### Tenant vault secrets
+
+Tenant vault values are full per-tenant secrets, encrypted
+client-side with the user's vault key (the Enclave ciphertext format)
+before they reach the daemon. The daemon stores ciphertext only; it
+decrypts in memory at pull time after an unlock, and plaintext never
+persists, logs, or enters an event. The dashboard manages names and
+bindings only.
+
+#### GET /api/vault/secrets
+
+200 with `{"names": ["CAC_VAULT_..."]}`. For a tenant caller the list
+is their own Secret Manager names (empty when the store is
+unconfigured); for the operator it is the env-sourced catalog. Errors:
+401; 500 when the tenant secret store is unavailable.
+
+#### POST /api/vault/secrets/:name/ciphertext
+
+Uploads one ciphertext for the caller's tenant. Tenant principals
+only; the operator answers 400. Body:
+`{"ciphertext_b64": "<base64>", "alias": "<optional string>"}`. The
+alias must match the alias the encrypting client bound into the
+ciphertext; it defaults to the vault name itself. 201 with
+`{"ok": true}`. Errors: 401; 400 for a bad name, non-base64 or
+oversized ciphertext, or an unconfigured secret store; 413 for a body
+over 32768 bytes.
+
+#### POST /api/vault/unlock
+
+Loads the caller's 32-byte vault key into daemon memory for 15
+minutes. Tenant principals only; the operator answers 400. Body:
+`{"dek_b64": "<base64>"}`. 200 with
+`{"ok": true, "expires_at": "<timestamp>"}`. Errors: 401; 400 for a
+non-base64 or wrong-length key.
+
+#### POST /api/environments/:name/vault-secrets/bind
+
+Binds a vault name to one of the caller's own environments. Body:
+`{"secret_name": "CAC_VAULT_..."}`. 201 with
+`{"ok": true, "type": "env.secret_bound", "environment": "...", "secret_name": "...", "bound": true, "changed": <bool>}`.
+Errors: 401; 400 for an invalid name, a name not set for this tenant
+(upload it first), or an unconfigured secret store; 404 for an unknown
+or another tenant's environment. `unbind` mirrors bind with type
+`env.secret_unbound` and `bound: false`.
 
 ### Live updates
 

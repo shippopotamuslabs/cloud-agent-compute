@@ -12,6 +12,7 @@ import { startDashboard, type RunningDashboard } from "../../src/dashboard.js";
 import { hashPassword } from "../../src/password.js";
 import { EntitlementGate, type EntitlementClient } from "../../src/entitlement.js";
 import { ownerBreakglassPrincipal, type Principal } from "../../src/principal.js";
+import type { SecretManagerLike } from "../../src/secret-manager.js";
 import {
   TEST_OWNER_TENANT,
   TEST_PASSWORD,
@@ -48,6 +49,8 @@ export interface TestHarnessOptions {
   tenantB?: string;
   /** ENC-811 spend seam observer for the daemon under test. */
   spendObserver?: SpendObserver;
+  /** ENC-807 tenant vault store for the daemon under test. */
+  secretManager?: SecretManagerLike;
   fetchJwks?: Parameters<typeof makeTestVerifier>[0];
 }
 
@@ -69,6 +72,7 @@ export async function makeTestHarness(opts: TestHarnessOptions): Promise<TestDas
     entitlementGate: opts.gate ?? makeEntitledGate(),
     ...(opts.vaultEnv ? { vaultEnv: opts.vaultEnv } : {}),
     ...(opts.spendObserver ? { spendObserver: opts.spendObserver } : {}),
+    ...(opts.secretManager ? { secretManager: opts.secretManager } : {}),
   });
   daemon.start();
   const dash = await startDashboard(daemon, {

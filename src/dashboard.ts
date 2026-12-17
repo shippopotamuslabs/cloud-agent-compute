@@ -206,6 +206,14 @@ function enrichEnvironment(
 
 const MAX_SSE_CLIENTS = 32;
 
+/** Strict canonical base64 decode for tenant vault bodies (ENC-807). */
+function decodeStrictBase64(value: unknown): Buffer | null {
+  if (typeof value !== "string" || value === "" || value.length % 4 !== 0) return null;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return null;
+  const buf = Buffer.from(value, "base64");
+  return buf.toString("base64") === value ? buf : null;
+}
+
 export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Promise<RunningDashboard> {
   if (!opts.token && !opts.passwordHash) {
     throw new Error("dashboard requires a credential (legacy token or passwordHash)");
@@ -343,11 +351,16 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     res.end(body);
   };
 
-  const readRequestBody = async (req: IncomingMessage, res: ServerResponse, tooLargeMsg: string): Promise<string | null> => {
+  const readRequestBody = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    tooLargeMsg: string,
+    maxBytes = 16_384,
+  ): Promise<string | null> => {
     let body = "";
     for await (const chunk of req) {
       body += chunk;
-      if (body.length > 16_384) {
+      if (body.length > maxBytes) {
         sendJson(res, 413, { error: tooLargeMsg });
         return null;
       }
@@ -644,14 +657,91 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
 
         // ---- JSON API (folds of the persisted log) ----
         if (req.method === "GET" && path === "/api/vault/secrets") {
-          // Vault secret names present on the daemon (names only).
-          // Operator-global catalog (ENC-804 route audit): tenant
-          // principals receive the unknown-route 404 answer.
-          if (isTenantPrincipal(principal)) {
-            sendJson(res, 404, { error: "not found" });
+          // Vault secret names (names only). Operator principals read
+          // the env-sourced catalog; tenant principals read their own
+          // Secret Manager names (ENC-807, additive v1).
+          try {
+            sendJson(res, 200, { names: await daemon.listVaultSecretNamesFor(principal) });
+          } catch {
+            sendJson(res, 500, { error: "secret store unavailable" });
+          }
+          return;
+        }
+        // ---- tenant vault ciphertext + unlock (ENC-807 decision,
+        // Dec 16 2026): the dashboard manages names and bindings only;
+        // ciphertext moves as opaque bytes and the DEK stays in daemon
+        // memory. Tenant principals only. Nothing from these bodies is
+        // ever logged.
+        const vaultCiphertext = path.match(/^\/api\/vault\/secrets\/([^/]+)\/ciphertext$/);
+        if (req.method === "POST" && vaultCiphertext) {
+          if (!isTenantPrincipal(principal)) {
+            sendJson(res, 400, { error: "vault ciphertext upload is tenant-only" });
             return;
           }
-          sendJson(res, 200, { names: daemon.listVaultSecretNames() });
+          const name = decodeURIComponent(vaultCiphertext[1]);
+          const body = await readRequestBody(req, res, "vault ciphertext body too large", 32_768);
+          if (body === null) return;
+          const parsed = parseJsonObject(body, res, "body must be JSON: {\"ciphertext_b64\": \"...\", \"alias\": \"...\"}");
+          if (!parsed) return;
+          const bytes = decodeStrictBase64(parsed.ciphertext_b64);
+          if (!bytes) {
+            await sleep(throttle.recordFailure(clientKey(req, "vault-tenant")));
+            sendJson(res, 400, { error: "ciphertext_b64 must be base64" });
+            return;
+          }
+          if (parsed.alias !== undefined && typeof parsed.alias !== "string") {
+            await sleep(throttle.recordFailure(clientKey(req, "vault-tenant")));
+            sendJson(res, 400, { error: "alias must be a string" });
+            return;
+          }
+          try {
+            await daemon.putTenantSecretCiphertext(
+              principal,
+              name,
+              typeof parsed.alias === "string" ? parsed.alias : undefined,
+              bytes,
+            );
+            throttle.recordSuccess(clientKey(req, "vault-tenant"));
+            sendJson(res, 201, { ok: true });
+          } catch (err) {
+            if (err instanceof VaultValidationError) {
+              await sleep(throttle.recordFailure(clientKey(req, "vault-tenant")));
+              sendJson(res, 400, { error: err.message });
+              return;
+            }
+            sendJson(res, 500, { error: "secret store unavailable" });
+          }
+          return;
+        }
+        if (req.method === "POST" && path === "/api/vault/unlock") {
+          if (!isTenantPrincipal(principal)) {
+            sendJson(res, 400, { error: "vault unlock is tenant-only" });
+            return;
+          }
+          const body = await readRequestBody(req, res, "vault unlock body too large");
+          if (body === null) return;
+          const parsed = parseJsonObject(body, res, "body must be JSON: {\"dek_b64\": \"...\"}");
+          if (!parsed) return;
+          const dek = decodeStrictBase64(parsed.dek_b64);
+          if (!dek) {
+            await sleep(throttle.recordFailure(clientKey(req, "vault-tenant")));
+            sendJson(res, 400, { error: "dek_b64 must be base64" });
+            return;
+          }
+          try {
+            const out = daemon.putVaultDek(principal, dek);
+            throttle.recordSuccess(clientKey(req, "vault-tenant"));
+            sendJson(res, 200, { ok: true, expires_at: new Date(out.expiresAt).toISOString() });
+          } catch (err) {
+            if (err instanceof VaultValidationError) {
+              await sleep(throttle.recordFailure(clientKey(req, "vault-tenant")));
+              sendJson(res, 400, { error: err.message });
+              return;
+            }
+            sendJson(res, 500, { error: "vault unlock failed" });
+          } finally {
+            dek.fill(0);
+          }
           return;
         }
         // ---- account surface (ENC-804): acting identity + entitlement verdict ----
@@ -939,14 +1029,9 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         // env.secret_bound / env.secret_unbound event. Names only.
         const vaultBind = path.match(/^\/api\/environments\/([^/]+)\/vault-secrets\/(bind|unbind)$/);
         if (req.method === "POST" && vaultBind) {
-          // Operator-only until per-tenant vault scoping lands (ENC-807,
-          // the ticket that reopens vault binding per tenant): tenant
-          // principals receive the unknown-route 404 before the body is
-          // read, so the surface reads as absent.
-          if (isTenantPrincipal(principal)) {
-            sendJson(res, 404, { error: "not found" });
-            return;
-          }
+          // All principals fall through to daemon checks (ENC-807):
+          // the operator binds env-sourced names, a tenant binds only
+          // names present under their own tenant.
           const envName = decodeURIComponent(vaultBind[1]);
           const bound = vaultBind[2] === "bind";
           const body = await readRequestBody(req, res, "vault binding body too large");
