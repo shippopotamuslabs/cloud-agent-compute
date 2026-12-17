@@ -10,7 +10,7 @@
 
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   isEventType,
@@ -21,13 +21,14 @@ import {
   type SessionEvent,
   type SessionKind,
   type SessionState,
-  type SessionStatus,
-  type TodoItem,
   type ToolCallRecord,
   type WakeCondition,
   type WakeRecord,
 } from "./types.js";
 import type { MeteringRecord } from "./metering.js";
+import { FoldCache, applySessionEvent, materializeSession, type SessionFoldAcc } from "./fold-cache.js";
+
+export { normalizeTodo } from "./fold-cache.js";
 
 export interface McpTokenSummary {
   id: string;
@@ -49,30 +50,56 @@ export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-/** Normalize one raw todo entry (as passed to session.set_todos) into a TodoItem. */
-export function normalizeTodo(raw: unknown): TodoItem {
-  if (typeof raw === "string") return { text: raw, status: "pending" };
-  if (raw && typeof raw === "object") {
-    const o = raw as Record<string, unknown>;
-    const text =
-      typeof o.text === "string" ? o.text
-      : typeof o.title === "string" ? o.title
-      : typeof o.label === "string" ? o.label
-      : JSON.stringify(raw);
-    const status =
-      typeof o.status === "string" ? o.status
-      : o.done === true ? "done"
-      : "pending";
-    return { text, status };
-  }
-  return { text: String(raw), status: "pending" };
-}
 
 export class EventValidationError extends Error {}
+
+/** Thrown by appendEvent when a growth budget rejects a new event (ENC-812). */
+export class EventBudgetExceededError extends Error {}
+
+/**
+ * Event-log growth budget options (ENC-812), declared once here and
+ * referenced by config, the daemon, and the store. Absent means
+ * unlimited; a present value must be a positive integer byte count.
+ */
+export interface StorageBudgetOptions {
+  /** Per-tenant stored-payload byte budget; absent means unlimited. */
+  tenantEventBudgetBytes?: number;
+  /** Per-event payload byte cap; absent means no cap. */
+  maxEventBytes?: number;
+}
+
+export interface EventStoreOptions extends StorageBudgetOptions {}
+
+/**
+ * Normalize one budget option at the store boundary: absent maps to
+ * null (unlimited), matching config where unlimited is spelled by
+ * omitting the value. 0 is rejected rather than accepted as a second
+ * spelling of unlimited (config's parsePositiveBytes rejects it too),
+ * so a programmatic 0 cannot silently mean something different here.
+ */
+function normalizeBudgetOption(value: number | undefined, name: string): number | null {
+  if (value === undefined) return null;
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`EventStoreOptions.${name} must be a positive integer (bytes) or absent`);
+  }
+  return value;
+}
+
+export interface StorageStats {
+  tenants: { tenantId: string; events: number; payloadBytes: number }[];
+  database: { bytes: number; freelistBytes: number };
+  files: { eventsDbBytes: number; eventsDbWalBytes: number } | null;
+}
 
 export class EventStore {
   private db: DatabaseSync;
   private appendListeners = new Set<(ev: SessionEvent) => void>();
+  private readonly dbPath: string;
+  private readonly tenantEventBudgetBytes: number | null;
+  private readonly maxEventBytes: number | null;
+  private foldCache = new FoldCache();
+  private usageByTenant = new Map<string, { events: number; bytes: number }>();
+  private usageSeeded = false;
 
   /**
    * Subscribe to events at the moment they are persisted (not on duplicate
@@ -85,7 +112,10 @@ export class EventStore {
     return () => this.appendListeners.delete(fn);
   }
 
-  constructor(path: string) {
+  constructor(path: string, opts: EventStoreOptions = {}) {
+    this.dbPath = path;
+    this.tenantEventBudgetBytes = normalizeBudgetOption(opts.tenantEventBudgetBytes, "tenantEventBudgetBytes");
+    this.maxEventBytes = normalizeBudgetOption(opts.maxEventBytes, "maxEventBytes");
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.db.exec("PRAGMA journal_mode = WAL;");
@@ -185,13 +215,31 @@ export class EventStore {
     if (!cols.some((c) => c.name === "kind")) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'run'`);
     }
+    // Seed usage counters now, at construction/boot — after the DDL
+    // above guarantees the events table exists, and before the daemon
+    // serves requests or appends — so the one-time grouped scan never
+    // blocks a request or an append (ENC-812).
+    this.seedUsageCounters();
   }
 
   close(): void {
+    this.foldCache.clear();
+    this.usageByTenant.clear();
+    this.usageSeeded = false;
     this.db.close();
   }
 
   // ---- registry ----
+
+  /**
+   * Single write path for the environments registry: the SQL write and
+   * the env fold-cache invalidation run together here, so a future
+   * registry write cannot forget to drop the memoized fold (ENC-812).
+   */
+  private writeEnvironment(tenantId: string, name: string, write: () => void): void {
+    write();
+    this.foldCache.invalidateEnvironment(tenantId, name);
+  }
 
   upsertEnvironment(
     tenantId: string,
@@ -200,13 +248,18 @@ export class EventStore {
     checkpointRef: string | null = null,
     setupScript: string | null = null,
   ): void {
-    this.db
-      .prepare(
-        `INSERT INTO environments (tenant_id, name, provider, checkpoint_ref, setup_script, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (tenant_id, name) DO NOTHING`,
-      )
-      .run(tenantId, name, provider, checkpointRef, setupScript, new Date().toISOString());
+    // Registry-seeded fold fields (provider/checkpoint_ref/created_at) can
+    // move here without any event; writeEnvironment also drops the
+    // memoized env fold (ENC-812).
+    this.writeEnvironment(tenantId, name, () =>
+      this.db
+        .prepare(
+          `INSERT INTO environments (tenant_id, name, provider, checkpoint_ref, setup_script, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (tenant_id, name) DO NOTHING`,
+        )
+        .run(tenantId, name, provider, checkpointRef, setupScript, new Date().toISOString()),
+    );
   }
 
   getEnvironment(tenantId: string, name: string): { name: string; provider: string; checkpoint_ref: string | null } | null {
@@ -224,16 +277,20 @@ export class EventStore {
 
   /** Registry metadata update on publish (the state machine itself is folded from events). */
   updateEnvironmentCheckpoint(tenantId: string, name: string, checkpointRef: string | null): void {
-    this.db
-      .prepare(`UPDATE environments SET checkpoint_ref = ? WHERE tenant_id = ? AND name = ?`)
-      .run(checkpointRef, tenantId, name);
+    this.writeEnvironment(tenantId, name, () =>
+      this.db
+        .prepare(`UPDATE environments SET checkpoint_ref = ? WHERE tenant_id = ? AND name = ?`)
+        .run(checkpointRef, tenantId, name),
+    );
   }
 
   /** Registry metadata mirror of the latest setup script (the record itself lives in events). */
   updateEnvironmentScript(tenantId: string, name: string, script: string): void {
-    this.db
-      .prepare(`UPDATE environments SET setup_script = ? WHERE tenant_id = ? AND name = ?`)
-      .run(script, tenantId, name);
+    this.writeEnvironment(tenantId, name, () =>
+      this.db
+        .prepare(`UPDATE environments SET setup_script = ? WHERE tenant_id = ? AND name = ?`)
+        .run(script, tenantId, name),
+    );
   }
 
   registerSession(row: {
@@ -734,13 +791,22 @@ export class EventStore {
     if (!this.sessionExists(ev.tenant_id, ev.session_id))
       throw new EventValidationError(`unknown session ${ev.session_id} for tenant ${ev.tenant_id}`);
 
+    const checked = this.checkGrowthBudget(ev);
+    if (checked === "duplicate") return "duplicate";
+    const { payloadJson, payloadBytes, usage } = checked;
+
     const res = this.db
       .prepare(
         `INSERT INTO events (tenant_id, session_id, seq, type, ts, payload) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT (tenant_id, session_id, seq) DO NOTHING`,
       )
-      .run(ev.tenant_id, ev.session_id, ev.seq, ev.type, ev.ts, JSON.stringify(ev.payload));
+      .run(ev.tenant_id, ev.session_id, ev.seq, ev.type, ev.ts, payloadJson);
     if (Number(res.changes) !== 1) return "duplicate";
+    usage.bytes += payloadBytes;
+    usage.events += 1;
+    // Fold caches move before listeners fire, so a fold-on-append reader
+    // (the wake engine) already sees this event's state (ENC-812).
+    this.foldCache.noteAppendedEvent(ev);
     for (const fn of this.appendListeners) {
       try {
         fn(ev);
@@ -749,6 +815,138 @@ export class EventStore {
       }
     }
     return "appended";
+  }
+
+  /**
+   * Growth budgets (ENC-812), checked after validation and before the
+   * INSERT. Payload bytes are computed once and reused for the row and
+   * the usage counter. Ordering is load-bearing: an over-budget event
+   * is probed for an existing (tenant, session, seq) row FIRST, so a
+   * redelivery of an already-stored event still reports "duplicate"
+   * (pump success) instead of throwing on every retry. Only
+   * non-duplicates throw. session.archived / session.unarchived are
+   * exempt from tenant-budget rejection (still counted) so an
+   * over-budget tenant can always archive from the dashboard; the
+   * per-event cap applies to all types.
+   *
+   * Returns the payload JSON/bytes plus the tenant's live usage
+   * counter (incremented by the caller only after a successful
+   * INSERT), or "duplicate" for an over-budget redelivery.
+   */
+  private checkGrowthBudget(ev: SessionEvent):
+    | { payloadJson: string; payloadBytes: number; usage: { events: number; bytes: number } }
+    | "duplicate" {
+    const payloadJson = JSON.stringify(ev.payload);
+    const payloadBytes = Buffer.byteLength(payloadJson, "utf8");
+    const budget = this.tenantEventBudgetBytes;
+    const exempt = ev.type === "session.archived" || ev.type === "session.unarchived";
+    const usage = this.tenantUsage(ev.tenant_id);
+    const overBudget = budget !== null && !exempt && usage.bytes + payloadBytes > budget;
+    const overPerEvent = this.maxEventBytes !== null && payloadBytes > this.maxEventBytes;
+    if (overBudget || overPerEvent) {
+      if (this.eventExists(ev.tenant_id, ev.session_id, ev.seq)) return "duplicate";
+      if (overBudget) {
+        throw new EventBudgetExceededError(
+          `tenant event budget exceeded for tenant ${ev.tenant_id}: ${usage.bytes + payloadBytes} > ${budget} payload bytes`,
+        );
+      }
+      throw new EventBudgetExceededError(
+        `event payload exceeds maxEventBytes for tenant ${ev.tenant_id}: ${payloadBytes} > ${this.maxEventBytes} bytes`,
+      );
+    }
+    return { payloadJson, payloadBytes, usage };
+  }
+
+  /** True when a row already exists for (tenant, session, seq). */
+  private eventExists(tenantId: string, sessionId: string, seq: number): boolean {
+    const row = this.db
+      .prepare(`SELECT 1 AS x FROM events WHERE tenant_id = ? AND session_id = ? AND seq = ?`)
+      .get(tenantId, sessionId, seq) as { x: number } | undefined;
+    return row !== undefined;
+  }
+
+  /**
+   * Seed every tenant's in-memory payload counter from the stored log
+   * with ONE grouped scan (COUNT + byte-length sum per tenant; CAST to
+   * BLOB so LENGTH counts bytes, matching Buffer.byteLength on the
+   * append path). This is the only place the per-tenant payload
+   * aggregate is computed from SQL.
+   *
+   * The scan runs once per process, at EventStore construction —
+   * after the DDL has run and before the daemon serves any request
+   * or append, so no request or append ever blocks on it. It remains
+   * unavoidable without a schema change (persisted counters), since
+   * pre-existing rows carry no stored byte counts, and its cost is
+   * paid once at startup. After seeding, counters are maintained
+   * incrementally on every appended event, so budget checks and
+   * storage stats are
+   * O(tenants) reads instead of a synchronous full-table payload scan
+   * per call (ENC-812). Process-local by design: the store already
+   * assumes a single process, and a restart re-seeds from SQL.
+   */
+  private seedUsageCounters(): void {
+    if (this.usageSeeded) return;
+    const rows = this.db
+      .prepare(
+        `SELECT tenant_id, COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) AS b
+         FROM events GROUP BY tenant_id ORDER BY tenant_id`,
+      )
+      .all() as unknown as { tenant_id: string; n: number; b: number }[];
+    this.usageByTenant.clear();
+    for (const r of rows) {
+      this.usageByTenant.set(r.tenant_id, { events: Number(r.n), bytes: Number(r.b) });
+    }
+    this.usageSeeded = true;
+  }
+
+  /** Live counter for one tenant (counters seeded at construction). */
+  private tenantUsage(tenantId: string): { events: number; bytes: number } {
+    let usage = this.usageByTenant.get(tenantId);
+    if (!usage) {
+      usage = { events: 0, bytes: 0 };
+      this.usageByTenant.set(tenantId, usage);
+    }
+    return usage;
+  }
+
+  /**
+   * Stored-size snapshot for the operator system surface (ENC-812):
+   * per-tenant event counts and payload bytes from the incrementally
+   * maintained counters (seeded once from SQL at construction — see
+   * seedUsageCounters), database size from page_count × page_size, and
+   * events.db / -wal file sizes when the store is file-backed.
+   */
+  getStorageStats(): StorageStats {
+    const tenants = [...this.usageByTenant.entries()]
+      .filter(([, u]) => u.events > 0)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([tenantId, u]) => ({ tenantId, events: u.events, payloadBytes: u.bytes }));
+    const pragma = (name: string): number => {
+      const row = this.db.prepare(`PRAGMA ${name}`).get() as Record<string, number> | undefined;
+      return row ? Number(Object.values(row)[0]) : 0;
+    };
+    const pageCount = pragma("page_count");
+    const pageSize = pragma("page_size");
+    const freelistCount = pragma("freelist_count");
+    let files: StorageStats["files"] = null;
+    if (this.dbPath !== ":memory:") {
+      const sizeOf = (p: string): number => {
+        try {
+          return statSync(p).size;
+        } catch {
+          return 0;
+        }
+      };
+      files = {
+        eventsDbBytes: sizeOf(this.dbPath),
+        eventsDbWalBytes: sizeOf(`${this.dbPath}-wal`),
+      };
+    }
+    return {
+      tenants,
+      database: { bytes: pageCount * pageSize, freelistBytes: freelistCount * pageSize },
+      files,
+    };
   }
 
   /** Highest persisted seq for a session (0 when the log is empty). */
@@ -782,8 +980,18 @@ export class EventStore {
     return Number(row.n);
   }
 
-  /** Derive current session state by folding the append-only log in seq order. */
+  /**
+   * Derive current session state by folding the append-only log in seq
+   * order. The accumulator is cached in memory and updated incrementally
+   * on append (see FoldCache.noteAppendedEvent); a miss replays the full log
+   * through the same applySessionEvent the incremental path uses.
+   * Callers receive a deep clone: several mutate the returned state.
+   */
   foldSessionState(tenantId: string, sessionId: string): SessionState | null {
+    const hit = this.foldCache.sessionHit(tenantId, sessionId);
+    if (hit) {
+      return structuredClone(materializeSession(hit.acc));
+    }
     if (!this.sessionExists(tenantId, sessionId)) return null;
     const reg = this.db
       .prepare(`SELECT environment, project, provider, created_at, kind FROM sessions WHERE tenant_id = ? AND session_id = ?`)
@@ -813,127 +1021,17 @@ export class EventStore {
       event_count: 0,
     };
 
-    const toolCalls = new Map<string, ToolCallRecord>();
-    const processes = new Map<string, ProcessRecord>();
+    const acc: SessionFoldAcc = {
+      state,
+      toolCalls: new Map<string, ToolCallRecord>(),
+      processes: new Map<string, ProcessRecord>(),
+    };
 
     for (const ev of this.getEvents(tenantId, sessionId)) {
-      state.last_seq = ev.seq;
-      state.event_count += 1;
-      if (ev.type !== "session.archived" && ev.type !== "session.unarchived") {
-        state.last_activity_at = ev.ts;
-      }
-      const p = ev.payload;
-      switch (ev.type) {
-        case "session.created":
-          state.status = p.initial_status === "provisioning" ? "provisioning" : "running";
-          if (typeof p.environment === "string") state.environment = p.environment;
-          if (typeof p.project === "string") state.project = p.project;
-          if (typeof p.provider === "string") state.provider = p.provider;
-          break;
-        case "session.state_changed": {
-          if (typeof p.status === "string") {
-            const next = p.status as SessionStatus;
-            // Terminal outcomes are sticky: session.stop emits a
-            // state_changed to "stopped" as teardown, and that must not
-            // erase a recorded completion/failure — "done" vs "stopped"
-            // is exactly how finished work is told from abandoned work.
-            const stickyOutcome =
-              (state.status === "done" || state.status === "failed") && next === "stopped";
-            if (!stickyOutcome) state.status = next;
-            if (next !== "waiting") state.waiting = null;
-          }
-          break;
-        }
-        case "session.waiting":
-          state.status = "waiting";
-          state.waiting = {
-            question: typeof p.question === "string" ? p.question : "",
-            since: ev.ts,
-          };
-          break;
-        case "session.resumed":
-          if (state.status === "waiting") state.status = "running";
-          state.waiting = null;
-          break;
-        case "session.completed":
-          state.status = "done";
-          state.waiting = null;
-          state.completion = { summary: typeof p.summary === "string" ? p.summary : null, at: ev.ts };
-          break;
-        case "session.failed":
-          state.status = "failed";
-          state.waiting = null;
-          state.failure = { error: typeof p.error === "string" ? p.error : null, at: ev.ts };
-          break;
-        case "todos.updated":
-          if (Array.isArray(p.todos)) state.todos = p.todos.map(normalizeTodo);
-          break;
-        case "message.posted":
-          if (typeof p.text === "string") state.messages.push({ ts: ev.ts, text: p.text });
-          break;
-        case "tool_call.started":
-          if (typeof p.call_id === "string") {
-            toolCalls.set(p.call_id, {
-              call_id: p.call_id,
-              tool: String(p.tool ?? "unknown"),
-              target: typeof p.target === "string" ? p.target : undefined,
-              started_at: ev.ts,
-            });
-          }
-          break;
-        case "tool_call.finished": {
-          if (typeof p.call_id === "string") {
-            const rec = toolCalls.get(p.call_id) ?? {
-              call_id: p.call_id,
-              tool: String(p.tool ?? "unknown"),
-              started_at: ev.ts,
-            };
-            rec.finished_at = ev.ts;
-            if (typeof p.duration_ms === "number") rec.duration_ms = p.duration_ms;
-            if (typeof p.exit_status === "number" || typeof p.exit_status === "string") rec.exit_status = p.exit_status;
-            if (typeof p.error === "string") rec.error = p.error;
-            toolCalls.set(p.call_id, rec);
-          }
-          break;
-        }
-        case "process.started":
-          if (typeof p.process_id === "string") {
-            processes.set(p.process_id, {
-              process_id: p.process_id,
-              command: String(p.command ?? ""),
-              pid: typeof p.pid === "number" ? p.pid : undefined,
-              started_at: ev.ts,
-            });
-          }
-          break;
-        case "process.exited": {
-          if (typeof p.process_id === "string") {
-            const rec = processes.get(p.process_id);
-            if (rec) {
-              rec.exited_at = ev.ts;
-              rec.exit_code = typeof p.exit_code === "number" ? p.exit_code : null;
-            }
-          }
-          break;
-        }
-        case "intent.note_left":
-          if (typeof p.text === "string") state.intent_notes.push({ ts: ev.ts, text: p.text });
-          break;
-        case "session.archived":
-          state.archived = true;
-          state.archived_at = ev.ts;
-          break;
-        case "session.unarchived":
-          state.archived = false;
-          state.archived_at = null;
-          break;
-        default:
-          break; // checkpoint.created, session.heartbeat: recorded, no state change
-      }
+      applySessionEvent(acc, ev);
     }
-    state.tool_calls = [...toolCalls.values()];
-    state.processes = [...processes.values()];
-    return state;
+    this.foldCache.storeSession(tenantId, sessionId, acc);
+    return structuredClone(materializeSession(acc));
   }
 
   /** Folded state for every registered session of the tenant, in creation order. */
@@ -1084,6 +1182,14 @@ export class EventStore {
    * its published version/checkpoint stay available to session.create.
    */
   foldEnvironmentState(tenantId: string, name: string): EnvironmentState | null {
+    // Memoized fold (ENC-812): invalidated by any env.* append naming
+    // this environment (or lacking a string environment field, which
+    // drops the tenant's entries) and by the environments registry
+    // writes above. Callers receive a deep clone.
+    const hit = this.foldCache.envHit(tenantId, name);
+    if (hit) {
+      return structuredClone(hit);
+    }
     const reg = this.db
       .prepare(`SELECT provider, checkpoint_ref, created_at FROM environments WHERE tenant_id = ? AND name = ?`)
       .get(tenantId, name) as { provider: string; checkpoint_ref: string | null; created_at: string } | undefined;
@@ -1297,7 +1403,8 @@ export class EventStore {
       state.archived = false;
       state.archived_at = null;
     }
-    return state;
+    this.foldCache.storeEnv(tenantId, name, state);
+    return structuredClone(state);
   }
 
   /** Folded state for every registered environment of the tenant. */

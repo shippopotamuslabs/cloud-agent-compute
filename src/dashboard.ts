@@ -861,6 +861,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             broker: opts.brokerLabel ?? "local",
             sse_clients: sseClients.size,
             providers: daemon.providerStatus(),
+            storage: daemon.getStorageStats(principal),
             counts: {
               sessions_total: sessions.length,
               sessions_live: daemon.liveSessionCount(principal),
