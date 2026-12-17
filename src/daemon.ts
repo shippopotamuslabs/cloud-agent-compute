@@ -72,14 +72,18 @@ import {
 } from "./curated-envs.js";
 import type { BootstrapFile, ComputeProvider, ProviderSession } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
-import {
-  SpritesProvider,
-  legacyTenantSegment,
-  parseSessionSpriteName,
-  tenantNameSegment,
-  type SpritesOptions,
-} from "./providers/sprites.js";
+import { SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
 import { FlyMachinesProvider, type FlyMachinesOptions } from "./providers/fly-machines.js";
+import {
+  SpriteReconciler,
+  type DeadSessionSettledObserver,
+  type SpriteReconcilerProvider,
+} from "./sprite-reconciler.js";
+
+export type { DeadSessionSettlement, DeadSessionSettledObserver } from "./sprite-reconciler.js";
+
+/** Sprites provider name; the single literal passed to the reconciler/deps (ENC-809). */
+const SPRITES_PROVIDER_NAME = "sprites";
 
 /** Published Management API version carried on /api/account (ENC-805). */
 export const MANAGEMENT_API_VERSION = 1;
@@ -146,7 +150,7 @@ export interface DaemonOptions {
    * ENC-811 seam: notified once per sprite successfully reaped by the
    * orphan reconciler (shape only here; no billing or settlement events).
    * Fired only on a successful reap — never on failure or already-gone.
-   * A throwing observer never blocks a reap (see notifyDeadSessionSettled).
+   * A throwing observer never blocks a reap (see SpriteReconciler.notifySettled).
    */
   onDeadSessionSettled?: DeadSessionSettledObserver;
   /**
@@ -183,17 +187,6 @@ export interface SpendObserverEvent {
 }
 
 export type SpendObserver = (event: SpendObserverEvent) => void | Promise<void>;
-
-/** One dead session settled by a sprite reap (ENC-811 seam; shape only in ENC-809). */
-export interface DeadSessionSettlement {
-  tenantId: string | null;
-  sessionId: string | null;
-  providerRef: string;
-  reason: "registered-dead-session" | "orphaned-sprite";
-  reapedAt: string;
-}
-
-export type DeadSessionSettledObserver = (settlement: DeadSessionSettlement) => void | Promise<void>;
 
 interface LiveSession {
     tenantId: string;
@@ -340,13 +333,8 @@ export class Daemon {
   private readonly spendObserver?: SpendObserver;
   private readonly onDeadSessionSettled?: DeadSessionSettledObserver;
   private readonly spriteReaperIntervalMs: number;
-  private readonly spriteReaperGraceMs: number;
-  private readonly spriteReaperEnabledOpt?: boolean;
-  private readonly spriteReaperNow: () => number;
   private spriteReaperTimer: NodeJS.Timeout | null = null;
-  private spriteReapInflight: Promise<{ reaped: number; candidates: number }> | null = null;
-  /** Sprite name -> daemon-observed first-seen time (ms), for grace. In memory only. */
-  private spriteFirstSeen = new Map<string, number>();
+  private readonly spriteReconciler: SpriteReconciler;
   /** Delivered bootstrap-file path per session (shred target at exchange). */
   private vaultDeliveredPaths = new TenantScopedMap<string>();
   private readonly secretManager?: SecretManagerLike;
@@ -366,9 +354,6 @@ export class Daemon {
     this.spendObserver = opts.spendObserver;
     this.onDeadSessionSettled = opts.onDeadSessionSettled;
     this.spriteReaperIntervalMs = opts.spriteReaper?.intervalMs ?? 60_000;
-    this.spriteReaperGraceMs = opts.spriteReaper?.graceMs ?? 600_000;
-    this.spriteReaperEnabledOpt = opts.spriteReaper?.enabled;
-    this.spriteReaperNow = opts.spriteReaper?.now ?? (() => Date.now());
     this.secretManager = opts.secretManager;
     this.vaultDekTtlMs = opts.vaultDekTtlMs ?? VAULT_DEK_TTL_MS;
     this.store = new EventStore(join(opts.dataDir, "events.db"));
@@ -394,6 +379,22 @@ export class Daemon {
     this.providers.set(sprites.name, sprites);
     const flyMachines = new FlyMachinesProvider(opts.flyMachines);
     this.providers.set(flyMachines.name, flyMachines);
+    this.spriteReconciler = new SpriteReconciler({
+      store: this.store,
+      provider: () => this.spriteReaperProvider(),
+      providerName: SPRITES_PROVIDER_NAME,
+      ownerTenantId: this.tenantId,
+      liveRefs: () => this.spriteLiveRefs(),
+      liveTenants: () => {
+        const tenantIds: string[] = [];
+        for (const live of this.live.values()) tenantIds.push(live.tenantId);
+        return tenantIds;
+      },
+      now: opts.spriteReaper?.now ?? (() => Date.now()),
+      graceMs: opts.spriteReaper?.graceMs ?? 600_000,
+      enabled: opts.spriteReaper?.enabled ?? true,
+      onSettled: this.onDeadSessionSettled,
+    });
   }
 
   private wakeForTenant(tenantId: string): WakeEngine {
@@ -411,7 +412,7 @@ export class Daemon {
     if (!this.bootSweepPromise) {
       this.bootSweepPromise = this.sweepOrphanedPublishes().catch(() => ({ reapedVms: 0, failedEnvs: [] }));
     }
-    if (!this.spriteReaperTimer && this.spriteReaperArmed() && this.spriteReaperIntervalMs > 0) {
+    if (!this.spriteReaperTimer && this.spriteReconciler.armedProvider() && this.spriteReaperIntervalMs > 0) {
       this.spriteReaperTimer = setInterval(() => {
         void this.reconcileSpritesOnce().catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
@@ -422,11 +423,16 @@ export class Daemon {
     }
   }
 
-  /** Reaper runs only when enabled and the Sprites provider can list/destroy. */
-  private spriteReaperArmed(): boolean {
-    const sprites = this.providers.get("sprites");
-    if (!sprites?.available() || !sprites.listSessionSprites || !sprites.destroyByRef) return false;
-    return this.spriteReaperEnabledOpt ?? true;
+  /** Narrowed Sprites provider for the reconciler, or null when unavailable/uncapable. */
+  private spriteReaperProvider(): SpriteReconcilerProvider | null {
+    const sprites = this.providers.get(SPRITES_PROVIDER_NAME);
+    if (!sprites?.available()) return null;
+    const { listSessionVms, destroyByRef } = sprites;
+    if (!listSessionVms || !destroyByRef) return null;
+    return {
+      listSessionVms: () => listSessionVms.call(sprites),
+      destroyByRef: (providerRef: string) => destroyByRef.call(sprites, providerRef),
+    };
   }
 
   async waitForBootSweep(): Promise<{ reapedVms: number; failedEnvs: string[] }> {
@@ -453,8 +459,8 @@ export class Daemon {
       clearInterval(this.spriteReaperTimer);
       this.spriteReaperTimer = null;
     }
-    if (this.spriteReapInflight) {
-      inflight.push(this.spriteReapInflight.then(() => undefined));
+    if (this.spriteReconciler.inflight) {
+      inflight.push(this.spriteReconciler.inflight.then(() => undefined));
     }
     if (inflight.length > 0) await Promise.allSettled(inflight);
     this.pump.stop();
@@ -533,23 +539,6 @@ export class Daemon {
       if (result && typeof result.then === "function") result.catch(report);
     } catch (err) {
       report(err);
-    }
-  }
-
-  /**
-   * ENC-811 seam: report one settled dead session after its sprite was
-   * reaped. Mirrors notifySpend: a throwing (or rejecting) observer is
-   * swallowed and logged, and never changes the reap outcome.
-   */
-  private async notifyDeadSessionSettled(settlement: DeadSessionSettlement): Promise<void> {
-    if (!this.onDeadSessionSettled) return;
-    try {
-      await this.onDeadSessionSettled(settlement);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(
-        `[cac] dead-session settlement observer failed (${settlement.providerRef}): ${msg}\n`,
-      );
     }
   }
 
@@ -1600,7 +1589,7 @@ export class Daemon {
   private spriteLiveRefs(): Set<string> {
     const refs = new Set<string>();
     for (const live of this.live.values()) {
-      if (live.provider.name === "sprites") refs.add(live.providerSession.provider_ref);
+      if (live.provider.name === SPRITES_PROVIDER_NAME) refs.add(live.providerSession.provider_ref);
     }
     for (const pub of this.publishingEnvs.values()) {
       if (pub.verifyProviderRef) refs.add(pub.verifyProviderRef);
@@ -1608,139 +1597,11 @@ export class Daemon {
     return refs;
   }
 
-  /**
-   * One sprite-orphan reconciliation tick (ENC-809), directly callable
-   * like sweepOrphanedPublishes and overlap-guarded.
-   *
-   * Safety argument: a sprite is deleted only when, at the moment just
-   * before DELETE, its provider_ref is absent from spriteLiveRefs()
-   * (in-memory live sessions ∪ active publishes, re-checked immediately
-   * before the delete), it has been continuously listed for at least the
-   * grace period since this daemon first observed it, and it is
-   * attributable to a known tenant either by an exact registry
-   * provider_ref row or by its name segment. Name/segment attribution
-   * decides only "is it ours?" and labels logs/hooks; protection is by
-   * provider-ref identity alone, so a live sprite is never reaped even
-   * if two tenants' names collide. Because first-seen is in memory, a
-   * fresh boot reaps nothing until grace after first observation.
-   *
-   * Single-daemon assumption: exactly one daemon owns this store and
-   * this Sprites org scope. A second daemon sharing either would see
-   * the first daemon's live sprites as orphans after grace.
-   */
+  /** One sprite-orphan reconciliation tick (ENC-809); thin delegate to SpriteReconciler. */
   async reconcileSpritesOnce(): Promise<{ reaped: number; candidates: number }> {
-    if (this.spriteReapInflight) return this.spriteReapInflight;
-    this.spriteReapInflight = this.runSpriteReconcile().finally(() => {
-      this.spriteReapInflight = null;
-    });
-    return this.spriteReapInflight;
+    return this.spriteReconciler.reconcileOnce();
   }
 
-  private async runSpriteReconcile(): Promise<{ reaped: number; candidates: number }> {
-    if (!this.spriteReaperArmed()) return { reaped: 0, candidates: this.spriteFirstSeen.size };
-    const provider = this.providers.get("sprites")!;
-    let sprites;
-    try {
-      sprites = await provider.listSessionSprites!();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`[cac] sprite reconciler: failed to list sprites: ${msg}\n`);
-      return { reaped: 0, candidates: this.spriteFirstSeen.size };
-    }
-
-    const now = this.spriteReaperNow();
-    const refMap = new Map<string, { tenantId: string; sessionId: string }>();
-    for (const row of this.store.listSessionProviderRefs("sprites")) {
-      refMap.set(row.provider_ref, { tenantId: row.tenant_id, sessionId: row.session_id });
-    }
-    const knownTenants = new Set<string>([this.tenantId, ...this.store.listTenants()]);
-    for (const { tenantId } of refMap.values()) knownTenants.add(tenantId);
-    for (const live of this.live.values()) knownTenants.add(live.tenantId);
-    const newSegmentTenant = new Map<string, string>();
-    const legacySegmentTenant = new Map<string, string>();
-    for (const tenantId of knownTenants) {
-      const newSegment = tenantNameSegment(tenantId);
-      if (!newSegmentTenant.has(newSegment)) newSegmentTenant.set(newSegment, tenantId);
-      const legacySegment = legacyTenantSegment(tenantId);
-      if (legacySegment && !legacySegmentTenant.has(legacySegment)) {
-        legacySegmentTenant.set(legacySegment, tenantId);
-      }
-    }
-    const attribute = (
-      name: string,
-      refs: Map<string, { tenantId: string; sessionId: string }>,
-    ): { tenantId: string; sessionId: string | null } | null => {
-      const registered = refs.get(name);
-      if (registered) return { tenantId: registered.tenantId, sessionId: registered.sessionId };
-      const parsed = parseSessionSpriteName(name);
-      if (!parsed) return null;
-      const tenantId =
-        parsed.scheme === "new"
-          ? newSegmentTenant.get(parsed.segment)
-          : legacySegmentTenant.get(parsed.segment);
-      return tenantId ? { tenantId, sessionId: null } : null;
-    };
-
-    const listed = new Set<string>();
-    let reaped = 0;
-    for (const sprite of sprites) {
-      const name = sprite.provider_ref;
-      listed.add(name);
-      if (this.spriteLiveRefs().has(name)) {
-        this.spriteFirstSeen.delete(name);
-        continue;
-      }
-      if (!attribute(name, refMap)) {
-        this.spriteFirstSeen.delete(name);
-        continue;
-      }
-      if (!this.spriteFirstSeen.has(name)) this.spriteFirstSeen.set(name, now);
-      if (now - this.spriteFirstSeen.get(name)! < this.spriteReaperGraceMs) continue;
-      // Re-check protection immediately before DELETE, with fresh
-      // attribution (a session may have registered since first-seen).
-      if (this.spriteLiveRefs().has(name)) {
-        this.spriteFirstSeen.delete(name);
-        continue;
-      }
-      const freshRefs = new Map<string, { tenantId: string; sessionId: string }>();
-      for (const row of this.store.listSessionProviderRefs("sprites")) {
-        freshRefs.set(row.provider_ref, { tenantId: row.tenant_id, sessionId: row.session_id });
-      }
-      const found = attribute(name, freshRefs);
-      if (!found) {
-        this.spriteFirstSeen.delete(name);
-        continue;
-      }
-      try {
-        await provider.destroyByRef!(name);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes("HTTP 404")) {
-          this.spriteFirstSeen.delete(name);
-          process.stderr.write(`[cac] sprite reconciler: sprite ${name} already gone (HTTP 404)\n`);
-          continue;
-        }
-        process.stderr.write(`[cac] sprite reconciler: failed to reap sprite ${name}: ${msg}\n`);
-        continue;
-      }
-      this.spriteFirstSeen.delete(name);
-      reaped += 1;
-      process.stderr.write(
-        `[cac] sprite reconciler: reaped orphaned sprite ${name} (tenant ${found.tenantId ?? "unknown"}, session ${found.sessionId ?? "none"})\n`,
-      );
-      await this.notifyDeadSessionSettled({
-        tenantId: found.tenantId,
-        sessionId: found.sessionId,
-        providerRef: name,
-        reason: found.sessionId ? "registered-dead-session" : "orphaned-sprite",
-        reapedAt: new Date(now).toISOString(),
-      });
-    }
-    for (const name of [...this.spriteFirstSeen.keys()]) {
-      if (!listed.has(name)) this.spriteFirstSeen.delete(name);
-    }
-    return { reaped, candidates: this.spriteFirstSeen.size };
-  }
 
   /**
    * Append Sean's approval decision for an environment (dashboard
