@@ -37,7 +37,7 @@ import {
   vaultBootstrapPath,
   type VaultPullResult,
 } from "./vault.js";
-import type { SecretManagerLike, TenantCiphertext } from "./secret-manager.js";
+import { isLabelSafeAlias, type SecretManagerLike, type TenantCiphertext } from "./secret-manager.js";
 
 /** How long an unlocked tenant vault key stays in daemon memory (ENC-807). */
 export const VAULT_DEK_TTL_MS = 15 * 60 * 1000;
@@ -1760,6 +1760,16 @@ export class Daemon {
     const effectiveAlias = alias ?? name;
     if (typeof effectiveAlias !== "string" || effectiveAlias === "" || effectiveAlias.length > 128) {
       throw new VaultValidationError("invalid vault secret alias");
+    }
+    // An explicitly provided alias is round-tripped through a GCP
+    // label at pull time, so it must survive that encoding exactly;
+    // otherwise the uploaded ciphertext could never decrypt. The
+    // omitted-alias default (the vault name) is unchanged: pull
+    // already tries the vault name as a candidate.
+    if (alias !== undefined && !isLabelSafeAlias(alias)) {
+      throw new VaultValidationError(
+        "vault secret alias must use lowercase letters, digits, '-' or '_' (max 63 characters)",
+      );
     }
     if (!Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > MAX_TENANT_CIPHERTEXT_BYTES) {
       throw new VaultValidationError("vault ciphertext size out of range");

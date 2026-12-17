@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
 import { ownerBreakglassPrincipal, tenantPrincipal } from "../src/principal.js";
-import { SECRET_MANAGER_URLS, SecretManagerClient, tenantSecretId } from "../src/secret-manager.js";
+import { SECRET_MANAGER_URLS, SecretManagerClient, isLabelSafeAlias, labelValue, tenantSecretId } from "../src/secret-manager.js";
 import { formatRedactedConfig, loadConfig } from "../src/config.js";
 import { GITHUB_APP_KEY_SECRET, VaultValidationError, decryptTenantSecret, hashVaultToken, newVaultToken, vaultSecretAad } from "../src/vault.js";
 import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
@@ -57,6 +57,7 @@ class FakeSecretManager {
   createCalls = 0;
   now = Date.now();
   failReads = false;
+  failLabelPatch = false;
 
   fetchFn = async (url: string | URL, init?: RequestInit): Promise<Response> => {
     const u = String(url);
@@ -116,6 +117,16 @@ class FakeSecretManager {
       if (!secret || secret.versions.length === 0) return Response.json({ error: "not found" }, { status: 404 });
       const data = secret.versions[secret.versions.length - 1].toString("base64");
       return Response.json({ payload: { data } });
+    }
+    // PATCH /secrets/{id}?updateMask=labels
+    if (method === "PATCH" && rest.length === 1) {
+      if (parsed.searchParams.get("updateMask") !== "labels") return Response.json({ error: "bad mask" }, { status: 400 });
+      if (this.failLabelPatch) return Response.json({ error: "boom" }, { status: 500 });
+      const secret = this.secrets.get(id);
+      if (!secret) return Response.json({ error: "not found" }, { status: 404 });
+      const labels = (JSON.parse(body ?? "{}") as { labels?: Record<string, string> }).labels ?? {};
+      secret.labels = { ...labels };
+      return Response.json({ name: `projects/${PROJECT}/secrets/${id}`, labels: secret.labels });
     }
     // GET /secrets/{id}
     if (method === "GET" && rest.length === 1) {
@@ -256,6 +267,106 @@ test("decryptTenantSecret interop: AAD form, legacy null-AAD fallback, wrong key
   assert.throws(() => decryptTenantSecret(dek, aadBytes, "wrong-alias"), /could not be decrypted/);
   assert.throws(() => decryptTenantSecret(dek, Buffer.alloc(10), "my-alias"), /could not be decrypted/);
   assert.throws(() => decryptTenantSecret(Buffer.alloc(16), aadBytes, "my-alias"), /could not be decrypted/);
+});
+
+test("secret manager: isLabelSafeAlias accepts only lossless label round-trips", () => {
+  assert.equal(isLabelSafeAlias("my_alias-1"), true);
+  assert.equal(isLabelSafeAlias("a".repeat(63)), true);
+  assert.equal(isLabelSafeAlias("MyAlias"), false);
+  assert.equal(isLabelSafeAlias("my.alias"), false);
+  assert.equal(isLabelSafeAlias("a".repeat(64)), false);
+  assert.equal(isLabelSafeAlias(""), false);
+  assert.equal(isLabelSafeAlias(undefined), false);
+  assert.equal(labelValue("my_alias-1"), "my_alias-1");
+  assert.equal(labelValue("MyAlias"), "myalias");
+});
+
+test("daemon tenant flow: label-unsafe explicit aliases rejected, re-upload refreshes the alias label", { timeout: 120_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-tenant-vault-alias-"));
+  const fake = new FakeSecretManager();
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "owner-tenant",
+    vaultEnv: {},
+    secretManager: fake.client(),
+    vaultDekTtlMs: 60_000,
+  });
+  daemon.start();
+  const dek = randomBytes(32);
+  const tenantA = tenantPrincipal("tenant-a");
+  try {
+    seedTenantEnv(daemon, "tenant-a", "alias-env");
+
+    // Label-unsafe explicit aliases reject at the daemon and store nothing.
+    const ct1 = encryptTenantSecret(dek, "first-value", "first_alias");
+    for (const bad of ["MyAlias", "my.alias", "a".repeat(64)]) {
+      await assert.rejects(
+        () => daemon.putTenantSecretCiphertext(tenantA, "CAC_VAULT_ALPHA", bad, ct1),
+        (err: unknown) => {
+          assert.ok(err instanceof VaultValidationError);
+          assert.equal(
+            (err as Error).message,
+            "vault secret alias must use lowercase letters, digits, '-' or '_' (max 63 characters)",
+          );
+          return true;
+        },
+      );
+    }
+    assert.equal(fake.secrets.size, 0, "nothing stored for rejected aliases");
+
+    // Label-safe explicit alias round-trips end-to-end.
+    await daemon.putTenantSecretCiphertext(tenantA, "CAC_VAULT_ALPHA", "first_alias", ct1);
+    await daemon.setVaultBinding("alias-env", "CAC_VAULT_ALPHA", true, tenantA);
+    daemon.putVaultDek(tenantA, dek);
+    const cred = await seedRunCredential(daemon, "tenant-a", "alias-run", "alias-env");
+    let pull = await daemon.pullVaultSecretsByCredential(cred);
+    assert.deepEqual(pull.secrets, { CAC_VAULT_ALPHA: "first-value" });
+    assert.equal(fake.calls.filter((c) => c.method === "PATCH").length, 0, "create path sets labels, no PATCH");
+
+    // Re-upload under a different label-safe alias: addVersion, then a
+    // labels PATCH carries the new alias so pull decrypts the new bytes.
+    const ct2 = encryptTenantSecret(dek, "second-value", "second_alias");
+    await daemon.putTenantSecretCiphertext(tenantA, "CAC_VAULT_ALPHA", "second_alias", ct2);
+    const patchCalls = fake.calls.filter((c) => c.method === "PATCH");
+    assert.equal(patchCalls.length, 1);
+    assert.equal(patchCalls[0].method, "PATCH");
+    assert.ok(patchCalls[0].url.includes("?updateMask=labels"), "PATCH targets updateMask=labels");
+    assert.ok(patchCalls[0].url.includes(tenantSecretId("tenant-a", "CAC_VAULT_ALPHA")));
+    const patchBody = JSON.parse(patchCalls[0].body!) as { labels?: Record<string, string> };
+    assert.deepEqual(patchBody.labels, {
+      tenant_id: "tenant-a",
+      vault_name: "cac_vault_alpha",
+      alias: "second_alias",
+      managed_by: "cac",
+    });
+    const lastAddIdx = fake.calls.map((c) => c.url).lastIndexOf(fake.calls.filter((c) => c.url.includes(":addVersion")).at(-1)!.url);
+    assert.ok(fake.calls.indexOf(patchCalls[0]) > lastAddIdx, "labels PATCH follows addVersion");
+    const stored = await fake.client().getCiphertext("tenant-a", "CAC_VAULT_ALPHA");
+    assert.ok(stored);
+    assert.equal(stored.alias, "second_alias");
+    assert.equal(stored.bytes.equals(ct2), true, "ciphertext bytes stored verbatim");
+
+    pull = await daemon.pullVaultSecretsByCredential(cred);
+    assert.deepEqual(pull.secrets, { CAC_VAULT_ALPHA: "second-value" });
+
+    // A failed labels PATCH fails the put (status-only error).
+    fake.failLabelPatch = true;
+    await assert.rejects(
+      () => daemon.putTenantSecretCiphertext(tenantA, "CAC_VAULT_ALPHA", "third_alias", ct2),
+      /secret store label update failed: HTTP 500/,
+    );
+    fake.failLabelPatch = false;
+
+    // Omitted alias defaults to the vault name and still decrypts.
+    const ctDefault = encryptTenantSecret(dek, "default-value", "CAC_VAULT_BETA");
+    await daemon.putTenantSecretCiphertext(tenantA, "CAC_VAULT_BETA", undefined, ctDefault);
+    await daemon.setVaultBinding("alias-env", "CAC_VAULT_BETA", true, tenantA);
+    pull = await daemon.pullVaultSecretsByCredential(cred);
+    assert.equal(pull.secrets.CAC_VAULT_BETA, "default-value");
+  } finally {
+    await daemon.shutdown().catch(() => undefined);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });
 
 function decodedPath(pathname: string): string {
