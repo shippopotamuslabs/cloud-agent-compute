@@ -174,9 +174,18 @@ if (dashboardPassword || dashboardPasswordHash) {
   process.stderr.write(
     `[cac] dashboard: http://${host ?? "127.0.0.1"}:${dashboard.port}/ (${dashboardPasswordHash ? "login form (hashed password)" : "password auth"}, session & environment management)\n`,
   );
+  // Gateway assertions ride on the legacy bearer (the service
+  // credential), so the log advertises them only when both are
+  // configured; a secret without the bearer leaves every asserted
+  // call refused, and the warning below says so.
   process.stderr.write(
-    `[cac] mcp http: http://${host ?? "127.0.0.1"}:${dashboard.port}/mcp (bearer auth: per-user tokens${mcpPassword ? " and legacy owner break-glass" : ""}${cfg.http.assertionSecret ? ", gateway tenant assertions" : ""})\n`,
+    `[cac] mcp http: http://${host ?? "127.0.0.1"}:${dashboard.port}/mcp (bearer auth: per-user tokens${mcpPassword ? " and legacy owner break-glass" : ""}${cfg.http.assertionSecret && mcpPassword ? ", gateway tenant assertions" : ""})\n`,
   );
+  if (cfg.http.assertionSecret && !mcpPassword) {
+    process.stderr.write(
+      "[cac] mcp http warning: CAC_ASSERTION_SECRET is set without the legacy MCP bearer; gateway tenant assertions stay refused until the bearer is configured\n",
+    );
+  }
 } else {
   process.stderr.write("[cac] dashboard: disabled (neither CAC_DASHBOARD_PASSWORD nor CAC_DASHBOARD_PASSWORD_HASH set)\n");
 }

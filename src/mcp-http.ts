@@ -21,10 +21,14 @@
 // gateway-forwarded call. The assertion verifies through the injected
 // verifier and the call acts as the asserted tenant; any verification
 // failure refuses the call before a tool runs and logs a security
-// event. The legacy bearer with no assertion keeps the break-glass
-// behavior above (the owner's direct path). An assertion presented
-// without the legacy bearer is never consulted: it falls through to
-// (b)/(c) and the refusal logs a security event.
+// event. Header presence is what counts: a present-but-empty header is
+// a presented assertion and fails closed in the verifier, never a
+// direct call. The legacy bearer with no assertion header keeps the
+// break-glass behavior above (the owner's direct path). An assertion
+// presented without the legacy bearer is never consulted: when a
+// per-user token (b) resolves, the call is refused outright rather
+// than silently run as the token owner's tenant; when nothing
+// resolves, the (c) refusal logs a security event.
 
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -48,10 +52,21 @@ export interface McpHttpAuthOptions {
   verifyTenantAssertion?: TenantAssertionVerifier;
 }
 
+/**
+ * The presented assertion, or null when the header is absent. Presence
+ * is decided by the header key alone, never by the value: Node trims a
+ * whitespace-only header value to the empty string, and an empty value
+ * must still count as a presented assertion so the verifier refuses it
+ * as malformed. Returning null for an empty value would silently
+ * downgrade a gateway call to the owner break-glass principal.
+ */
 function presentedAssertion(req: IncomingMessage): string | null {
+  if (!Object.prototype.hasOwnProperty.call(req.headers, CAC_ASSERTION_HEADER_NAME)) {
+    return null;
+  }
   const raw = req.headers[CAC_ASSERTION_HEADER_NAME];
   const value = Array.isArray(raw) ? raw[0] : raw;
-  return typeof value === "string" && value.length > 0 ? value : null;
+  return typeof value === "string" ? value : "";
 }
 
 function presentedBearer(req: IncomingMessage): string | null {
@@ -128,6 +143,19 @@ export async function handleMcpHttpRequest(
   } else if (authOptions?.resolveTokenPrincipal) {
     const presented = presentedBearer(req);
     if (presented) actingPrincipal = authOptions.resolveTokenPrincipal(presented);
+    if (actingPrincipal && assertion !== null) {
+      // A per-user token resolved while an assertion is presented. The
+      // assertion is honored only behind the service credential, and
+      // silently dropping it here would run the call as the token
+      // owner's tenant instead of the asserted one. Refuse, and log
+      // the security event the gateway contract promises.
+      process.stderr.write(
+        "[cac] mcp security: assertion_without_service_credential (tenant assertion presented with a per-user token, service credential invalid or absent)\n",
+      );
+      if (throttle) await sleep(throttle.recordFailure(clientKey(req, "mcp")));
+      sendJson(res, 401, { error: "assertion_without_service_credential" });
+      return;
+    }
   }
   if (!actingPrincipal) {
     // An assertion that reached this point arrived without the service

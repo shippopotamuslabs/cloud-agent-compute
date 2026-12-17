@@ -31,6 +31,16 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 
 export const CAC_ASSERTION_AUDIENCE = "cac-daemon";
 export const CAC_ASSERTION_TTL_MS = 5 * 60 * 1000;
+/**
+ * Clock-skew allowance for the `iat` bound only: the gateway and the
+ * daemon are separate hosts, so an assertion minted a few seconds
+ * "in the future" by the daemon's clock is ordinary NTP drift, not an
+ * attack. Thirty seconds covers that drift while keeping genuinely
+ * future-dated assertions refused. The lifetime bound itself
+ * (`exp - iat`) gets no grace: the gateway mints exactly TTL, so any
+ * longer window is a minting bug or a forgery attempt.
+ */
+export const CAC_ASSERTION_CLOCK_SKEW_MS = 30 * 1000;
 export const CAC_ASSERTION_HEADER_NAME = "x-cac-tenant-assertion";
 
 export interface AssertionKey {
@@ -129,8 +139,10 @@ function lookupKey(keyring: AssertionKeyring, kid: string): AssertionKey | undef
 /**
  * Verifies a tenant assertion in a fixed order: structural parse, kid
  * lookup (current key, then previous), constant-time signature check,
- * audience, expiry, replay. Returns the resolved tenant uid on success
- * or a typed failure code; never throws on bad input.
+ * audience, lifetime bounds (iat not future-dated beyond the skew
+ * allowance, total window at most CAC_ASSERTION_TTL_MS), expiry,
+ * replay. Returns the resolved tenant uid on success or a typed
+ * failure code; never throws on bad input.
  */
 export function verifyTenantAssertion(
   token: string,
@@ -190,7 +202,20 @@ export function verifyTenantAssertion(
     return { ok: false, code: "wrong_audience" };
   }
 
-  if ((payload.exp as number) <= nowMs) {
+  // Lifetime bounds, enforced before expiry and replay so an
+  // over-long token is refused on its shape and never reaches the
+  // replay cache (which would otherwise retain its jti until the
+  // far-future exp). A correctly signed token with a years-long
+  // window or a future-dated iat breaks the documented contract
+  // (assertions are short-lived, rotation overlap is at most
+  // CAC_ASSERTION_TTL_MS), so both read as malformed.
+  const iat = payload.iat as number;
+  const exp = payload.exp as number;
+  if (iat > nowMs + CAC_ASSERTION_CLOCK_SKEW_MS || exp - iat > CAC_ASSERTION_TTL_MS) {
+    return { ok: false, code: "malformed" };
+  }
+
+  if (exp <= nowMs) {
     return { ok: false, code: "expired" };
   }
 
