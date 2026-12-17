@@ -476,6 +476,7 @@ runtime.
 | `CAC_GITHUB_APP_INSTALLATION_ID` | `github.installationId` | GitHub App installation id for vault token minting (operator tenant only; tenants register their own via `POST /api/account/github-installation`) | unset |
 | `CAC_GITHUB_API_URL` | `github.apiUrl` | GitHub API base URL (tests) | `https://api.github.com` |
 | `CAC_GITHUB_ENV_REPOS` | `github.environmentRepos` | JSON object mapping environment or project names to `owner/repo` slugs for minted tokens | `{}` |
+| `CAC_RATE_CARD_JSON` | `metering` | whole metering rate card as JSON: `{"version": "...", "currency": "USD", "perMinuteMicros": {"sprites": 123}}` (integer micro-USD per minute, >= 0); replaces the `cac.json` `metering` section when set | zero-price default card (`v0-unmetered`) |
 | `CAC_DASHBOARD_URL` | — | `cac-hook` / `cac-doctor`: dashboard base URL | `http://127.0.0.1:8734` |
 | `CAC_HOOK_INTERVAL_S` | — | `cac-hook`: long-poll interval, seconds | `60` |
 
@@ -488,6 +489,18 @@ nothing for at least the grace period. This assumes a single daemon
 owns the data dir and the Sprites org scope. New sprites carry a new
 name shape (`cac-<readable>-<tenant-hash>-<unique>`); existing sprites
 keep their names and stay protected while live.
+
+Usage metering (ENC-810): every settled session, setup session, and
+publish-verification VM writes one metering record priced under a
+versioned rate card (`cac.json` `metering` section:
+`{rateCardVersion, currency, providers: {<provider>: <micro-USD per minute>}}`,
+or the whole-card `CAC_RATE_CARD_JSON` env override above; prices print
+unmasked in `--print-config`). `GET /api/usage` sums the caller's own
+tenant records for a period (default: current UTC month). Warning: with
+no rate card configured, the default card prices every provider at zero,
+so usage shows real minutes at cost 0. That means unconfigured prices,
+not free compute: set real per-provider prices before reading any cost
+figure as money spent.
 
 Note: the HTTP listener (dashboard + `/mcp`) exists only when
 `CAC_DASHBOARD_PASSWORD` (`http.dashboardPassword`) is set. On `/mcp`,
@@ -621,7 +634,7 @@ the acting principal:
   the header and the mobile bar, and a visit to `/system` shows the
   Account page. The Account page shows tenant id, account type, and
   entitlement state in plain words, with a link to the Tokens page.
-  Usage reporting arrives with metering.
+  Usage reporting is `GET /api/usage` (below).
 - Operator view: the System page runs exactly as before, plus an
   Account nav entry showing the operator account.
 
@@ -641,9 +654,9 @@ tokens, and the SSE event stream, plus error shapes and the v1
 pagination rule (complete lists, no cursor parameters). Canonical
 example responses live in `docs/management-api.examples.json`, and
 `test/management-contract.test.ts` fails on any drift between the
-live server, the doc, and the fixture. Usage reporting is reserved
-at `/api/usage` and arrives with metering (ENC-810); in v1 the path
-answers the standard 404.
+live server, the doc, and the fixture. Usage reporting at
+`/api/usage` (ENC-810, additive in v1) answers the caller's own
+tenant usage only.
 
 ### Re-keying the tenant id (one-shot)
 

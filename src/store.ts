@@ -27,6 +27,7 @@ import {
   type WakeCondition,
   type WakeRecord,
 } from "./types.js";
+import type { MeteringRecord } from "./metering.js";
 
 export interface McpTokenSummary {
   id: string;
@@ -147,6 +148,23 @@ export class EventStore {
         account_id  TEXT NOT NULL,
         created_at  TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS metering_records (
+        tenant_id   TEXT NOT NULL,
+        session_id  TEXT NOT NULL,
+        kind        TEXT NOT NULL,
+        environment TEXT,
+        provider    TEXT NOT NULL,
+        started_at  TEXT NOT NULL,
+        stopped_at  TEXT NOT NULL,
+        lifetime_ms INTEGER NOT NULL,
+        rate_card_version TEXT NOT NULL,
+        cost_micros INTEGER NOT NULL,
+        currency    TEXT NOT NULL,
+        source      TEXT NOT NULL,
+        attribution TEXT,
+        settled_at  TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, session_id, kind)
+      );
       CREATE TABLE IF NOT EXISTS wake_records (
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
         tenant_id   TEXT NOT NULL,
@@ -256,13 +274,27 @@ export class EventStore {
   getSessionRecord(
     tenantId: string,
     sessionId: string,
-  ): { session_id: string; environment: string | null; project: string | null; kind: SessionKind; provider: string } | null {
+  ): {
+    session_id: string;
+    environment: string | null;
+    project: string | null;
+    kind: SessionKind;
+    provider: string;
+    created_at: string;
+  } | null {
     const row = this.db
       .prepare(
-        `SELECT session_id, environment, project, kind, provider FROM sessions WHERE tenant_id = ? AND session_id = ?`,
+        `SELECT session_id, environment, project, kind, provider, created_at FROM sessions WHERE tenant_id = ? AND session_id = ?`,
       )
       .get(tenantId, sessionId) as
-      | { session_id: string; environment: string | null; project: string | null; kind: string; provider: string }
+      | {
+          session_id: string;
+          environment: string | null;
+          project: string | null;
+          kind: string;
+          provider: string;
+          created_at: string;
+        }
       | undefined;
     if (!row) return null;
     return {
@@ -271,7 +303,124 @@ export class EventStore {
       project: row.project,
       kind: row.kind === "setup" ? "setup" : "run",
       provider: row.provider,
+      created_at: row.created_at,
     };
+  }
+
+  // ---- metering records (ENC-810) ----
+  // One row per settled session/verify lifetime, written by the daemon at
+  // teardown and never rewritten: INSERT ... ON CONFLICT DO NOTHING makes
+  // settlement idempotent (stop + reconcile retries keep the first row,
+  // with the cost and rate-card version cited when it settled).
+
+  /** Insert one metering record; returns false when (tenant, session, kind) was already settled. */
+  insertMeteringRecord(rec: MeteringRecord): boolean {
+    const result = this.db
+      .prepare(
+        `INSERT INTO metering_records
+           (tenant_id, session_id, kind, environment, provider, started_at, stopped_at,
+            lifetime_ms, rate_card_version, cost_micros, currency, source, attribution, settled_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT DO NOTHING`,
+      )
+      .run(
+        rec.tenantId,
+        rec.sessionId,
+        rec.kind,
+        rec.environment,
+        rec.provider,
+        rec.startedAt,
+        rec.stoppedAt,
+        rec.lifetimeMs,
+        rec.rateCardVersion,
+        rec.costMicros,
+        rec.currency,
+        rec.source,
+        rec.attribution ? JSON.stringify(rec.attribution) : null,
+        new Date().toISOString(),
+      );
+    return Number(result.changes) > 0;
+  }
+
+  /** Every metering record for one tenant whose started_at falls in [fromIso, toIso). */
+  listMeteringRecords(tenantId: string, fromIso?: string, toIso?: string): MeteringRecord[] {
+    const clauses = ["tenant_id = ?"];
+    const params: string[] = [tenantId];
+    if (fromIso !== undefined) {
+      clauses.push("started_at >= ?");
+      params.push(fromIso);
+    }
+    if (toIso !== undefined) {
+      clauses.push("started_at < ?");
+      params.push(toIso);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT tenant_id, session_id, kind, environment, provider, started_at, stopped_at,
+                lifetime_ms, rate_card_version, cost_micros, currency, source, attribution
+         FROM metering_records WHERE ${clauses.join(" AND ")} ORDER BY started_at, session_id, kind`,
+      )
+      .all(...params) as unknown as {
+      tenant_id: string;
+      session_id: string;
+      kind: string;
+      environment: string | null;
+      provider: string;
+      started_at: string;
+      stopped_at: string;
+      lifetime_ms: number;
+      rate_card_version: string;
+      cost_micros: number;
+      currency: string;
+      source: string;
+      attribution: string | null;
+    }[];
+    return rows.map((r) => ({
+      tenantId: r.tenant_id,
+      sessionId: r.session_id,
+      kind: r.kind === "setup" ? "setup" : r.kind === "verify" ? "verify" : "session",
+      environment: r.environment,
+      provider: r.provider,
+      startedAt: r.started_at,
+      stoppedAt: r.stopped_at,
+      lifetimeMs: Number(r.lifetime_ms),
+      rateCardVersion: r.rate_card_version,
+      costMicros: Number(r.cost_micros),
+      currency: r.currency,
+      source: r.source as MeteringRecord["source"],
+      attribution: r.attribution ? (JSON.parse(r.attribution) as MeteringRecord["attribution"]) : null,
+    }));
+  }
+
+  /**
+   * Usage aggregates for one tenant and period [fromIso, toIso) over
+   * started_at. Each row sums at the cost it cited when it settled:
+   * settled rows are never repriced under a newer card.
+   */
+  queryUsage(
+    tenantId: string,
+    fromIso: string,
+    toIso: string,
+  ): {
+    totals: { sessions: number; setupSessions: number; verifyRuns: number; lifetimeMs: number; costMicros: number };
+    byProvider: { provider: string; sessions: number; lifetimeMs: number; costMicros: number }[];
+  } {
+    const records = this.listMeteringRecords(tenantId, fromIso, toIso);
+    const totals = { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, costMicros: 0 };
+    const byProvider = new Map<string, { provider: string; sessions: number; lifetimeMs: number; costMicros: number }>();
+    for (const rec of records) {
+      if (rec.kind === "session") totals.sessions += 1;
+      else if (rec.kind === "setup") totals.setupSessions += 1;
+      else totals.verifyRuns += 1;
+      totals.lifetimeMs += rec.lifetimeMs;
+      totals.costMicros += rec.costMicros;
+      const agg = byProvider.get(rec.provider) ?? { provider: rec.provider, sessions: 0, lifetimeMs: 0, costMicros: 0 };
+      agg.sessions += 1;
+      agg.lifetimeMs += rec.lifetimeMs;
+      agg.costMicros += rec.costMicros;
+      byProvider.set(rec.provider, agg);
+    }
+    return { totals, byProvider: [...byProvider.values()].sort((a, b) => a.provider.localeCompare(b.provider)) };
   }
 
   // ---- vault session credentials (GitHub App auth plan, 2026-12-06) ----

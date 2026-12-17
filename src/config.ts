@@ -5,6 +5,12 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DEFAULT_BOOTSTRAP_TIMEOUT_MS } from "./env-bootstrap.js";
+import {
+  DEFAULT_RATE_CARD,
+  parseProviderPrices,
+  validateRateCard,
+  type RateCard,
+} from "./metering.js";
 import { resolveEnvWithDeprecation } from "./env.js";
 
 export interface CacConfigFile {
@@ -71,6 +77,12 @@ export interface CacConfigFile {
     overrideUids?: string | string[];
     timeoutMs?: number;
     cacheTtlMs?: number;
+  };
+  metering?: {
+    rateCardVersion?: string;
+    currency?: string;
+    /** Provider name to integer micro-USD per minute. */
+    providers?: Record<string, number>;
   };
   gcp?: {
     secretManagerProjectId?: string;
@@ -169,6 +181,13 @@ export interface CacConfig {
     /** Resolved SA private key PEM. SECRET: masked in prints, never logged. */
     serviceAccountPrivateKeyPem?: string;
   };
+  /**
+   * Usage metering rate card (ENC-810), fully resolved: cac.json
+   * `metering` section over the zero-price default, replaced whole by
+   * CAC_RATE_CARD_JSON when set. Prices are not secrets and print
+   * unmasked. Unconfigured prices are all zero: real minutes at cost 0.
+   */
+  metering: RateCard;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -340,6 +359,32 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
       serviceAccountEmail: optionalString(g, "serviceAccountEmail", "gcp"),
       serviceAccountKeyJson: optionalString(g, "serviceAccountKeyJson", "gcp"),
       serviceAccountKeyFile: optionalString(g, "serviceAccountKeyFile", "gcp"),
+    };
+  }
+
+  if (raw.metering !== undefined) {
+    if (!isRecord(raw.metering)) throw new Error("config error: metering must be an object");
+    const m = raw.metering;
+    // Version/currency are validated strictly here (not via optionalString):
+    // a present-but-empty value is a config error, never a silent default.
+    let rateCardVersion: string | undefined;
+    if (m.rateCardVersion !== undefined) {
+      if (typeof m.rateCardVersion !== "string" || m.rateCardVersion.trim() === "") {
+        throw new Error("config error: metering.rateCardVersion must be a non-empty string");
+      }
+      rateCardVersion = m.rateCardVersion;
+    }
+    let currency: string | undefined;
+    if (m.currency !== undefined) {
+      if (typeof m.currency !== "string" || m.currency.trim() === "") {
+        throw new Error("config error: metering.currency must be a non-empty string");
+      }
+      currency = m.currency;
+    }
+    out.metering = {
+      rateCardVersion,
+      currency,
+      providers: m.providers !== undefined ? parseProviderPrices(m.providers, "metering.providers") : undefined,
     };
   }
 
@@ -602,6 +647,24 @@ export function loadConfig(opts?: {
     }
   }
 
+  // Metering rate card (ENC-810): cac.json section over the zero-price
+  // default; CAC_RATE_CARD_JSON replaces the whole card when set.
+  let rateCard: RateCard = {
+    version: file.metering?.rateCardVersion ?? DEFAULT_RATE_CARD.version,
+    currency: file.metering?.currency ?? DEFAULT_RATE_CARD.currency,
+    perMinuteMicros: { ...DEFAULT_RATE_CARD.perMinuteMicros, ...file.metering?.providers },
+  };
+  const rateCardJsonRaw = nonEmpty(env.CAC_RATE_CARD_JSON);
+  if (rateCardJsonRaw !== undefined) {
+    let parsedCard: unknown;
+    try {
+      parsedCard = JSON.parse(rateCardJsonRaw);
+    } catch {
+      throw new Error("config error: CAC_RATE_CARD_JSON must be a JSON object rate card");
+    }
+    rateCard = validateRateCard(parsedCard, "CAC_RATE_CARD_JSON");
+  }
+
   return {
     configFile,
     dataDir: nonEmpty(env.CAC_DATA_DIR) ?? file.dataDir ?? join(cwd, ".data"),
@@ -672,6 +735,7 @@ export function loadConfig(opts?: {
       serviceAccountKeyFile: gcpKeyFile,
       serviceAccountPrivateKeyPem: gcpPrivateKeyPem,
     },
+    metering: rateCard,
     entitlement: {
       url: nonEmpty(env.CAC_ENTITLEMENT_URL) ?? file.entitlement?.url,
       token: nonEmpty(env.CAC_ENTITLEMENT_TOKEN) ?? file.entitlement?.token,
@@ -750,6 +814,11 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
       serviceAccountKeyJson: maskSecret(cfg.gcp.serviceAccountKeyJson),
       serviceAccountKeyFile: cfg.gcp.serviceAccountKeyFile ?? null,
       serviceAccountPrivateKeyPem: maskSecret(cfg.gcp.serviceAccountPrivateKeyPem),
+    },
+    metering: {
+      version: cfg.metering.version,
+      currency: cfg.metering.currency,
+      perMinuteMicros: cfg.metering.perMinuteMicros,
     },
     entitlement: {
       url: cfg.entitlement.url ?? null,
