@@ -302,11 +302,11 @@ export interface EnvironmentState {
    * another tenant (ENC-806 read/run fallback). Own environments carry
    * false. Additive v1 field; clients ignore unknown fields.
    */
-  curated?: boolean;
+  curated: boolean;
   /** Friendly name for a curated environment; null for own environments. */
-  display_name?: string | null;
+  display_name: string | null;
   /** Tenant that owns and publishes this environment (the acting tenant for own environments). */
-  owner_tenant_id?: string | null;
+  owner_tenant_id: string;
   archived: boolean;
   archived_at: string | null;
   created_at: string;

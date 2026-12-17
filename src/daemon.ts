@@ -46,7 +46,12 @@ import {
 import type { McpTokenSummary } from "./store.js";
 import { EntitlementGate, type EntitlementStatus } from "./entitlement.js";
 import { isOperatorPrincipal, isTenantPrincipal, type Principal } from "./principal.js";
-import { CURATED_ENVIRONMENTS, curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
+import {
+  CURATED_ENVIRONMENTS,
+  isCuratedEnvironmentSlug,
+  projectCuratedEnvironment,
+  type PublishedEnvironmentSnapshot,
+} from "./curated-envs.js";
 import type { BootstrapFile, ComputeProvider, ProviderSession } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
 import { SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
@@ -212,11 +217,7 @@ class TenantScopedMap<V> {
 }
 
 /** A folded environment carrying a published snapshot (published fields narrowed non-null). */
-type PublishedEnvironmentState = EnvironmentState & {
-  published_script: string;
-  published_script_sha256: string;
-  published_script_revision: number;
-};
+type PublishedEnvironmentState = PublishedEnvironmentSnapshot;
 
 /**
  * Whether a folded state carries a published snapshot at all: version
@@ -491,38 +492,15 @@ export class Daemon {
    * and annotated for a tenant principal. Returns null unless the
    * principal is a tenant other than the operating tenant, the slug is
    * allowlisted, and the operator fold is published and not archived.
-   * The stored fold is cloned first, so annotations never leak into
-   * operator reads. Decisions never use this view; only reads and
-   * session replay do.
+   * The projection is built field by field (projectCuratedEnvironment),
+   * so operator-only state never reaches the tenant view. Decisions
+   * never use this view; only reads and session replay do.
    */
   private curatedEnvironmentFor(name: string, principal: Principal): PublishedEnvironmentState | null {
     if (!this.maySeeCuratedEnvironment(name, principal)) return null;
     const operatorState = this.store.foldEnvironmentState(this.tenantId, name);
     if (!hasRunnablePublishedSnapshot(operatorState)) return null;
-    const view = structuredClone(operatorState);
-    view.curated = true;
-    view.display_name = curatedDisplayName(name) ?? null;
-    view.owner_tenant_id = this.tenantId;
-    view.vault_secrets = [];
-    view.vault_secret_names = [];
-    // Project the published snapshot only: a later operator draft pass
-    // stays operator-side, and the operator setup session id is not a
-    // tenant-facing link.
-    view.status = "published";
-    view.current_script = operatorState.published_script;
-    view.script_revision = operatorState.published_script_revision;
-    view.script_sha256 = operatorState.published_script_sha256;
-    view.pending_script_revision = null;
-    view.pending_script_sha256 = null;
-    view.approved_script_revision = null;
-    view.approved_script_sha256 = null;
-    view.publishing = null;
-    view.last_publish_error = null;
-    view.setup_session_id = null;
-    view.script_history = operatorState.script_history.filter(
-      (entry) => entry.script_revision === operatorState.published_script_revision,
-    );
-    return view;
+    return projectCuratedEnvironment(operatorState);
   }
 
   async createSession(args: {
