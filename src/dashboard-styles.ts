@@ -1415,6 +1415,41 @@ export const DASHBOARD_CSS = `
   .exit-fail { color: var(--danger); font-weight: 600; }
   .exit-run { color: var(--warning); font-weight: 500; }
   .call .err { color: var(--danger); }
+  .diff-note { margin: 0 0 8px; }
+  .diff-file { border-bottom: 1px dashed var(--border-subtle); }
+  .diff-file:last-child { border-bottom: none; }
+  .diff-file-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 44px;
+    padding: 9px 0;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+  }
+  .diff-file-toggle:hover { background: var(--surface-2); }
+  .diff-file-toggle:focus-visible { outline: 2px solid var(--focus-outline); outline-offset: 2px; box-shadow: 0 0 0 4px var(--focus-ring); }
+  .diff-chevron { flex-shrink: 0; color: var(--text-tertiary); transition: transform 140ms ease; }
+  .diff-file-toggle[aria-expanded="true"] .diff-chevron { transform: rotate(90deg); }
+  .diff-file-path { min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 13px; }
+  .diff-counts { margin-left: auto; flex-shrink: 0; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .diff-block {
+    overflow-x: auto;
+    padding: 8px 0 12px;
+    font-size: 12px;
+    line-height: 1.5;
+    font-variant-numeric: tabular-nums;
+  }
+  .diff-line { white-space: pre; padding: 0 8px; }
+  .diff-add { background: var(--success-bg); }
+  .diff-del { background: var(--danger-bg); }
+  .diff-hunk { color: var(--text-tertiary); }
+  .diff-context { color: var(--text-secondary); }
   .note { padding: 8px 0; border-bottom: 1px dashed var(--border-subtle); white-space: pre-wrap; overflow-wrap: anywhere; }
   section.waiting { border-color: var(--warning-border); }
   section.waiting > h2 { color: var(--warning); border-bottom-color: var(--warning-border); background: var(--warning-bg); }
