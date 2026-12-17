@@ -342,10 +342,14 @@ Uploads one ciphertext for the caller's tenant. Tenant principals
 only; the operator answers 400. Body:
 `{"ciphertext_b64": "<base64>", "alias": "<optional string>"}`. The
 alias must match the alias the encrypting client bound into the
-ciphertext; it defaults to the vault name itself. 201 with
-`{"ok": true}`. Errors: 401; 400 for a bad name, non-base64 or
-oversized ciphertext, or an unconfigured secret store; 413 for a body
-over 32768 bytes.
+ciphertext. When provided, the alias must be 1-63 characters of
+lowercase letters, digits, `-`, or `_`; any other alias is rejected
+with 400. When omitted, the alias defaults to the vault name itself
+(pull tries the vault name as a candidate). Re-uploading under the
+same name refreshes the recorded alias to match the latest
+ciphertext. 201 with `{"ok": true}`. Errors: 401; 400 for a bad name,
+a label-unsafe alias, non-base64 or oversized ciphertext, or an
+unconfigured secret store; 413 for a body over 32768 bytes.
 
 #### POST /api/vault/unlock
 

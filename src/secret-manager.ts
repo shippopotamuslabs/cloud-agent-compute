@@ -46,11 +46,23 @@ const REQUEST_TIMEOUT_MS = 5_000;
 const TOKEN_EXPIRY_MARGIN_MS = 60_000;
 const UID_RE = /^[A-Za-z0-9_-]+$/;
 
-function labelValue(v: string): string {
+export function labelValue(v: string): string {
   // GCP label values are lowercase alphanumeric, underscore, hyphen, at
   // most 63 chars. The secret id keeps the exact vault name, so the
   // lossy label form never has to reconstruct it.
   return v.toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 63);
+}
+
+const LABEL_SAFE_ALIAS_RE = /^[a-z0-9_-]{1,63}$/;
+
+/**
+ * True when an alias survives the GCP label encoding losslessly, so
+ * the label read back at pull time still matches the AAD alias the
+ * client encrypted under. Aliases outside the label charset (63
+ * chars max) would be silently mangled and could never decrypt.
+ */
+export function isLabelSafeAlias(alias: unknown): boolean {
+  return typeof alias === "string" && LABEL_SAFE_ALIAS_RE.test(alias) && labelValue(alias) === alias;
 }
 
 function assertUid(uid: string): void {
@@ -230,17 +242,19 @@ export class SecretManagerClient implements SecretManagerLike {
 
   async putCiphertext(uid: string, name: string, alias: string, bytes: Buffer): Promise<void> {
     const id = tenantSecretId(uid, name);
-    if (!(await this.exists(uid, name))) {
+    const labels = {
+      tenant_id: labelValue(uid),
+      vault_name: labelValue(name),
+      alias: labelValue(alias),
+      managed_by: "cac",
+    };
+    const alreadyExists = await this.exists(uid, name);
+    if (!alreadyExists) {
       const create = await this.api(`/secrets?secretId=${encodeURIComponent(id)}`, {
         method: "POST",
         body: JSON.stringify({
           replication: { automatic: {} },
-          labels: {
-            tenant_id: labelValue(uid),
-            vault_name: labelValue(name),
-            alias: labelValue(alias),
-            managed_by: "cac",
-          },
+          labels,
         }),
       });
       if (create.status !== 200 && create.status !== 201 && create.status !== 409) {
@@ -253,6 +267,18 @@ export class SecretManagerClient implements SecretManagerLike {
     });
     if (add.status !== 200 && add.status !== 201) {
       throw new Error(`secret store write failed: HTTP ${add.status}`);
+    }
+    if (alreadyExists) {
+      // Refresh labels on every re-put so a changed alias (the AAD the
+      // latest ciphertext was encrypted under) never leaves a stale
+      // label behind; the stored bytes stay exactly as uploaded.
+      const patch = await this.api(`/secrets/${encodeURIComponent(id)}?updateMask=labels`, {
+        method: "PATCH",
+        body: JSON.stringify({ labels }),
+      });
+      if (patch.status !== 200) {
+        throw new Error(`secret store label update failed: HTTP ${patch.status}`);
+      }
     }
   }
 }
