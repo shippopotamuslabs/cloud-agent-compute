@@ -5,6 +5,8 @@
 // grants read/run visibility only: decisions and setup stay with the
 // environment's owner tenant.
 
+import type { EnvironmentState } from "./types.js";
+
 export interface CuratedEnvironment {
   slug: string;
   displayName: string;
@@ -21,4 +23,57 @@ export function isCuratedEnvironmentSlug(name: string): boolean {
 
 export function curatedDisplayName(name: string): string | undefined {
   return CURATED_ENVIRONMENTS.find((env) => env.slug === name)?.displayName;
+}
+
+/** An operator fold carrying a published snapshot (published fields non-null). */
+export type PublishedEnvironmentSnapshot = EnvironmentState & {
+  published_script: string;
+  published_script_sha256: string;
+  published_script_revision: number;
+};
+
+/**
+ * Project an operator fold to the tenant-facing curated view, field by
+ * field from an allowlist (ENC-806): only the published snapshot crosses
+ * to another tenant, every other field takes a safe explicit default.
+ * Building the full EnvironmentState here means a future field addition
+ * fails compilation instead of leaking to tenants by default.
+ */
+export function projectCuratedEnvironment(operatorState: PublishedEnvironmentSnapshot): PublishedEnvironmentSnapshot {
+  return {
+    tenant_id: operatorState.tenant_id,
+    name: operatorState.name,
+    provider: operatorState.provider,
+    status: "published",
+    version: operatorState.version,
+    checkpoint_ref: null,
+    current_script: operatorState.published_script,
+    script_revision: operatorState.published_script_revision,
+    script_sha256: operatorState.published_script_sha256,
+    pending_script_revision: null,
+    pending_script_sha256: null,
+    approved_script_revision: null,
+    approved_script_sha256: null,
+    published_script: operatorState.published_script,
+    published_script_revision: operatorState.published_script_revision,
+    published_script_sha256: operatorState.published_script_sha256,
+    published_provider: operatorState.published_provider,
+    published_strategy: operatorState.published_strategy,
+    published_verification_duration_ms: operatorState.published_verification_duration_ms,
+    last_publish_error: null,
+    publishing: null,
+    script_history: operatorState.script_history
+      .filter((entry) => entry.script_revision === operatorState.published_script_revision)
+      .map((entry) => ({ ...entry })),
+    vault_secrets: [],
+    vault_secret_names: [],
+    setup_session_id: null,
+    curated: true,
+    display_name: curatedDisplayName(operatorState.name) ?? null,
+    owner_tenant_id: operatorState.tenant_id,
+    archived: false,
+    archived_at: null,
+    created_at: operatorState.created_at,
+    updated_at: operatorState.updated_at,
+  };
 }

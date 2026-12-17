@@ -11,6 +11,7 @@ import { McpServer } from "../src/mcp.js";
 import { tenantPrincipal, ownerBreakglassPrincipal } from "../src/principal.js";
 import { hashVaultToken, newVaultToken } from "../src/vault.js";
 import type { SpendObserverEvent } from "../src/daemon.js";
+import { projectCuratedEnvironment, type PublishedEnvironmentSnapshot } from "../src/curated-envs.js";
 import { TEST_OWNER_TENANT as OWNER } from "./helpers/firebase-auth.js";
 import {
   cleanupTestHarness,
@@ -125,6 +126,88 @@ async function waitFor(label: string, check: () => Promise<boolean>): Promise<vo
   }
   throw new Error(`timed out waiting for ${label}`);
 }
+
+test("curated806: projection allowlists the published snapshot and scrubs every operator-only field", () => {
+  const operatorState: PublishedEnvironmentSnapshot = {
+    tenant_id: OWNER,
+    name: PY_SLUG,
+    provider: "local",
+    status: "draft",
+    version: 1,
+    checkpoint_ref: "operator-checkpoint",
+    current_script: "# later draft script",
+    script_revision: 2,
+    script_sha256: "draft-sha",
+    pending_script_revision: 2,
+    pending_script_sha256: "pending-sha",
+    approved_script_revision: 2,
+    approved_script_sha256: "approved-sha",
+    published_script: PY_SCRIPT,
+    published_script_revision: 1,
+    published_script_sha256: sha256Hex(PY_SCRIPT),
+    published_provider: "local",
+    published_strategy: "clean-room-replay",
+    published_verification_duration_ms: 5,
+    last_publish_error: { message: "boom", script_revision: 2, script_sha256: "draft-sha", exit_code: 1, duration_ms: 9, at: ts(9) },
+    publishing: { script_revision: 2, script_sha256: "draft-sha", target_version: 2, provider: "local", verify_session_id: "verify-1", started_at: ts(8) },
+    script_history: [
+      { script_revision: 1, script: PY_SCRIPT, script_sha256: sha256Hex(PY_SCRIPT), ts: ts(1), published_as_version: 1 },
+      { script_revision: 2, script: "# later draft script", script_sha256: "draft-sha", ts: ts(2), published_as_version: null },
+    ],
+    vault_secrets: [VAULT_SECRET],
+    vault_secret_names: [VAULT_SECRET],
+    setup_session_id: "operator-setup-session",
+    curated: false,
+    display_name: null,
+    owner_tenant_id: OWNER,
+    archived: false,
+    archived_at: ts(7),
+    created_at: ts(0),
+    updated_at: ts(6),
+  };
+
+  const view = projectCuratedEnvironment(operatorState);
+
+  assert.deepEqual(view, {
+    tenant_id: OWNER,
+    name: PY_SLUG,
+    provider: "local",
+    status: "published",
+    version: 1,
+    checkpoint_ref: null,
+    current_script: PY_SCRIPT,
+    script_revision: 1,
+    script_sha256: sha256Hex(PY_SCRIPT),
+    pending_script_revision: null,
+    pending_script_sha256: null,
+    approved_script_revision: null,
+    approved_script_sha256: null,
+    published_script: PY_SCRIPT,
+    published_script_revision: 1,
+    published_script_sha256: sha256Hex(PY_SCRIPT),
+    published_provider: "local",
+    published_strategy: "clean-room-replay",
+    published_verification_duration_ms: 5,
+    last_publish_error: null,
+    publishing: null,
+    script_history: [
+      { script_revision: 1, script: PY_SCRIPT, script_sha256: sha256Hex(PY_SCRIPT), ts: ts(1), published_as_version: 1 },
+    ],
+    vault_secrets: [],
+    vault_secret_names: [],
+    setup_session_id: null,
+    curated: true,
+    display_name: "Python (documents & data)",
+    owner_tenant_id: OWNER,
+    archived: false,
+    archived_at: null,
+    created_at: ts(0),
+    updated_at: ts(6),
+  });
+  // The projection neither mutates nor aliases the operator fold.
+  assert.equal(operatorState.checkpoint_ref, "operator-checkpoint");
+  assert.notEqual(view.script_history[0], operatorState.script_history[0]);
+});
 
 test("curated806: tenant reads own plus published curated envs; operator non-curated and other tenants stay hidden", { timeout: 120_000 }, async () => {
   const h = await makeHarness();
