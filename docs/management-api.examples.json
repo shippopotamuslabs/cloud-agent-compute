@@ -348,6 +348,18 @@
     "ok": true,
     "id": "example-token-id"
   },
+  "GET /api/vault/secrets": {
+    "names": [
+      "CAC_VAULT_EXAMPLE"
+    ]
+  },
+  "POST /api/vault/secrets/:name/ciphertext": {
+    "ok": true
+  },
+  "POST /api/vault/unlock": {
+    "ok": true,
+    "expires_at": "2026-01-01T00:15:00.000Z"
+  },
   "GET /api/events (SSE frame payload)": {
     "session_id": "example-session-id",
     "seq": 9,

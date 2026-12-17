@@ -160,10 +160,12 @@ test("account804 system gate: tenant 404 byte-identical to unknown route; operat
     assert.equal(anon.status, 401);
     await anon.text();
 
-    // Route audit (ENC-804): the vault secret-name catalog is operator-global.
+    // ENC-807: the tenant vault catalog is per-tenant. This harness is
+    // unconfigured, so the tenant reads an empty own catalog; the
+    // operator catalog stays env-sourced.
     const vaultTenant = await fetch(h.base + "/api/vault/secrets", { headers: h.asA });
-    assert.equal(vaultTenant.status, 404);
-    assert.equal(await vaultTenant.text(), systemTenantBody, "tenant vault catalog answer matches the unknown-route answer");
+    assert.equal(vaultTenant.status, 200);
+    assert.deepEqual(await vaultTenant.json(), { names: [] });
     const vaultOwner = await fetch(h.base + "/api/vault/secrets", { headers: h.asOwner });
     assert.equal(vaultOwner.status, 200);
     assert.deepEqual(await vaultOwner.json(), { names: ["CAC_VAULT_ALPHA"] });
@@ -192,35 +194,47 @@ test("account804 system gate: tenant 404 byte-identical to unknown route; operat
   }
 });
 
-test("account804 vault bind gate: tenant bind/unbind 404 byte-identical to unknown route, no event folded", { timeout: 60_000 }, async () => {
+test("vault807 bind gate: unconfigured tenant bind/unbind reject plainly, no event folded", { timeout: 60_000 }, async () => {
   const h = await makeHarness(fakeGate("entitled"));
   try {
     h.daemon.store.upsertEnvironment("tenant-a", "shared", "local");
+    h.daemon.store.registerSession({
+      tenant_id: "tenant-a",
+      session_id: "shared-setup",
+      environment: "shared",
+      project: "p",
+      provider: "local",
+      provider_ref: null,
+      workdir: "/tmp/shared-setup",
+      kind: "setup",
+    });
+    h.daemon.store.appendEvent({
+      tenant_id: "tenant-a",
+      session_id: "shared-setup",
+      seq: 1,
+      type: "env.setup_started",
+      ts: new Date().toISOString(),
+      payload: { environment: "shared" },
+    });
 
-    const unknownTenant = await fetch(h.base + "/api/definitely-not-a-route-enc804", { headers: h.asA });
-    const unknownTenantBody = await unknownTenant.text();
-    assert.equal(unknownTenant.status, 404);
+    // ENC-807 lifted the ENC-804 gate: with no secret store configured,
+    // binding a name fails validation plainly instead of 404ing absent.
+    const bind = await fetch(`${h.base}/api/environments/shared/vault-secrets/bind`, {
+      method: "POST",
+      headers: { ...h.asA, "content-type": "application/json" },
+      body: JSON.stringify({ secret_name: "CAC_VAULT_ALPHA" }),
+    });
+    assert.equal(bind.status, 400);
+    assert.deepEqual(await bind.json(), { error: "secret store is not configured" });
 
-    for (const action of ["bind", "unbind"]) {
-      const res = await fetch(`${h.base}/api/environments/shared/vault-secrets/${action}`, {
-        method: "POST",
-        headers: { ...h.asA, "content-type": "application/json" },
-        body: JSON.stringify({ secret_name: "CAC_VAULT_ALPHA" }),
-      });
-      const body = await res.text();
-      assert.equal(res.status, 404, `tenant ${action} reads as absent`);
-      assert.equal(body, unknownTenantBody, `tenant ${action} answer is byte-identical to an unknown route`);
-      assert.equal(body, JSON.stringify({ error: "not found" }));
-    }
-
-    // The gate answers before the body is read: even a malformed body 404s.
+    // A malformed body is a plain 400 now that the route exists.
     const malformed = await fetch(`${h.base}/api/environments/shared/vault-secrets/bind`, {
       method: "POST",
       headers: { ...h.asA, "content-type": "application/json" },
       body: "not json",
     });
-    assert.equal(malformed.status, 404);
-    assert.equal(await malformed.text(), unknownTenantBody);
+    assert.equal(malformed.status, 400);
+    assert.match(((await malformed.json()) as { error: string }).error, /body must be JSON/);
 
     // No env.secret_bound (or unbound) event was folded for the tenant env.
     assert.deepEqual(h.daemon.store.foldEnvironmentState("tenant-a", "shared")?.vault_secrets, []);

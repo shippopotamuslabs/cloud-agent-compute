@@ -460,7 +460,12 @@ runtime.
 | `CAC_WAKE_WEBHOOK_URL` | `wake.webhookUrl` | URL to POST new wake records to as JSON | unset |
 | `CAC_WAKE_WEBHOOK_SECRET` | `wake.webhookSecret` | HMAC-SHA256 secret for `X-CAC-Signature` webhook header | unset |
 | `CAC_WAKE_WEBHOOK_TIMEOUT_MS` | `wake.webhookTimeoutMs` | wake webhook request timeout (ms) | `5000` |
-| `CAC_VAULT_*` | — | vault secret values (any name with this prefix); the daemon lists names, the dashboard binds names to environments, sessions pull scoped values | unset |
+| `CAC_VAULT_*` | — | operator vault secret values (any name with this prefix); the daemon lists names, the dashboard binds names to environments, sessions pull scoped values | unset |
+| `CAC_GCP_SECRET_MANAGER_PROJECT_ID` | `gcp.secretManagerProjectId` | GCP project holding tenant vault ciphertext; defaults to the Firebase project | Firebase project |
+| `CAC_GCP_SERVICE_ACCOUNT_EMAIL` | `gcp.serviceAccountEmail` | Secret Manager service account email; defaults to the SA JSON `client_email` | unset |
+| `CAC_GCP_SERVICE_ACCOUNT_KEY_JSON` | `gcp.serviceAccountKeyJson` | Secret Manager service account JSON (secret); loadable from a Fly secret | unset |
+| `CAC_GCP_SERVICE_ACCOUNT_KEY_FILE` | `gcp.serviceAccountKeyFile` | path to a service account JSON (or PEM) file | unset |
+| `CAC_GCP_SERVICE_ACCOUNT_PRIVATE_KEY_PEM` | — | Secret Manager service account private key PEM (secret) | unset |
 | `CAC_GITHUB_APP_ID` | `github.appId` | GitHub App id for vault token minting | unset |
 | `CAC_GITHUB_APP_INSTALLATION_ID` | `github.installationId` | GitHub App installation id for vault token minting | unset |
 | `CAC_GITHUB_API_URL` | `github.apiUrl` | GitHub API base URL (tests) | `https://api.github.com` |
@@ -703,6 +708,19 @@ a repository-scoped installation token (contents + pull-requests, one
 hour) with the GitHub API and returns the token; the key itself stays
 on the daemon. Bootstrap tokens and credentials are stored as SHA-256
 digests; vault requests and responses stay out of every log.
+
+Tenant vault (ENC-807): a tenant's full secret values are encrypted
+client-side with the user's vault key (the Enclave AES-256-GCM format)
+and uploaded as opaque ciphertext to `POST
+/api/vault/secrets/:name/ciphertext`; GCP Secret Manager stores the
+ciphertext only and never sees plaintext or keys. The tenant unlocks
+with `POST /api/vault/unlock` (the 32-byte key stays in daemon memory
+for 15 minutes), binds names to their own environments, and sessions
+pull decrypted values at pull time only. This path activates only
+when the `gcp` config above is fully set (project, service account
+email, and key material); unconfigured it stays exactly as before.
+GitHub App minting stays operator-only: a tenant-bound
+`CAC_VAULT_GITHUB_APP_KEY` reports unavailable at pull.
 
 ## Vault secrets and GitHub access: setting up a new repository
 

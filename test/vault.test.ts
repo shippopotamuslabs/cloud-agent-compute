@@ -448,7 +448,7 @@ test("end to end: create, exchange once, pull, mint, HTTP surface", { timeout: 1
   }
 });
 
-test("tenant setVaultBinding rejects identically for existing, missing, and malformed names (no oracle)", { timeout: 60_000 }, async () => {
+test("tenant-principal setVaultBinding keeps operator semantics on the operator tenant (ENC-807)", { timeout: 60_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-vault-tenant-bind-"));
   const daemon = new Daemon({
     dataDir,
@@ -459,44 +459,26 @@ test("tenant setVaultBinding rejects identically for existing, missing, and malf
   const mcp = new McpServer(daemon);
   try {
     parseTool(await mcp.callTool("env.setup_start", { environment: "bind-env" }));
+    // A tenant principal whose tenant is the operator tenant owns the
+    // env-sourced catalog: names validate exactly like the operator.
     const tenant = tenantPrincipal(daemon.tenantId);
+    await assert.rejects(() => daemon.setVaultBinding("bind-env", "SPRITES_TOKEN", true, tenant), VaultValidationError);
+    await assert.rejects(() => daemon.setVaultBinding("bind-env", "CAC_VAULT_lowercase", true, tenant), VaultValidationError);
+    await assert.rejects(() => daemon.setVaultBinding("bind-env", "CAC_VAULT_MISSING", true, tenant), VaultValidationError);
+    const bound = await daemon.setVaultBinding("bind-env", "CAC_VAULT_ALPHA", true, tenant);
+    assert.equal(bound.changed, true);
 
-    const messages: string[] = [];
-    for (const [name, bound] of [
-      ["CAC_VAULT_ALPHA", true],
-      ["CAC_VAULT_MISSING", true],
-      ["SPRITES_TOKEN", true],
-      ["CAC_VAULT_lowercase", true],
-      ["CAC_VAULT_ALPHA", false],
-    ] as const) {
-      let caught: unknown = null;
-      try {
-        await daemon.setVaultBinding("bind-env", name, bound, tenant);
-      } catch (err) {
-        caught = err;
-      }
-      assert.ok(caught instanceof VaultValidationError, `${name} bound=${bound} rejects with VaultValidationError`);
-      messages.push((caught as Error).message);
-    }
-    assert.ok(messages.every((m) => m === messages[0]), "identical message for every name class: no existence oracle");
-    assert.equal(messages[0], "vault bindings are operator-managed");
-
-    // Nothing was folded for the tenant attempt.
-    assert.deepEqual(daemon.store.foldEnvironmentState(daemon.tenantId, "bind-env")?.vault_secrets, []);
-
-    // Owner semantics unchanged: the same names still validate and bind.
+    // Owner semantics unchanged.
     await assert.rejects(
       () => daemon.setVaultBinding("bind-env", "CAC_VAULT_MISSING", true, ownerBreakglassPrincipal(daemon.tenantId)),
       VaultValidationError,
     );
-    const bound = await daemon.setVaultBinding("bind-env", "CAC_VAULT_ALPHA", true, ownerBreakglassPrincipal(daemon.tenantId));
-    assert.equal(bound.changed, true);
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
 
-test("pull gate: a non-owner tenant session with folded bindings receives no values and no GitHub token", { timeout: 60_000 }, async () => {
+test("pull gate: an unconfigured non-owner tenant receives no values and no GitHub token (ENC-807)", { timeout: 60_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-vault-pull-gate-"));
   const { privatePem } = makeKeypair();
   const ghCalls: RecordedCall[] = [];
@@ -587,8 +569,8 @@ test("pull gate: a non-owner tenant session with folded bindings receives no val
     assert.deepEqual(tenantPull.secrets, {}, "non-owner tenant receives no operator vault values");
     assert.equal(tenantPull.github_installation_token, null, "no GitHub token is minted for a non-owner tenant");
     assert.deepEqual(tenantPull.unavailable, [
-      { name: "CAC_VAULT_ALPHA", reason: "vault delivery is operator-managed" },
-      { name: GITHUB_APP_KEY_SECRET, reason: "vault delivery is operator-managed" },
+      { name: "CAC_VAULT_ALPHA", reason: "secret store is not configured" },
+      { name: GITHUB_APP_KEY_SECRET, reason: "github app minting is not configured for tenant vault secrets" },
     ]);
     const tenantPullJson = JSON.stringify(tenantPull);
     assert.ok(!tenantPullJson.includes("alpha-value"), "no secret value in the tenant pull");

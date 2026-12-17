@@ -28,6 +28,7 @@ import {
   VAULT_BOOTSTRAP_TTL_MS,
   VaultAuthError,
   VaultValidationError,
+  decryptTenantSecret,
   hashVaultToken,
   isRepositorySlug,
   isVaultSecretName,
@@ -36,6 +37,14 @@ import {
   vaultBootstrapPath,
   type VaultPullResult,
 } from "./vault.js";
+import type { SecretManagerLike, TenantCiphertext } from "./secret-manager.js";
+
+/** How long an unlocked tenant vault key stays in daemon memory (ENC-807). */
+export const VAULT_DEK_TTL_MS = 15 * 60 * 1000;
+/** Per-tenant vault-name catalog cache TTL (ENC-807). */
+export const VAULT_CATALOG_TTL_MS = 60_000;
+/** Largest tenant ciphertext the daemon accepts (matches the request-body budget). */
+export const MAX_TENANT_CIPHERTEXT_BYTES = 16_384;
 import {
   createMcpToken as mintMcpTokenForTenant,
   listMcpTokens as listMcpTokensForTenant,
@@ -118,6 +127,15 @@ export interface DaemonOptions {
    * lives here now. A throwing observer never changes behavior.
    */
   spendObserver?: SpendObserver;
+  /**
+   * GCP Secret Manager client for per-tenant vault ciphertext (ENC-807).
+   * Absent means unconfigured: tenant vault surfaces answer as before
+   * (empty catalog, bind/pull report the store as not configured).
+   * The operator vaultEnv path never depends on this.
+   */
+  secretManager?: SecretManagerLike;
+  /** Vault DEK memory TTL override in ms (tests). Defaults to VAULT_DEK_TTL_MS. */
+  vaultDekTtlMs?: number;
 }
 
 /** One impending provider spend (ENC-811 seam; see DaemonOptions.spendObserver). */
@@ -275,6 +293,12 @@ export class Daemon {
   private readonly spendObserver?: SpendObserver;
   /** Delivered bootstrap-file path per session (shred target at exchange). */
   private vaultDeliveredPaths = new TenantScopedMap<string>();
+  private readonly secretManager?: SecretManagerLike;
+  private readonly vaultDekTtlMs: number;
+  /** Unlocked tenant DEKs in memory only, zeroized on expiry or replacement (ENC-807). */
+  private vaultDeks = new Map<string, { dek: Buffer; expiresAt: number }>();
+  private vaultCatalogCache = new Map<string, { names: string[]; expiresAt: number }>();
+  private vaultCatalogInflight = new Map<string, Promise<string[]>>();
 
   constructor(opts: DaemonOptions) {
     this.tenantId = opts.tenantId ?? DEFAULT_TENANT;
@@ -284,6 +308,8 @@ export class Daemon {
     this.githubOpts = opts.github ?? {};
     this.entitlementGate = opts.entitlementGate ?? new EntitlementGate({});
     this.spendObserver = opts.spendObserver;
+    this.secretManager = opts.secretManager;
+    this.vaultDekTtlMs = opts.vaultDekTtlMs ?? VAULT_DEK_TTL_MS;
     this.store = new EventStore(join(opts.dataDir, "events.db"));
     this.broker = opts.broker ?? new LocalBroker(join(opts.dataDir, "broker.db"));
     this.pump = new EventPump(this.broker, this.store);
@@ -350,6 +376,8 @@ export class Daemon {
     this.pump.stop();
     await this.pump.drain();
     for (const engine of this.wakeByTenant.values()) engine.stop();
+    for (const entry of this.vaultDeks.values()) entry.dek.fill(0);
+    this.vaultDeks.clear();
     this.broker.close();
     this.store.close();
   }
@@ -1570,11 +1598,12 @@ export class Daemon {
   getEnvironmentState(name: string, principal: Principal): EnvironmentState | null {
     const tenantId = principal.tenantId;
     const state = this.store.foldEnvironmentState(tenantId, name);
-    // The available-name catalog is operator-global daemon configuration
-    // (ENC-804 route audit): owner break-glass sees the full catalog,
-    // tenant principals see their own bindings only (folded per tenant).
+    // The available-name catalog: the operator sees the env-sourced
+    // catalog; a tenant sees their own Secret Manager names from the
+    // short-TTL cache (cold cache reads empty and refreshes in the
+    // background, ENC-807).
     if (state) {
-      state.vault_secret_names = isOperatorPrincipal(principal) ? this.listVaultSecretNames() : [];
+      state.vault_secret_names = this.vaultSecretNamesFor(principal);
       return state;
     }
     // No own environment of this name: a tenant principal may still read
@@ -1585,7 +1614,7 @@ export class Daemon {
 
   listEnvironmentStates(principal: Principal): EnvironmentState[] {
     const tenantId = principal.tenantId;
-    const names = isOperatorPrincipal(principal) ? this.listVaultSecretNames() : [];
+    const names = this.vaultSecretNamesFor(principal);
     const own = this.store.listEnvironmentStates(tenantId).map((s) => {
       s.vault_secret_names = names;
       return s;
@@ -1614,6 +1643,135 @@ export class Daemon {
   }
 
   /**
+   * Vault-name catalog for one principal (ENC-807). Operator principals
+   * (and a tenant principal acting on the operator tenant) read the
+   * env-sourced catalog. Other tenants read their Secret Manager names
+   * through a 60s per-tenant cache; unconfigured reads empty.
+   */
+  async listVaultSecretNamesFor(principal: Principal): Promise<string[]> {
+    if (isOperatorPrincipal(principal) || principal.tenantId === this.tenantId) {
+      return this.listVaultSecretNames();
+    }
+    if (!this.secretManager) return [];
+    return this.refreshVaultCatalog(principal.tenantId);
+  }
+
+  /** Synchronous catalog read for env payloads: serve the cache, refresh in the background. */
+  private vaultSecretNamesFor(principal: Principal): string[] {
+    if (isOperatorPrincipal(principal) || principal.tenantId === this.tenantId) {
+      return this.listVaultSecretNames();
+    }
+    if (!this.secretManager) return [];
+    const cached = this.vaultCatalogCache.get(principal.tenantId);
+    if (!cached || cached.expiresAt <= Date.now()) {
+      void this.refreshVaultCatalog(principal.tenantId).catch(() => undefined);
+      return cached?.names ?? [];
+    }
+    return cached.names;
+  }
+
+  private refreshVaultCatalog(tenantId: string): Promise<string[]> {
+    const cached = this.vaultCatalogCache.get(tenantId);
+    if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.names);
+    const inflight = this.vaultCatalogInflight.get(tenantId);
+    if (inflight) return inflight;
+    const sm = this.secretManager;
+    if (!sm) return Promise.resolve([]);
+    const promise = sm
+      .listTenantSecretNames(tenantId)
+      .then((names) => {
+        this.vaultCatalogCache.set(tenantId, { names, expiresAt: Date.now() + VAULT_CATALOG_TTL_MS });
+        return names;
+      })
+      .catch((err) => {
+        const stale = this.vaultCatalogCache.get(tenantId);
+        if (stale) return stale.names;
+        throw err;
+      })
+      .finally(() => {
+        this.vaultCatalogInflight.delete(tenantId);
+      });
+    this.vaultCatalogInflight.set(tenantId, promise);
+    return promise;
+  }
+
+  /**
+   * Store one unlocked tenant DEK in memory (ENC-807). Tenant
+   * principals only; the buffer is copied and never retained by
+   * reference, and any replaced or expired entry is zeroized.
+   */
+  putVaultDek(principal: Principal, dek: Buffer): { expiresAt: number } {
+    if (!isTenantPrincipal(principal)) {
+      throw new VaultValidationError("vault unlock is tenant-only");
+    }
+    if (!Buffer.isBuffer(dek) || dek.length !== 32) {
+      throw new VaultValidationError("vault key must be 32 bytes");
+    }
+    this.evictExpiredVaultDeks();
+    const previous = this.vaultDeks.get(principal.tenantId);
+    if (previous) previous.dek.fill(0);
+    const expiresAt = Date.now() + this.vaultDekTtlMs;
+    this.vaultDeks.set(principal.tenantId, { dek: Buffer.from(dek), expiresAt });
+    return { expiresAt };
+  }
+
+  private evictExpiredVaultDeks(): void {
+    const now = Date.now();
+    for (const [tenantId, entry] of this.vaultDeks) {
+      if (entry.expiresAt <= now) {
+        entry.dek.fill(0);
+        this.vaultDeks.delete(tenantId);
+      }
+    }
+  }
+
+  private getVaultDek(tenantId: string): Buffer | undefined {
+    const entry = this.vaultDeks.get(tenantId);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      entry.dek.fill(0);
+      this.vaultDeks.delete(tenantId);
+      return undefined;
+    }
+    return entry.dek;
+  }
+
+  /**
+   * Upload one tenant ciphertext to Secret Manager (ENC-807). Tenant
+   * principals only: operator values stay env-sourced. The alias is
+   * recorded in the secret labels and defaults to the vault name
+   * itself, so it must match the alias the encrypting client used.
+   * No event carries ciphertext, key, or plaintext material.
+   */
+  async putTenantSecretCiphertext(
+    principal: Principal,
+    name: string,
+    alias: string | undefined,
+    bytes: Buffer,
+  ): Promise<void> {
+    if (!isTenantPrincipal(principal)) {
+      throw new VaultValidationError("vault ciphertext upload is tenant-only");
+    }
+    if (!isVaultSecretName(name)) {
+      throw new VaultValidationError(
+        `invalid vault secret name: ${name} (vault names carry the CAC_VAULT_ prefix, uppercase letters, digits, underscores)`,
+      );
+    }
+    const effectiveAlias = alias ?? name;
+    if (typeof effectiveAlias !== "string" || effectiveAlias === "" || effectiveAlias.length > 128) {
+      throw new VaultValidationError("invalid vault secret alias");
+    }
+    if (!Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > MAX_TENANT_CIPHERTEXT_BYTES) {
+      throw new VaultValidationError("vault ciphertext size out of range");
+    }
+    if (!this.secretManager) {
+      throw new VaultValidationError("secret store is not configured");
+    }
+    await this.secretManager.putCiphertext(principal.tenantId, name, effectiveAlias, bytes);
+    this.vaultCatalogCache.delete(principal.tenantId);
+  }
+
+  /**
    * Bind a vault secret name to an environment, or remove the binding
    * (dashboard scoping input). Appends exactly one env.secret_bound /
    * env.secret_unbound event to the environment's setup-session log,
@@ -1628,13 +1786,6 @@ export class Daemon {
     bound: boolean,
     principal: Principal,
   ): Promise<{ environment: string; secret_name: string; bound: boolean; changed: boolean }> {
-    // Operator-only until per-tenant vault scoping lands (ENC-807, the
-    // ticket that reopens vault binding per tenant). Checked before any
-    // name or value check, so the rejection confirms nothing about any
-    // secret name or value and no existence oracle exists at this layer.
-    if (!isOperatorPrincipal(principal)) {
-      throw new VaultValidationError("vault bindings are operator-managed");
-    }
     const tenantId = principal.tenantId;
     const envState = this.store.foldEnvironmentState(tenantId, environment);
     if (!envState) throw new Error(`unknown environment ${environment}`);
@@ -1644,9 +1795,30 @@ export class Daemon {
       );
     }
     if (bound) {
-      const value = this.vaultEnv[secretName];
-      if (typeof value !== "string" || value === "") {
-        throw new VaultValidationError(`secret ${secretName} is not set on the daemon; set it first, then bind it`);
+      // Operator principals, and a tenant principal on the operator
+      // tenant, keep env-sourced semantics verbatim (ENC-807). Other
+      // tenants bind only names present in their own Secret Manager
+      // catalog, so a binding can never reference operator values or
+      // another tenant's ciphertext.
+      const envSourced = isOperatorPrincipal(principal) || tenantId === this.tenantId;
+      if (envSourced) {
+        const value = this.vaultEnv[secretName];
+        if (typeof value !== "string" || value === "") {
+          throw new VaultValidationError(`secret ${secretName} is not set on the daemon; set it first, then bind it`);
+        }
+      } else {
+        if (!this.secretManager) {
+          throw new VaultValidationError("secret store is not configured");
+        }
+        let exists: boolean;
+        try {
+          exists = await this.secretManager.exists(tenantId, secretName);
+        } catch {
+          throw new VaultValidationError("secret store unavailable");
+        }
+        if (!exists) {
+          throw new VaultValidationError(`secret ${secretName} is not set for this tenant; upload it first, then bind it`);
+        }
       }
     }
     const already = envState.vault_secrets.includes(secretName);
@@ -1812,26 +1984,65 @@ export class Daemon {
       github_installation_token: null,
       unavailable: [],
     };
-    // Operator-only delivery until per-tenant vault scoping lands
-    // (ENC-807, the ticket that reopens vault delivery per tenant):
-    // a non-owner tenant receives no operator vault values and no
-    // minted GitHub token, whatever bindings its environment carries.
+    // Operator-tenant sessions keep env-sourced delivery verbatim,
+    // including GitHub minting. Other tenant sessions decrypt their
+    // own Secret Manager ciphertext in memory at pull time (ENC-807):
+    // the DEK lives only in daemon memory after unlock, and plaintext
+    // appears only in this response object.
     const operatorDelivery = tenantId === this.tenantId;
+    const dek = operatorDelivery ? undefined : this.getVaultDek(tenantId);
     for (const name of bound) {
-      if (!operatorDelivery) {
-        result.unavailable.push({ name, reason: "vault delivery is operator-managed" });
+      if (operatorDelivery) {
+        if (name === GITHUB_APP_KEY_SECRET) {
+          result.github_installation_token = await this.mintGitHubTokenFor(environment, record.project, result);
+          continue;
+        }
+        const value = this.vaultEnv[name];
+        if (typeof value !== "string" || value === "") {
+          result.unavailable.push({ name, reason: "secret is not set on the daemon" });
+          continue;
+        }
+        result.secrets[name] = value;
         continue;
       }
       if (name === GITHUB_APP_KEY_SECRET) {
-        result.github_installation_token = await this.mintGitHubTokenFor(environment, record.project, result);
+        result.unavailable.push({ name, reason: "github app minting is not configured for tenant vault secrets" });
         continue;
       }
-      const value = this.vaultEnv[name];
-      if (typeof value !== "string" || value === "") {
-        result.unavailable.push({ name, reason: "secret is not set on the daemon" });
+      if (!this.secretManager) {
+        result.unavailable.push({ name, reason: "secret store is not configured" });
         continue;
       }
-      result.secrets[name] = value;
+      if (!dek) {
+        result.unavailable.push({ name, reason: "vault key unavailable" });
+        continue;
+      }
+      let stored: TenantCiphertext | null;
+      try {
+        stored = await this.secretManager.getCiphertext(tenantId, name);
+      } catch {
+        result.unavailable.push({ name, reason: "secret store unavailable" });
+        continue;
+      }
+      if (!stored) {
+        result.unavailable.push({ name, reason: "vault secret not found" });
+        continue;
+      }
+      const aliases = stored.alias && stored.alias !== name ? [stored.alias, name] : [stored.alias ?? name];
+      let plaintext: string | null = null;
+      for (const alias of aliases) {
+        try {
+          plaintext = decryptTenantSecret(dek, stored.bytes, alias);
+          break;
+        } catch {
+          // try the next alias candidate, then report plainly below
+        }
+      }
+      if (plaintext === null) {
+        result.unavailable.push({ name, reason: "secret could not be decrypted" });
+        continue;
+      }
+      result.secrets[name] = plaintext;
     }
     return result;
   }
