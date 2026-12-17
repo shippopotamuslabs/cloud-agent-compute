@@ -1,0 +1,33 @@
+// Shared plumbing types for the extracted dashboard route handlers
+// (dashboard-github.ts, dashboard-mcp-tokens.ts): the callback
+// signatures the dashboard handler supplies and the request object it
+// dispatches with. One definition here so a signature change lands in
+// exactly one place.
+
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Daemon } from "./daemon.js";
+import type { Principal } from "./principal.js";
+
+export type DashboardSendJson = (res: ServerResponse, status: number, value: unknown) => void;
+export type DashboardReadRequestBody = (
+  req: IncomingMessage,
+  res: ServerResponse,
+  tooLargeMsg: string,
+) => Promise<string | null>;
+export type DashboardParseJsonObject = (
+  body: string,
+  res: ServerResponse,
+  errorMessage: string,
+) => Record<string, unknown> | null;
+
+/** The request object the dashboard handler dispatches to a route handler with. */
+export interface DashboardHandlerRequest {
+  daemon: Daemon;
+  principal: Principal;
+  req: IncomingMessage;
+  res: ServerResponse;
+  path: string;
+  sendJson: DashboardSendJson;
+  readRequestBody: DashboardReadRequestBody;
+  parseJsonObject: DashboardParseJsonObject;
+}
