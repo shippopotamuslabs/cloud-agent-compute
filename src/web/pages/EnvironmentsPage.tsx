@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   computeEnvironmentCounts,
   dedupeEnvironments,
+  environmentDisplayName,
   filterEnvironments,
   formatDuration,
 } from "../../dashboard-format.js";
@@ -12,7 +13,7 @@ import {
   EnvStatusBanners,
 } from "../components/EnvCardParts.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
-import { StatusBadge } from "../components/StatusBadge.js";
+import { CuratedBadge, StatusBadge } from "../components/StatusBadge.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
 import { useDashboardActions } from "../context.js";
 import type { EnvFilterState, EnvironmentView } from "../types.js";
@@ -232,10 +233,10 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
                   <div className="env-card-head">
                     <div className="env-card-title">
                       <a className="tool" href={`/environments/${encodeURIComponent(env.name)}`}>
-                        {env.curated && env.display_name ? env.display_name : env.name}
+                        {environmentDisplayName(env)}
                       </a>
                       <StatusBadge status={env.status} />
-                      {env.curated && <span className="tag">Curated</span>}
+                      {env.curated && <CuratedBadge />}
                       {env.archived && <span className="tag tag-archived">Archived</span>}
                       <span className="meta">
                         {metaParts.filter(Boolean).join(" · ")}
