@@ -23,16 +23,17 @@ export interface SessionSpec {
   bootstrapFiles?: BootstrapFile[];
 }
 
-export interface OrphanVerifyVm {
+/** One provider VM reference at the provider boundary (listing results). */
+export interface ProviderVmRef {
   provider_ref: string;
   label?: string;
 }
 
-/** One session-scheme VM listed by a provider (ENC-809 sprite reconciler). */
-export interface ManagedSprite {
-  provider_ref: string;
-  label?: string;
-}
+/** Verification VM listed for boot-time orphan reaping. Same boundary shape. */
+export type OrphanVerifyVm = ProviderVmRef;
+
+/** Session-scheme VM listed for orphan reconciliation. Same boundary shape. */
+export type ManagedSprite = ProviderVmRef;
 
 export interface ProviderSession {
   /** Provider-side reference (local: workdir path; sprites: sprite name; fly-machines: machine id). */
@@ -65,9 +66,9 @@ export interface ComputeProvider {
    * List session-scheme VMs (verify-scheme VMs excluded; new and legacy
    * session naming schemes both matched) for orphan reconciliation.
    */
-  listSessionSprites?(): Promise<ManagedSprite[]>;
+  listSessionVms?(): Promise<ProviderVmRef[]>;
   /** List provider VMs marked as verification VMs for a tenant (for boot-time orphan reaping). */
-  listVerificationVms?(tenantId: string): Promise<OrphanVerifyVm[]>;
+  listVerificationVms?(tenantId: string): Promise<ProviderVmRef[]>;
   /** Destroy a verification VM directly by its provider_ref (used by boot-time orphan reaping). */
   destroyByRef?(providerRef: string): Promise<void>;
 }

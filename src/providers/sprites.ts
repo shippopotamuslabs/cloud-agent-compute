@@ -34,9 +34,9 @@ import type { ExecResult } from "../types.js";
 import type {
   BootstrapFile,
   ComputeProvider,
-  ManagedSprite,
   OrphanVerifyVm,
   ProviderSession,
+  ProviderVmRef,
   SessionSpec,
 } from "./index.js";
 
@@ -457,7 +457,7 @@ export class SpritesProvider implements ComputeProvider {
     await this.api.deleteSprite(session.provider_ref);
   }
 
-  async listSessionSprites(): Promise<ManagedSprite[]> {
+  async listSessionVms(): Promise<ProviderVmRef[]> {
     if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
     const { sprites } = await this.api.listSprites();
     return sprites
