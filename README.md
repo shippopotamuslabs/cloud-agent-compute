@@ -467,7 +467,7 @@ runtime.
 | `CAC_GCP_SERVICE_ACCOUNT_KEY_FILE` | `gcp.serviceAccountKeyFile` | path to a service account JSON (or PEM) file | unset |
 | `CAC_GCP_SERVICE_ACCOUNT_PRIVATE_KEY_PEM` | — | Secret Manager service account private key PEM (secret) | unset |
 | `CAC_GITHUB_APP_ID` | `github.appId` | GitHub App id for vault token minting | unset |
-| `CAC_GITHUB_APP_INSTALLATION_ID` | `github.installationId` | GitHub App installation id for vault token minting | unset |
+| `CAC_GITHUB_APP_INSTALLATION_ID` | `github.installationId` | GitHub App installation id for vault token minting (operator tenant only; tenants register their own via `POST /api/account/github-installation`) | unset |
 | `CAC_GITHUB_API_URL` | `github.apiUrl` | GitHub API base URL (tests) | `https://api.github.com` |
 | `CAC_GITHUB_ENV_REPOS` | `github.environmentRepos` | JSON object mapping environment or project names to `owner/repo` slugs for minted tokens | `{}` |
 | `CAC_DASHBOARD_URL` | — | `cac-hook` / `cac-doctor`: dashboard base URL | `http://127.0.0.1:8734` |
@@ -578,8 +578,9 @@ config and never from request or tool arguments.
   isolation holds at the daemon layer for later surfaces.
 
 Still global by design: the GitHub environment-to-repository bindings
-(`CAC_GITHUB_ENV_REPOS`, read only for sessions and environments the
-principal's tenant owns; per-tenant vault scoping is ENC-807), the wake
+(`CAC_GITHUB_ENV_REPOS`, read only for the operator tenant's sessions
+and environments; non-operator tenants mint under their own
+registered installation and project slug, ENC-808), the wake
 webhook URL and secret, provider credentials, and the entitlement
 endpoint configuration. Per-user MCP tokens carry their owning tenant (see "Per-user MCP tokens" above).
 
@@ -719,8 +720,16 @@ for 15 minutes), binds names to their own environments, and sessions
 pull decrypted values at pull time only. This path activates only
 when the `gcp` config above is fully set (project, service account
 email, and key material); unconfigured it stays exactly as before.
-GitHub App minting stays operator-only: a tenant-bound
-`CAC_VAULT_GITHUB_APP_KEY` reports unavailable at pull.
+GitHub App minting is per-tenant (ENC-808): a tenant registers their
+own installation once with `POST /api/account/github-installation`
+(the daemon verifies it exists for the configured App and stores the
+account login and id), binds `CAC_VAULT_GITHUB_APP_KEY` (the name
+binds only with a registration and needs no Secret Manager entry and
+no unlock), and sessions mint under that installation and their
+project slug at pull. The operator installation stays config-only
+(`CAC_GITHUB_APP_INSTALLATION_ID`). V1 registration verifies the
+installation exists for this App; the strong setup-redirect
+ownership proof is a named follow-up.
 
 ## Vault secrets and GitHub access: setting up a new repository
 

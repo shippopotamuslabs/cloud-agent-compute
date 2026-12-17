@@ -243,6 +243,57 @@ export class GitHubAppMinter {
 
 }
 
+export interface VerifiedGitHubInstallation {
+  installationId: string;
+  accountLogin: string | null;
+  accountId: string;
+}
+
+/**
+ * Verify one GitHub App installation exists for this App (ENC-808):
+ * GET /app/installations/{id} with an app JWT. Returns the verified
+ * account shape the store keeps. Non-200, suspended, and malformed
+ * responses throw status-only errors with no response-body echo; the
+ * caller maps every failure to one uniform message, so this lookup
+ * is never an existence oracle for another tenant's installation.
+ */
+export async function verifyGitHubInstallation(
+  opts: { appId: string; privateKeyPem: string; apiUrl?: string; fetchFn?: typeof fetch },
+  installationId: string,
+): Promise<VerifiedGitHubInstallation> {
+  const apiUrl = (opts.apiUrl ?? "https://api.github.com").replace(/\/$/, "");
+  const fetchFn = opts.fetchFn ?? fetch;
+  const jwt = signGitHubAppJwt(opts.appId, opts.privateKeyPem);
+  const res = await fetchFn(`${apiUrl}/app/installations/${encodeURIComponent(installationId)}`, {
+    headers: {
+      authorization: "Bearer " + jwt,
+      accept: "application/vnd.github+json",
+      "x-github-api-version": "2022-11-28",
+    },
+  });
+  if (res.status !== 200) {
+    throw new Error(`github installation lookup failed: HTTP ${res.status}`);
+  }
+  const body = (await res.json()) as {
+    id?: unknown;
+    suspended_at?: unknown;
+    account?: { login?: unknown; id?: unknown } | null;
+  };
+  if (body.suspended_at !== null && body.suspended_at !== undefined) {
+    throw new Error("github installation lookup failed: installation suspended");
+  }
+  const accountIdRaw = body.account?.id;
+  if (accountIdRaw === undefined || accountIdRaw === null) {
+    throw new Error("github installation lookup returned an unexpected shape");
+  }
+  const loginRaw = body.account?.login;
+  return {
+    installationId: typeof body.id === "number" || typeof body.id === "string" ? String(body.id) : installationId,
+    accountLogin: typeof loginRaw === "string" ? loginRaw : null,
+    accountId: String(accountIdRaw),
+  };
+}
+
 /**
  * AAD for per-tenant ciphertext (ENC-807), byte-compatible with the
  * Enclave client's format: AES-256-GCM over iv(12) || ciphertext ||

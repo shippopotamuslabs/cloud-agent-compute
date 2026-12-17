@@ -60,7 +60,20 @@ interface RecordedCall {
   body: unknown;
 }
 
-/** Fake GitHub API: records calls, resolves repo id 4242, mints a fake token. */
+/**
+ * Fake GitHub API: records calls, resolves repo id 4242, mints a fake
+ * token. Installations route per id (ENC-808): 987 is the operator
+ * config installation, 555/666 are tenant installations, 999 is
+ * suspended, anything else is unknown (404 on both the installation
+ * lookup and access_tokens).
+ */
+const FAKE_INSTALLATIONS: Record<string, { login: string; id: number; suspended?: boolean }> = {
+  "987": { login: "shippopotamuslabs", id: 111 },
+  "555": { login: "tenant-a-org", id: 777 },
+  "666": { login: "tenant-b-org", id: 888 },
+  "999": { login: "suspended-org", id: 999, suspended: true },
+};
+
 function fakeGitHub(calls: RecordedCall[]): typeof fetch {
   const impl = async (url: string | URL, init?: RequestInit): Promise<Response> => {
     const u = String(url);
@@ -68,6 +81,19 @@ function fakeGitHub(calls: RecordedCall[]): typeof fetch {
     let body: unknown = null;
     if (typeof init?.body === "string") body = JSON.parse(init.body);
     calls.push({ url: u, method: init?.method ?? "GET", authorization: headers.authorization ?? null, body });
+    const installation = u.match(/\/app\/installations\/([^/]+)(\/access_tokens)?$/);
+    if (installation && !installation[2]) {
+      const known = FAKE_INSTALLATIONS[installation[1]];
+      if (!known) return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+      return new Response(
+        JSON.stringify({
+          id: Number(installation[1]),
+          account: { login: known.login, id: known.id },
+          suspended_at: known.suspended ? "2026-12-06T00:00:00Z" : null,
+        }),
+        { status: 200 },
+      );
+    }
     if (u.endsWith("/repos/shippopotamuslabs/stratum")) {
       // Repository resources reject app JWTs, exactly like real GitHub:
       // only the broad installation token from step 1 may read them.
@@ -77,6 +103,10 @@ function fakeGitHub(calls: RecordedCall[]): typeof fetch {
       return new Response(JSON.stringify({ id: 4242 }), { status: 200 });
     }
     if (u.includes("/access_tokens")) {
+      const known = installation ? FAKE_INSTALLATIONS[installation[1]] : undefined;
+      if (!known || known.suspended) {
+        return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+      }
       const restricted = (body as { repository_ids?: unknown } | null)?.repository_ids !== undefined;
       return new Response(
         JSON.stringify({
@@ -568,9 +598,12 @@ test("pull gate: an unconfigured non-owner tenant receives no values and no GitH
     const tenantPull = await daemon.pullVaultSecrets(tenantCred, tenantPrincipal("tenant-a"));
     assert.deepEqual(tenantPull.secrets, {}, "non-owner tenant receives no operator vault values");
     assert.equal(tenantPull.github_installation_token, null, "no GitHub token is minted for a non-owner tenant");
+    // ENC-808: tenant minting exists but tenant-a has no registered
+    // installation, so the key name reports plainly unavailable and
+    // no GitHub call is made (the operator installation never appears).
     assert.deepEqual(tenantPull.unavailable, [
       { name: "CAC_VAULT_ALPHA", reason: "secret store is not configured" },
-      { name: GITHUB_APP_KEY_SECRET, reason: "github app minting is not configured for tenant vault secrets" },
+      { name: GITHUB_APP_KEY_SECRET, reason: "no github app installation is registered for this tenant" },
     ]);
     const tenantPullJson = JSON.stringify(tenantPull);
     assert.ok(!tenantPullJson.includes("alpha-value"), "no secret value in the tenant pull");
