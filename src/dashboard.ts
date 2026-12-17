@@ -78,6 +78,7 @@ import { handleDashboardGitHub } from "./dashboard-github.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
 import { curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
+import { RepoBindingValidationError } from "./repo-binding.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
 
 export interface DashboardOptions {
@@ -963,6 +964,42 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             return;
           }
           sendJson(res, 200, { ok: true, id });
+          return;
+        }
+
+        // ---- environment creation (ENC-1013): starts a setup session
+        // for a named environment, optionally binding one GitHub repo.
+        // Body {"environment": "name", "provider"?: "...", "repo"?:
+        // "owner/name"}. Repo validation (slug shape, connected GitHub,
+        // accessibility) runs in the daemon before any VM spend and
+        // answers plain 400s; the clone itself runs in the setup
+        // session workdir. 201 with the setup session identity.
+        if (req.method === "POST" && path === "/api/environments") {
+          const body = await readRequestBody(req, res, "environment create body too large");
+          if (body === null) return;
+          const parsed = parseJsonObject(body, res, 'body must be JSON: {"environment": "..."}');
+          if (!parsed) return;
+          const envName = typeof parsed.environment === "string" ? parsed.environment : typeof parsed.name === "string" ? parsed.name : "";
+          if (!envName) {
+            sendJson(res, 400, { error: "environment name is required" });
+            return;
+          }
+          try {
+            const result = await daemon.startSetupSession({
+              environment: envName,
+              provider: typeof parsed.provider === "string" ? parsed.provider : undefined,
+              repo: parsed.repo,
+              principal,
+            });
+            sendJson(res, 201, { ok: true, ...result });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const status =
+              err instanceof RepoBindingValidationError || err instanceof VaultValidationError ? 400
+              : msg.startsWith("unknown environment") ? 404
+              : 400;
+            sendJson(res, status, { error: msg });
+          }
           return;
         }
 

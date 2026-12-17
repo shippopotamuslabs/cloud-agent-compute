@@ -129,6 +129,7 @@ export class EventStore {
         provider    TEXT NOT NULL,
         checkpoint_ref TEXT,
         setup_script   TEXT,
+        repo        TEXT,
         created_at  TEXT NOT NULL,
         PRIMARY KEY (tenant_id, name)
       );
@@ -142,6 +143,7 @@ export class EventStore {
         workdir     TEXT,
         kind        TEXT NOT NULL DEFAULT 'run',
         title       TEXT,
+        diff_base   TEXT,
         created_at  TEXT NOT NULL,
         PRIMARY KEY (tenant_id, session_id)
       );
@@ -226,6 +228,19 @@ export class EventStore {
     if (!cols.some((c) => c.name === "title")) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN title TEXT`);
     }
+    // Migration for stores created before ENC-1013: environments gain a
+    // nullable repo column (the bound GitHub slug; null = unbound and
+    // behavior unchanged), and sessions gain a nullable diff_base
+    // column (the baseline HEAD captured at session start for
+    // settle-time diff capture). Existing rows stay NULL; fresh
+    // databases already have both columns above.
+    const envCols = this.db.prepare(`PRAGMA table_info(environments)`).all() as unknown as { name: string }[];
+    if (!envCols.some((c) => c.name === "repo")) {
+      this.db.exec(`ALTER TABLE environments ADD COLUMN repo TEXT`);
+    }
+    if (!cols.some((c) => c.name === "diff_base")) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN diff_base TEXT`);
+    }
     // Seed usage counters now, at construction/boot — after the DDL
     // above guarantees the events table exists, and before the daemon
     // serves requests or appends — so the one-time grouped scan never
@@ -258,32 +273,39 @@ export class EventStore {
     provider: string,
     checkpointRef: string | null = null,
     setupScript: string | null = null,
+    repo: string | null = null,
   ): void {
-    // Registry-seeded fold fields (provider/checkpoint_ref/created_at) can
+    // Registry-seeded fold fields (provider/checkpoint_ref/repo/created_at) can
     // move here without any event; writeEnvironment also drops the
-    // memoized env fold (ENC-812).
+    // memoized env fold (ENC-812). ON CONFLICT DO NOTHING keeps the
+    // first row (and its repo binding) when a setup pass restarts.
     this.writeEnvironment(tenantId, name, () =>
       this.db
         .prepare(
-          `INSERT INTO environments (tenant_id, name, provider, checkpoint_ref, setup_script, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)
+          `INSERT INTO environments (tenant_id, name, provider, checkpoint_ref, setup_script, repo, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (tenant_id, name) DO NOTHING`,
         )
-        .run(tenantId, name, provider, checkpointRef, setupScript, new Date().toISOString()),
+        .run(tenantId, name, provider, checkpointRef, setupScript, repo, new Date().toISOString()),
     );
   }
 
-  getEnvironment(tenantId: string, name: string): { name: string; provider: string; checkpoint_ref: string | null } | null {
+  getEnvironment(
+    tenantId: string,
+    name: string,
+  ): { name: string; provider: string; checkpoint_ref: string | null; repo: string | null } | null {
     const row = this.db
-      .prepare(`SELECT name, provider, checkpoint_ref FROM environments WHERE tenant_id = ? AND name = ?`)
-      .get(tenantId, name) as { name: string; provider: string; checkpoint_ref: string | null } | undefined;
+      .prepare(`SELECT name, provider, checkpoint_ref, repo FROM environments WHERE tenant_id = ? AND name = ?`)
+      .get(tenantId, name) as { name: string; provider: string; checkpoint_ref: string | null; repo: string | null } | undefined;
     return row ?? null;
   }
 
-  listEnvironments(tenantId: string): { name: string; provider: string; checkpoint_ref: string | null; created_at: string }[] {
+  listEnvironments(
+    tenantId: string,
+  ): { name: string; provider: string; checkpoint_ref: string | null; repo: string | null; created_at: string }[] {
     return this.db
-      .prepare(`SELECT name, provider, checkpoint_ref, created_at FROM environments WHERE tenant_id = ? ORDER BY created_at`)
-      .all(tenantId) as unknown as { name: string; provider: string; checkpoint_ref: string | null; created_at: string }[];
+      .prepare(`SELECT name, provider, checkpoint_ref, repo, created_at FROM environments WHERE tenant_id = ? ORDER BY created_at`)
+      .all(tenantId) as unknown as { name: string; provider: string; checkpoint_ref: string | null; repo: string | null; created_at: string }[];
   }
 
   /** Registry metadata update on publish (the state machine itself is folded from events). */
@@ -351,12 +373,16 @@ export class EventStore {
     project: string | null;
     kind: SessionKind;
     provider: string;
+    provider_ref: string | null;
+    workdir: string | null;
     title: string | null;
+    /** Baseline HEAD for settle-time diff capture (ENC-1013); null when none was captured. */
+    diff_base: string | null;
     created_at: string;
   } | null {
     const row = this.db
       .prepare(
-        `SELECT session_id, environment, project, kind, provider, title, created_at FROM sessions WHERE tenant_id = ? AND session_id = ?`,
+        `SELECT session_id, environment, project, kind, provider, provider_ref, workdir, title, diff_base, created_at FROM sessions WHERE tenant_id = ? AND session_id = ?`,
       )
       .get(tenantId, sessionId) as
       | {
@@ -365,7 +391,10 @@ export class EventStore {
           project: string | null;
           kind: string;
           provider: string;
+          provider_ref: string | null;
+          workdir: string | null;
           title: string | null;
+          diff_base: string | null;
           created_at: string;
         }
       | undefined;
@@ -376,9 +405,24 @@ export class EventStore {
       project: row.project,
       kind: row.kind === "setup" ? "setup" : "run",
       provider: row.provider,
+      provider_ref: row.provider_ref ?? null,
+      workdir: row.workdir ?? null,
       title: row.title ?? null,
+      diff_base: row.diff_base ?? null,
       created_at: row.created_at,
     };
+  }
+
+  /**
+   * Record the settle-capture baseline HEAD for one run session
+   * (ENC-1013). Registry metadata like title: written once after the
+   * bootstrap clone, read directly by capture (never folded), so a
+   * daemon restart between baseline and settle loses nothing.
+   */
+  setSessionDiffBase(tenantId: string, sessionId: string, diffBase: string): void {
+    this.db
+      .prepare(`UPDATE sessions SET diff_base = ? WHERE tenant_id = ? AND session_id = ?`)
+      .run(diffBase, tenantId, sessionId);
   }
 
   // ---- metering records (ENC-810) ----
@@ -1128,6 +1172,9 @@ export class EventStore {
       waiting: null,
       completion: null,
       failure: null,
+      // Settle-time diff capture (ENC-1013) folds from the
+      // session.diff_captured event; null until one lands.
+      diff: null,
       archived: false,
       archived_at: null,
       last_seq: 0,
@@ -1304,8 +1351,8 @@ export class EventStore {
       return structuredClone(hit);
     }
     const reg = this.db
-      .prepare(`SELECT provider, checkpoint_ref, created_at FROM environments WHERE tenant_id = ? AND name = ?`)
-      .get(tenantId, name) as { provider: string; checkpoint_ref: string | null; created_at: string } | undefined;
+      .prepare(`SELECT provider, checkpoint_ref, repo, created_at FROM environments WHERE tenant_id = ? AND name = ?`)
+      .get(tenantId, name) as { provider: string; checkpoint_ref: string | null; repo: string | null; created_at: string } | undefined;
     if (!reg) return null;
 
     const state: EnvironmentState = {
@@ -1337,6 +1384,9 @@ export class EventStore {
       curated: false,
       display_name: null,
       owner_tenant_id: tenantId,
+      // Bound GitHub slug (ENC-1013), registry-seeded like provider:
+      // null for unbound environments, existing rows included.
+      repo: reg.repo ?? null,
       archived: false,
       archived_at: null,
       created_at: reg.created_at,

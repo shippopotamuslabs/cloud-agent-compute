@@ -29,6 +29,10 @@ export const EVENT_TYPES = [
   "session.failed",
   "session.archived",
   "session.unarchived",
+  // ENC-1013: settle-time git diff capture for repository-bound
+  // environment sessions. Payload {base, diff, truncated}; appended
+  // once per session by the daemon before teardown destroys the VM.
+  "session.diff_captured",
   // Phase 3: environment setup lifecycle. These events are carried by the
   // environment's setup session (same broker/store pipeline, same tenant),
   // and environment state is folded from them — see store.foldEnvironmentState.
@@ -135,6 +139,16 @@ export interface CompletionInfo {
   at: string;
 }
 
+/** Settle-time diff capture for a repository-bound session (session.diff_captured, ENC-1013). */
+export interface SessionDiffInfo {
+  /** Baseline HEAD commit the diff starts from. */
+  base: string;
+  /** Redacted diff text against the baseline, capped at capture time. */
+  diff: string;
+  /** True when the full diff exceeded the capture cap and was truncated. */
+  truncated: boolean;
+}
+
 /** Terminal outcome of a failed session (session.failed). */
 export interface FailureInfo {
   error: string | null;
@@ -207,6 +221,8 @@ export interface SessionState {
   completion: CompletionInfo | null;
   /** Set by session.failed; survives a later teardown stop. */
   failure: FailureInfo | null;
+  /** Set by session.diff_captured (ENC-1013); null for non-repo sessions and sessions that never settled with a live VM. Exposed on detail reads only; list summaries omit the diff text. */
+  diff: SessionDiffInfo | null;
   archived: boolean;
   archived_at: string | null;
   last_seq: number;
@@ -323,6 +339,8 @@ export interface EnvironmentState {
   display_name: string | null;
   /** Tenant that owns and publishes this environment (the acting tenant for own environments). */
   owner_tenant_id: string;
+  /** GitHub repo slug ("owner/name") cloned into sessions of this environment (ENC-1013); null when unbound. Registry metadata seeded from the environments row. */
+  repo: string | null;
   archived: boolean;
   archived_at: string | null;
   created_at: string;

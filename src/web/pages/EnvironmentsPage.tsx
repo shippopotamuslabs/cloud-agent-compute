@@ -47,6 +47,11 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
   const [loadError, setLoadError] = useState<string | null>(null);
   const [filter, setFilter] = useState<EnvFilterState>(DEFAULT_ENV_FILTER);
   const [archiveTarget, setArchiveTarget] = useState<string | null>(null);
+  const [newEnvName, setNewEnvName] = useState("");
+  const [newEnvProvider, setNewEnvProvider] = useState("");
+  const [newEnvRepo, setNewEnvRepo] = useState("");
+  const [createBusy, setCreateBusy] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
   const reqSeqRef = useRef(0);
 
   useEffect(() => {
@@ -94,6 +99,7 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
     const histLen = Array.isArray(env.script_history) ? env.script_history.length : 0;
     const metaParts: string[] = [
       env.provider || "",
+      env.repo || "",
       env.version > 0 ? `v${env.version} published` : "unpublished",
       env.script_revision ? `script rev ${env.script_revision} of ${histLen}` : "",
     ];
@@ -262,6 +268,69 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
             Clear filters
           </button>
         </div>
+
+        <form
+          className="env-create-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setCreateError(null);
+            setCreateBusy(true);
+            const repo = newEnvRepo.trim();
+            void api("/api/environments", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                environment: newEnvName.trim(),
+                ...(newEnvProvider.trim() ? { provider: newEnvProvider.trim() } : {}),
+                ...(repo ? { repo } : {}),
+              }),
+            })
+              .then(() => {
+                setNewEnvName("");
+                setNewEnvProvider("");
+                setNewEnvRepo("");
+                showToast("Environment created. Its setup session is live.", "ok");
+                triggerRefresh();
+              })
+              .catch((err) => {
+                setCreateError(err instanceof Error ? err.message : String(err));
+              })
+              .finally(() => setCreateBusy(false));
+          }}
+        >
+          <label htmlFor="env-create-name">Environment name</label>
+          <input
+            id="env-create-name"
+            type="text"
+            value={newEnvName}
+            onChange={(e) => setNewEnvName(e.target.value)}
+            placeholder="my-environment"
+          />
+          <label htmlFor="env-create-provider">Provider</label>
+          <input
+            id="env-create-provider"
+            type="text"
+            value={newEnvProvider}
+            onChange={(e) => setNewEnvProvider(e.target.value)}
+            placeholder="Optional"
+          />
+          <label htmlFor="env-create-repo">Repository</label>
+          <input
+            id="env-create-repo"
+            type="text"
+            value={newEnvRepo}
+            onChange={(e) => setNewEnvRepo(e.target.value)}
+            placeholder="owner/name"
+          />
+          <p className="muted small">
+            Optional. Connect GitHub on the Account page first, then bind one repository like owner/name. Sessions clone it at
+            start.
+          </p>
+          <button type="submit" className="btn-ghost btn-sm" disabled={createBusy || !newEnvName.trim()}>
+            Create environment
+          </button>
+          {createError && <p className="err">{createError}</p>}
+        </form>
 
         <div>
           {archiveTarget && (

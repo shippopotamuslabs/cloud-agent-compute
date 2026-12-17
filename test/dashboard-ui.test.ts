@@ -1816,6 +1816,10 @@ test("account usage: provider rows, rate card version, and period from the usage
     fetchImpl: async (url: string) => {
       fetchedPaths.push(url);
       if (url.startsWith("/api/usage?")) return { ok: true, json: async () => payload };
+      // ENC-1013: the Account page GitHub widget reads its status here.
+      if (url === "/api/account/github-installation") {
+        return { ok: true, json: async () => ({ installationId: null, accountLogin: null, accountId: null, registeredAt: null }) };
+      }
       throw new Error(`unexpected fetch: ${url}`);
     },
   });

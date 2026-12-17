@@ -77,6 +77,11 @@ export class LocalProvider implements ComputeProvider {
     rmSync(target, { recursive: true, force: true });
   }
 
+  channelForRef(providerRef: string, workdir: string | null): LocalExecChannel | null {
+    const target = workdir ?? providerRef;
+    return target ? new LocalExecChannel(target) : null;
+  }
+
   async writeBootstrapFile(session: ProviderSession, file: BootstrapFile): Promise<string> {
     const safeName = basename(file.path);
     if (!safeName || safeName === "." || safeName === "..") {
