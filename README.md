@@ -477,6 +477,8 @@ runtime.
 | `CAC_GITHUB_API_URL` | `github.apiUrl` | GitHub API base URL (tests) | `https://api.github.com` |
 | `CAC_GITHUB_ENV_REPOS` | `github.environmentRepos` | JSON object mapping environment or project names to `owner/repo` slugs for minted tokens | `{}` |
 | `CAC_RATE_CARD_JSON` | `metering` | whole metering rate card as JSON: `{"version": "...", "currency": "USD", "perMinuteMicros": {"sprites": 123}}` (integer micro-USD per minute, >= 0); replaces the `cac.json` `metering` section when set | zero-price default card (`v0-unmetered`) |
+| `CAC_TENANT_EVENT_BUDGET_BYTES` | `storage.tenantEventBudgetBytes` | per-tenant stored event payload byte budget (integer >= 1); new events past the budget throw and dead-letter (redeliveries of stored events still ack as duplicates; `session.archived`/`session.unarchived` always pass and still count). Ships off: set a value only after reading the `storage` block on `GET /api/system` | unset (unlimited) |
+| `CAC_MAX_EVENT_BYTES` | `storage.maxEventBytes` | per-event payload byte cap (integer >= 1); larger payloads dead-letter (stored-event redeliveries still ack) | unset (no cap) |
 | `CAC_DASHBOARD_URL` | — | `cac-hook` / `cac-doctor`: dashboard base URL | `http://127.0.0.1:8734` |
 | `CAC_HOOK_INTERVAL_S` | — | `cac-hook`: long-poll interval, seconds | `60` |
 
@@ -691,6 +693,43 @@ databases read-only and moves no rows, although SQLite sidecar files may
 appear. If a real run commits the databases but fails to rename the
 workspace directory, re-running the tool resumes and completes the
 rename.
+
+### Event store size and backup
+
+The append-only event log is the record, and it only grows. Watch it
+through the `storage` block on `GET /api/system` (operator principals
+only; tenant principals get the usual 404 there): per-tenant event
+counts and payload bytes, the `events.db` page size and freelist, the
+`events.db` and `-wal` file sizes, and free bytes on the data dir
+volume (which also holds workspaces and, in local broker mode,
+`broker.db`). Payload bytes understate on-disk bytes (row, index, and
+WAL overhead), so size any budget from the file and database numbers,
+not the payload sum alone.
+
+The growth budgets ship off (unset means unlimited). Set
+`CAC_TENANT_EVENT_BUDGET_BYTES` (or `storage.tenantEventBudgetBytes`
+in cac.json) to a per-tenant payload-byte ceiling after reading the
+current numbers above; an event that would cross the ceiling throws
+at append time and dead-letters through the broker instead of
+persisting, a redelivery of an already-stored event still acks as a
+duplicate, and `session.archived` / `session.unarchived` always pass
+(and still count) so an over-budget tenant can always archive from
+the dashboard. `CAC_MAX_EVENT_BYTES` caps a single payload the same
+way. The operator tenant runs under the same budget when one is set.
+
+Backups are manual, with the daemon stopped:
+
+1. Read the `storage` block on `GET /api/system` and note the sizes.
+2. Stop the daemon.
+3. Copy `events.db` with SQLite's online backup into a timestamped
+   file, for example `VACUUM INTO 'events-backup-YYYYMMDD-HHMM.db'`
+   against `events.db`; in local broker mode, do the same for
+   `broker.db`. On Fly, a volume snapshot (`fly volumes snapshots
+   create`) covers the whole data volume in one step.
+4. Restore by replacing `events.db` (and `broker.db` in local mode)
+   with the backup copy while the daemon stays stopped, then start
+   the daemon. A stale `-wal` / `-shm` pair beside a replaced
+   `events.db` must go with the old file, never across.
 
 ## Tools
 
