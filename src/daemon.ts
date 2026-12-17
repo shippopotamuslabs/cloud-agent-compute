@@ -124,11 +124,11 @@ export interface DaemonOptions {
 export interface SpendObserverEvent {
   kind: "setup" | "verify" | "session";
   tenantId: string;
-  environment?: string;
-  provider?: string;
+  environment: string;
+  provider: string;
 }
 
-export type SpendObserver = (event: SpendObserverEvent) => void;
+export type SpendObserver = (event: SpendObserverEvent) => void | Promise<void>;
 
 interface LiveSession {
     tenantId: string;
@@ -417,8 +417,8 @@ export class Daemon {
       process.stderr.write(`[cac] spend observer failed (${event.kind}): ${msg}\n`);
     };
     try {
-      const result: unknown = this.spendObserver(event);
-      if (result instanceof Promise) result.catch(report);
+      const result = this.spendObserver(event);
+      if (result && typeof result.then === "function") result.catch(report);
     } catch (err) {
       report(err);
     }
