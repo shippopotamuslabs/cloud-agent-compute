@@ -17,7 +17,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createVerify, generateKeyPairSync } from "node:crypto";
+import { createVerify } from "node:crypto";
 import { existsSync, readFileSync, rmSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +36,8 @@ import {
   listVaultSecretNames,
   newVaultToken,
 } from "../src/vault.js";
+import { fakeGitHubApi, type RecordedGitHubCall } from "./helpers/github-fake.js";
+import { makeKeypair } from "./helpers/tenant-vault.js";
 
 const DASH_TOKEN = "vault-test-dashboard-token";
 
@@ -43,88 +45,6 @@ function parseTool(result: any): any {
   const text = result.content?.[0]?.text ?? "";
   if (result.isError) throw new Error(text);
   return JSON.parse(text);
-}
-
-function makeKeypair(): { privatePem: string; publicPem: string } {
-  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-  return {
-    privatePem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-    publicPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
-  };
-}
-
-interface RecordedCall {
-  url: string;
-  method: string;
-  authorization: string | null;
-  body: unknown;
-}
-
-/**
- * Fake GitHub API: records calls, resolves repo id 4242, mints a fake
- * token. Installations route per id (ENC-808): 987 is the operator
- * config installation, 555/666 are tenant installations, 999 is
- * suspended, anything else is unknown (404 on both the installation
- * lookup and access_tokens).
- */
-const FAKE_INSTALLATIONS: Record<string, { login: string; id: number; suspended?: boolean }> = {
-  "987": { login: "shippopotamuslabs", id: 111 },
-  "555": { login: "tenant-a-org", id: 777 },
-  "666": { login: "tenant-b-org", id: 888 },
-  "999": { login: "suspended-org", id: 999, suspended: true },
-};
-
-function fakeGitHub(calls: RecordedCall[]): typeof fetch {
-  const impl = async (url: string | URL, init?: RequestInit): Promise<Response> => {
-    const u = String(url);
-    const headers = (init?.headers ?? {}) as Record<string, string>;
-    let body: unknown = null;
-    if (typeof init?.body === "string") body = JSON.parse(init.body);
-    calls.push({ url: u, method: init?.method ?? "GET", authorization: headers.authorization ?? null, body });
-    const installation = u.match(/\/app\/installations\/([^/]+)(\/access_tokens)?$/);
-    if (installation && !installation[2]) {
-      const known = FAKE_INSTALLATIONS[installation[1]];
-      if (!known) return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
-      return new Response(
-        JSON.stringify({
-          id: Number(installation[1]),
-          account: { login: known.login, id: known.id },
-          suspended_at: known.suspended ? "2026-12-06T00:00:00Z" : null,
-        }),
-        { status: 200 },
-      );
-    }
-    if (u.endsWith("/repos/shippopotamuslabs/stratum")) {
-      // Repository resources reject app JWTs, exactly like real GitHub:
-      // only the broad installation token from step 1 may read them.
-      if (headers.authorization !== "Bearer " + "fake-broad-token") {
-        return new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401 });
-      }
-      return new Response(JSON.stringify({ id: 4242 }), { status: 200 });
-    }
-    if (u.includes("/access_tokens")) {
-      const known = installation ? FAKE_INSTALLATIONS[installation[1]] : undefined;
-      if (!known || known.suspended) {
-        return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
-      }
-      const restricted = (body as { repository_ids?: unknown } | null)?.repository_ids !== undefined;
-      return new Response(
-        JSON.stringify({
-          token: restricted ? "fake-minted-token" : "fake-broad-token",
-          expires_at: "2026-12-06T18:00:00Z",
-        }),
-        { status: 201 },
-      );
-    }
-    if (u.includes("/access_tokens")) {
-      return new Response(
-        JSON.stringify({ token: "ghs_fake_installation_token", expires_at: "2026-12-06T18:00:00Z" }),
-        { status: 201 },
-      );
-    }
-    return new Response(JSON.stringify({ message: "unexpected" }), { status: 404 });
-  };
-  return impl as unknown as typeof fetch;
 }
 
 async function publishEnvironment(mcp: McpServer, daemon: Daemon, name: string): Promise<string> {
@@ -167,13 +87,13 @@ test("prefix filtering: only CAC_VAULT_ names are vault secrets", () => {
 
 test("minting request shape: broad token, lookup, narrowed token (contents + pull_requests)", async () => {
   const { privatePem, publicPem } = makeKeypair();
-  const calls: RecordedCall[] = [];
+  const calls: RecordedGitHubCall[] = [];
   const minter = new GitHubAppMinter({
     appId: "123456",
     installationId: "987",
     privateKeyPem: privatePem,
     apiUrl: "https://github.fake",
-    fetchFn: fakeGitHub(calls),
+    fetchFn: fakeGitHubApi(calls),
   });
   const out = await minter.mintRepoToken("shippopotamuslabs/stratum");
   assert.equal(out.token, "fake-minted-token");
@@ -324,7 +244,7 @@ test("pull scoping: a session pulls only its own environment's bindings", { time
 test("end to end: create, exchange once, pull, mint, HTTP surface", { timeout: 120_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-vault-e2e-"));
   const { privatePem } = makeKeypair();
-  const ghCalls: RecordedCall[] = [];
+  const ghCalls: RecordedGitHubCall[] = [];
   const daemon = new Daemon({
     dataDir,
     tenantId: "test-tenant",
@@ -338,7 +258,7 @@ test("end to end: create, exchange once, pull, mint, HTTP surface", { timeout: 1
       installationId: "987",
       apiUrl: "https://github.fake",
       environmentRepos: { "vault-e2e": "shippopotamuslabs/stratum" },
-      fetchFn: fakeGitHub(ghCalls),
+      fetchFn: fakeGitHubApi(ghCalls),
     },
   });
   daemon.start();
@@ -511,7 +431,7 @@ test("tenant-principal setVaultBinding keeps operator semantics on the operator 
 test("pull gate: an unconfigured non-owner tenant receives no values and no GitHub token (ENC-807)", { timeout: 60_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-vault-pull-gate-"));
   const { privatePem } = makeKeypair();
-  const ghCalls: RecordedCall[] = [];
+  const ghCalls: RecordedGitHubCall[] = [];
   const daemon = new Daemon({
     dataDir,
     tenantId: "owner-tenant",
@@ -524,7 +444,7 @@ test("pull gate: an unconfigured non-owner tenant receives no values and no GitH
       installationId: "987",
       apiUrl: "https://github.fake",
       environmentRepos: { "owner-env": "shippopotamuslabs/stratum", "tenant-env": "shippopotamuslabs/stratum" },
-      fetchFn: fakeGitHub(ghCalls),
+      fetchFn: fakeGitHubApi(ghCalls),
     },
   });
   daemon.start();

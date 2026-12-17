@@ -6,7 +6,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createCipheriv, createVerify, generateKeyPairSync, randomBytes } from "node:crypto";
+import { createVerify, randomBytes } from "node:crypto";
 import { readFileSync, rmSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,28 +14,12 @@ import { Daemon } from "../src/daemon.js";
 import { ownerBreakglassPrincipal, tenantPrincipal } from "../src/principal.js";
 import { SECRET_MANAGER_URLS, SecretManagerClient, isLabelSafeAlias, labelValue, tenantSecretId } from "../src/secret-manager.js";
 import { formatRedactedConfig, loadConfig } from "../src/config.js";
-import { GITHUB_APP_KEY_SECRET, VaultValidationError, decryptTenantSecret, hashVaultToken, newVaultToken, vaultSecretAad } from "../src/vault.js";
+import { GITHUB_APP_KEY_SECRET, VaultValidationError, decryptTenantSecret, vaultSecretAad } from "../src/vault.js";
 import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
+import { encryptTenantSecret, makeKeypair, seedRunCredential, seedTenantEnv } from "./helpers/tenant-vault.js";
 
 const PROJECT = "test-project";
 const SA_EMAIL = "cac-sa@test-project.iam.gserviceaccount.com";
-
-function makeKeypair(): { privatePem: string; publicPem: string } {
-  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-  return {
-    privatePem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-    publicPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
-  };
-}
-
-/** Enclave-format encryptor: AES-256-GCM, iv(12) || ciphertext || tag(16), AAD-bound alias. */
-function encryptTenantSecret(dek: Buffer, plaintext: string, alias: string, legacyNoAad = false): Buffer {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", dek, iv);
-  if (!legacyNoAad) cipher.setAAD(vaultSecretAad(alias));
-  const ct = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
-  return Buffer.concat([iv, ct, cipher.getAuthTag()]);
-}
 
 interface SmCall {
   url: string;
@@ -380,53 +364,6 @@ function decodedPath(pathname: string): string {
       }
     })
     .join("/");
-}
-
-function seedTenantEnv(daemon: Daemon, tenantId: string, env: string): string {
-  const setupId = `${env}-setup`;
-  daemon.store.upsertEnvironment(tenantId, env, "local");
-  daemon.store.registerSession({
-    tenant_id: tenantId,
-    session_id: setupId,
-    environment: env,
-    project: "p",
-    provider: "local",
-    provider_ref: "seeded",
-    workdir: "/tmp/seeded",
-    kind: "setup",
-  });
-  daemon.store.appendEvent({
-    tenant_id: tenantId,
-    session_id: setupId,
-    seq: 1,
-    type: "env.setup_started",
-    ts: new Date().toISOString(),
-    payload: { environment: env },
-  });
-  return setupId;
-}
-
-async function seedRunCredential(daemon: Daemon, tenantId: string, sessionId: string, env: string): Promise<string> {
-  daemon.store.registerSession({
-    tenant_id: tenantId,
-    session_id: sessionId,
-    environment: env,
-    project: "p",
-    provider: "local",
-    provider_ref: "seeded",
-    workdir: "/tmp/seeded",
-    kind: "run",
-  });
-  const token = newVaultToken();
-  daemon.store.putVaultBootstrap({
-    tenant_id: tenantId,
-    session_id: sessionId,
-    environment: env,
-    bootstrap_hash: hashVaultToken(token),
-    expires_at: new Date(Date.now() + 60_000).toISOString(),
-  });
-  const exchanged = await daemon.exchangeVaultBootstrap(sessionId, token, tenantPrincipal(tenantId));
-  return exchanged.credential;
 }
 
 test("daemon tenant flow: upload, catalog, bind, unlock, pull; cross-tenant and operator isolation", { timeout: 120_000 }, async () => {

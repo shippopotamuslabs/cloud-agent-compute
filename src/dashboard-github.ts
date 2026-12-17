@@ -10,41 +10,29 @@
 // status or body. The dashboard handler dispatches here with one
 // call and falls through when this handler returns false.
 
-import type { IncomingMessage, ServerResponse } from "node:http";
-import type { Daemon, GitHubInstallationSummary } from "./daemon.js";
 import { VaultValidationError } from "./vault.js";
-import type { Principal } from "./principal.js";
+import type { DashboardHandlerRequest } from "./dashboard-handler-types.js";
 
-export type DashboardSendJson = (res: ServerResponse, status: number, value: unknown) => void;
-export type DashboardReadRequestBody = (
-  req: IncomingMessage,
-  res: ServerResponse,
-  tooLargeMsg: string,
-) => Promise<string | null>;
-export type DashboardParseJsonObject = (
-  body: string,
-  res: ServerResponse,
-  errorMessage: string,
-) => Record<string, unknown> | null;
+export type { DashboardParseJsonObject, DashboardReadRequestBody, DashboardSendJson } from "./dashboard-handler-types.js";
+export type DashboardGitHubRequest = DashboardHandlerRequest;
 
-export interface DashboardGitHubRequest {
-  daemon: Daemon;
-  principal: Principal;
-  req: IncomingMessage;
-  res: ServerResponse;
-  path: string;
-  sendJson: DashboardSendJson;
-  readRequestBody: DashboardReadRequestBody;
-  parseJsonObject: DashboardParseJsonObject;
-}
-
-function accountShape(summary: GitHubInstallationSummary): Record<string, unknown> {
-  return {
-    installationId: summary.installationId,
-    accountLogin: summary.accountLogin,
-    accountId: summary.accountId,
-    registeredAt: summary.registeredAt,
-  };
+/**
+ * Run one route body, mapping VaultValidationError to the uniform
+ * 400 {error} response every GitHub installation route shares.
+ * Other errors propagate as before.
+ */
+async function withVaultValidation(request: DashboardHandlerRequest, action: () => void | Promise<void>): Promise<true> {
+  const { res, sendJson } = request;
+  try {
+    await action();
+  } catch (err) {
+    if (err instanceof VaultValidationError) {
+      sendJson(res, 400, { error: err.message });
+      return true;
+    }
+    throw err;
+  }
+  return true;
 }
 
 /** Returns true when the request was a GitHub installation route and was handled. */
@@ -52,49 +40,29 @@ export async function handleDashboardGitHub(request: DashboardGitHubRequest): Pr
   const { daemon, principal, req, res, path, sendJson, readRequestBody, parseJsonObject } = request;
 
   if (req.method === "GET" && path === "/api/account/github-installation") {
-    try {
-      sendJson(res, 200, accountShape(daemon.getGitHubInstallationFor(principal)));
-    } catch (err) {
-      if (err instanceof VaultValidationError) {
-        sendJson(res, 400, { error: err.message });
-        return true;
-      }
-      throw err;
-    }
-    return true;
+    // GitHubInstallationSummary already has exactly the documented
+    // response shape, so it is sent directly.
+    return withVaultValidation(request, () => {
+      sendJson(res, 200, daemon.getGitHubInstallationFor(principal));
+    });
   }
   if (req.method === "POST" && path === "/api/account/github-installation") {
     const body = await readRequestBody(req, res, "github installation body too large");
     if (body === null) return true;
     const parsed = parseJsonObject(body, res, "body must be JSON: {\"installationId\": \"...\"}");
     if (!parsed) return true;
-    try {
-      const registered = await daemon.registerGitHubInstallation(principal, parsed.installationId);
-      sendJson(res, 201, accountShape(registered));
-    } catch (err) {
-      if (err instanceof VaultValidationError) {
-        sendJson(res, 400, { error: err.message });
-        return true;
-      }
-      throw err;
-    }
-    return true;
+    return withVaultValidation(request, async () => {
+      sendJson(res, 201, await daemon.registerGitHubInstallation(principal, parsed.installationId));
+    });
   }
   if (req.method === "POST" && path === "/api/account/github-installation/unregister") {
-    try {
+    return withVaultValidation(request, () => {
       if (!daemon.unregisterGitHubInstallation(principal)) {
         sendJson(res, 404, { error: "no github app installation is registered" });
-        return true;
+        return;
       }
-    } catch (err) {
-      if (err instanceof VaultValidationError) {
-        sendJson(res, 400, { error: err.message });
-        return true;
-      }
-      throw err;
-    }
-    sendJson(res, 200, { ok: true });
-    return true;
+      sendJson(res, 200, { ok: true });
+    });
   }
   return false;
 }

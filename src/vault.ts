@@ -141,6 +141,29 @@ export interface GitHubMintResult {
   repository: string;
 }
 
+/**
+ * Shared GitHub API setup for the minter and the installation
+ * verifier: one place encodes the apiUrl trailing-slash
+ * normalization, the fetch default, and the GitHub API header shape.
+ */
+function normalizeGitHubApiUrl(apiUrl?: string): string {
+  return (apiUrl ?? "https://api.github.com").replace(/\/$/, "");
+}
+
+function resolveGitHubFetchFn(fetchFn?: typeof fetch): typeof fetch {
+  return fetchFn ?? fetch;
+}
+
+function githubApiHeaders(bearerToken: string, opts?: { jsonContentType?: boolean }): Record<string, string> {
+  const headers: Record<string, string> = {
+    authorization: "Bearer " + bearerToken,
+    accept: "application/vnd.github+json",
+    "x-github-api-version": "2022-11-28",
+  };
+  if (opts?.jsonContentType) headers["content-type"] = "application/json";
+  return headers;
+}
+
 export interface GitHubMinterOptions {
   appId: string;
   installationId: string;
@@ -176,8 +199,8 @@ export class GitHubAppMinter {
     this.appId = opts.appId;
     this.installationId = opts.installationId;
     this.privateKeyPem = opts.privateKeyPem;
-    this.apiUrl = (opts.apiUrl ?? "https://api.github.com").replace(/\/$/, "");
-    this.fetchFn = opts.fetchFn ?? fetch;
+    this.apiUrl = normalizeGitHubApiUrl(opts.apiUrl);
+    this.fetchFn = resolveGitHubFetchFn(opts.fetchFn);
   }
 
   async mintRepoToken(repository: string): Promise<GitHubMintResult> {
@@ -186,12 +209,7 @@ export class GitHubAppMinter {
     }
     const permissions = { contents: "write", pull_requests: "write" };
     const jwt = signGitHubAppJwt(this.appId, this.privateKeyPem);
-    const jwtHeaders = {
-      authorization: "Bearer " + jwt,
-      accept: "application/vnd.github+json",
-      "x-github-api-version": "2022-11-28",
-      "content-type": "application/json",
-    };
+    const jwtHeaders = githubApiHeaders(jwt, { jsonContentType: true });
 
     // Step 1: an installation token without a repository restriction.
     // The app JWT alone cannot resolve the repository id (step 2 needs
@@ -200,11 +218,7 @@ export class GitHubAppMinter {
 
     // Step 2: resolve the repository id with the broad token.
     const repoRes = await this.fetchFn(`${this.apiUrl}/repos/${repository}`, {
-      headers: {
-        authorization: "Bearer " + broad.token,
-        accept: "application/vnd.github+json",
-        "x-github-api-version": "2022-11-28",
-      },
+      headers: githubApiHeaders(broad.token),
     });
     if (repoRes.status !== 200) {
       throw new Error(`github repository lookup failed: HTTP ${repoRes.status}`);
@@ -261,15 +275,11 @@ export async function verifyGitHubInstallation(
   opts: { appId: string; privateKeyPem: string; apiUrl?: string; fetchFn?: typeof fetch },
   installationId: string,
 ): Promise<VerifiedGitHubInstallation> {
-  const apiUrl = (opts.apiUrl ?? "https://api.github.com").replace(/\/$/, "");
-  const fetchFn = opts.fetchFn ?? fetch;
+  const apiUrl = normalizeGitHubApiUrl(opts.apiUrl);
+  const fetchFn = resolveGitHubFetchFn(opts.fetchFn);
   const jwt = signGitHubAppJwt(opts.appId, opts.privateKeyPem);
   const res = await fetchFn(`${apiUrl}/app/installations/${encodeURIComponent(installationId)}`, {
-    headers: {
-      authorization: "Bearer " + jwt,
-      accept: "application/vnd.github+json",
-      "x-github-api-version": "2022-11-28",
-    },
+    headers: githubApiHeaders(jwt),
   });
   if (res.status !== 200) {
     throw new Error(`github installation lookup failed: HTTP ${res.status}`);

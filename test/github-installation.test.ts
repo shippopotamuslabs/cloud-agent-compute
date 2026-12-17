@@ -7,83 +7,42 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createCipheriv, generateKeyPairSync, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { rmSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
 import { ownerBreakglassPrincipal, tenantPrincipal } from "../src/principal.js";
-import {
-  GITHUB_APP_KEY_SECRET,
-  VaultValidationError,
-  hashVaultToken,
-  newVaultToken,
-  vaultSecretAad,
-  verifyGitHubInstallation,
-} from "../src/vault.js";
-import type { SecretManagerLike, TenantCiphertext } from "../src/secret-manager.js";
+import { GITHUB_APP_KEY_SECRET, VaultValidationError, verifyGitHubInstallation } from "../src/vault.js";
 import { EventStore } from "../src/store.js";
 import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
 import { fakeGitHubApi, type RecordedGitHubCall } from "./helpers/github-fake.js";
+import {
+  encryptTenantSecret,
+  InMemorySecretManager,
+  makeKeypair,
+  seedRunCredential,
+  seedTenantEnv,
+} from "./helpers/tenant-vault.js";
 
 const SLUG = "shippopotamuslabs/stratum";
 const UNIFORM = "github app installation could not be verified";
 const TENANT_ONLY = "github installation registration is tenant-only";
-
-function makeKeypair(): { privatePem: string; publicPem: string } {
-  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-  return {
-    privatePem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-    publicPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
-  };
-}
-
-function encryptTenantSecret(dek: Buffer, plaintext: string, alias: string): Buffer {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", dek, iv);
-  cipher.setAAD(vaultSecretAad(alias));
-  const ct = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
-  return Buffer.concat([iv, ct, cipher.getAuthTag()]);
-}
-
-/** In-memory SecretManagerLike recording every read by name. */
-class FakeSecretManager implements SecretManagerLike {
-  store = new Map<string, { bytes: Buffer; alias: string }>();
-  reads: string[] = [];
-
-  async listTenantSecretNames(uid: string): Promise<string[]> {
-    return [...this.store.keys()]
-      .filter((k) => k.startsWith(`${uid}:`))
-      .map((k) => k.slice(uid.length + 1))
-      .sort();
-  }
-  async getCiphertext(uid: string, name: string): Promise<TenantCiphertext | null> {
-    this.reads.push(name);
-    const hit = this.store.get(`${uid}:${name}`);
-    return hit ? { bytes: hit.bytes, alias: hit.alias } : null;
-  }
-  async putCiphertext(uid: string, name: string, alias: string, bytes: Buffer): Promise<void> {
-    this.store.set(`${uid}:${name}`, { bytes, alias });
-  }
-  async exists(uid: string, name: string): Promise<boolean> {
-    return this.store.has(`${uid}:${name}`);
-  }
-}
 
 interface TestDaemon {
   daemon: Daemon;
   dataDir: string;
   calls: RecordedGitHubCall[];
   revoked: Set<string>;
-  sm: FakeSecretManager;
+  sm: InMemorySecretManager;
 }
 
-function makeDaemon(opts: { secretManager?: FakeSecretManager } = {}): TestDaemon {
+function makeDaemon(opts: { secretManager?: InMemorySecretManager } = {}): TestDaemon {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-enc808-"));
   const { privatePem } = makeKeypair();
   const calls: RecordedGitHubCall[] = [];
   const revoked = new Set<string>();
-  const sm = opts.secretManager ?? new FakeSecretManager();
+  const sm = opts.secretManager ?? new InMemorySecretManager();
   const daemon = new Daemon({
     dataDir,
     tenantId: "owner-tenant",
@@ -107,59 +66,6 @@ function makeDaemon(opts: { secretManager?: FakeSecretManager } = {}): TestDaemo
 async function cleanup(t: TestDaemon): Promise<void> {
   await t.daemon.shutdown().catch(() => undefined);
   rmSync(t.dataDir, { recursive: true, force: true });
-}
-
-function seedTenantEnv(daemon: Daemon, tenantId: string, env: string): string {
-  const setupId = `${env}-setup`;
-  daemon.store.upsertEnvironment(tenantId, env, "local");
-  daemon.store.registerSession({
-    tenant_id: tenantId,
-    session_id: setupId,
-    environment: env,
-    project: "p",
-    provider: "local",
-    provider_ref: "seeded",
-    workdir: "/tmp/seeded",
-    kind: "setup",
-  });
-  daemon.store.appendEvent({
-    tenant_id: tenantId,
-    session_id: setupId,
-    seq: 1,
-    type: "env.setup_started",
-    ts: new Date().toISOString(),
-    payload: { environment: env },
-  });
-  return setupId;
-}
-
-async function seedRunCredential(
-  daemon: Daemon,
-  tenantId: string,
-  sessionId: string,
-  env: string,
-  project: string,
-): Promise<string> {
-  daemon.store.registerSession({
-    tenant_id: tenantId,
-    session_id: sessionId,
-    environment: env,
-    project,
-    provider: "local",
-    provider_ref: "seeded",
-    workdir: "/tmp/seeded",
-    kind: "run",
-  });
-  const token = newVaultToken();
-  daemon.store.putVaultBootstrap({
-    tenant_id: tenantId,
-    session_id: sessionId,
-    environment: env,
-    bootstrap_hash: hashVaultToken(token),
-    expires_at: new Date(Date.now() + 60_000).toISOString(),
-  });
-  const exchanged = await daemon.exchangeVaultBootstrap(sessionId, token, tenantPrincipal(tenantId));
-  return exchanged.credential;
 }
 
 function isUniform(err: unknown): boolean {
@@ -489,7 +395,7 @@ test("no Secret Manager and no DEK: registration alone binds, lists, mints; unre
 test("account HTTP: register/read/unregister shapes, tenant scoping, operator plain errors", { timeout: 120_000 }, async () => {
   const { privatePem } = makeKeypair();
   const calls: RecordedGitHubCall[] = [];
-  const sm = new FakeSecretManager();
+  const sm = new InMemorySecretManager();
   const h = await makeTestHarness({
     dataDirPrefix: "cac-enc808-http-",
     secretManager: sm,
