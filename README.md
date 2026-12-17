@@ -457,6 +457,10 @@ runtime.
 | `CAC_DASHBOARD_PORT` | `http.port` | dashboard/MCP HTTP port | `8734` |
 | `CAC_DASHBOARD_HOST` | `http.host` | bind address; `0.0.0.0` on Fly, loopback otherwise | loopback |
 | `CAC_MCP_PASSWORD` | `http.mcpPassword` | Legacy MCP endpoint bearer (owner break-glass); per-user tokens also present on `/mcp` (deprecated alias: `CAC_MCP_TOKEN`) | unset |
+| `CAC_ASSERTION_SECRET` | `http.assertionSecret` | HMAC secret verifying gateway tenant assertions (ENC-1031) on `/mcp` (secret); matches the gateway's secret of the same name. Unset = gateway path unconfigured, presented assertions fail closed | unset |
+| `CAC_ASSERTION_SECRET_PREVIOUS` | `http.assertionSecretPrevious` | Previous assertion HMAC secret, verify-only during rotation (secret) | unset |
+| `CAC_ASSERTION_KID` | `http.assertionKid` | Key id of the current assertion secret; matches the gateway's `CAC_ASSERTION_KID` | `k1` |
+| `CAC_ASSERTION_KID_PREVIOUS` | `http.assertionKidPrevious` | Key id of the previous assertion secret | `k0` |
 | `CAC_FIREBASE_PROJECT_ID` | `firebase.projectId` | Firebase project id: expected ID-token audience and issuer | `enclave-497101` |
 | `CAC_ENTITLEMENT_URL` | `entitlement.url` | Enclave entitlement endpoint (POST `{uid, tenantId}`); unset keeps tenant spend closed | unset |
 | `CAC_ENTITLEMENT_TOKEN` | `entitlement.token` | Bearer token for the entitlement endpoint (secret) | unset |
