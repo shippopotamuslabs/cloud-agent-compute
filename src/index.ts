@@ -22,6 +22,7 @@ import { CloudflareQueuesBroker } from "./cf-broker.js";
 import { formatRedactedConfig, loadConfig, type CacConfig } from "./config.js";
 import { FirebaseIdTokenVerifier } from "./firebase-auth.js";
 import { EntitlementGate, HttpEntitlementClient } from "./entitlement.js";
+import { SecretManagerClient, type SecretManagerLike } from "./secret-manager.js";
 import type { Broker } from "./broker.js";
 
 function buildBroker(cfg: CacConfig): { broker: Broker | undefined; label: string } {
@@ -75,6 +76,16 @@ const entitlementGate = new EntitlementGate({
   overrideUids: cfg.entitlement.overrideUids,
   cacheTtlMs: cfg.entitlement.cacheTtlMs,
 });
+// ENC-807: Secret Manager wires in only when fully configured.
+// Partial configuration stays unconfigured (today's tenant behavior).
+const secretManager: SecretManagerLike | undefined =
+  cfg.gcp.secretManagerProjectId && cfg.gcp.serviceAccountEmail && cfg.gcp.serviceAccountPrivateKeyPem
+    ? new SecretManagerClient({
+        projectId: cfg.gcp.secretManagerProjectId,
+        clientEmail: cfg.gcp.serviceAccountEmail,
+        privateKeyPem: cfg.gcp.serviceAccountPrivateKeyPem,
+      })
+    : undefined;
 const daemon = new Daemon({
   dataDir: cfg.dataDir,
   tenantId: cfg.tenantId,
@@ -106,6 +117,7 @@ const daemon = new Daemon({
     environmentRepos: cfg.github.environmentRepos,
   },
   entitlementGate,
+  secretManager,
 });
 daemon.start();
 const sweep = await daemon.waitForBootSweep();
@@ -122,6 +134,7 @@ for (const p of daemon.providerStatus()) {
   );
 }
 process.stderr.write(`[cac] data dir: ${cfg.dataDir}\n`);
+process.stderr.write(`[cac] secret manager: ${secretManager ? "configured" : "unconfigured"}\n`);
 
 const mcpServer = new McpServer(daemon);
 
