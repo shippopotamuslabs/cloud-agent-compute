@@ -45,7 +45,8 @@ import {
 } from "./mcp-tokens.js";
 import type { McpTokenSummary } from "./store.js";
 import { EntitlementGate, type EntitlementStatus } from "./entitlement.js";
-import { isOperatorPrincipal, type Principal } from "./principal.js";
+import { isOperatorPrincipal, isTenantPrincipal, type Principal } from "./principal.js";
+import { CURATED_ENVIRONMENTS, curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
 import type { BootstrapFile, ComputeProvider, ProviderSession } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
 import { SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
@@ -105,7 +106,24 @@ export interface DaemonOptions {
    * client is configured.
    */
   entitlementGate?: EntitlementGate;
+  /**
+   * ENC-811 seam: notified immediately before provider spend at setup VM
+   * create, publish-verify VM create, and session create. ENC-811 will
+   * reserve against the shared spend pool here; no reservation logic
+   * lives here now. A throwing observer never changes behavior.
+   */
+  spendObserver?: SpendObserver;
 }
+
+/** One impending provider spend (ENC-811 seam; see DaemonOptions.spendObserver). */
+export interface SpendObserverEvent {
+  kind: "setup" | "verify" | "session";
+  tenantId: string;
+  environment?: string;
+  provider?: string;
+}
+
+export type SpendObserver = (event: SpendObserverEvent) => void;
 
 interface LiveSession {
     tenantId: string;
@@ -217,6 +235,7 @@ export class Daemon {
   private vaultEnv: NodeJS.ProcessEnv;
   private githubOpts: NonNullable<DaemonOptions["github"]>;
   private readonly entitlementGate: EntitlementGate;
+  private readonly spendObserver?: SpendObserver;
   /** Delivered bootstrap-file path per session (shred target at exchange). */
   private vaultDeliveredPaths = new TenantScopedMap<string>();
 
@@ -227,6 +246,7 @@ export class Daemon {
     this.vaultEnv = opts.vaultEnv ?? process.env;
     this.githubOpts = opts.github ?? {};
     this.entitlementGate = opts.entitlementGate ?? new EntitlementGate({});
+    this.spendObserver = opts.spendObserver;
     this.store = new EventStore(join(opts.dataDir, "events.db"));
     this.broker = opts.broker ?? new LocalBroker(join(opts.dataDir, "broker.db"));
     this.pump = new EventPump(this.broker, this.store);
@@ -348,6 +368,119 @@ export class Daemon {
     throw new Error("no compute provider is available; configure a provider before creating a session");
   }
 
+  /**
+   * ENC-811 seam: report one impending provider spend right before the
+   * provider creates its VM. The observer may throw (or reject); spend
+   * proceeds either way, so a broken observer never breaks a session.
+   */
+  private notifySpend(event: SpendObserverEvent): void {
+    if (!this.spendObserver) return;
+    const report = (err: unknown): void => {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[cac] spend observer failed (${event.kind}): ${msg}\n`);
+    };
+    try {
+      const result: unknown = this.spendObserver(event);
+      if (result instanceof Promise) result.catch(report);
+    } catch (err) {
+      report(err);
+    }
+  }
+
+  /**
+   * Validate a folded environment for session replay against its
+   * published script, revision, SHA-256, and provider. Shared by the
+   * acting tenant's own environment and the curated fallback so both
+   * paths run the identical published validation.
+   */
+  private validatePublishedEnvironment(
+    envState: EnvironmentState | null,
+    environment: string,
+    requestedProvider: string | undefined,
+  ): { script: string; sha256: string; revision: number; provider: string } {
+    if (
+      !envState ||
+      envState.version < 1 ||
+      envState.published_script === null ||
+      envState.published_script_sha256 === null ||
+      envState.published_script_revision === null
+    ) {
+      throw new Error(
+        `environment ${environment} is not published (status: ${envState?.status ?? "unknown"}); sessions can only start from a published environment`,
+      );
+    }
+    if (envState.archived) {
+      throw new Error(`environment ${environment} is archived; unarchive it before starting sessions`);
+    }
+    const publishedProvider = envState.published_provider ?? envState.provider;
+    if (requestedProvider && requestedProvider !== publishedProvider) {
+      throw new Error(
+        `environment ${environment} was published for provider ${publishedProvider}, not ${requestedProvider}`,
+      );
+    }
+    const actualSha = sha256Hex(envState.published_script);
+    if (actualSha !== envState.published_script_sha256) {
+      throw new Error(`environment ${environment} published script sha256 mismatch`);
+    }
+    return {
+      script: envState.published_script,
+      sha256: envState.published_script_sha256,
+      revision: envState.published_script_revision,
+      provider: publishedProvider,
+    };
+  }
+
+  /**
+   * Curated read/run fallback (ENC-806): the operating tenant's folded
+   * state for an allowlisted slug, projected to its published snapshot
+   * and annotated for a tenant principal. Returns null unless the
+   * principal is a tenant other than the operating tenant, the slug is
+   * allowlisted, and the operator fold is published and not archived.
+   * The stored fold is cloned first, so annotations never leak into
+   * operator reads. Decisions never use this view; only reads and
+   * session replay do.
+   */
+  private curatedEnvironmentFor(name: string, principal: Principal): EnvironmentState | null {
+    if (!isTenantPrincipal(principal)) return null;
+    if (principal.tenantId === this.tenantId) return null;
+    if (!isCuratedEnvironmentSlug(name)) return null;
+    const operatorState = this.store.foldEnvironmentState(this.tenantId, name);
+    if (
+      !operatorState ||
+      operatorState.version < 1 ||
+      operatorState.published_script === null ||
+      operatorState.published_script_sha256 === null ||
+      operatorState.published_script_revision === null ||
+      operatorState.archived
+    ) {
+      return null;
+    }
+    const view = structuredClone(operatorState);
+    view.curated = true;
+    view.display_name = curatedDisplayName(name) ?? null;
+    view.owner_tenant_id = this.tenantId;
+    view.vault_secrets = [];
+    view.vault_secret_names = [];
+    // Project the published snapshot only: a later operator draft pass
+    // stays operator-side, and the operator setup session id is not a
+    // tenant-facing link.
+    view.status = "published";
+    view.current_script = operatorState.published_script;
+    view.script_revision = operatorState.published_script_revision;
+    view.script_sha256 = operatorState.published_script_sha256;
+    view.pending_script_revision = null;
+    view.pending_script_sha256 = null;
+    view.approved_script_revision = null;
+    view.approved_script_sha256 = null;
+    view.publishing = null;
+    view.last_publish_error = null;
+    view.setup_session_id = null;
+    view.script_history = operatorState.script_history.filter(
+      (entry) => entry.script_revision === operatorState.published_script_revision,
+    );
+    return view;
+  }
+
   async createSession(args: {
     environment?: string;
     project?: string;
@@ -391,40 +524,38 @@ export class Daemon {
     if (environment === "default") {
       providerName = args.provider ?? env?.provider ?? this.resolveDefaultProvider();
     } else {
+      // Own environment first. When the acting tenant has no usable own
+      // environment of this name, a tenant principal falls back to the
+      // curated operator fold (ENC-806) and runs the identical published
+      // validation against it. Without a curated view, the own-path
+      // error stands byte-for-byte, so a non-curated operator
+      // environment reads exactly like a name that does not exist.
+      let ownError: Error | null = null;
+      let resolved: ReturnType<Daemon["validatePublishedEnvironment"]> | null = null;
       if (!env) {
-        throw new Error(
+        ownError = new Error(
           `unknown environment: ${environment} — named environments are created through the setup flow (env.setup_start) and must be published before use`,
         );
+      } else {
+        try {
+          resolved = this.validatePublishedEnvironment(
+            this.store.foldEnvironmentState(tenantId, environment),
+            environment,
+            args.provider,
+          );
+        } catch (err) {
+          ownError = err instanceof Error ? err : new Error(String(err));
+        }
       }
-      const envState = this.store.foldEnvironmentState(tenantId, environment);
-      if (
-        !envState ||
-        envState.version < 1 ||
-        envState.published_script === null ||
-        envState.published_script_sha256 === null ||
-        envState.published_script_revision === null
-      ) {
-        throw new Error(
-          `environment ${environment} is not published (status: ${envState?.status ?? "unknown"}); sessions can only start from a published environment`,
-        );
+      if (!resolved) {
+        const curated = this.curatedEnvironmentFor(environment, principal);
+        if (!curated) throw ownError ?? new Error(`unknown environment: ${environment}`);
+        resolved = this.validatePublishedEnvironment(curated, environment, args.provider);
       }
-      if (envState.archived) {
-        throw new Error(`environment ${environment} is archived; unarchive it before starting sessions`);
-      }
-      const publishedProvider = envState.published_provider ?? envState.provider;
-      if (args.provider && args.provider !== publishedProvider) {
-        throw new Error(
-          `environment ${environment} was published for provider ${publishedProvider}, not ${args.provider}`,
-        );
-      }
-      const actualSha = sha256Hex(envState.published_script);
-      if (actualSha !== envState.published_script_sha256) {
-        throw new Error(`environment ${environment} published script sha256 mismatch`);
-      }
-      publishedScript = envState.published_script;
-      publishedSha = envState.published_script_sha256;
-      publishedRevision = envState.published_script_revision;
-      providerName = publishedProvider;
+      publishedScript = resolved.script;
+      publishedSha = resolved.sha256;
+      publishedRevision = resolved.revision;
+      providerName = resolved.provider;
     }
     const provider = this.providers.get(providerName);
     if (!provider) throw new Error(`unknown provider: ${providerName}`);
@@ -439,6 +570,7 @@ export class Daemon {
     const bootstrapNonce = randomUUID().replace(/-/g, "").slice(0, 12);
     const bootstrapFile =
       publishedScript !== null ? makeBootstrapFile(publishedScript, bootstrapNonce) : null;
+    this.notifySpend({ kind: "session", tenantId, environment, provider: providerName });
     const providerSession = await provider.createSession({
       tenant_id: tenantId,
       session_id,
@@ -782,6 +914,13 @@ export class Daemon {
     const tenantId = args.principal.tenantId;
     await this.entitlementGate.assertEntitled(args.principal);
     const name = validateEnvironmentName(args.environment);
+    // Curated slugs are operator-owned (ENC-806): a tenant principal gets
+    // the same unknown-environment answer as any other cross-tenant miss,
+    // before any registry upsert or VM spend, so tenants cannot shadow a
+    // curated name. Operator principals create those slugs normally.
+    if (isTenantPrincipal(args.principal) && isCuratedEnvironmentSlug(name)) {
+      throw new Error(`unknown environment ${name}`);
+    }
     const existingEnv = this.store.getEnvironment(tenantId, name);
     if (existingEnv && args.provider && args.provider !== existingEnv.provider) {
       throw new Error(
@@ -811,6 +950,7 @@ export class Daemon {
     }
 
     const session_id = randomUUID();
+    this.notifySpend({ kind: "setup", tenantId, environment: name, provider: providerName });
     const providerSession = await provider.createSession({
       tenant_id: tenantId,
       session_id,
@@ -934,6 +1074,10 @@ export class Daemon {
    * returns promptly. Verification destroys the VM in finally on every
    * outcome and emits either `env.published` or `env.publish_failed` once,
    * waking the driver through the WakeEngine.
+   *
+   * Owner-tenant only (ENC-806): the setup session and fold resolve
+   * under the acting tenant only and never resolve the curated
+   * read/run fallback, so publish stays with the environment owner.
    */
   async publishEnvironment(sessionId: string, principal: Principal): Promise<{
     environment: string;
@@ -1123,6 +1267,7 @@ export class Daemon {
         return;
       }
 
+      this.notifySpend({ kind: "verify", tenantId, environment: name, provider: providerName });
       verifySession = await provider.createSession({
         tenant_id: tenantId,
         session_id: verifySessionId,
@@ -1300,6 +1445,8 @@ export class Daemon {
     expected: { script_revision?: number; script_sha256?: string } | undefined,
     principal: Principal,
   ): Promise<SessionEvent> {
+    // Decisions are owner-tenant only (ENC-806): fold the acting tenant
+    // only and never resolve the curated read/run fallback here.
     const tenantId = principal.tenantId;
     const envState = this.store.foldEnvironmentState(tenantId, name);
     if (!envState) throw new Error(`unknown environment ${name}`);
@@ -1389,17 +1536,37 @@ export class Daemon {
     // The available-name catalog is operator-global daemon configuration
     // (ENC-804 route audit): owner break-glass sees the full catalog,
     // tenant principals see their own bindings only (folded per tenant).
-    if (state) state.vault_secret_names = isOperatorPrincipal(principal) ? this.listVaultSecretNames() : [];
-    return state;
+    if (state) {
+      state.vault_secret_names = isOperatorPrincipal(principal) ? this.listVaultSecretNames() : [];
+      return state;
+    }
+    // No own environment of this name: a tenant principal may still read
+    // a published curated environment (ENC-806). Anything else is null,
+    // and the dashboard answers its standard unknown-environment 404.
+    return this.curatedEnvironmentFor(name, principal);
   }
 
   listEnvironmentStates(principal: Principal): EnvironmentState[] {
     const tenantId = principal.tenantId;
     const names = isOperatorPrincipal(principal) ? this.listVaultSecretNames() : [];
-    return this.store.listEnvironmentStates(tenantId).map((s) => {
+    const own = this.store.listEnvironmentStates(tenantId).map((s) => {
       s.vault_secret_names = names;
       return s;
     });
+    if (!isTenantPrincipal(principal)) return own;
+    // Curated views follow own states, deduped by name: a slug the
+    // tenant has under their own tenant stays their own entry only.
+    const seen = new Set(own.map((s) => s.name));
+    const out = [...own];
+    for (const { slug } of CURATED_ENVIRONMENTS) {
+      if (seen.has(slug)) continue;
+      const view = this.curatedEnvironmentFor(slug, principal);
+      if (view) {
+        out.push(view);
+        seen.add(slug);
+      }
+    }
+    return out;
   }
 
   // ---- vault (GitHub App auth plan, 2026-12-06) ----
@@ -1594,6 +1761,10 @@ export class Daemon {
     const record = this.store.getSessionRecord(tenantId, resolved.session_id);
     if (!record) throw new VaultAuthError("session credential is invalid or revoked");
     const environment = record.environment ?? "default";
+    // Session-tenant keying (ENC-806): bindings fold under the running
+    // session's tenant only, never the environment owner's, so a tenant
+    // session replaying a curated environment cannot pull operator-bound
+    // secrets through the operator fold.
     const envState = this.store.foldEnvironmentState(tenantId, environment);
     const bound = envState?.vault_secrets ?? [];
 
@@ -1665,7 +1836,11 @@ export class Daemon {
     return minter.mintRepoToken(repository);
   }
 
-  /** Publish an approved environment from the dashboard, bound to expected revision + sha256. */
+  /**
+   * Publish an approved environment from the dashboard, bound to expected revision + sha256.
+   * Owner-tenant only (ENC-806): folds the acting tenant only and never
+   * resolves the curated read/run fallback.
+   */
   async publishEnvironmentFromDashboard(
     name: string,
     expected: { script_revision?: number; script_sha256?: string } | undefined,
@@ -1705,7 +1880,11 @@ export class Daemon {
     return await this.publishEnvironment(envState.setup_session_id, principal);
   }
 
-  /** Archive or unarchive a named environment via an append-only env.* event. */
+  /**
+   * Archive or unarchive a named environment via an append-only env.* event.
+   * Owner-tenant only (ENC-806): folds the acting tenant only and never
+   * resolves the curated read/run fallback.
+   */
   async setEnvironmentArchived(name: string, archived: boolean, principal: Principal): Promise<SessionEvent> {
     const tenantId = principal.tenantId;
     if (name === "default") {

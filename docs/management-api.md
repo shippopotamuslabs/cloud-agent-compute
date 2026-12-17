@@ -206,6 +206,8 @@ Appends an intent note to the session log. Body:
 200 with the complete list of the caller's environments in creation
 order. Each element is the full folded environment state plus
 `session_count`, `live_session_count`, and `setup_session_live`.
+Environment state carries the additive fields `curated` (boolean),
+`display_name` (string or null), and `owner_tenant_id` (string).
 Errors: 401.
 
 #### GET /api/environments/:name
@@ -214,6 +216,30 @@ Errors: 401.
 element. Errors: 401; 404 `{"error": "unknown environment"}` for an
 unknown name or another tenant's environment, byte-identical either
 way.
+
+#### Curated environments
+
+Two operator-published environments are curated: every tenant may
+read them and start sessions from them. The curated slugs are
+`python-documents-data` (display name `Python (documents & data)`)
+and `node-typescript` (display name `Node / TypeScript`).
+
+For a tenant caller, curated entries appear in `GET
+/api/environments` after the caller's own environments and answer
+`GET /api/environments/:name` when the operator fold is published
+and not archived. A curated entry carries `curated: true`,
+`display_name`, and `owner_tenant_id` set to the operator tenant,
+and its `vault_secrets` and `vault_secret_names` are empty. Own
+environments carry `curated: false` and `display_name: null`.
+
+Curated visibility is read and run only. Approve, reject, publish,
+archive, and unarchive attempts on a curated name answer the same
+404 `unknown environment` error as a name that does not exist, and
+append no event under any tenant. Every other operator environment,
+including the published Enclave environment and any operator draft,
+pending, or archived curated state, stays invisible to tenants:
+reads answer the standard 404 and modify attempts answer the same
+404 as a nonexistent name.
 
 #### POST /api/environments/:name/approve
 

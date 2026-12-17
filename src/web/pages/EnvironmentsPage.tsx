@@ -232,9 +232,10 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
                   <div className="env-card-head">
                     <div className="env-card-title">
                       <a className="tool" href={`/environments/${encodeURIComponent(env.name)}`}>
-                        {env.name}
+                        {env.curated && env.display_name ? env.display_name : env.name}
                       </a>
                       <StatusBadge status={env.status} />
+                      {env.curated && <span className="tag">Curated</span>}
                       {env.archived && <span className="tag tag-archived">Archived</span>}
                       <span className="meta">
                         {metaParts.filter(Boolean).join(" · ")}
