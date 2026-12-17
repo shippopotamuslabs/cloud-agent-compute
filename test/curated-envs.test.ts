@@ -445,3 +445,43 @@ test("curated806: own and operator flows still work, tenant replays curated env,
     await cleanupTestHarness(h);
   }
 });
+
+test("curated806: tenant-kind principal for the owner tenant can setup_start a curated slug; other tenants stay rejected", { timeout: 120_000 }, async () => {
+  const h = await makeHarness();
+  // The operator signed in as themselves via Firebase / a per-user MCP
+  // token is a tenant-kind principal whose tenantId is the daemon's
+  // operator tenant. That identity owns the operator tenant, so the
+  // curated-slug reservation must not reject it: it is exactly who
+  // creates and publishes the curated environments.
+  const ownerTenantPrincipal = tenantPrincipal(OWNER);
+  let setupSessionId: string | null = null;
+  try {
+    const setup = await h.daemon.startSetupSession({ environment: PY_SLUG, principal: ownerTenantPrincipal });
+    setupSessionId = setup.session_id;
+    assert.equal(setup.environment, PY_SLUG);
+    assert.ok(h.daemon.store.getEnvironment(OWNER, PY_SLUG), "registry row created under the owner tenant");
+
+    // Owner-tenant reads resolve through the own fold, not the curated
+    // fallback: no curated annotation and no duplicate list entry.
+    const ownState = h.daemon.getEnvironmentState(PY_SLUG, ownerTenantPrincipal);
+    assert.ok(ownState, "owner tenant reads its own curated slug state");
+    assert.equal(ownState.curated, false);
+    assert.equal(ownState.owner_tenant_id, OWNER);
+    const listed = h.daemon.listEnvironmentStates(ownerTenantPrincipal).filter((e) => e.name === PY_SLUG);
+    assert.equal(listed.length, 1, "owner tenant lists the slug exactly once (own entry)");
+
+    // A different tenant principal is still rejected with the same
+    // unknown-environment error and creates no registry row.
+    await assert.rejects(
+      h.daemon.startSetupSession({ environment: NODE_SLUG, principal: tenantPrincipal(TENANT_A) }),
+      (err: unknown) => err instanceof Error && err.message === `unknown environment ${NODE_SLUG}`,
+      "other tenant setup_start on a curated slug rejected as unknown",
+    );
+    assert.equal(h.daemon.store.getEnvironment(TENANT_A, NODE_SLUG), null, "no registry row created for other tenant");
+  } finally {
+    if (setupSessionId) {
+      await h.daemon.stopSession(setupSessionId, ownerTenantPrincipal).catch(() => undefined);
+    }
+    await cleanupTestHarness(h);
+  }
+});
