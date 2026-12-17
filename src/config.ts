@@ -91,6 +91,7 @@ export interface CacConfigFile {
     providers?: Record<string, number>;
   };
   storage?: StorageBudgetOptions;
+  telemetry?: { endpoint?: string; username?: string; password?: string; exportIntervalMs?: number };
   gcp?: {
     secretManagerProjectId?: string;
     serviceAccountEmail?: string;
@@ -211,6 +212,7 @@ export interface CacConfig {
    * they print unmasked.
    */
   storage: StorageBudgetOptions;
+  telemetry: { endpoint?: string; username?: string; password?: string; exportIntervalMs: number };
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -449,6 +451,17 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
           : undefined,
       maxEventBytes:
         s.maxEventBytes !== undefined ? parsePositiveBytes(s.maxEventBytes, "storage.maxEventBytes") : undefined,
+    };
+  }
+
+  if (raw.telemetry !== undefined) {
+    if (!isRecord(raw.telemetry)) throw new Error("config error: telemetry must be an object");
+    const t = raw.telemetry;
+    out.telemetry = {
+      endpoint: optionalString(t, "endpoint", "telemetry"),
+      username: optionalString(t, "username", "telemetry"),
+      password: optionalString(t, "password", "telemetry"),
+      exportIntervalMs: t.exportIntervalMs !== undefined ? parseTimeoutMs(t.exportIntervalMs, "telemetry.exportIntervalMs") : undefined,
     };
   }
 
@@ -755,6 +768,11 @@ export function loadConfig(opts?: {
       ? parsePositiveBytes(env.CAC_MAX_EVENT_BYTES, "CAC_MAX_EVENT_BYTES")
       : file.storage?.maxEventBytes;
 
+  const telemetryExportIntervalMs =
+    env.CAC_OTLP_EXPORT_INTERVAL_MS !== undefined && env.CAC_OTLP_EXPORT_INTERVAL_MS !== ""
+      ? parseTimeoutMs(env.CAC_OTLP_EXPORT_INTERVAL_MS, "CAC_OTLP_EXPORT_INTERVAL_MS")
+      : (file.telemetry?.exportIntervalMs ?? 30_000);
+
   return {
     configFile,
     dataDir: nonEmpty(env.CAC_DATA_DIR) ?? file.dataDir ?? join(cwd, ".data"),
@@ -834,6 +852,12 @@ export function loadConfig(opts?: {
     storage: {
       tenantEventBudgetBytes,
       maxEventBytes,
+    },
+    telemetry: {
+      endpoint: nonEmpty(env.CAC_OTLP_ENDPOINT) ?? file.telemetry?.endpoint,
+      username: nonEmpty(env.CAC_OTLP_USERNAME) ?? file.telemetry?.username,
+      password: nonEmpty(env.CAC_OTLP_PASSWORD) ?? file.telemetry?.password,
+      exportIntervalMs: telemetryExportIntervalMs,
     },
     entitlement: {
       url: nonEmpty(env.CAC_ENTITLEMENT_URL) ?? file.entitlement?.url,
@@ -927,6 +951,12 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
     storage: {
       tenantEventBudgetBytes: cfg.storage.tenantEventBudgetBytes ?? null,
       maxEventBytes: cfg.storage.maxEventBytes ?? null,
+    },
+    telemetry: {
+      endpoint: cfg.telemetry.endpoint ?? null,
+      username: cfg.telemetry.username ?? null,
+      password: maskSecret(cfg.telemetry.password),
+      exportIntervalMs: cfg.telemetry.exportIntervalMs,
     },
     entitlement: {
       url: cfg.entitlement.url ?? null,

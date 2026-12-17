@@ -49,6 +49,7 @@ export interface SessionAgentOptions {
   keepalivePollSeconds?: number;
   /** Optional callback invoked after background keepalive flushes newly exited processes. */
   onBackgroundProcessesUpdated?: () => void;
+  onToolFinished?: (info: { tool: string; durationMs: number; ok: boolean }) => void;
 }
 
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -73,6 +74,7 @@ export class SessionAgent {
   private keepaliveSliceMs: number;
   private keepalivePollSeconds: number;
   private onBackgroundProcessesUpdated?: () => void;
+  private onToolFinished?: SessionAgentOptions["onToolFinished"];
   private keepaliveCtrl: AbortController | null = null;
   private keepalivePromise: Promise<void> | null = null;
   private closed = false;
@@ -87,6 +89,10 @@ export class SessionAgent {
     this.keepaliveSliceMs = Math.max(1_000, opts.keepaliveSliceMs ?? DEFAULT_KEEPALIVE_SLICE_MS);
     this.keepalivePollSeconds = Math.max(1, Math.floor(opts.keepalivePollSeconds ?? DEFAULT_KEEPALIVE_POLL_SECONDS));
     this.onBackgroundProcessesUpdated = opts.onBackgroundProcessesUpdated;
+    this.onToolFinished = opts.onToolFinished;
+  }
+  private notifyToolFinished(tool: string, started: number, ok: boolean): void {
+    try { this.onToolFinished?.({ tool, durationMs: Date.now() - started, ok }); } catch { /* callback must not break tool calls */ }
   }
 
   /** Stop any active background keepalive loop (called on session.stop or daemon shutdown). */
@@ -161,6 +167,7 @@ export class SessionAgent {
         ...(exit_status !== undefined ? { exit_status } : {}),
         ...(process_id !== undefined ? { process_id } : {}),
       });
+      this.notifyToolFinished(tool, started, true);
       return result;
     } catch (err) {
       this.outbox.emit("tool_call.finished", {
@@ -169,6 +176,7 @@ export class SessionAgent {
         duration_ms: Date.now() - started,
         error: err instanceof Error ? err.message : String(err),
       });
+      this.notifyToolFinished(tool, started, false);
       throw err;
     }
   }
