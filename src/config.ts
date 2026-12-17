@@ -54,6 +54,10 @@ export interface CacConfigFile {
     dashboardPassword?: string;
     dashboardPasswordHash?: string;
     mcpPassword?: string;
+    assertionSecret?: string;
+    assertionSecretPrevious?: string;
+    assertionKid?: string;
+    assertionKidPrevious?: string;
   };
   wake?: {
     webhookUrl?: string;
@@ -140,6 +144,11 @@ export interface CacConfig {
     dashboardPassword?: string;
     dashboardPasswordHash?: string;
     mcpPassword?: string;
+    /** Gateway tenant assertion keyring (ENC-1031): HMAC secrets stay secret; kids are public identifiers. */
+    assertionSecret?: string;
+    assertionSecretPrevious?: string;
+    assertionKid: string;
+    assertionKidPrevious: string;
   };
   wake: {
     webhookUrl?: string;
@@ -344,6 +353,10 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
       dashboardPassword: optionalString(h, "dashboardPassword", "http"),
       dashboardPasswordHash: optionalString(h, "dashboardPasswordHash", "http"),
       mcpPassword: optionalString(h, "mcpPassword", "http"),
+      assertionSecret: optionalString(h, "assertionSecret", "http"),
+      assertionSecretPrevious: optionalString(h, "assertionSecretPrevious", "http"),
+      assertionKid: optionalString(h, "assertionKid", "http"),
+      assertionKidPrevious: optionalString(h, "assertionKidPrevious", "http"),
     };
   }
 
@@ -608,6 +621,16 @@ export function loadConfig(opts?: {
   const mcpPassword =
     resolveEnvWithDeprecation(env, "CAC_MCP_PASSWORD", "CAC_MCP_TOKEN", warn) ?? file.http?.mcpPassword;
 
+  // Gateway tenant assertion keyring (ENC-1031). Kids default to the
+  // gateway's own defaults (CAC_ASSERTION_KID=k1, _PREVIOUS=k0) so the
+  // two sides agree unless an operator renames on both.
+  const assertionSecret = nonEmpty(env.CAC_ASSERTION_SECRET) ?? file.http?.assertionSecret;
+  const assertionSecretPrevious =
+    nonEmpty(env.CAC_ASSERTION_SECRET_PREVIOUS) ?? file.http?.assertionSecretPrevious;
+  const assertionKid = nonEmpty(env.CAC_ASSERTION_KID) ?? file.http?.assertionKid ?? "k1";
+  const assertionKidPrevious =
+    nonEmpty(env.CAC_ASSERTION_KID_PREVIOUS) ?? file.http?.assertionKidPrevious ?? "k0";
+
   const port =
     env.CAC_DASHBOARD_PORT !== undefined && env.CAC_DASHBOARD_PORT !== ""
       ? parsePort(env.CAC_DASHBOARD_PORT, "CAC_DASHBOARD_PORT")
@@ -780,6 +803,10 @@ export function loadConfig(opts?: {
       dashboardPassword,
       dashboardPasswordHash,
       mcpPassword,
+      assertionSecret,
+      assertionSecretPrevious,
+      assertionKid,
+      assertionKidPrevious,
     },
     wake: {
       webhookUrl: nonEmpty(env.CAC_WAKE_WEBHOOK_URL) ?? file.wake?.webhookUrl,
@@ -865,6 +892,10 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
       dashboardPassword: maskSecret(cfg.http.dashboardPassword),
       dashboardPasswordHash: cfg.http.dashboardPasswordHash ? "set" : null,
       mcpPassword: maskSecret(cfg.http.mcpPassword),
+      assertionSecret: maskSecret(cfg.http.assertionSecret),
+      assertionSecretPrevious: maskSecret(cfg.http.assertionSecretPrevious),
+      assertionKid: cfg.http.assertionKid,
+      assertionKidPrevious: cfg.http.assertionKidPrevious,
     },
     wake: {
       webhookUrl: cfg.wake.webhookUrl ?? null,

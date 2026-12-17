@@ -15,16 +15,43 @@
 // stay separate from the dashboard credential: the dashboard credential
 // can only look, an MCP credential can drive. Constant-time comparison
 // for the legacy bearer, and a rejection logs shapes only, never values.
+//
+// Gateway assertions (ENC-1031): when the legacy bearer succeeds AND an
+// `x-cac-tenant-assertion` header is present, the call is a
+// gateway-forwarded call. The assertion verifies through the injected
+// verifier and the call acts as the asserted tenant; any verification
+// failure refuses the call before a tool runs and logs a security
+// event. The legacy bearer with no assertion keeps the break-glass
+// behavior above (the owner's direct path). An assertion presented
+// without the legacy bearer is never consulted: it falls through to
+// (b)/(c) and the refusal logs a security event.
 
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { McpServer } from "./mcp.js";
-import type { Principal } from "./principal.js";
+import { tenantPrincipal, type Principal } from "./principal.js";
+import {
+  CAC_ASSERTION_HEADER_NAME,
+  type TenantAssertionVerifier,
+} from "./tenant-assertion.js";
 import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
 
 export interface McpHttpAuthOptions {
   /** Per-user token resolution (ENC-803): presented bearer -> tenant principal, or null. */
   resolveTokenPrincipal?: (presented: string) => Principal | null;
+  /**
+   * Gateway tenant assertion verification (ENC-1031). Consulted only
+   * after the legacy bearer succeeds and an assertion header is
+   * present. Absent when no assertion secret is configured: a
+   * presented assertion then fails closed.
+   */
+  verifyTenantAssertion?: TenantAssertionVerifier;
+}
+
+function presentedAssertion(req: IncomingMessage): string | null {
+  const raw = req.headers[CAC_ASSERTION_HEADER_NAME];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return typeof value === "string" && value.length > 0 ? value : null;
 }
 
 function presentedBearer(req: IncomingMessage): string | null {
@@ -64,13 +91,52 @@ export async function handleMcpHttpRequest(
   // token -> its tenant principal. The resolver digests the presented value
   // and stamps last_used_at on a hit; it never logs the value.
   let actingPrincipal: Principal | null = null;
+  const assertion = presentedAssertion(req);
   if (token && bearerMatches(req, token)) {
-    actingPrincipal = mcp.defaultPrincipal();
+    if (assertion !== null) {
+      // Gateway-forwarded call (ENC-1031): the service credential is
+      // valid, so the assertion decides the tenant, or the call is
+      // refused here, before any tool executes. Fail closed when the
+      // daemon has no assertion keyring configured.
+      if (!authOptions?.verifyTenantAssertion) {
+        process.stderr.write(
+          "[cac] mcp security: assertion_unconfigured (tenant assertion presented, no assertion secret configured)\n",
+        );
+        if (throttle) await sleep(throttle.recordFailure(clientKey(req, "mcp")));
+        sendJson(res, 401, { error: "assertion_unconfigured" });
+        return;
+      }
+      const verified = authOptions.verifyTenantAssertion(assertion);
+      if (!verified.ok) {
+        process.stderr.write(
+          `[cac] mcp security: assertion_${verified.code} (gateway tenant assertion refused)\n`,
+        );
+        if (throttle) await sleep(throttle.recordFailure(clientKey(req, "mcp")));
+        sendJson(res, 401, { error: `assertion_${verified.code}` });
+        return;
+      }
+      actingPrincipal = tenantPrincipal(verified.tenantUid);
+      // Audit: a gateway-forwarded call carries both identities, the
+      // service credential that transported it and the asserted tenant
+      // it acts as.
+      process.stderr.write(
+        `[cac] mcp gateway call: service=legacy-bearer tenant=${verified.tenantUid} jti=${verified.jti}\n`,
+      );
+    } else {
+      actingPrincipal = mcp.defaultPrincipal();
+    }
   } else if (authOptions?.resolveTokenPrincipal) {
     const presented = presentedBearer(req);
     if (presented) actingPrincipal = authOptions.resolveTokenPrincipal(presented);
   }
   if (!actingPrincipal) {
+    // An assertion that reached this point arrived without the service
+    // credential: it was never consulted and carries no authority.
+    if (assertion !== null) {
+      process.stderr.write(
+        "[cac] mcp security: assertion_without_service_credential (tenant assertion presented, service credential invalid or absent)\n",
+      );
+    }
     // Log only the PRESENTED header's shape; the expected credential's
     // fingerprint would be an offline brute-force oracle (audit F5).
     const fp = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 8);
@@ -111,9 +177,11 @@ export async function handleMcpHttpRequest(
     return;
   }
 
-  // Legacy bearer success acts as the owner break-glass principal;
-  // per-user token success acts as the token owner's tenant principal.
-  // Firebase ID tokens are accepted on neither path and never reach here.
+  // Legacy bearer success with no assertion acts as the owner
+  // break-glass principal; with a verified assertion it acts as the
+  // asserted tenant; per-user token success acts as the token owner's
+  // tenant principal. Firebase ID tokens are accepted on no path and
+  // never reach here.
   const out = await mcp.handleJsonRpc(
     parsed as Parameters<McpServer["handleJsonRpc"]>[0],
     actingPrincipal,

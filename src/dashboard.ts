@@ -73,6 +73,11 @@ import {
   type FirebaseIdTokenVerifierLike,
 } from "./firebase-auth.js";
 import { isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
+import {
+  createTenantAssertionVerifier,
+  type AssertionKeyring,
+  type TenantAssertionVerifier,
+} from "./tenant-assertion.js";
 import { handleDashboardMcpTokens } from "./dashboard-mcp-tokens.js";
 import { handleDashboardGitHub } from "./dashboard-github.js";
 import { handleDashboardAdmin } from "./dashboard-admin.js";
@@ -116,6 +121,13 @@ export interface DashboardOptions {
   mcp?: {
     server: McpServer;
     token?: string;
+    /**
+     * Gateway tenant assertion keyring (ENC-1031). When set, an
+     * `x-cac-tenant-assertion` header presented with the legacy bearer
+     * verifies against it and the call acts as the asserted tenant.
+     * When unset, a presented assertion fails closed.
+     */
+    assertionKeyring?: AssertionKeyring | null;
   };
   /** Broker label shown on the System page (e.g. "cloudflare-queues" or "local"). */
   brokerLabel?: string;
@@ -212,6 +224,11 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     throw new Error("dashboard requires a credential (legacy token or passwordHash)");
   }
   const throttle = new AuthThrottle();
+  // Gateway assertion verifier (ENC-1031): one instance per dashboard
+  // mount, so its replay cache spans every request this process serves.
+  const assertionVerifier: TenantAssertionVerifier | undefined = opts.mcp?.assertionKeyring
+    ? createTenantAssertionVerifier(opts.mcp.assertionKeyring)
+    : undefined;
   const hashMode = !!opts.passwordHash;
   /**
    * Cookie sessions: session id -> bound principal + expiry epoch ms.
@@ -415,6 +432,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         // case is a missing mount.
         await handleMcpHttpRequest(opts.mcp.server, opts.mcp.token ?? null, req, res, throttle, {
           resolveTokenPrincipal: (presented) => daemon.resolveMcpTokenPrincipal(presented),
+          verifyTenantAssertion: assertionVerifier,
         });
         return;
       }
