@@ -377,15 +377,17 @@ test("management contract805: documented GETs match the fixture; account carries
     assert.equal(otherTenant.text, madeUp.text, "cross-tenant 404 is byte-identical to unknown id");
     assertErrorShape(otherTenant.body, "other tenant session");
 
-    // 404: tenant /api/system and the reserved /api/usage path.
+    // 404: tenant /api/system. Usage (ENC-810, additive v1): own-tenant
+    // totals; the sess-a stop above settled one local record.
     const system = await call(h, "GET", "/api/system", { headers: h.asA });
     const unknownRoute = await call(h, "GET", "/api/definitely-not-a-route-805", { headers: h.asA });
     assert.equal(system.status, 404);
     assert.equal(system.text, unknownRoute.text, "tenant system answer matches unknown route");
     const usage = await call(h, "GET", "/api/usage", { headers: h.asA });
-    assert.equal(usage.status, 404);
-    assert.equal(usage.text, unknownRoute.text, "v1 usage answers the standard 404");
-    assertErrorShape(usage.body, "usage");
+    assert.equal(usage.status, 200);
+    assertStructural(fixture["GET /api/usage"], usage.body, "GET /api/usage");
+    assert.equal(usage.body.tenantId, TENANT_A);
+    assert.equal(usage.body.totals.sessions, 1);
 
     // 405: session creation through this API has no surface.
     const createAttempt = await call(h, "POST", "/api/sessions", { headers: json, body: { environment: "default" } });

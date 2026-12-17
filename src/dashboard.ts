@@ -750,6 +750,24 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           sendJson(res, 200, await daemon.getAccount(principal));
           return;
         }
+        // ---- usage (ENC-810): metering totals for the caller's tenant only.
+        // The tenant comes from the principal; any tenantId query param is
+        // ignored. Period params: from/to ISO timestamps, [from, to). ----
+        if (req.method === "GET" && path === "/api/usage") {
+          try {
+            sendJson(
+              res,
+              200,
+              daemon.getUsage(principal, {
+                from: url.searchParams.get("from") ?? undefined,
+                to: url.searchParams.get("to") ?? undefined,
+              }),
+            );
+          } catch (err) {
+            sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+          }
+          return;
+        }
         if (req.method === "GET" && path === "/api/sessions") {
           sendJson(res, 200, daemon.listSessionStates(principal).map((s) => sessionSummary(s, daemon, principal)));
           return;

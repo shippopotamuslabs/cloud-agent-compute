@@ -12,6 +12,7 @@ import { startDashboard, type RunningDashboard } from "../../src/dashboard.js";
 import { hashPassword } from "../../src/password.js";
 import { EntitlementGate, type EntitlementClient } from "../../src/entitlement.js";
 import { ownerBreakglassPrincipal, type Principal } from "../../src/principal.js";
+import type { RateCard } from "../../src/metering.js";
 import type { SecretManagerLike } from "../../src/secret-manager.js";
 import {
   TEST_OWNER_TENANT,
@@ -53,6 +54,8 @@ export interface TestHarnessOptions {
   secretManager?: SecretManagerLike;
   /** ENC-808 GitHub App minting config for the daemon under test. */
   github?: DaemonOptions["github"];
+  /** ENC-810 rate card for the daemon under test. */
+  rateCard?: RateCard;
   fetchJwks?: Parameters<typeof makeTestVerifier>[0];
 }
 
@@ -76,6 +79,7 @@ export async function makeTestHarness(opts: TestHarnessOptions): Promise<TestDas
     ...(opts.spendObserver ? { spendObserver: opts.spendObserver } : {}),
     ...(opts.secretManager ? { secretManager: opts.secretManager } : {}),
     ...(opts.github ? { github: opts.github } : {}),
+    ...(opts.rateCard ? { rateCard: opts.rateCard } : {}),
   });
   daemon.start();
   const dash = await startDashboard(daemon, {
