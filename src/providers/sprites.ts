@@ -330,40 +330,61 @@ export function spriteNameFor(spec: SessionSpec): string {
   return spec.purpose === "verify" ? `cac-${segment}-verify-${unique}` : `cac-${segment}-${unique}`;
 }
 
+/** New-scheme tenant segment: readable part (<=8 chars) + "-<hash16>". */
+function isNewTenantSegment(segment: string): boolean {
+  if (!/-([a-f0-9]{16})$/.test(segment)) return false;
+  const readable = segment.slice(0, -17);
+  return (
+    readable.length >= 1 &&
+    readable.length <= 8 &&
+    /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(readable)
+  );
+}
+
+/** Legacy tenant segment (sanitized tenant id, at most 16 chars). */
+function isLegacyTenantSegment(segment: string): boolean {
+  return (
+    segment.length <= 16 &&
+    /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(segment) &&
+    !segment.includes("--")
+  );
+}
+
 /**
  * Parse a session-scheme sprite name into its tenant segment, accepting
  * both the ENC-809 scheme (`cac-<seg>-<unique16>`, seg = readable-hash16)
  * and the legacy scheme (`cac-<sanitized>-<unique16>`). Verify-scheme
  * names (`...-verify-<unique16>`) are excluded: they are owned by the
  * boot sweep, never by the session reconciler.
+ *
+ * Verify exclusion is segment-shape reasoning, not a bare suffix match:
+ * the segment (name minus `cac-` and the trailing `-<unique16>`) counts
+ * as verify-scheme only when stripping a trailing `-verify` leaves a
+ * valid tenant segment AND the unstripped segment is not itself a valid
+ * session segment. When both parses are valid the name is genuinely
+ * ambiguous (e.g. `cac-acme-verify-<unique16>` is a legacy session sprite
+ * for tenant `acme-verify` and a legacy verify sprite for tenant
+ * `acme`); the session parse wins. That is safe because identity is
+ * settled downstream by exact registry-ref attribution, and an active
+ * publish's verify ref is protected by the reconciler's live set.
  */
 export function parseSessionSpriteName(
   name: string,
 ): { scheme: "new" | "legacy"; segment: string } | null {
   if (!name.startsWith("cac-")) return null;
-  if (/-verify-[a-f0-9]{16}$/.test(name)) return null;
   if (!/-[a-f0-9]{16}$/.test(name)) return null;
   const segment = name.slice(4, name.length - 17);
   if (!segment) return null;
-  // New scheme: segment ends in "-<hash16>" behind a readable part of at
-  // most 8 chars (the readable part itself may contain single hyphens).
-  if (/-([a-f0-9]{16})$/.test(segment)) {
-    const readable = segment.slice(0, -17);
-    if (
-      readable.length >= 1 &&
-      readable.length <= 8 &&
-      /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(readable)
-    ) {
-      return { scheme: "new", segment };
-    }
+  if (segment.endsWith("-verify")) {
+    const stripped = segment.slice(0, -"-verify".length);
+    const strippedIsTenant =
+      isNewTenantSegment(stripped) || isLegacyTenantSegment(stripped);
+    const unstrippedIsSession =
+      isNewTenantSegment(segment) || isLegacyTenantSegment(segment);
+    if (strippedIsTenant && !unstrippedIsSession) return null;
   }
-  if (
-    segment.length <= 16 &&
-    /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(segment) &&
-    !segment.includes("--")
-  ) {
-    return { scheme: "legacy", segment };
-  }
+  if (isNewTenantSegment(segment)) return { scheme: "new", segment };
+  if (isLegacyTenantSegment(segment)) return { scheme: "legacy", segment };
   return null;
 }
 

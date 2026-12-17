@@ -275,11 +275,54 @@ test("parseSessionSpriteName accepts new and legacy session names, excludes veri
     purpose: "verify",
   });
   assert.equal(parseSessionSpriteName(freshVerify), null);
-  assert.equal(parseSessionSpriteName("cac-sean-verify-1111222233334444"), null);
+  // Ambiguous legacy name: `cac-sean-verify-<unique16>` is also the legacy
+  // session shape for a tenant whose segment is `sean-verify`, so the
+  // session parse wins (see parseSessionSpriteName). The reconciler still
+  // leaves it alone unless a tenant/registry row claims that exact segment.
+  assert.deepEqual(parseSessionSpriteName("cac-sean-verify-1111222233334444"), {
+    scheme: "legacy",
+    segment: "sean-verify",
+  });
   // Foreign and malformed names.
   assert.equal(parseSessionSpriteName("other-app-x"), null);
   assert.equal(parseSessionSpriteName("cac-sean-short"), null);
   assert.equal(parseSessionSpriteName("cac-sean-111122223333444"), null);
+});
+
+test("legacy session sprite for a -verify tenant is listed; new-scheme verify name is not", { timeout: 30_000 }, async () => {
+  const sid = "12345678-abcd-4abc-8abc-0123456789ab";
+  // Legacy session sprite for tenant `acme-verify`: the old bare
+  // `-verify-` suffix exclusion hid this name from session listing.
+  const legacyVerifyTenant = "cac-acme-verify-1111222233334444";
+  assert.deepEqual(parseSessionSpriteName(legacyVerifyTenant), {
+    scheme: "legacy",
+    segment: "acme-verify",
+  });
+  // Tenant `acme` NEW-scheme verify name stays excluded: stripping
+  // `-verify` leaves a valid new-scheme segment and the unstripped
+  // segment is not a valid session segment.
+  const newVerify = spriteNameFor({
+    tenant_id: "acme",
+    session_id: sid,
+    environment: "default",
+    project: "x",
+    purpose: "verify",
+  });
+  assert.equal(parseSessionSpriteName(newVerify), null);
+  const names = [legacyVerifyTenant, newVerify];
+  const server: Server = createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ sprites: names.map((name) => ({ name })), org: { name: "test-org" } }));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const p = new SpritesProvider({ token: "test-token", baseUrl: `http://127.0.0.1:${port}` });
+    const sessions = (await p.listSessionSprites!()).map((s) => s.provider_ref);
+    assert.deepEqual(sessions, [legacyVerifyTenant], "only the legacy session sprite is listed");
+  } finally {
+    server.close();
+  }
 });
 
 test("listVerificationVms matches new and legacy prefixes for the tenant only (cross-tenant negative)", { timeout: 30_000 }, async () => {

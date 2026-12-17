@@ -657,6 +657,76 @@ test("disabled reaper makes zero list calls and leaves sprites untouched", { tim
   });
 });
 
+test("legacy session sprite for a -verify tenant is reaped when dead", { timeout: 30_000 }, async () => {
+  await withMockAndDir(async ({ mock, dataDir }) => {
+    const settlements: DeadSessionSettlement[] = [];
+    const name = "cac-acme-verify-1111222233334444";
+    mock.live.add(name);
+    const daemon = makeDaemon(dataDir, mock, {
+      graceMs: 0,
+      now: () => 1_700_000_000_000,
+      tenantId: "acme-verify",
+      onDeadSessionSettled: (s) => {
+        settlements.push(s);
+      },
+    });
+    try {
+      const r = await daemon.reconcileSpritesOnce();
+      assert.equal(r.reaped, 1, "legacy -verify-tenant sprite is listed and reaped");
+      assert.equal(mock.live.has(name), false);
+      assert.equal(settlements.length, 1);
+      assert.equal(settlements[0].tenantId, "acme-verify");
+      assert.equal(settlements[0].sessionId, null);
+      assert.equal(settlements[0].reason, "orphaned-sprite");
+      assert.equal(settlements[0].providerRef, name);
+    } finally {
+      await daemon.shutdown();
+    }
+  });
+});
+
+test("ambiguous legacy name with an active publish verify ref is not reaped (live-set protection)", { timeout: 30_000 }, async () => {
+  await withMockAndDir(async ({ mock, dataDir }) => {
+    const settlements: DeadSessionSettlement[] = [];
+    // Ambiguous: legacy session sprite for tenant `acme-verify` AND legacy
+    // verify sprite for tenant `acme`. The active publish's verify ref is
+    // in the live set, so the reconciler must not reap it.
+    const name = "cac-acme-verify-2222333344445555";
+    mock.live.add(name);
+    const daemon = makeDaemon(dataDir, mock, {
+      graceMs: 0,
+      now: () => 1_700_000_000_000,
+      tenantId: "acme-verify",
+      onDeadSessionSettled: (s) => {
+        settlements.push(s);
+      },
+    });
+    try {
+      (daemon as any).publishingEnvs.set("acme-verify", "ambig-env", {
+        tenantId: "acme-verify",
+        environment: "ambig-env",
+        setupSessionId: "setup-sid",
+        verifySessionId: "verify-sid",
+        verifyProviderRef: name,
+        abortController: new AbortController(),
+      });
+      let r = await daemon.reconcileSpritesOnce();
+      assert.deepEqual(r, { reaped: 0, candidates: 0 }, "live verify ref is protected");
+      assert.ok(mock.live.has(name));
+      assert.deepEqual(mock.deletes, []);
+      assert.equal(settlements.length, 0);
+      // Once the publish ends, the same name is an ordinary dead orphan.
+      (daemon as any).publishingEnvs.delete("acme-verify", "ambig-env");
+      r = await daemon.reconcileSpritesOnce();
+      assert.equal(r.reaped, 1);
+      assert.equal(mock.live.has(name), false);
+      assert.equal(settlements.length, 1);
+    } finally {
+      await daemon.shutdown();
+    }
+  });
+});
+
 test("overlap guard: concurrent ticks share one in-flight run", { timeout: 30_000 }, async () => {
   await withMockAndDir(async ({ mock, dataDir }) => {
     const name = nameFor("sean", "cccccccc-dddd-4eee-8fff-111122223333");
