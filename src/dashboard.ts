@@ -63,6 +63,7 @@ import {
 } from "./daemon.js";
 import type { McpServer } from "./mcp.js";
 import { handleMcpHttpRequest } from "./mcp-http.js";
+import type { Telemetry } from "./telemetry.js";
 import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
 import { verifyPassword } from "./password.js";
 import { VaultAuthError, VaultValidationError } from "./vault.js";
@@ -141,6 +142,7 @@ export interface DashboardOptions {
    * stay off /api/wake, the vault endpoints, and /mcp.
    */
   firebaseVerifier?: FirebaseIdTokenVerifierLike;
+  telemetry?: Telemetry;
 }
 
 interface DashboardSession {
@@ -433,6 +435,10 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         await handleMcpHttpRequest(opts.mcp.server, opts.mcp.token ?? null, req, res, throttle, {
           resolveTokenPrincipal: (presented) => daemon.resolveMcpTokenPrincipal(presented),
           verifyTenantAssertion: assertionVerifier,
+          ...(opts.telemetry ? { onAuthEvent: (ev: {outcome:"ok"|"refused"; auth:string; reason?:string}) => {
+            opts.telemetry!.counter("cac_mcp_requests_total", {outcome: ev.outcome, auth: ev.auth});
+            if (ev.outcome === "refused") opts.telemetry!.counter("cac_mcp_auth_refusals_total", {reason: ev.reason ?? "unauthorized"});
+          }} : {}),
         });
         return;
       }
