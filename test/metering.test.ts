@@ -334,6 +334,70 @@ test("metering810 rows keep cited card versions across a card swap; usage sums c
   }
 });
 
+test("metering810 getUsage normalizes offset/date-only/no-millis bounds to canonical ISO before the range filter", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-meter-normalize-"));
+  const daemon = makeDaemon(dataDir, CARD_V1);
+  const owner = ownerBreakglassPrincipal("meter-tenant");
+  try {
+    // One record starting exactly at 2026-12-01T00:00:00.000Z (canonical form).
+    const inserted = daemon.store.insertMeteringRecord({
+      tenantId: "meter-tenant",
+      sessionId: "sess-normalize-boundary",
+      kind: "session",
+      environment: "default",
+      provider: "local",
+      startedAt: "2026-12-01T00:00:00.000Z",
+      stoppedAt: "2026-12-01T01:00:00.000Z",
+      lifetimeMs: 3_600_000,
+      rateCardVersion: "test-v1",
+      costMicros: computeCostMicros(3_600_000, "local", CARD_V1),
+      currency: "USD",
+      source: "stop",
+      attribution: null,
+    });
+    assert.equal(inserted, true);
+
+    const canonical = daemon.getUsage(owner, { from: "2026-12-01T00:00:00.000Z", to: "2026-12-02T00:00:00.000Z" });
+    assert.equal(canonical.totals.sessions, 1, "record at exactly from is included ([from, to))");
+    assert.deepEqual(canonical.period, { from: "2026-12-01T00:00:00.000Z", to: "2026-12-02T00:00:00.000Z" });
+
+    // Offset-form from naming the same instant as the record start, plus a
+    // date-only to: selects the same row as the canonical bounds, and the
+    // echoed period is the canonical window actually queried.
+    const offset = daemon.getUsage(owner, { from: "2026-12-01T01:00:00+01:00", to: "2026-12-02" });
+    assert.equal(offset.totals.sessions, 1);
+    assert.equal(offset.totals.costMicros, canonical.totals.costMicros);
+    assert.deepEqual(offset.period, { from: "2026-12-01T00:00:00.000Z", to: "2026-12-02T00:00:00.000Z" });
+
+    // No-milliseconds from at the record start instant.
+    const noMillis = daemon.getUsage(owner, {
+      from: "2026-12-01T00:00:00Z",
+      to: "2026-12-02T00:00:00Z",
+    });
+    assert.equal(noMillis.totals.sessions, 1);
+    assert.deepEqual(noMillis.period, { from: "2026-12-01T00:00:00.000Z", to: "2026-12-02T00:00:00.000Z" });
+
+    // Bounds naming the record start as `to` exclude it, in offset and
+    // date-only form alike ([from, to), compared on parsed instants).
+    const toOffset = daemon.getUsage(owner, { from: "2026-11-30", to: "2026-12-01T01:00:00+01:00" });
+    assert.equal(toOffset.totals.sessions, 0, "record at exactly to is excluded");
+    assert.deepEqual(toOffset.period, { from: "2026-11-30T00:00:00.000Z", to: "2026-12-01T00:00:00.000Z" });
+    const toDateOnly = daemon.getUsage(owner, { from: "2026-11-30", to: "2026-12-01" });
+    assert.equal(toDateOnly.totals.sessions, 0);
+
+    // Invalid-period semantics unchanged, compared on parsed values:
+    // offset and date-only spellings of the same instant still throw.
+    assert.throws(
+      () => daemon.getUsage(owner, { from: "2026-12-01T01:00:00+01:00", to: "2026-12-01" }),
+      /invalid usage period/,
+    );
+    assert.throws(() => daemon.getUsage(owner, { from: "nope", to: "2026-12-02" }), /invalid usage period/);
+  } finally {
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("metering810 boot sweep settles orphaned verify with publish_started startedAt and publish_failed stoppedAt", { timeout: 120_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-meter-sweep-"));
   const daemon = makeDaemon(dataDir, CARD_V1);

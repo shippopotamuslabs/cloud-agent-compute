@@ -656,13 +656,21 @@ export class Daemon {
     const defaults = defaultUsagePeriod();
     const from = opts?.from ?? defaults.from;
     const to = opts?.to ?? defaults.to;
-    if (Number.isNaN(Date.parse(from)) || Number.isNaN(Date.parse(to)) || Date.parse(from) >= Date.parse(to)) {
+    const fromMs = Date.parse(from);
+    const toMs = Date.parse(to);
+    if (Number.isNaN(fromMs) || Number.isNaN(toMs) || fromMs >= toMs) {
       throw new Error("invalid usage period: from/to must be ISO timestamps with from < to");
     }
-    const { totals, byProvider } = this.store.queryUsage(principal.tenantId, from, to);
+    // The store filters started_at lexicographically and stored values are
+    // canonical toISOString() form, so normalize the bounds to that form:
+    // date-only, offset, and no-milliseconds inputs then select the window
+    // actually parsed here, and the echoed period states that window.
+    const fromIso = new Date(fromMs).toISOString();
+    const toIso = new Date(toMs).toISOString();
+    const { totals, byProvider } = this.store.queryUsage(principal.tenantId, fromIso, toIso);
     return {
       tenantId: principal.tenantId,
-      period: { from, to },
+      period: { from: fromIso, to: toIso },
       rateCardVersion: this.rateCard.version,
       currency: this.rateCard.currency,
       totals: { ...totals, minutes: totals.lifetimeMs / 60_000 },
