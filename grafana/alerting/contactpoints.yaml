@@ -1,0 +1,10 @@
+apiVersion: 1
+contactPoints:
+  - orgId: 1
+    name: cac-alerts-email
+    receivers:
+      - uid: cac-alerts-email-receiver
+        type: email
+        settings:
+          # Destination confirmed by operator at import time; replace if alerts should go elsewhere.
+          addresses: browntown.development@gmail.com
