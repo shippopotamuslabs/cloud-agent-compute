@@ -313,7 +313,7 @@ test("aborted MCP HTTP request mid-publish still finishes once with zero leaked 
     // Verification sprite name carries identifiable verify marker
     const verifyNames = [...liveSprites].filter((n) => n.includes("-verify-"));
     assert.equal(verifyNames.length, 1);
-    assert.match(verifyNames[0], /^cac-sean-verify-[a-f0-9]{16}$/);
+    assert.match(verifyNames[0], /^cac-sean-[a-f0-9]{16}-verify-[a-f0-9]{16}$/);
 
     // Duplicate call while publishing refuses and spawns no second VM
     const dupRes = await fetch(`${base}/mcp`, {
