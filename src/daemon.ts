@@ -37,6 +37,13 @@ import {
   vaultBootstrapPath,
   type VaultPullResult,
 } from "./vault.js";
+import {
+  getGitHubInstallationFor as getGitHubInstallationForTenant,
+  registerGitHubInstallation as registerGitHubInstallationForTenant,
+  unregisterGitHubInstallation as unregisterGitHubInstallationForTenant,
+  type GitHubInstallationOptions,
+  type GitHubInstallationSummary,
+} from "./github-installations.js";
 import { isLabelSafeAlias, type SecretManagerLike, type TenantCiphertext } from "./secret-manager.js";
 
 /** How long an unlocked tenant vault key stays in daemon memory (ENC-807). */
@@ -45,6 +52,8 @@ export const VAULT_DEK_TTL_MS = 15 * 60 * 1000;
 export const VAULT_CATALOG_TTL_MS = 60_000;
 /** Largest tenant ciphertext the daemon accepts (matches the request-body budget). */
 export const MAX_TENANT_CIPHERTEXT_BYTES = 16_384;
+
+export type { GitHubInstallationSummary } from "./github-installations.js";
 import {
   createMcpToken as mintMcpTokenForTenant,
   listMcpTokens as listMcpTokensForTenant,
@@ -1652,8 +1661,8 @@ export class Daemon {
     if (isOperatorPrincipal(principal) || principal.tenantId === this.tenantId) {
       return this.listVaultSecretNames();
     }
-    if (!this.secretManager) return [];
-    return this.refreshVaultCatalog(principal.tenantId);
+    const smNames = this.secretManager ? await this.refreshVaultCatalog(principal.tenantId) : [];
+    return this.tenantVaultCatalogNames(principal.tenantId, smNames);
   }
 
   /** Synchronous catalog read for env payloads: serve the cache, refresh in the background. */
@@ -1661,13 +1670,29 @@ export class Daemon {
     if (isOperatorPrincipal(principal) || principal.tenantId === this.tenantId) {
       return this.listVaultSecretNames();
     }
-    if (!this.secretManager) return [];
-    const cached = this.vaultCatalogCache.get(principal.tenantId);
-    if (!cached || cached.expiresAt <= Date.now()) {
-      void this.refreshVaultCatalog(principal.tenantId).catch(() => undefined);
-      return cached?.names ?? [];
+    let smNames: string[] = [];
+    if (this.secretManager) {
+      const cached = this.vaultCatalogCache.get(principal.tenantId);
+      if (!cached || cached.expiresAt <= Date.now()) {
+        void this.refreshVaultCatalog(principal.tenantId).catch(() => undefined);
+        smNames = cached?.names ?? [];
+      } else {
+        smNames = cached.names;
+      }
     }
-    return cached.names;
+    return this.tenantVaultCatalogNames(principal.tenantId, smNames);
+  }
+
+  /**
+   * Tenant catalog merge for the GitHub app key name (ENC-808): the
+   * name appears iff the tenant has a registered installation. Any
+   * Secret Manager entry under that name is ignored (never listed,
+   * bound, or decrypted as a tenant secret; minting owns the name).
+   */
+  private tenantVaultCatalogNames(tenantId: string, smNames: string[]): string[] {
+    const names = smNames.filter((name) => name !== GITHUB_APP_KEY_SECRET);
+    if (this.store.getGitHubInstallation(tenantId)) names.push(GITHUB_APP_KEY_SECRET);
+    return names.sort();
   }
 
   private refreshVaultCatalog(tenantId: string): Promise<string[]> {
@@ -1815,6 +1840,16 @@ export class Daemon {
         const value = this.vaultEnv[secretName];
         if (typeof value !== "string" || value === "") {
           throw new VaultValidationError(`secret ${secretName} is not set on the daemon; set it first, then bind it`);
+        }
+      } else if (secretName === GITHUB_APP_KEY_SECRET) {
+        // ENC-808 special case: for a non-operator tenant the GitHub
+        // app key name binds iff an installation is registered for
+        // that tenant. No Secret Manager entry and no DEK are
+        // involved; minting reads the operator-held app key from
+        // vaultEnv and the tenant's own installation id from the
+        // store at pull time.
+        if (!this.store.getGitHubInstallation(tenantId)) {
+          throw new VaultValidationError("no github app installation is registered for this tenant");
         }
       } else {
         if (!this.secretManager) {
@@ -1998,25 +2033,25 @@ export class Daemon {
     // including GitHub minting. Other tenant sessions decrypt their
     // own Secret Manager ciphertext in memory at pull time (ENC-807):
     // the DEK lives only in daemon memory after unlock, and plaintext
-    // appears only in this response object.
+    // appears only in this response object. The GitHub app key is the
+    // ENC-808 exception for every tenant: it mints ahead of the
+    // Secret Manager and DEK checks below (keyed by this session's
+    // own tenant), so tenant minting never requires a vault unlock
+    // and a Secret Manager entry under that name is never read.
     const operatorDelivery = tenantId === this.tenantId;
     const dek = operatorDelivery ? undefined : this.getVaultDek(tenantId);
     for (const name of bound) {
+      if (name === GITHUB_APP_KEY_SECRET) {
+        result.github_installation_token = await this.mintGitHubTokenFor(environment, record.project, result, tenantId);
+        continue;
+      }
       if (operatorDelivery) {
-        if (name === GITHUB_APP_KEY_SECRET) {
-          result.github_installation_token = await this.mintGitHubTokenFor(environment, record.project, result);
-          continue;
-        }
         const value = this.vaultEnv[name];
         if (typeof value !== "string" || value === "") {
           result.unavailable.push({ name, reason: "secret is not set on the daemon" });
           continue;
         }
         result.secrets[name] = value;
-        continue;
-      }
-      if (name === GITHUB_APP_KEY_SECRET) {
-        result.unavailable.push({ name, reason: "github app minting is not configured for tenant vault secrets" });
         continue;
       }
       if (!this.secretManager) {
@@ -2057,32 +2092,63 @@ export class Daemon {
     return result;
   }
 
-  /** Repository bound to an environment or project: explicit config binding wins, then an owner/repo-shaped project name. */
-  private resolveVaultRepository(environment: string, project: string | null): string | null {
-    const repos = this.githubOpts.environmentRepos ?? {};
-    for (const key of [environment, project ?? ""]) {
-      const slug = repos[key];
-      if (isRepositorySlug(slug)) return slug;
+  /**
+   * Repository bound to an environment or project: explicit config
+   * binding wins (operator delivery only), then an owner/repo-shaped
+   * project name. Non-operator tenants never see the operator's
+   * environmentRepos map (ENC-808): their project slug is the only
+   * repository source.
+   */
+  private resolveVaultRepository(environment: string, project: string | null, allowConfigRepos: boolean): string | null {
+    if (allowConfigRepos) {
+      const repos = this.githubOpts.environmentRepos ?? {};
+      for (const key of [environment, project ?? ""]) {
+        const slug = repos[key];
+        if (isRepositorySlug(slug)) return slug;
+      }
     }
     if (isRepositorySlug(project)) return project;
     return null;
+  }
+
+  /**
+   * The one place installation selection happens (ENC-808): the
+   * operator tenant mints under the config installation; every other
+   * tenant mints under the installation registered for that tenant
+   * in the store, keyed by the session credential's tenant.
+   */
+  private resolveGitHubInstallationId(tenantId: string): string | undefined {
+    if (tenantId === this.tenantId) return this.githubOpts.installationId;
+    return this.store.getGitHubInstallation(tenantId)?.installationId;
   }
 
   private async mintGitHubTokenFor(
     environment: string,
     project: string | null,
     result: VaultPullResult,
+    tenantId: string,
   ): Promise<VaultPullResult["github_installation_token"]> {
-    const { appId, installationId, apiUrl, fetchFn } = this.githubOpts;
+    const { appId, apiUrl, fetchFn } = this.githubOpts;
     const key = this.vaultEnv[GITHUB_APP_KEY_SECRET];
-    if (!appId || !installationId || typeof key !== "string" || key === "") {
+    if (!appId || typeof key !== "string" || key === "") {
       result.unavailable.push({
         name: GITHUB_APP_KEY_SECRET,
         reason: "github app minting is not configured on the daemon",
       });
       return null;
     }
-    const repository = this.resolveVaultRepository(environment, project);
+    const installationId = this.resolveGitHubInstallationId(tenantId);
+    if (!installationId) {
+      result.unavailable.push({
+        name: GITHUB_APP_KEY_SECRET,
+        reason:
+          tenantId === this.tenantId
+            ? "github app minting is not configured on the daemon"
+            : "no github app installation is registered for this tenant",
+      });
+      return null;
+    }
+    const repository = this.resolveVaultRepository(environment, project, tenantId === this.tenantId);
     if (!repository) {
       result.unavailable.push({
         name: GITHUB_APP_KEY_SECRET,
@@ -2090,8 +2156,56 @@ export class Daemon {
       });
       return null;
     }
-    const minter = new GitHubAppMinter({ appId, installationId, privateKeyPem: key, apiUrl, fetchFn });
-    return minter.mintRepoToken(repository);
+    // Mint failures are per-secret unavailable (ENC-808, both the
+    // operator and tenant paths): the pull still delivers every
+    // other bound secret instead of failing whole.
+    try {
+      const minter = new GitHubAppMinter({ appId, installationId, privateKeyPem: key, apiUrl, fetchFn });
+      return await minter.mintRepoToken(repository);
+    } catch {
+      result.unavailable.push({
+        name: GITHUB_APP_KEY_SECRET,
+        reason: "github app installation is unavailable",
+      });
+      return null;
+    }
+  }
+
+  // ---- per-tenant GitHub App installations (ENC-808) ----
+  // Domain logic lives in github-installations.ts (mirroring
+  // mcp-tokens.ts); these methods delegate with the daemon's store,
+  // operator tenant, GitHub options, and vault app key.
+
+  private githubInstallationOpts(): GitHubInstallationOptions {
+    const { appId, installationId, apiUrl, fetchFn } = this.githubOpts;
+    return {
+      operatorTenantId: this.tenantId,
+      configInstallationId: installationId,
+      appId,
+      apiUrl,
+      fetchFn,
+      privateKeyPem: this.vaultEnv[GITHUB_APP_KEY_SECRET],
+    };
+  }
+
+  /** The caller's registered installation, or all-null fields when none. */
+  getGitHubInstallationFor(principal: Principal): GitHubInstallationSummary {
+    return getGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal);
+  }
+
+  /**
+   * Register the GitHub App installation the caller's tenant will
+   * mint under. Tenant principals only (operator-tenant tenant
+   * principals included in the rejection: the operator stays
+   * config-only). The app key stays in vaultEnv and is never logged.
+   */
+  async registerGitHubInstallation(principal: Principal, installationId: unknown): Promise<GitHubInstallationSummary> {
+    return registerGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal, installationId);
+  }
+
+  /** Remove the caller's registration. True only when a row was removed. */
+  unregisterGitHubInstallation(principal: Principal): boolean {
+    return unregisterGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal);
   }
 
   /**

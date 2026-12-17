@@ -6,7 +6,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Daemon, type SpendObserver } from "../../src/daemon.js";
+import { Daemon, type DaemonOptions, type SpendObserver } from "../../src/daemon.js";
 import { McpServer } from "../../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../../src/dashboard.js";
 import { hashPassword } from "../../src/password.js";
@@ -51,6 +51,8 @@ export interface TestHarnessOptions {
   spendObserver?: SpendObserver;
   /** ENC-807 tenant vault store for the daemon under test. */
   secretManager?: SecretManagerLike;
+  /** ENC-808 GitHub App minting config for the daemon under test. */
+  github?: DaemonOptions["github"];
   fetchJwks?: Parameters<typeof makeTestVerifier>[0];
 }
 
@@ -73,6 +75,7 @@ export async function makeTestHarness(opts: TestHarnessOptions): Promise<TestDas
     ...(opts.vaultEnv ? { vaultEnv: opts.vaultEnv } : {}),
     ...(opts.spendObserver ? { spendObserver: opts.spendObserver } : {}),
     ...(opts.secretManager ? { secretManager: opts.secretManager } : {}),
+    ...(opts.github ? { github: opts.github } : {}),
   });
   daemon.start();
   const dash = await startDashboard(daemon, {

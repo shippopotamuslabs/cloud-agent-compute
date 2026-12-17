@@ -74,6 +74,7 @@ import {
 } from "./firebase-auth.js";
 import { isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
 import { handleDashboardMcpTokens } from "./dashboard-mcp-tokens.js";
+import { handleDashboardGitHub } from "./dashboard-github.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
@@ -1067,6 +1068,24 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             }
             sendJson(res, 400, { error: err instanceof Error ? err.message : "vault binding failed" });
           }
+          return;
+        }
+
+        // ---- per-tenant GitHub App installation (ENC-808; the
+        // register/unregister mutating routes are commissioned by
+        // that ticket, tenant principals only) ----
+        if (
+          await handleDashboardGitHub({
+            daemon,
+            principal,
+            req,
+            res,
+            path,
+            sendJson,
+            readRequestBody,
+            parseJsonObject,
+          })
+        ) {
           return;
         }
 

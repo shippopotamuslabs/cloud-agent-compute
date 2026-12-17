@@ -11,7 +11,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { generateKeyPairSync } from "node:crypto";
 import { sha256Hex } from "../src/store.js";
+import { GITHUB_APP_KEY_SECRET } from "../src/vault.js";
+import { fakeGitHubApi } from "./helpers/github-fake.js";
+import { InMemorySecretManager } from "./helpers/tenant-vault.js";
 import type { EventType } from "../src/types.js";
 import { TEST_OWNER_TENANT as OWNER_TENANT } from "./helpers/firebase-auth.js";
 import {
@@ -75,35 +79,28 @@ const SCRIPT = "#!/bin/bash\necho ready\n";
 const SCRIPT_SHA = sha256Hex(SCRIPT);
 const ts = (seconds: number): string => new Date(Date.parse("2026-01-01T00:00:00.000Z") + seconds * 1000).toISOString();
 
-/** In-memory ENC-807 secret store fake: tenant A owns one example name. */
-function fakeSecretManager() {
-  const store = new Map<string, { alias: string; bytes: Buffer }>();
-  store.set(`${TENANT_A}:CAC_VAULT_EXAMPLE`, { alias: "CAC_VAULT_EXAMPLE", bytes: Buffer.alloc(32, 1) });
-  return {
-    async listTenantSecretNames(uid: string): Promise<string[]> {
-      return [...store.keys()].filter((k) => k.startsWith(`${uid}:`)).map((k) => k.slice(uid.length + 1)).sort();
-    },
-    async getCiphertext(uid: string, name: string) {
-      const hit = store.get(`${uid}:${name}`);
-      return hit ? { bytes: hit.bytes, alias: hit.alias } : null;
-    },
-    async putCiphertext(uid: string, name: string, alias: string, bytes: Buffer): Promise<void> {
-      store.set(`${uid}:${name}`, { alias, bytes });
-    },
-    async exists(uid: string, name: string): Promise<boolean> {
-      return store.has(`${uid}:${name}`);
-    },
-  };
-}
-
 async function makeHarness(): Promise<Harness> {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const appKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  // In-memory ENC-807 secret store fake: tenant A owns one example name.
+  const secretManager = new InMemorySecretManager();
+  await secretManager.putCiphertext(TENANT_A, "CAC_VAULT_EXAMPLE", "CAC_VAULT_EXAMPLE", Buffer.alloc(32, 1));
   return makeTestHarness({
     dataDirPrefix: "cac-contract805-",
     tenantId: OWNER_TENANT,
     tenantA: TENANT_A,
     tenantB: TENANT_B,
     mcpToken: MCP_LEGACY,
-    secretManager: fakeSecretManager(),
+    secretManager,
+    // ENC-808: tenant GitHub installation registration verifies
+    // against this fake (installation 555 rigged in the helper).
+    vaultEnv: { [GITHUB_APP_KEY_SECRET]: appKeyPem },
+    github: {
+      appId: "123456",
+      installationId: "987",
+      apiUrl: "https://github.fake",
+      fetchFn: fakeGitHubApi([]),
+    },
   });
 }
 
@@ -253,6 +250,31 @@ test("management contract805: documented GETs match the fixture; account carries
     });
     assert.equal(vaultUnlock.status, 200);
     assertStructural(fixture["POST /api/vault/unlock"], vaultUnlock.body, "POST unlock");
+
+    // ENC-808 tenant GitHub installation (additive v1): register,
+    // read back, unregister carry the documented shapes.
+    const ghBefore = await call(h, "GET", "/api/account/github-installation", { headers: h.asA });
+    assert.equal(ghBefore.status, 200);
+    assert.deepEqual(ghBefore.body, { installationId: null, accountLogin: null, accountId: null, registeredAt: null });
+
+    const ghRegister = await call(h, "POST", "/api/account/github-installation", {
+      headers: json,
+      body: { installationId: "555" },
+    });
+    assert.equal(ghRegister.status, 201);
+    assertStructural(fixture["POST /api/account/github-installation"], ghRegister.body, "POST github-installation");
+    assert.equal(ghRegister.body.installationId, "555");
+    assert.equal(ghRegister.body.accountLogin, "tenant-a-org");
+    assert.equal(ghRegister.body.accountId, "777");
+
+    const ghGet = await call(h, "GET", "/api/account/github-installation", { headers: h.asA });
+    assert.equal(ghGet.status, 200);
+    assertStructural(fixture["GET /api/account/github-installation"], ghGet.body, "GET github-installation");
+    assert.deepEqual(ghGet.body, ghRegister.body);
+
+    const ghUnregister = await call(h, "POST", "/api/account/github-installation/unregister", { headers: h.asA });
+    assert.equal(ghUnregister.status, 200);
+    assertStructural(fixture["POST /api/account/github-installation/unregister"], ghUnregister.body, "POST github unregister");
 
     const tokensEmpty = await call(h, "GET", "/api/mcp-tokens", { headers: h.asA });
     assert.equal(tokensEmpty.status, 200);

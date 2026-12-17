@@ -1,0 +1,487 @@
+// ENC-808 per-tenant GitHub App installations: registration verifies
+// the installation with GitHub and answers one uniform error for
+// every failure mode; tenant pulls mint under the session tenant's
+// own installation (ahead of Secret Manager / DEK checks, operator
+// config repos skipped); binding and catalog key off registration;
+// mint failures degrade per-secret on both paths.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { rmSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Daemon } from "../src/daemon.js";
+import { ownerBreakglassPrincipal, tenantPrincipal } from "../src/principal.js";
+import { GITHUB_APP_KEY_SECRET, VaultValidationError, verifyGitHubInstallation } from "../src/vault.js";
+import { EventStore } from "../src/store.js";
+import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
+import { fakeGitHubApi, type RecordedGitHubCall } from "./helpers/github-fake.js";
+import {
+  encryptTenantSecret,
+  InMemorySecretManager,
+  makeKeypair,
+  seedRunCredential,
+  seedTenantEnv,
+} from "./helpers/tenant-vault.js";
+
+const SLUG = "shippopotamuslabs/stratum";
+const UNIFORM = "github app installation could not be verified";
+const TENANT_ONLY = "github installation registration is tenant-only";
+
+interface TestDaemon {
+  daemon: Daemon;
+  dataDir: string;
+  calls: RecordedGitHubCall[];
+  revoked: Set<string>;
+  sm: InMemorySecretManager;
+}
+
+function makeDaemon(opts: { secretManager?: InMemorySecretManager } = {}): TestDaemon {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-enc808-"));
+  const { privatePem } = makeKeypair();
+  const calls: RecordedGitHubCall[] = [];
+  const revoked = new Set<string>();
+  const sm = opts.secretManager ?? new InMemorySecretManager();
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "owner-tenant",
+    vaultEnv: { CAC_VAULT_ALPHA: "operator-alpha-value", [GITHUB_APP_KEY_SECRET]: privatePem },
+    github: {
+      appId: "123456",
+      installationId: "987",
+      apiUrl: "https://github.fake",
+      // Includes tenant env names on purpose: non-operator tenants
+      // must never resolve repositories through this map.
+      environmentRepos: { "a-env": SLUG, "b-env": SLUG, "owner-env": SLUG },
+      fetchFn: fakeGitHubApi(calls, { revoked }),
+    },
+    secretManager: sm,
+    vaultDekTtlMs: 60_000,
+  });
+  daemon.start();
+  return { daemon, dataDir, calls, revoked, sm };
+}
+
+async function cleanup(t: TestDaemon): Promise<void> {
+  await t.daemon.shutdown().catch(() => undefined);
+  rmSync(t.dataDir, { recursive: true, force: true });
+}
+
+function isUniform(err: unknown): boolean {
+  return err instanceof VaultValidationError && err.message === UNIFORM;
+}
+
+function isTenantOnly(err: unknown): boolean {
+  return err instanceof VaultValidationError && err.message === TENANT_ONLY;
+}
+
+test("verifyGitHubInstallation: verified shape, unknown and suspended throw status-only", async () => {
+  const { privatePem } = makeKeypair();
+  const calls: RecordedGitHubCall[] = [];
+  const opts = { appId: "123456", privateKeyPem: privatePem, apiUrl: "https://github.fake", fetchFn: fakeGitHubApi(calls) };
+  assert.deepEqual(await verifyGitHubInstallation(opts, "555"), {
+    installationId: "555",
+    accountLogin: "tenant-a-org",
+    accountId: "777",
+  });
+  assert.equal(calls[0].url, "https://github.fake/app/installations/555");
+  assert.equal(calls[0].method, "GET");
+  await assert.rejects(() => verifyGitHubInstallation(opts, "424242"), /HTTP 404/);
+  await assert.rejects(() => verifyGitHubInstallation(opts, "999"), /suspended/);
+});
+
+test("store: github_installations uniqueness, tenant keying, unregister", () => {
+  const store = new EventStore(":memory:");
+  try {
+    const rec = { installationId: "555", accountLogin: "tenant-a-org", accountId: "777", createdAt: "2026-12-06T00:00:00.000Z" };
+    assert.equal(store.registerGitHubInstallation("tenant-a", rec), true);
+    assert.equal(store.registerGitHubInstallation("tenant-a", { ...rec, installationId: "666" }), false, "tenant conflict");
+    assert.equal(store.registerGitHubInstallation("tenant-b", rec), false, "installation taken by another tenant");
+    assert.deepEqual(store.getGitHubInstallation("tenant-a"), rec);
+    assert.equal(store.getGitHubInstallation("tenant-b"), null);
+    assert.equal(store.isGitHubInstallationTaken("555"), true);
+    assert.equal(store.isGitHubInstallationTaken("666"), false);
+    assert.equal(store.unregisterGitHubInstallation("tenant-b"), false);
+    assert.equal(store.unregisterGitHubInstallation("tenant-a"), true);
+    assert.equal(store.getGitHubInstallation("tenant-a"), null);
+    assert.equal(store.isGitHubInstallationTaken("555"), false);
+  } finally {
+    store.close();
+  }
+});
+
+test("register: happy path stores the verified account; every failure mode answers uniform", { timeout: 120_000 }, async () => {
+  const t = makeDaemon();
+  try {
+    const a = tenantPrincipal("tenant-a");
+    const b = tenantPrincipal("tenant-b");
+    const operator = ownerBreakglassPrincipal(t.daemon.tenantId);
+    const operatorTenant = tenantPrincipal(t.daemon.tenantId);
+
+    // Operator surfaces are tenant-only, one plain error everywhere.
+    await assert.rejects(() => t.daemon.registerGitHubInstallation(operator, "555"), isTenantOnly);
+    await assert.rejects(() => t.daemon.registerGitHubInstallation(operatorTenant, "555"), isTenantOnly);
+    assert.throws(() => t.daemon.getGitHubInstallationFor(operator), isTenantOnly);
+    assert.throws(() => t.daemon.unregisterGitHubInstallation(operator), isTenantOnly);
+
+    // Malformed ids are plain validation failures.
+    for (const bad of ["abc", "", "12.5", 0, -3, 1.5, null, undefined]) {
+      await assert.rejects(
+        () => t.daemon.registerGitHubInstallation(b, bad),
+        /positive integer/,
+        `bad id ${String(bad)}`,
+      );
+    }
+
+    // Unregistered read-back is all nulls; unregister is false.
+    assert.deepEqual(t.daemon.getGitHubInstallationFor(b), {
+      installationId: null,
+      accountLogin: null,
+      accountId: null,
+      registeredAt: null,
+    });
+    assert.equal(t.daemon.unregisterGitHubInstallation(b), false);
+
+    // Happy path: verified account shape stored and returned.
+    const registered = await t.daemon.registerGitHubInstallation(a, "555");
+    assert.equal(registered.installationId, "555");
+    assert.equal(registered.accountLogin, "tenant-a-org");
+    assert.equal(registered.accountId, "777");
+    assert.ok(Date.parse(registered.registeredAt!) > 0);
+    assert.deepEqual(t.daemon.store.getGitHubInstallation("tenant-a"), {
+      installationId: "555",
+      accountLogin: "tenant-a-org",
+      accountId: "777",
+      createdAt: registered.registeredAt,
+    });
+    assert.ok(t.calls.some((c) => c.url === "https://github.fake/app/installations/555" && c.method === "GET"));
+
+    // Re-registering (same tenant, any id) is the uniform error.
+    await assert.rejects(() => t.daemon.registerGitHubInstallation(a, "666"), isUniform);
+    await assert.rejects(() => t.daemon.registerGitHubInstallation(a, "555"), isUniform);
+    assert.equal(t.daemon.store.getGitHubInstallation("tenant-a")?.installationId, "555");
+
+    // Another tenant's id, the operator config id, a nonexistent id,
+    // and a suspended installation all answer the same uniform error
+    // and store nothing for B.
+    for (const id of ["555", "987", "424242", "999"]) {
+      await assert.rejects(() => t.daemon.registerGitHubInstallation(b, id), isUniform, `id ${id}`);
+      assert.equal(t.daemon.store.getGitHubInstallation("tenant-b"), null, `no row stored for id ${id}`);
+    }
+    assert.equal(t.daemon.getGitHubInstallationFor(b).installationId, null);
+
+    // Numeric input registers too.
+    const regB = await t.daemon.registerGitHubInstallation(b, 666);
+    assert.equal(regB.installationId, "666");
+    assert.equal(regB.accountLogin, "tenant-b-org");
+    assert.equal(t.daemon.unregisterGitHubInstallation(b), true);
+  } finally {
+    await cleanup(t);
+  }
+});
+
+test("tenant pull mints under its own installation, ahead of SM and DEK; B never mints as A", { timeout: 120_000 }, async () => {
+  const t = makeDaemon();
+  const { daemon, sm } = t;
+  const dek = randomBytes(32);
+  const a = tenantPrincipal("tenant-a");
+  const b = tenantPrincipal("tenant-b");
+  try {
+    seedTenantEnv(daemon, "tenant-a", "a-env");
+    seedTenantEnv(daemon, "tenant-b", "b-env");
+
+    // SM holds an ordinary secret and a decoy ciphertext under the
+    // GitHub key name for A.
+    await sm.putCiphertext("tenant-a", "CAC_VAULT_ALPHA", "CAC_VAULT_ALPHA", encryptTenantSecret(dek, "a-alpha-value", "CAC_VAULT_ALPHA"));
+    await sm.putCiphertext("tenant-a", GITHUB_APP_KEY_SECRET, GITHUB_APP_KEY_SECRET, encryptTenantSecret(dek, "sm-decoy-value", GITHUB_APP_KEY_SECRET));
+
+    // Unregistered: the GitHub name binds off the SM entry alone?
+    // No — registration owns the name. The SM entry is not even
+    // listed in the tenant catalog.
+    await assert.rejects(
+      () => daemon.setVaultBinding("a-env", GITHUB_APP_KEY_SECRET, true, a),
+      /no github app installation is registered for this tenant/,
+    );
+    assert.deepEqual(await daemon.listVaultSecretNamesFor(a), ["CAC_VAULT_ALPHA"]);
+    assert.ok(!(await daemon.listVaultSecretNamesFor(b)).includes(GITHUB_APP_KEY_SECRET));
+
+    await daemon.registerGitHubInstallation(a, "555");
+    await daemon.registerGitHubInstallation(b, "666");
+    assert.deepEqual(await daemon.listVaultSecretNamesFor(a), ["CAC_VAULT_ALPHA", GITHUB_APP_KEY_SECRET]);
+    assert.deepEqual(await daemon.listVaultSecretNamesFor(b), [GITHUB_APP_KEY_SECRET]);
+
+    assert.equal((await daemon.setVaultBinding("a-env", GITHUB_APP_KEY_SECRET, true, a)).changed, true);
+    assert.equal((await daemon.setVaultBinding("a-env", "CAC_VAULT_ALPHA", true, a)).changed, true);
+    assert.equal((await daemon.setVaultBinding("b-env", GITHUB_APP_KEY_SECRET, true, b)).changed, true);
+
+    const credA = await seedRunCredential(daemon, "tenant-a", "a-run", "a-env", SLUG);
+    const before = t.calls.length;
+    // No DEK unlocked: minting still succeeds (ahead of the DEK
+    // check); the ordinary secret reports the key unavailable.
+    let pull = await daemon.pullVaultSecretsByCredential(credA);
+    assert.equal(pull.github_installation_token?.token, "fake-minted-token");
+    assert.equal(pull.github_installation_token?.repository, SLUG);
+    assert.deepEqual(pull.secrets, {});
+    assert.deepEqual(pull.unavailable, [{ name: "CAC_VAULT_ALPHA", reason: "vault key unavailable" }]);
+    const mintCalls = t.calls.slice(before);
+    assert.ok(mintCalls.length > 0 && mintCalls.every((c) => c.url.includes("/app/installations/555/") || c.url.includes("/repos/")), "mint URLs carry only A's installation");
+    assert.ok(!t.calls.some((c) => c.url.includes("/987/")), "operator installation never appears in tenant mint URLs");
+    assert.ok(!sm.reads.includes(GITHUB_APP_KEY_SECRET), "SM ciphertext under the GitHub name is never read");
+
+    // Unlocked: ordinary secret decrypts alongside the minted token.
+    daemon.putVaultDek(a, dek);
+    pull = await daemon.pullVaultSecretsByCredential(credA);
+    assert.deepEqual(pull.secrets, { CAC_VAULT_ALPHA: "a-alpha-value" });
+    assert.equal(pull.github_installation_token?.token, "fake-minted-token");
+    assert.deepEqual(pull.unavailable, []);
+    assert.ok(!JSON.stringify(pull).includes("sm-decoy-value"));
+
+    // Tenant B's credential row resolves to B: its pull mints under
+    // B's own installation only, never A's.
+    const credB = await seedRunCredential(daemon, "tenant-b", "b-run", "b-env", SLUG);
+    const beforeB = t.calls.length;
+    const pullB = await daemon.pullVaultSecretsByCredential(credB);
+    assert.equal(pullB.github_installation_token?.token, "fake-minted-token");
+    const bCalls = t.calls.slice(beforeB);
+    assert.ok(bCalls.length > 0 && bCalls.every((c) => !c.url.includes("/555/") && !c.url.includes("/987/")), "B mint URLs carry neither A's nor the operator installation");
+    assert.ok(bCalls.some((c) => c.url.includes("/app/installations/666/access_tokens")));
+
+    // Operator environmentRepos are skipped for tenants: a
+    // non-slug project in a mapped env finds no repository.
+    const credA2 = await seedRunCredential(daemon, "tenant-a", "a-run-2", "a-env", "alpha");
+    const beforeSkip = t.calls.length;
+    const pullSkip = await daemon.pullVaultSecretsByCredential(credA2);
+    assert.equal(pullSkip.github_installation_token, null);
+    assert.ok(pullSkip.unavailable.some((u) => u.name === GITHUB_APP_KEY_SECRET && u.reason === "no repository is bound to this environment"));
+    assert.equal(t.calls.length, beforeSkip, "no GitHub call when no tenant repository resolves");
+  } finally {
+    await cleanup(t);
+  }
+});
+
+test("unregistered tenant pull: plain unavailable, zero GitHub calls, other secrets delivered", { timeout: 120_000 }, async () => {
+  const t = makeDaemon();
+  const { daemon, sm } = t;
+  const dek = randomBytes(32);
+  try {
+    const setupId = seedTenantEnv(daemon, "tenant-c", "c-env");
+    await sm.putCiphertext("tenant-c", "CAC_VAULT_ALPHA", "CAC_VAULT_ALPHA", encryptTenantSecret(dek, "c-alpha-value", "CAC_VAULT_ALPHA"));
+    // Fold-level bindings for both names (the bind gate would refuse
+    // the GitHub name; delivery must still fail plainly, not mint).
+    for (const [seq, secret_name] of [[2, "CAC_VAULT_ALPHA"], [3, GITHUB_APP_KEY_SECRET]] as const) {
+      daemon.store.appendEvent({
+        tenant_id: "tenant-c",
+        session_id: setupId,
+        seq,
+        type: "env.secret_bound",
+        ts: new Date().toISOString(),
+        payload: { environment: "c-env", secret_name, source: "dashboard" },
+      });
+    }
+    daemon.putVaultDek(tenantPrincipal("tenant-c"), dek);
+    const cred = await seedRunCredential(daemon, "tenant-c", "c-run", "c-env", SLUG);
+    const pull = await daemon.pullVaultSecretsByCredential(cred);
+    assert.deepEqual(pull.secrets, { CAC_VAULT_ALPHA: "c-alpha-value" });
+    assert.equal(pull.github_installation_token, null);
+    assert.deepEqual(pull.unavailable, [
+      { name: GITHUB_APP_KEY_SECRET, reason: "no github app installation is registered for this tenant" },
+    ]);
+    assert.equal(t.calls.length, 0, "zero GitHub calls for an unregistered tenant");
+  } finally {
+    await cleanup(t);
+  }
+});
+
+test("revoked installation: per-secret unavailable, token null, other secrets delivered (tenant and operator)", { timeout: 120_000 }, async () => {
+  const t = makeDaemon();
+  const { daemon, sm } = t;
+  const dek = randomBytes(32);
+  const a = tenantPrincipal("tenant-a");
+  const operator = ownerBreakglassPrincipal(daemon.tenantId);
+  try {
+    seedTenantEnv(daemon, "tenant-a", "a-env");
+    seedTenantEnv(daemon, "owner-tenant", "owner-env");
+    await sm.putCiphertext("tenant-a", "CAC_VAULT_ALPHA", "CAC_VAULT_ALPHA", encryptTenantSecret(dek, "a-alpha-value", "CAC_VAULT_ALPHA"));
+    await daemon.registerGitHubInstallation(a, "555");
+    await daemon.setVaultBinding("a-env", GITHUB_APP_KEY_SECRET, true, a);
+    await daemon.setVaultBinding("a-env", "CAC_VAULT_ALPHA", true, a);
+    await daemon.setVaultBinding("owner-env", GITHUB_APP_KEY_SECRET, true, operator);
+    await daemon.setVaultBinding("owner-env", "CAC_VAULT_ALPHA", true, operator);
+    daemon.putVaultDek(a, dek);
+
+    // Revocation lands after registration: the fake answers 404 at
+    // access_tokens for both installations from here on.
+    t.revoked.add("555");
+    t.revoked.add("987");
+
+    const credA = await seedRunCredential(daemon, "tenant-a", "a-run", "a-env", SLUG);
+    const pullA = await daemon.pullVaultSecretsByCredential(credA);
+    assert.equal(pullA.github_installation_token, null);
+    assert.deepEqual(pullA.unavailable, [{ name: GITHUB_APP_KEY_SECRET, reason: "github app installation is unavailable" }]);
+    assert.deepEqual(pullA.secrets, { CAC_VAULT_ALPHA: "a-alpha-value" }, "tenant pull still delivers other secrets");
+
+    // Operator path degrades the same way (deliberate ENC-808 change
+    // from the old whole-pull failure): env value delivered, token null.
+    const credO = await seedRunCredential(daemon, "owner-tenant", "o-run", "owner-env", SLUG);
+    const pullO = await daemon.pullVaultSecretsByCredential(credO);
+    assert.equal(pullO.github_installation_token, null);
+    assert.deepEqual(pullO.unavailable, [{ name: GITHUB_APP_KEY_SECRET, reason: "github app installation is unavailable" }]);
+    assert.deepEqual(pullO.secrets, { CAC_VAULT_ALPHA: "operator-alpha-value" }, "operator pull still delivers other secrets");
+  } finally {
+    await cleanup(t);
+  }
+});
+
+test("no Secret Manager and no DEK: registration alone binds, lists, mints; unregister reverses", { timeout: 120_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-enc808-nosm-"));
+  const { privatePem } = makeKeypair();
+  const calls: RecordedGitHubCall[] = [];
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "owner-tenant",
+    vaultEnv: { [GITHUB_APP_KEY_SECRET]: privatePem },
+    github: {
+      appId: "123456",
+      installationId: "987",
+      apiUrl: "https://github.fake",
+      fetchFn: fakeGitHubApi(calls),
+    },
+    // No secretManager, no DEK anywhere in this test.
+  });
+  daemon.start();
+  const a = tenantPrincipal("tenant-a");
+  try {
+    seedTenantEnv(daemon, "tenant-a", "a-env");
+    await assert.rejects(
+      () => daemon.setVaultBinding("a-env", GITHUB_APP_KEY_SECRET, true, a),
+      /no github app installation is registered for this tenant/,
+    );
+    assert.deepEqual(await daemon.listVaultSecretNamesFor(a), []);
+
+    await daemon.registerGitHubInstallation(a, "555");
+    assert.deepEqual(await daemon.listVaultSecretNamesFor(a), [GITHUB_APP_KEY_SECRET]);
+    assert.equal((await daemon.setVaultBinding("a-env", GITHUB_APP_KEY_SECRET, true, a)).changed, true);
+
+    const cred = await seedRunCredential(daemon, "tenant-a", "a-run", "a-env", SLUG);
+    const pull = await daemon.pullVaultSecretsByCredential(cred);
+    assert.equal(pull.github_installation_token?.token, "fake-minted-token");
+    assert.deepEqual(pull.unavailable, []);
+
+    // Unregister: catalog drops the name, read-back nulls, pull
+    // reports unavailable again with no further GitHub calls.
+    assert.equal(daemon.unregisterGitHubInstallation(a), true);
+    assert.deepEqual(daemon.getGitHubInstallationFor(a), {
+      installationId: null,
+      accountLogin: null,
+      accountId: null,
+      registeredAt: null,
+    });
+    assert.deepEqual(await daemon.listVaultSecretNamesFor(a), []);
+    const before = calls.length;
+    const pull2 = await daemon.pullVaultSecretsByCredential(cred);
+    assert.equal(pull2.github_installation_token, null);
+    assert.deepEqual(pull2.unavailable, [
+      { name: GITHUB_APP_KEY_SECRET, reason: "no github app installation is registered for this tenant" },
+    ]);
+    assert.equal(calls.length, before);
+    assert.equal(daemon.unregisterGitHubInstallation(a), false);
+  } finally {
+    await daemon.shutdown().catch(() => undefined);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("account HTTP: register/read/unregister shapes, tenant scoping, operator plain errors", { timeout: 120_000 }, async () => {
+  const { privatePem } = makeKeypair();
+  const calls: RecordedGitHubCall[] = [];
+  const sm = new InMemorySecretManager();
+  const h = await makeTestHarness({
+    dataDirPrefix: "cac-enc808-http-",
+    secretManager: sm,
+    vaultEnv: { [GITHUB_APP_KEY_SECRET]: privatePem },
+    github: {
+      appId: "123456",
+      installationId: "987",
+      apiUrl: "https://github.fake",
+      fetchFn: fakeGitHubApi(calls),
+    },
+  });
+  try {
+    const jsonA = { ...h.asA, "content-type": "application/json" };
+    const jsonB = { ...h.asB, "content-type": "application/json" };
+    const nullShape = { installationId: null, accountLogin: null, accountId: null, registeredAt: null };
+
+    let res = await fetch(h.base + "/api/account/github-installation", { headers: h.asA });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), nullShape);
+
+    // Unregister with nothing registered is the documented 404.
+    res = await fetch(h.base + "/api/account/github-installation/unregister", { method: "POST", headers: h.asA });
+    assert.equal(res.status, 404);
+    assert.deepEqual(await res.json(), { error: "no github app installation is registered" });
+
+    // Malformed id is a plain 400 before any GitHub call.
+    const beforeBad = calls.length;
+    res = await fetch(h.base + "/api/account/github-installation", {
+      method: "POST",
+      headers: jsonA,
+      body: JSON.stringify({ installationId: "abc" }),
+    });
+    assert.equal(res.status, 400);
+    assert.match(((await res.json()) as { error: string }).error, /positive integer/);
+    assert.equal(calls.length, beforeBad);
+
+    // Register as A: 201 with the verified account shape.
+    res = await fetch(h.base + "/api/account/github-installation", {
+      method: "POST",
+      headers: jsonA,
+      body: JSON.stringify({ installationId: "555" }),
+    });
+    assert.equal(res.status, 201);
+    const registered = (await res.json()) as Record<string, unknown>;
+    assert.equal(registered.installationId, "555");
+    assert.equal(registered.accountLogin, "tenant-a-org");
+    assert.equal(registered.accountId, "777");
+    assert.equal(typeof registered.registeredAt, "string");
+
+    res = await fetch(h.base + "/api/account/github-installation", { headers: h.asA });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), registered);
+
+    // B sees nulls, cannot take A's installation (uniform 400).
+    res = await fetch(h.base + "/api/account/github-installation", { headers: h.asB });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), nullShape);
+    res = await fetch(h.base + "/api/account/github-installation", {
+      method: "POST",
+      headers: jsonB,
+      body: JSON.stringify({ installationId: "555" }),
+    });
+    assert.equal(res.status, 400);
+    assert.deepEqual(await res.json(), { error: UNIFORM });
+
+    // Operator (break-glass) gets the plain tenant-only validation error.
+    for (const [method, path, headers, body] of [
+      ["GET", "/api/account/github-installation", h.asOwner, undefined],
+      ["POST", "/api/account/github-installation", { ...h.asOwner, "content-type": "application/json" }, JSON.stringify({ installationId: "666" })],
+      ["POST", "/api/account/github-installation/unregister", h.asOwner, undefined],
+    ] as const) {
+      res = await fetch(h.base + path, { method, headers, body });
+      assert.equal(res.status, 400, `${method} ${path} as operator`);
+      assert.deepEqual(await res.json(), { error: TENANT_ONLY });
+    }
+
+    // Unregister as A: 200, then read-back nulls and a second 404.
+    res = await fetch(h.base + "/api/account/github-installation/unregister", { method: "POST", headers: h.asA });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+    res = await fetch(h.base + "/api/account/github-installation", { headers: h.asA });
+    assert.deepEqual(await res.json(), nullShape);
+    res = await fetch(h.base + "/api/account/github-installation/unregister", { method: "POST", headers: h.asA });
+    assert.equal(res.status, 404);
+    await res.text();
+  } finally {
+    await cleanupTestHarness(h);
+  }
+});

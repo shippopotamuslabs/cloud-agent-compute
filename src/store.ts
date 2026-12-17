@@ -36,6 +36,14 @@ export interface McpTokenSummary {
   revokedAt: string | null;
 }
 
+/** One tenant's registered GitHub App installation (ENC-808). */
+export interface GitHubInstallationRecord {
+  installationId: string;
+  accountLogin: string | null;
+  accountId: string;
+  createdAt: string;
+}
+
 export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
@@ -131,6 +139,13 @@ export class EventStore {
         last_used_at TEXT,
         revoked_at  TEXT,
         PRIMARY KEY (tenant_id, token_id)
+      );
+      CREATE TABLE IF NOT EXISTS github_installations (
+        tenant_id   TEXT PRIMARY KEY,
+        installation_id TEXT NOT NULL UNIQUE,
+        account_login TEXT,
+        account_id  TEXT NOT NULL,
+        created_at  TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS wake_records (
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -456,6 +471,70 @@ export class EventStore {
       )
       .run(atIso, row.tenant_id, row.token_id);
     return { tenantId: row.tenant_id, tokenId: row.token_id };
+  }
+
+  // ---- per-tenant GitHub App installations (ENC-808) ----
+  // One installation per tenant; an installation id belongs to exactly
+  // one tenant. Identifiers and the verified account shape only: no
+  // key material ever reaches this table (the app key stays in the
+  // daemon's vault env).
+
+  getGitHubInstallation(tenantId: string): GitHubInstallationRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT installation_id, account_login, account_id, created_at FROM github_installations
+         WHERE tenant_id = ?`,
+      )
+      .get(tenantId) as
+      | { installation_id: string; account_login: string | null; account_id: string; created_at: string }
+      | undefined;
+    if (!row) return null;
+    return {
+      installationId: row.installation_id,
+      accountLogin: row.account_login,
+      accountId: row.account_id,
+      createdAt: row.created_at,
+    };
+  }
+
+  /**
+   * Store one tenant's verified installation. Returns false on a
+   * UNIQUE conflict (tenant already registered, or the installation
+   * id already taken by another tenant); other failures propagate.
+   */
+  registerGitHubInstallation(
+    tenantId: string,
+    record: { installationId: string; accountLogin: string | null; accountId: string; createdAt: string },
+  ): boolean {
+    try {
+      const res = this.db
+        .prepare(
+          `INSERT INTO github_installations (tenant_id, installation_id, account_login, account_id, created_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(tenantId, record.installationId, record.accountLogin, record.accountId, record.createdAt);
+      return Number(res.changes) === 1;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/unique constraint|constraint failed/i.test(message)) return false;
+      throw err;
+    }
+  }
+
+  /** Remove one tenant's registration. True only when a row was removed. */
+  unregisterGitHubInstallation(tenantId: string): boolean {
+    const res = this.db
+      .prepare(`DELETE FROM github_installations WHERE tenant_id = ?`)
+      .run(tenantId);
+    return Number(res.changes) === 1;
+  }
+
+  /** True when any tenant already owns this installation id. */
+  isGitHubInstallationTaken(installationId: string): boolean {
+    const row = this.db
+      .prepare(`SELECT 1 AS x FROM github_installations WHERE installation_id = ?`)
+      .get(installationId) as { x: number } | undefined;
+    return row !== undefined;
   }
 
   listSessions(tenantId: string): string[] {

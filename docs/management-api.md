@@ -146,6 +146,41 @@ owner break-glass principal. `entitlement` is the gate verdict for
 tenants (`entitled`, `not-entitled`, or `unavailable`) and
 `"operator"` for break-glass. Errors: 401 unauthenticated.
 
+#### GET /api/account/github-installation
+
+200 with the caller's registered GitHub App installation:
+`{"installationId": "<digits>", "accountLogin": "<login>", "accountId": "<digits>", "registeredAt": "<timestamp>"}`.
+All four fields are `null` when no installation is registered.
+Tenant principals only; the operator answers 400
+`{"error": "github installation registration is tenant-only"}` because
+the operator installation stays config-managed. Errors: 401.
+
+#### POST /api/account/github-installation
+
+Registers the GitHub App installation the caller's tenant mints
+tokens under. Body: `{"installationId": "<positive integer>"}` (a
+JSON string of digits or a positive integer number). The daemon
+verifies the installation exists for the configured GitHub App and
+stores the verified account login and id. 201 with the same shape
+as the GET. Tenant principals only; the operator answers 400 as
+above. Errors: 401; 400 for a malformed id, an unconfigured GitHub
+App on the daemon, or any installation that cannot be verified
+(unknown, suspended, already registered to a tenant, or the
+operator's config installation all answer the one uniform message
+`{"error": "github app installation could not be verified"}`).
+Registering again while a registration exists fails the same way;
+unregister first. Version 1 verifies the installation exists for
+this App; the strong setup-redirect ownership proof is a named
+follow-up.
+
+#### POST /api/account/github-installation/unregister
+
+Removes the caller's registration. No request body is required. 200
+with `{"ok": true}`. Tenant principals only; the operator answers
+400 as above. Errors: 401; 404
+`{"error": "no github app installation is registered"}` when no
+installation is registered for the caller.
+
 ### Sessions
 
 #### GET /api/sessions
@@ -333,7 +368,9 @@ bindings only.
 
 200 with `{"names": ["CAC_VAULT_..."]}`. For a tenant caller the list
 is their own Secret Manager names (empty when the store is
-unconfigured); for the operator it is the env-sourced catalog. Errors:
+unconfigured), plus `CAC_VAULT_GITHUB_APP_KEY` when the caller has a
+registered GitHub App installation (see Account above); for the
+operator it is the env-sourced catalog. Errors:
 401; 500 when the tenant secret store is unavailable.
 
 #### POST /api/vault/secrets/:name/ciphertext
@@ -367,7 +404,23 @@ Binds a vault name to one of the caller's own environments. Body:
 Errors: 401; 400 for an invalid name, a name not set for this tenant
 (upload it first), or an unconfigured secret store; 404 for an unknown
 or another tenant's environment. `unbind` mirrors bind with type
-`env.secret_unbound` and `bound: false`.
+`env.secret_unbound` and `bound: false`; unbinding never needs a
+registration or a stored secret.
+
+Special case: `CAC_VAULT_GITHUB_APP_KEY` binds for a tenant iff a
+GitHub App installation is registered for that tenant (Account
+section above), with no Secret Manager entry and no vault unlock
+involved; unregistered, bind answers 400
+`{"error": "no github app installation is registered for this tenant"}`.
+At pull time the daemon mints the installation token for a bound
+GitHub key ahead of the Secret Manager and unlock checks, under the
+session tenant's own registered installation and the session
+record's project slug. A Secret Manager entry under that name is
+never listed, bound, decrypted, or delivered. With no registration
+the pull reports the GitHub name unavailable while every other
+bound secret still delivers; a failed mint (for example a revoked
+installation) degrades the same way on both the tenant and operator
+paths.
 
 ### Live updates
 

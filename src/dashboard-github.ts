@@ -1,0 +1,68 @@
+// Per-tenant GitHub App installation routes (ENC-808), extracted from
+// the dashboard handler like the MCP token routes: read, register,
+// and unregister the installation the caller's tenant mints under.
+// The register/unregister routes are new mutating routes commissioned
+// by ENC-808 (the owner's approval for this register flow, the same
+// way ENC-807 commissioned the tenant vault routes). Tenant
+// principals only; the operator stays config-only and the daemon
+// answers its plain validation error. Verification failures reach
+// the client as the daemon's one uniform message, never a GitHub
+// status or body. The dashboard handler dispatches here with one
+// call and falls through when this handler returns false.
+
+import { VaultValidationError } from "./vault.js";
+import type { DashboardHandlerRequest } from "./dashboard-handler-types.js";
+
+export type { DashboardParseJsonObject, DashboardReadRequestBody, DashboardSendJson } from "./dashboard-handler-types.js";
+export type DashboardGitHubRequest = DashboardHandlerRequest;
+
+/**
+ * Run one route body, mapping VaultValidationError to the uniform
+ * 400 {error} response every GitHub installation route shares.
+ * Other errors propagate as before.
+ */
+async function withVaultValidation(request: DashboardHandlerRequest, action: () => void | Promise<void>): Promise<true> {
+  const { res, sendJson } = request;
+  try {
+    await action();
+  } catch (err) {
+    if (err instanceof VaultValidationError) {
+      sendJson(res, 400, { error: err.message });
+      return true;
+    }
+    throw err;
+  }
+  return true;
+}
+
+/** Returns true when the request was a GitHub installation route and was handled. */
+export async function handleDashboardGitHub(request: DashboardGitHubRequest): Promise<boolean> {
+  const { daemon, principal, req, res, path, sendJson, readRequestBody, parseJsonObject } = request;
+
+  if (req.method === "GET" && path === "/api/account/github-installation") {
+    // GitHubInstallationSummary already has exactly the documented
+    // response shape, so it is sent directly.
+    return withVaultValidation(request, () => {
+      sendJson(res, 200, daemon.getGitHubInstallationFor(principal));
+    });
+  }
+  if (req.method === "POST" && path === "/api/account/github-installation") {
+    const body = await readRequestBody(req, res, "github installation body too large");
+    if (body === null) return true;
+    const parsed = parseJsonObject(body, res, "body must be JSON: {\"installationId\": \"...\"}");
+    if (!parsed) return true;
+    return withVaultValidation(request, async () => {
+      sendJson(res, 201, await daemon.registerGitHubInstallation(principal, parsed.installationId));
+    });
+  }
+  if (req.method === "POST" && path === "/api/account/github-installation/unregister") {
+    return withVaultValidation(request, () => {
+      if (!daemon.unregisterGitHubInstallation(principal)) {
+        sendJson(res, 404, { error: "no github app installation is registered" });
+        return;
+      }
+      sendJson(res, 200, { ok: true });
+    });
+  }
+  return false;
+}
