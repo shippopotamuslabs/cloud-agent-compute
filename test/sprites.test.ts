@@ -11,7 +11,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
-import { SpritesProvider, parseSpritesExecFrames } from "../src/providers/sprites.js";
+import {
+  SpritesProvider,
+  legacyTenantSegment,
+  parseSessionSpriteName,
+  parseSpritesExecFrames,
+  spriteNameFor,
+  tenantNameSegment,
+} from "../src/providers/sprites.js";
 
 /** Build a framed exec response body: marker-prefixed chunks + exit frame. */
 function framed(chunks: { stdout?: string; stderr?: string }, exitCode: number): Buffer {
@@ -122,7 +129,12 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
       environment: "default",
       project: "mock",
     });
-    assert.match(session.provider_ref, /^cac-sean-[a-f0-9]{16}$/, "sprite names end alphanumeric (live API rejects a trailing hyphen)");
+    assert.match(
+      session.provider_ref,
+      /^cac-sean-[a-f0-9]{16}-[a-f0-9]{16}$/,
+      "sprite names end alphanumeric (live API rejects a trailing hyphen)",
+    );
+    assert.ok(session.provider_ref.endsWith("-12345678abcd4abc"), "unique part is the first 16 hex chars of the session id");
 
     const out = await session.channel.run("echo hello");
     assert.equal(out.stdout, "hello from sprite\n");
@@ -186,6 +198,116 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
     const del = seen.find((r) => r.method === "DELETE");
     assert.ok(del, "sprite destroyed via DELETE");
     assert.equal(new URL(del.url, "http://x").pathname, `/v1/sprites/${session.provider_ref}`);
+  } finally {
+    server.close();
+  }
+});
+
+// ENC-809 naming: tenant-safe segments, shape invariants, legacy parsing,
+// and the cross-tenant verify sweep negative.
+test("tenant name segments stay distinct for adversarial tenant pairs", () => {
+  const pairs: [string, string][] = [
+    // Differ only after char 16: collided under the legacy scheme.
+    ["abcdefghijklmnopAtenant001", "abcdefghijklmnopBtenant001"],
+    // Case-only difference.
+    ["AbCtenant000000000001x", "abctenant000000000001x"],
+    // "_" vs "-" (and any punctuation) collapsed to "-" under the legacy scheme.
+    ["Abc_defgh00000000001x", "abc-defgh00000000001x"],
+    ["tenant-one-000000001xx", "tenant_one_000000001xx"],
+  ];
+  for (const [a, b] of pairs) {
+    assert.notEqual(tenantNameSegment(a), tenantNameSegment(b), `segments differ for ${a} vs ${b}`);
+    const sid = "12345678-abcd-4abc-8abc-0123456789ab";
+    assert.notEqual(
+      spriteNameFor({ tenant_id: a, session_id: sid, environment: "default", project: "x" }),
+      spriteNameFor({ tenant_id: b, session_id: sid, environment: "default", project: "x" }),
+    );
+  }
+  // The char-16 pair really did collide on the old code (regression pin).
+  assert.equal(legacyTenantSegment(pairs[0][0]), legacyTenantSegment(pairs[0][1]));
+});
+
+test("sprite names satisfy the documented shape invariants", () => {
+  const tenants = ["sean", "a", "x".repeat(100), "___", "!!!", "-leading-and-trailing-", "AbC_Def-123", ""];
+  for (let i = 0; i < 200; i++) tenants.push(`tenant-${i}-_${i % 7}-Uid${i}`);
+  for (const [idx, tenant] of tenants.entries()) {
+    const sid = `00000000-0000-4000-8000-${String(idx).padStart(12, "0")}`;
+    const session = spriteNameFor({ tenant_id: tenant, session_id: sid, environment: "default", project: "x" });
+    const verify = spriteNameFor({
+      tenant_id: tenant,
+      session_id: sid,
+      environment: "default",
+      project: "x",
+      purpose: "verify",
+    });
+    for (const name of [session, verify]) {
+      assert.match(name, /^[a-z0-9]+(?:-[a-z0-9]+)*$/, `${name} uses only lowercase alnum/hyphen groups`);
+      assert.ok(!name.includes("--"), `${name} has no double hyphen`);
+      assert.ok(Buffer.byteLength(name, "utf8") <= 64, `${name} is at most 64 bytes`);
+      assert.ok(name.startsWith("cac-"), `${name} starts with cac-`);
+      assert.match(name, /[a-z0-9]$/, `${name} ends alphanumeric`);
+    }
+    assert.match(session, /^cac-[a-z0-9-]+-[a-f0-9]{16}$/);
+    assert.match(verify, /^cac-[a-z0-9-]+-verify-[a-f0-9]{16}$/);
+    assert.notEqual(session, verify);
+    // Determinism: same inputs, same name.
+    assert.equal(
+      spriteNameFor({ tenant_id: tenant, session_id: sid, environment: "default", project: "x" }),
+      session,
+    );
+  }
+  // All-punctuation tenant falls back to the "t" readable segment.
+  assert.ok(tenantNameSegment("___").startsWith("t-"));
+  assert.ok(tenantNameSegment("").startsWith("t-"));
+});
+
+test("parseSessionSpriteName accepts new and legacy session names, excludes verify and foreign names", () => {
+  const sid = "12345678-abcd-4abc-8abc-0123456789ab";
+  const fresh = spriteNameFor({ tenant_id: "sean", session_id: sid, environment: "default", project: "x" });
+  assert.deepEqual(parseSessionSpriteName(fresh), { scheme: "new", segment: tenantNameSegment("sean") });
+  assert.deepEqual(parseSessionSpriteName("cac-sean-1111222233334444"), { scheme: "legacy", segment: "sean" });
+  // Verify-scheme names (new and legacy) are not session sprites.
+  const freshVerify = spriteNameFor({
+    tenant_id: "sean",
+    session_id: sid,
+    environment: "default",
+    project: "x",
+    purpose: "verify",
+  });
+  assert.equal(parseSessionSpriteName(freshVerify), null);
+  assert.equal(parseSessionSpriteName("cac-sean-verify-1111222233334444"), null);
+  // Foreign and malformed names.
+  assert.equal(parseSessionSpriteName("other-app-x"), null);
+  assert.equal(parseSessionSpriteName("cac-sean-short"), null);
+  assert.equal(parseSessionSpriteName("cac-sean-111122223333444"), null);
+});
+
+test("listVerificationVms matches new and legacy prefixes for the tenant only (cross-tenant negative)", { timeout: 30_000 }, async () => {
+  const sid = "12345678-abcd-4abc-8abc-0123456789ab";
+  const A = "alice-tenant-0001";
+  const B = "bob-tenant-0000002";
+  const names = [
+    spriteNameFor({ tenant_id: A, session_id: sid, environment: "default", project: "x", purpose: "verify" }),
+    `cac-${legacyTenantSegment(A)}-verify-aaaaaaaaaaaaaaaa`,
+    spriteNameFor({ tenant_id: B, session_id: sid, environment: "default", project: "x", purpose: "verify" }),
+    `cac-${legacyTenantSegment(B)}-verify-bbbbbbbbbbbbbbbb`,
+    spriteNameFor({ tenant_id: A, session_id: sid, environment: "default", project: "x" }),
+  ];
+  const server: Server = createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ sprites: names.map((name) => ({ name })), org: { name: "test-org" } }));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const p = new SpritesProvider({ token: "test-token", baseUrl: `http://127.0.0.1:${port}` });
+    const forA = (await p.listVerificationVms(A)).map((v) => v.provider_ref).sort();
+    assert.deepEqual(forA, [names[0], names[1]].sort(), "A lists exactly its new + legacy verify VMs");
+    const forB = (await p.listVerificationVms(B)).map((v) => v.provider_ref).sort();
+    assert.deepEqual(forB, [names[2], names[3]].sort(), "B lists exactly its new + legacy verify VMs");
+    // Session sprites are listed separately and verify names excluded there.
+    const sessions = (await p.listSessionSprites!()).map((s) => s.provider_ref);
+    assert.deepEqual(sessions, [names[4]], "only the session-scheme sprite is a session sprite");
   } finally {
     server.close();
   }
