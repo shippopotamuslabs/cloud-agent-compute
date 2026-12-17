@@ -490,6 +490,11 @@ export class SpritesProvider implements ComputeProvider {
     await this.api.deleteSprite(providerRef);
   }
 
+  channelForRef(providerRef: string): SpritesExecChannel | null {
+    if (!this.api) return null;
+    return new SpritesExecChannel(providerRef, this.api);
+  }
+
   async writeBootstrapFile(session: ProviderSession, file: BootstrapFile): Promise<string> {
     if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
     await this.api.writeFile(session.provider_ref, file.path, file.content, file.mode ?? "0700");

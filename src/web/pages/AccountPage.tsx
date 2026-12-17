@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { formatCostMicros, formatLocalTime, formatMinutes } from "../../dashboard-format.js";
 import { api } from "../api.js";
+import { InlineConfirm } from "../components/InlineConfirm.js";
 import type { AccountInfo, UsagePayload } from "../types.js";
 
 export interface AccountPageProps {
@@ -110,6 +111,139 @@ function UsagePanel() {
   );
 }
 
+interface GitHubInstallationView {
+  installationId: string | null;
+  accountLogin: string | null;
+  accountId: string | null;
+  registeredAt: string | null;
+}
+
+/**
+ * GitHub connection (ENC-1013): shows the tenant App installation
+ * status and the register/unregister controls for the routes in
+ * dashboard-github.ts. Plain labels; server errors surface verbatim.
+ * The operator tenant is config-only server-side, so its panel shows
+ * that answer plainly instead of hiding the section.
+ */
+function GitHubPanel() {
+  const [status, setStatus] = useState<GitHubInstallationView | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [installationId, setInstallationId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [confirmingUnregister, setConfirmingUnregister] = useState(false);
+
+  async function load() {
+    try {
+      const res = await api<GitHubInstallationView>("/api/account/github-installation");
+      setStatus(res);
+      setLoadError(null);
+    } catch (e) {
+      setStatus(null);
+      setLoadError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  useEffect(() => {
+    let active = true;
+    void api<GitHubInstallationView>("/api/account/github-installation")
+      .then((res) => {
+        if (!active) return;
+        setStatus(res);
+        setLoadError(null);
+      })
+      .catch((e) => {
+        if (!active) return;
+        setLoadError(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function connect() {
+    setBusy(true);
+    setActionError(null);
+    try {
+      await api("/api/account/github-installation", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ installationId: installationId.trim() }),
+      });
+      setInstallationId("");
+      await load();
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function unregister() {
+    setBusy(true);
+    setActionError(null);
+    try {
+      await api("/api/account/github-installation/unregister", { method: "POST" });
+      setConfirmingUnregister(false);
+      await load();
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const connected = status?.installationId != null;
+
+  return (
+    <section className="system-panel">
+      <h2>GitHub</h2>
+      <div className="body">
+        {loadError ? (
+          <p className="muted small">{loadError}</p>
+        ) : status === null ? (
+          <p className="muted small">Loading...</p>
+        ) : connected ? (
+          <>
+            <p className="muted small">
+              {`Connected${status.accountLogin ? ` as ${status.accountLogin}` : ""}. Installation ${status.installationId}.`}
+            </p>
+            {confirmingUnregister ? (
+              <InlineConfirm
+                promptText="Disconnects this GitHub App installation. Environments keep their repository binding; new clones and token pulls stop working."
+                confirmLabel="Confirm disconnect"
+                confirmClassName="btn-danger"
+                onCancel={() => setConfirmingUnregister(false)}
+                onConfirm={unregister}
+              />
+            ) : (
+              <button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={() => setConfirmingUnregister(true)}>
+                Disconnect GitHub
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <p className="muted small">GitHub is not connected. Connect the App installation to bind a repository to an environment.</p>
+            <label htmlFor="github-installation-id">Installation ID</label>
+            <input
+              id="github-installation-id"
+              type="text"
+              inputMode="numeric"
+              value={installationId}
+              onChange={(e) => setInstallationId(e.target.value)}
+            />
+            <button type="button" className="btn-ghost btn-sm" disabled={busy || !installationId.trim()} onClick={() => void connect()}>
+              Connect GitHub
+            </button>
+          </>
+        )}
+        {actionError && <p className="err">{actionError}</p>}
+      </div>
+    </section>
+  );
+}
+
 export function AccountPage({ account, accountResolved = false }: AccountPageProps) {
   useEffect(() => {
     document.title = "CAC: Account";
@@ -151,6 +285,7 @@ export function AccountPage({ account, accountResolved = false }: AccountPagePro
           </p>
         </div>
       </section>
+      <GitHubPanel />
       <UsagePanel />
     </>
   );

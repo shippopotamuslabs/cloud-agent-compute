@@ -1,0 +1,173 @@
+// Environment repository binding (ENC-1013): strict slug validation
+// plus the channel-level git operations for clone, baseline capture,
+// and settle-time diff capture. Every operation runs through a direct
+// ExecChannel.run on the session channel: clone commands carrying a
+// minted installation token never go through agent.invoke, so a token
+// URL can never enter the persisted event log as an exec target. The
+// daemon mints tokens (see vault.ts GitHubAppMinter); this module only
+// shapes shell commands and sanitizes anything that comes back.
+
+import type { ExecChannel } from "./channel.js";
+import { redactSecrets } from "./script-safety.js";
+
+/** Byte cap on a captured settle diff; longer diffs truncate to this cap. */
+export const SESSION_DIFF_MAX_BYTES = 512 * 1024;
+/** Overall settle-capture budget; capture never hangs a teardown past this. */
+export const SESSION_DIFF_CAPTURE_TIMEOUT_MS = 15_000;
+/** Baseline HEAD probe budget at session start. */
+export const SESSION_BASELINE_TIMEOUT_MS = 15_000;
+/** Clone budget; a bound repository that cannot clone fails the build. */
+export const REPO_CLONE_TIMEOUT_MS = 120_000;
+
+/**
+ * Strict GitHub slug shape for a bound repository: `owner/name` where
+ * the owner is 1 to 39 characters of letters, digits, and single
+ * hyphens (never leading, trailing, or doubled) and the name is 1 to
+ * 100 characters of letters, digits, '.', '_', and '-' (never a bare
+ * "." or "..", never starting or ending with '.' or '-', never
+ * containing ".."). Rejecting everything else at creation keeps shell
+ * quoting and GitHub semantics boring downstream.
+ */
+const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+const REPO_NAME_RE = /^[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?$/;
+
+export class RepoBindingValidationError extends Error {}
+
+/** Normalize an optional creation-time slug: blank means unbound (null). */
+export function normalizeRepoSlug(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new RepoBindingValidationError("repository must be a GitHub repo slug like owner/name");
+  }
+  const slug = value.trim();
+  if (slug === "") return null;
+  return validateRepoSlug(slug);
+}
+
+/** Validate one non-empty slug, returning it unchanged when legal. */
+export function validateRepoSlug(slug: string): string {
+  const parts = slug.split("/");
+  const ok =
+    parts.length === 2 &&
+    OWNER_RE.test(parts[0]) &&
+    parts[1].length <= 100 &&
+    REPO_NAME_RE.test(parts[1]) &&
+    !parts[1].includes("..");
+  if (!ok) {
+    throw new RepoBindingValidationError(
+      `invalid repository slug: ${slug} (use owner/name format, for example octocat/hello-world)`,
+    );
+  }
+  return slug;
+}
+
+function shq(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/** The clean remote URL a cloned workdir keeps after the token scrub. */
+export function repoCloneUrl(repository: string): string {
+  return `https://github.com/${repository}.git`;
+}
+
+function errorText(result: { stderr: string; stdout: string }, token?: string): string {
+  let text = (result.stderr || result.stdout || "").trim();
+  if (token) text = text.split(token).join("<redacted>");
+  text = redactSecrets(text);
+  // First non-empty line only: git usage spam after the real error
+  // line would bury the message in logs and failure surfaces.
+  const firstLine = text.split("\n").map((l) => l.trim()).find((l) => l !== "") ?? "";
+  return firstLine.slice(0, 512);
+}
+
+/**
+ * Clone the bound repository into the channel workdir root, then scrub
+ * the remote URL back to the tokenless form so no credential persists
+ * into snapshots. Skips silently when `.git` already exists in the
+ * workdir (a legacy manual clone). A clone failure throws a plain
+ * error carrying the redacted git output; callers fail the setup or
+ * bootstrap build with it rather than swallowing it.
+ */
+export async function cloneBoundRepository(
+  channel: ExecChannel,
+  repository: string,
+  token: string,
+): Promise<void> {
+  const existing = await channel.run("test -e .git && echo present || echo absent", {
+    timeout_ms: SESSION_BASELINE_TIMEOUT_MS,
+  });
+  if (existing.stdout.trim() === "present") return;
+  const clean = repoCloneUrl(repository);
+  const tokenUrl = `https://x-access-token:${token}@github.com/${repository}.git`;
+  const cloned = await channel.run(`git clone --quiet ${shq(tokenUrl)} .`, {
+    timeout_ms: REPO_CLONE_TIMEOUT_MS,
+  });
+  if (cloned.exit_code !== 0) {
+    throw new Error(`could not clone repository ${repository}: ${errorText(cloned, token) || `git exited ${cloned.exit_code}`}`);
+  }
+  const scrubbed = await channel.run(`git remote set-url origin ${shq(clean)}`, {
+    timeout_ms: SESSION_BASELINE_TIMEOUT_MS,
+  });
+  if (scrubbed.exit_code !== 0) {
+    throw new Error(`could not clean the cloned repository remote: ${errorText(scrubbed, token) || `git exited ${scrubbed.exit_code}`}`);
+  }
+}
+
+/**
+ * Capture the workdir HEAD commit as a session baseline. Returns null
+ * when git answers anything but a hex sha (no repo, no commits,
+ * timeout): the session then simply never produces a diff.
+ */
+export async function captureBaselineHead(channel: ExecChannel): Promise<string | null> {
+  const res = await channel.run("git rev-parse HEAD", { timeout_ms: SESSION_BASELINE_TIMEOUT_MS });
+  if (res.exit_code !== 0) return null;
+  const sha = res.stdout.trim();
+  return /^[0-9a-f]{7,64}$/.test(sha) ? sha : null;
+}
+
+export interface SessionDiffCapture {
+  base: string;
+  diff: string;
+  truncated: boolean;
+}
+
+/**
+ * Capture the workdir diff against the baseline commit: stage every
+ * change, then diff the index against the base (falling back to a
+ * plain worktree diff when staging failed). Output truncates to
+ * SESSION_DIFF_MAX_BYTES with `truncated: true`, and secrets redact
+ * before anything is persisted. Throws on channel or git failure;
+ * the caller (daemon settle capture) catches and continues.
+ */
+export async function captureSessionDiff(
+  channel: ExecChannel,
+  base: string,
+  opts?: { timeoutMs?: number },
+): Promise<SessionDiffCapture> {
+  if (!/^[0-9a-f]{7,64}$/.test(base)) throw new Error(`invalid diff baseline: ${base}`);
+  const timeoutMs = opts?.timeoutMs ?? SESSION_DIFF_CAPTURE_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const signal = controller.signal;
+    const remaining = () => Math.max(1, timeoutMs - (Date.now() - startedAt));
+    const startedAt = Date.now();
+    await channel.run("git add -A", { timeout_ms: remaining(), signal }).catch(() => undefined);
+    let res = await channel.run(`git diff --cached --no-color ${shq(base)}`, {
+      timeout_ms: remaining(),
+      signal,
+    });
+    if (res.exit_code !== 0) {
+      res = await channel.run(`git diff --no-color ${shq(base)}`, { timeout_ms: remaining(), signal });
+    }
+    if (res.exit_code !== 0) {
+      throw new Error(`git diff failed (${res.exit_code}): ${errorText(res) || "no output"}`);
+    }
+    const bytes = Buffer.from(res.stdout, "utf8");
+    const truncated = bytes.length > SESSION_DIFF_MAX_BYTES;
+    const text = (truncated ? bytes.subarray(0, SESSION_DIFF_MAX_BYTES).toString("utf8") : res.stdout);
+    return { base, diff: redactSecrets(text), truncated };
+  } finally {
+    clearTimeout(timer);
+  }
+}

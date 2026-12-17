@@ -236,8 +236,10 @@ Errors: 401.
 
 200 with the full folded session state (all summary fields in their
 state form, plus `todos`, `messages`, `tool_calls`, `processes`,
-`intent_notes`, `waiting`, `completion`, `failure`, `last_seq`) and a
-`live` flag. Errors: 401; 404 `{"error": "unknown session"}` for an
+`intent_notes`, `waiting`, `completion`, `failure`, `diff`, `last_seq`)
+and a `live` flag. `diff` is null until settle-time capture lands for
+a repository-bound session, then `{base, diff, truncated}`; the list
+summary never carries diff text. Errors: 401; 404 `{"error": "unknown session"}` for an
 unknown id or another tenant's session, byte-identical either way.
 
 #### GET /api/sessions/:id/events
@@ -284,8 +286,22 @@ Appends an intent note to the session log. Body:
 order. Each element is the full folded environment state plus
 `session_count`, `live_session_count`, and `setup_session_live`.
 Environment state carries the additive fields `curated` (boolean),
-`display_name` (string or null), and `owner_tenant_id` (string).
+`display_name` (string or null), `owner_tenant_id` (string), and
+`repo` (string or null: the GitHub slug bound at creation, cloned
+into sessions of this environment; null when unbound).
 Errors: 401.
+
+#### POST /api/environments
+
+Starts a setup session for a named environment. Body:
+`{"environment": "...", "provider"?: "...", "repo"?: "owner/name"}`.
+`repo` binds one GitHub repository at creation: a connected GitHub
+App installation is required first (Account page GitHub section),
+and the slug must be accessible with that installation. 201 with
+`{"ok": true, "session_id": "...", "environment": "...", "provider":
+"...", "repo": <string|null>}`. Errors: 401; 400 for a malformed
+slug, a missing GitHub connection, an inaccessible repository, or
+another creation refusal (message verbatim).
 
 #### GET /api/environments/:name
 

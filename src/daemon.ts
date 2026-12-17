@@ -53,6 +53,14 @@ import {
   type GitHubInstallationSummary,
 } from "./github-installations.js";
 import { isLabelSafeAlias, type SecretManagerLike, type TenantCiphertext } from "./secret-manager.js";
+import type { ExecChannel } from "./channel.js";
+import {
+  RepoBindingValidationError,
+  captureBaselineHead,
+  captureSessionDiff as captureGitDiff,
+  cloneBoundRepository,
+  normalizeRepoSlug,
+} from "./repo-binding.js";
 
 /** How long an unlocked tenant vault key stays in daemon memory (ENC-807). */
 export const VAULT_DEK_TTL_MS = 15 * 60 * 1000;
@@ -165,6 +173,13 @@ export interface DaemonOptions {
     environmentRepos?: Record<string, string>;
     /** Fetch override for tests. */
     fetchFn?: typeof fetch;
+    /**
+     * Repository clone runner override for tests (ENC-1013): receives
+     * the session channel, bound slug, and minted token; the default
+     * runs git clone + remote scrub through the channel. Production
+     * wiring never sets this.
+     */
+    cloneFn?: (args: { channel: ExecChannel; repository: string; token: string }) => Promise<void>;
   };
   /**
    * Tenant spend gate checked at session.create. When absent, a default
@@ -1228,6 +1243,12 @@ export class Daemon {
       abortProvisioning: abortController,
     };
     this.live.set(tenantId, session_id, liveEntry);
+    // Synchronous (non-replay) sessions on a repo-bound environment
+    // capture their settle baseline now (ENC-1013); named environments
+    // capture after their async clone+replay in runSessionBootstrap.
+    if (!isAsyncBootstrap && this.store.getEnvironment(tenantId, environment)?.repo) {
+      await this.captureRepoBaseline(tenantId, session_id, providerSession.channel);
+    }
     agent.emitCreated({
       environment,
       project,
@@ -1320,21 +1341,45 @@ export class Daemon {
   }): Promise<void> {
     const { sessionId, environment, live, script, expectedSha256, scriptRevision, bootstrapFile, nonce, signal } = args;
     try {
-      const result = await runBootstrapScript({
-        provider: live.provider,
-        providerSession: live.providerSession,
-        script,
-        expectedSha256,
-        bootstrapFile,
-        nonce,
-        timeoutMs: this.bootstrapTimeoutMs,
-        pollIntervalMs: this.bootstrapPollIntervalMs,
-        signal,
-      });
-      if (signal.aborted || result.aborted) return;
+      // Repository-bound environments clone before the setup script
+      // replays (ENC-1013), so the script builds on the repo checkout.
+      // A clone failure fails the bootstrap like a script failure.
+      const boundRepo = this.store.getEnvironment(live.tenantId, environment)?.repo ?? null;
+      let cloneError: string | null = null;
+      if (boundRepo) {
+        try {
+          await this.cloneBoundRepoInto(live.providerSession.channel, live.tenantId, boundRepo);
+        } catch (err) {
+          cloneError = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
+        }
+        if (!cloneError) {
+          await this.captureRepoBaseline(live.tenantId, sessionId, live.providerSession.channel);
+        }
+      }
+      const result = cloneError
+        ? null
+        : await runBootstrapScript({
+            provider: live.provider,
+            providerSession: live.providerSession,
+            script,
+            expectedSha256,
+            bootstrapFile,
+            nonce,
+            timeoutMs: this.bootstrapTimeoutMs,
+            pollIntervalMs: this.bootstrapPollIntervalMs,
+            signal,
+          });
+      if (signal.aborted || result?.aborted) return;
 
-      if (result.ok) {
+      if (result?.ok) {
         if (this.live.get(live.tenantId, sessionId) !== live) return;
+        // Refresh the settle baseline now that provisioning commits
+        // are in: the captured diff then covers session work only
+        // (ENC-1013). Best-effort; the pre-script baseline stands
+        // when this probe fails.
+        if (boundRepo) {
+          await this.captureRepoBaseline(live.tenantId, sessionId, live.providerSession.channel);
+        }
         // Deferred vault issuance (see createSession): the replay has
         // written and cleaned up its temp script, and the session is
         // still marked provisioning, so the token lands before any
@@ -1360,7 +1405,8 @@ export class Daemon {
         return;
       }
 
-      const reason = result.error ?? `environment ${environment} bootstrap exited ${result.exitCode ?? "unknown"}`;
+      const reason =
+        cloneError ?? result?.error ?? `environment ${environment} bootstrap exited ${result?.exitCode ?? "unknown"}`;
       live.provisioning = false;
       live.agent.emitEvent("session.failed", {
         error: reason,
@@ -1368,12 +1414,14 @@ export class Daemon {
         environment,
         script_revision: scriptRevision,
         script_sha256: expectedSha256,
-        exit_code: result.exitCode,
-        duration_ms: result.durationMs,
+        exit_code: result?.exitCode ?? null,
+        duration_ms: result?.durationMs ?? null,
       });
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
       // ENC-810: bootstrap failure bypasses stopSession; settle here.
+      // ENC-1013: capture any worktree diff while the VM is still up.
+      await this.captureSessionDiffNow(live.tenantId, sessionId, live.providerSession.channel);
       this.settleSession(live.tenantId, sessionId, new Date().toISOString(), "bootstrap-failure");
       await live.provider.destroySession(live.providerSession).catch(() => undefined);
       if (this.live.get(live.tenantId, sessionId) === live) this.live.delete(live.tenantId, sessionId);
@@ -1393,6 +1441,8 @@ export class Daemon {
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
       // ENC-810: bootstrap failure bypasses stopSession; settle here.
+      // ENC-1013: capture any worktree diff while the VM is still up.
+      await this.captureSessionDiffNow(live.tenantId, sessionId, live.providerSession.channel);
       this.settleSession(live.tenantId, sessionId, new Date().toISOString(), "bootstrap-failure");
       await live.provider.destroySession(live.providerSession).catch(() => undefined);
       if (this.live.get(live.tenantId, sessionId) === live) this.live.delete(live.tenantId, sessionId);
@@ -1515,11 +1565,14 @@ export class Daemon {
   async startSetupSession(args: {
     environment: string;
     provider?: string;
+    /** Optional GitHub repo slug bound at creation (ENC-1013); validated and accessibility-checked for new environments. */
+    repo?: unknown;
     principal: Principal;
-  }): Promise<{ session_id: string; environment: string; provider: string }> {
+  }): Promise<{ session_id: string; environment: string; provider: string; repo: string | null }> {
     const tenantId = args.principal.tenantId;
     await this.entitlementGate.assertEntitled(args.principal);
     const name = validateEnvironmentName(args.environment);
+    const requestedRepo = normalizeRepoSlug(args.repo);
     // Curated slugs are operator-owned (ENC-806): a tenant principal gets
     // the same unknown-environment answer as any other cross-tenant miss,
     // before any registry upsert or VM spend, so tenants cannot shadow a
@@ -1533,6 +1586,21 @@ export class Daemon {
       throw new Error(`unknown environment ${name}`);
     }
     const existingEnv = this.store.getEnvironment(tenantId, name);
+    // Repository binding is set once, at creation (ENC-1013): a fresh
+    // environment with a slug must pass the connected-GitHub and
+    // accessibility checks before any VM spend; an existing
+    // environment keeps its stored binding and a differing slug is a
+    // plain validation error. Restating the stored slug is a no-op.
+    const boundRepo = existingEnv?.repo ?? null;
+    if (requestedRepo !== null && boundRepo !== requestedRepo) {
+      if (existingEnv) {
+        throw new RepoBindingValidationError(
+          `environment ${name} already exists; its repository binding is set when the environment is created`,
+        );
+      }
+      await this.mintRepoTokenForTenant(tenantId, requestedRepo);
+    }
+    const effectiveRepo = boundRepo ?? requestedRepo;
     if (existingEnv && args.provider && args.provider !== existingEnv.provider) {
       throw new Error(
         `environment ${name} belongs to provider ${existingEnv.provider}, not ${args.provider}`,
@@ -1570,7 +1638,7 @@ export class Daemon {
     });
     try {
       if (!existingEnv) {
-        this.store.upsertEnvironment(tenantId, name, providerName);
+        this.store.upsertEnvironment(tenantId, name, providerName, null, null, effectiveRepo);
       }
       this.store.registerSession({
         tenant_id: tenantId,
@@ -1594,8 +1662,17 @@ export class Daemon {
       agent.emitEvent("env.setup_started", { environment: name, provider: providerName });
       await agent.flushEvents();
       await this.pump.drain();
-      return { session_id, environment: name, provider: providerName };
+      // Bound repository clone (ENC-1013): into the workdir root before
+      // the setup session starts working, so setup tooling and later
+      // script replays build on the repo. A clone failure fails the
+      // setup start below (the catch destroys the VM): a bound repo
+      // that cannot clone is a broken environment build.
+      if (effectiveRepo) {
+        await this.cloneBoundRepoInto(providerSession.channel, tenantId, effectiveRepo);
+      }
+      return { session_id, environment: name, provider: providerName, repo: effectiveRepo };
     } catch (err) {
+      this.live.delete(tenantId, session_id);
       await provider.destroySession(providerSession).catch(() => undefined);
       throw err;
     }
@@ -1914,6 +1991,23 @@ export class Daemon {
           durationMs: null,
           timedOut: false,
         });
+        return;
+      }
+
+      // Repository-bound environments clone into the clean-room VM
+      // before the script replays (ENC-1013), exactly as run sessions
+      // do; a clone failure fails verification with the git error.
+      const boundRepo = this.store.getEnvironment(tenantId, name)?.repo ?? null;
+      let cloneError: string | null = null;
+      if (boundRepo && !signal.aborted) {
+        try {
+          await this.cloneBoundRepoInto(verifySession.channel, tenantId, boundRepo);
+        } catch (err) {
+          cloneError = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
+        }
+      }
+      if (cloneError) {
+        await emitFailureOnce({ error: cloneError, exitCode: null, durationMs: null, timedOut: false });
         return;
       }
 
@@ -2766,6 +2860,91 @@ export class Daemon {
     }
   }
 
+  /**
+   * Mint a short-lived installation token scoped to one repository
+   * for the acting tenant (ENC-1013): the operator tenant mints under
+   * the config installation, every other tenant under its registered
+   * installation. The minter's repo lookup doubles as the creation
+   * accessibility check, so a failure here means the bound slug is
+   * not reachable with that installation. Plain errors only; the
+   * token itself never enters logs or events.
+   */
+  private async mintRepoTokenForTenant(tenantId: string, repository: string): Promise<string> {
+    const { appId, apiUrl, fetchFn } = this.githubOpts;
+    const key = this.vaultEnv[GITHUB_APP_KEY_SECRET];
+    if (!appId || typeof key !== "string" || key === "") {
+      throw new RepoBindingValidationError("github app minting is not configured on the daemon");
+    }
+    const installationId = this.resolveGitHubInstallationId(tenantId);
+    if (!installationId) {
+      throw new RepoBindingValidationError(
+        "Connect GitHub on the Account page before binding a repository to an environment",
+      );
+    }
+    try {
+      const minter = new GitHubAppMinter({ appId, installationId, privateKeyPem: key, apiUrl, fetchFn });
+      return (await minter.mintRepoToken(repository)).token;
+    } catch (err) {
+      if (err instanceof RepoBindingValidationError || err instanceof VaultValidationError) throw err;
+      throw new RepoBindingValidationError(
+        `repository ${repository} is not accessible with the connected GitHub App installation`,
+      );
+    }
+  }
+
+  /** Clone the bound repository into a session workdir (setup, verify, and run bootstraps share this). */
+  private async cloneBoundRepoInto(channel: ExecChannel, tenantId: string, repository: string): Promise<void> {
+    const token = await this.mintRepoTokenForTenant(tenantId, repository);
+    const cloneFn = this.githubOpts.cloneFn;
+    if (cloneFn) {
+      await cloneFn({ channel, repository, token });
+      return;
+    }
+    await cloneBoundRepository(channel, repository, token);
+  }
+
+  /** Best-effort baseline HEAD capture for settle diffing (ENC-1013); never throws. */
+  private async captureRepoBaseline(tenantId: string, sessionId: string, channel: ExecChannel): Promise<void> {
+    try {
+      const base = await captureBaselineHead(channel);
+      if (base) this.store.setSessionDiffBase(tenantId, sessionId, base);
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+      process.stderr.write(`[cac] diff baseline capture failed (session ${sessionId}): ${msg}\n`);
+    }
+  }
+
+  /**
+   * Settle-time diff capture (ENC-1013): best-effort, exactly once per
+   * session, and NEVER throws into teardown. Runs the git diff through
+   * the session channel, redacts and caps it in the helper, and
+   * appends one session.diff_captured event (which the fold exposes
+   * as state.diff). Any failure (channel, git, event budget) logs and
+   * continues so settling and VM destroy always proceed. Sessions
+   * without a baseline (non-repo environments, failed clones) skip
+   * without issuing a single git command beyond the baseline record
+   * check in the registry row.
+   */
+  private async captureSessionDiffNow(tenantId: string, sessionId: string, channel: ExecChannel): Promise<void> {
+    try {
+      const reg = this.store.getSessionRecord(tenantId, sessionId);
+      if (!reg || reg.kind !== "run" || !reg.diff_base) return;
+      const already = this.store
+        .getEvents(tenantId, sessionId)
+        .some((e) => e.type === "session.diff_captured");
+      if (already) return;
+      const captured = await captureGitDiff(channel, reg.diff_base);
+      await this.emitEnvEvent(tenantId, sessionId, "session.diff_captured", {
+        base: captured.base,
+        diff: captured.diff,
+        truncated: captured.truncated,
+      });
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 512);
+      process.stderr.write(`[cac] diff capture failed (session ${sessionId}): ${msg}\n`);
+    }
+  }
+
   // ---- per-tenant GitHub App installations (ENC-808) ----
   // Domain logic lives in github-installations.ts (mirroring
   // mcp-tokens.ts); these methods delegate with the daemon's store,
@@ -2918,6 +3097,16 @@ export class Daemon {
       throw new SessionManagementConflictError(`session ${sessionId} is already ${state.status}`);
     }
     await this.pump.drain();
+    // ENC-1013: a non-live session may still have a reachable VM after
+    // a restart; capture its diff through a rebuilt channel before
+    // the stopped event lands. Best-effort (captureSessionDiffNow
+    // never throws); the VM itself is left for the reconciler.
+    const rec = this.store.getSessionRecord(tenantId, sessionId);
+    if (rec?.provider_ref) {
+      const provider = this.providers.get(rec.provider);
+      const channel = provider?.channelForRef?.(rec.provider_ref, rec.workdir);
+      if (channel) await this.captureSessionDiffNow(tenantId, sessionId, channel);
+    }
     const ev: SessionEvent = {
       tenant_id: tenantId,
       session_id: sessionId,
@@ -2940,9 +3129,11 @@ export class Daemon {
   /**
    * Reap a zombie session (ENC-999 definition, checked on demand): a
    * non-terminal session with no live handle whose last activity is
-   * older than ZOMBIE_STALE_MS. Destroys the provider VM first (when the
-   * provider has a ref row and destroyByRef); a destroy failure
-   * propagates and appends nothing, so the session stays reappable.
+   * older than ZOMBIE_STALE_MS. Settle-diff capture runs first
+   * (ENC-1013, best-effort through a rebuilt channel), then destroys
+   * the provider VM (when the provider has a ref row and
+   * destroyByRef); a destroy failure propagates and appends no
+   * terminal event, so the session stays reappable.
    * Live or still-young sessions are conflicts, never reaped here.
    */
   async reapSessionFromDashboard(
@@ -2968,17 +3159,23 @@ export class Daemon {
         `session ${sessionId} is not stale yet; wait until a day has passed since its last activity`,
       );
     }
-    // Destroy before appending the terminal event (boot-sweep pattern):
-    // providers without destroyByRef, or sessions with no ref row, have
-    // nothing to destroy and proceed straight to the event.
+    // Capture before destroy (ENC-1013): the diff event lands while
+    // the VM still exists, through a channel rebuilt from the stored
+    // provider ref. Destroy before appending the terminal event
+    // (boot-sweep pattern): providers without destroyByRef, or
+    // sessions with no ref row, have nothing to destroy and proceed
+    // straight to the event.
     let destroyedSprite = false;
     let destroyedRef: string | null = null;
-    const providerName = state.provider || this.store.getSessionRecord(tenantId, sessionId)?.provider || null;
+    const rec = this.store.getSessionRecord(tenantId, sessionId);
+    const providerName = state.provider || rec?.provider || null;
     if (providerName) {
       const row = this.store
         .listSessionProviderRefs(providerName)
         .find((r) => r.tenant_id === tenantId && r.session_id === sessionId);
       const provider = this.providers.get(providerName);
+      const channel = row ? provider?.channelForRef?.(row.provider_ref, rec?.workdir ?? null) : undefined;
+      if (channel) await this.captureSessionDiffNow(tenantId, sessionId, channel);
       if (row && provider?.destroyByRef) {
         await provider.destroyByRef(row.provider_ref);
         destroyedSprite = true;
@@ -3073,6 +3270,9 @@ export class Daemon {
     // destroy, so a destroy failure cannot lose the record. Never
     // throws (settleSession logs and continues).
     this.settleSession(tenantId, sessionId, new Date().toISOString(), "stop");
+    // ENC-1013: capture the settle diff while the VM is still up;
+    // best-effort and never blocks or fails the teardown.
+    await this.captureSessionDiffNow(tenantId, sessionId, live.providerSession.channel);
     await live.provider.destroySession(live.providerSession);
     this.live.delete(live.tenantId, sessionId);
     // A stopped session's vault credential dies with it.
@@ -3193,14 +3393,24 @@ export class Daemon {
   async completeSession(sessionId: string, principal: Principal, summary?: string): Promise<SessionEvent> {
     const s = typeof summary === "string" ? summary.trim() : "";
     if (s.length > 4000) throw new Error("summary too long (max 4000 chars)");
-    return this.emitViaLiveAgent(sessionId, principal, (agent) => agent.completeSession(s || undefined));
+    const ev = await this.emitViaLiveAgent(sessionId, principal, (agent) => agent.completeSession(s || undefined));
+    await this.captureDiffForLive(principal.tenantId, sessionId);
+    return ev;
   }
 
   /** Mark the session's work failed (session.fail): emits session.failed. */
   async failSession(sessionId: string, principal: Principal, error?: string): Promise<SessionEvent> {
     const s = typeof error === "string" ? error.trim() : "";
     if (s.length > 4000) throw new Error("error text too long (max 4000 chars)");
-    return this.emitViaLiveAgent(sessionId, principal, (agent) => agent.failSession(s || undefined));
+    const ev = await this.emitViaLiveAgent(sessionId, principal, (agent) => agent.failSession(s || undefined));
+    await this.captureDiffForLive(principal.tenantId, sessionId);
+    return ev;
+  }
+
+  /** Agent-terminal capture (ENC-1013): diff once at complete/fail while the VM is live; stop captures nothing again. */
+  private async captureDiffForLive(tenantId: string, sessionId: string): Promise<void> {
+    const live = this.live.get(tenantId, sessionId);
+    if (live) await this.captureSessionDiffNow(tenantId, sessionId, live.providerSession.channel);
   }
 
   // ---- Phase 4: wake feed + DLQ (read surfaces for dashboard / hook) ----

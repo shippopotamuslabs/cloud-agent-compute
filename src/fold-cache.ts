@@ -132,6 +132,14 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
       state.waiting = null;
       state.failure = { error: typeof p.error === "string" ? p.error : null, at: ev.ts };
       break;
+    case "session.diff_captured":
+      // ENC-1013 settle capture: a malformed payload folds no diff
+      // rather than a partial one; the daemon only appends complete
+      // {base, diff, truncated} payloads, once per session.
+      if (typeof p.base === "string" && typeof p.diff === "string") {
+        state.diff = { base: p.base, diff: p.diff, truncated: p.truncated === true };
+      }
+      break;
     case "todos.updated":
       if (Array.isArray(p.todos)) state.todos = p.todos.map(normalizeTodo);
       break;

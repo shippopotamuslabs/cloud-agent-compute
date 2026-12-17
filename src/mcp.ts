@@ -181,6 +181,11 @@ const TOOLS = [
       properties: {
         environment: { type: "string", description: "Name of the environment to build" },
         provider: { type: "string", description: "Provider override: 'local' or 'sprites'" },
+        repo: {
+          type: "string",
+          description:
+            "Optional GitHub repo slug like owner/name to bind at creation. Requires a connected GitHub App installation for the acting tenant (Account page GitHub section); the repo clones into each session workdir and settle diffs capture against its HEAD.",
+        },
       },
       required: ["environment"],
     },
@@ -365,6 +370,7 @@ export class McpServer {
           const r = await d.startSetupSession({
             environment: String(args.environment ?? ""),
             provider: args.provider as string | undefined,
+            repo: args.repo,
             principal: acting,
           });
           return textResult(r);
@@ -395,6 +401,7 @@ export class McpServer {
             publishing: e.publishing,
             last_publish_error: e.last_publish_error,
             setup_session_id: e.setup_session_id,
+            repo: e.repo,
             curated: e.curated,
             display_name: e.display_name,
             owner_tenant_id: e.owner_tenant_id,

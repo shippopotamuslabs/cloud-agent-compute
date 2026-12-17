@@ -336,6 +336,11 @@ export class FlyMachinesProvider implements ComputeProvider {
     await this.api.deleteMachine(providerRef);
   }
 
+  channelForRef(providerRef: string): FlyMachinesExecChannel | null {
+    if (!this.api) return null;
+    return new FlyMachinesExecChannel(providerRef, this.api);
+  }
+
   async writeBootstrapFile(session: ProviderSession, file: BootstrapFile): Promise<string> {
     const dir = pathPosix.dirname(file.path);
     const mode = file.mode ?? "0700";
