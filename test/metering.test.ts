@@ -1,0 +1,611 @@
+// ENC-810 metering: settlement at every teardown path, rate-card
+// versioning, config parsing, and cross-tenant isolation of
+// GET /api/usage. Money math is asserted exactly against injected
+// rate cards; timestamps settle from the registry created_at.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Daemon } from "../src/daemon.js";
+import { formatRedactedConfig, loadConfig } from "../src/config.js";
+import { computeCostMicros, type RateCard } from "../src/metering.js";
+import { sha256Hex } from "../src/store.js";
+import { ownerBreakglassPrincipal, tenantPrincipal, type Principal } from "../src/principal.js";
+import type { SessionEvent } from "../src/types.js";
+import {
+  cleanupTestHarness,
+  makeTestHarness,
+} from "./helpers/dashboard-harness.js";
+
+const CARD_V1: RateCard = {
+  version: "test-v1",
+  currency: "USD",
+  perMinuteMicros: { local: 60_000, sprites: 120_000 },
+};
+const CARD_V2: RateCard = {
+  version: "test-v2",
+  currency: "USD",
+  perMinuteMicros: { local: 120_000 },
+};
+const WIDE = { from: "2020-01-01T00:00:00.000Z", to: "2030-01-01T00:00:00.000Z" };
+
+function makeDaemon(dataDir: string, rateCard?: RateCard): Daemon {
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "meter-tenant",
+    bootstrapTimeoutMs: 10_000,
+    bootstrapPollIntervalMs: 50,
+    ...(rateCard ? { rateCard } : {}),
+  });
+  daemon.start();
+  return daemon;
+}
+
+async function waitFor(label: string, check: () => boolean | Promise<boolean>, timeoutMs = 20_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
+async function publishEnv(
+  daemon: Daemon,
+  principal: Principal,
+  name: string,
+  script: string,
+): Promise<{ setupId: string; set: { script_revision: number; script_sha256: string } }> {
+  const setup = await daemon.startSetupSession({ environment: name, principal });
+  const set = await daemon.setEnvScript(setup.session_id, script, principal);
+  await daemon.requestEnvApproval(setup.session_id, principal);
+  await daemon.appendEnvDecision(
+    name,
+    "approved",
+    { script_revision: set.script_revision, script_sha256: set.script_sha256 },
+    principal,
+  );
+  await daemon.publishEnvironment(setup.session_id, principal);
+  return { setupId: setup.session_id, set };
+}
+
+function envStatus(daemon: Daemon, tenantId: string, name: string): string | null {
+  return daemon.store.foldEnvironmentState(tenantId, name)?.status ?? null;
+}
+
+test("metering810 computeCostMicros: ceil-to-second integer math, unknown provider costs 0", () => {
+  assert.equal(computeCostMicros(0, "local", CARD_V1), 0);
+  assert.equal(computeCostMicros(1, "local", CARD_V1), 1000, "1ms ceils to 1s at 60000/min");
+  assert.equal(computeCostMicros(59_000, "local", CARD_V1), 59_000);
+  assert.equal(computeCostMicros(60_000, "local", CARD_V1), 60_000);
+  assert.equal(computeCostMicros(61_000, "local", CARD_V1), 61_000);
+  assert.equal(computeCostMicros(60_000, "sprites", CARD_V1), 120_000);
+  assert.equal(computeCostMicros(60_000, "mystery-provider", CARD_V1), 0);
+  assert.equal(computeCostMicros(60_000, "local", { version: "z", currency: "USD", perMinuteMicros: {} }), 0);
+});
+
+test("metering810 session stop settles exactly one record with exact cost; settle is idempotent", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-meter-stop-"));
+  const daemon = makeDaemon(dataDir, CARD_V1);
+  const owner = ownerBreakglassPrincipal("meter-tenant");
+  try {
+    const created = await daemon.createSession({ environment: "default", principal: owner });
+    await daemon.stopSession(created.session_id, owner);
+
+    const records = daemon.store.listMeteringRecords("meter-tenant");
+    assert.equal(records.length, 1);
+    const rec = records[0];
+    assert.equal(rec.sessionId, created.session_id);
+    assert.equal(rec.kind, "session");
+    assert.equal(rec.provider, "local");
+    assert.equal(rec.environment, "default");
+    assert.equal(rec.source, "stop");
+    assert.equal(rec.rateCardVersion, "test-v1");
+    assert.equal(rec.currency, "USD");
+    assert.ok(Date.parse(rec.stoppedAt) >= Date.parse(rec.startedAt));
+    assert.equal(rec.lifetimeMs, Date.parse(rec.stoppedAt) - Date.parse(rec.startedAt));
+    assert.equal(rec.costMicros, computeCostMicros(rec.lifetimeMs, "local", CARD_V1));
+
+    // Double-settle and stop-then-reconcile keep the first row only.
+    assert.equal(daemon.settleSession("meter-tenant", created.session_id, new Date().toISOString(), "stop"), false);
+    assert.equal(daemon.settleSession("meter-tenant", created.session_id, new Date().toISOString(), "reconcile"), false);
+    assert.equal(daemon.store.listMeteringRecords("meter-tenant").length, 1);
+  } finally {
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("metering810 setup session settles as kind setup through the stop path", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-meter-setup-"));
+  const daemon = makeDaemon(dataDir, CARD_V1);
+  const owner = ownerBreakglassPrincipal("meter-tenant");
+  try {
+    const setup = await daemon.startSetupSession({ environment: "meter-setup-env", principal: owner });
+    await daemon.stopSession(setup.session_id, owner);
+    const records = daemon.store.listMeteringRecords("meter-tenant");
+    assert.equal(records.length, 1);
+    assert.equal(records[0].kind, "setup");
+    assert.equal(records[0].sessionId, setup.session_id);
+    assert.equal(records[0].environment, "meter-setup-env");
+    assert.equal(records[0].source, "stop");
+  } finally {
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("metering810 unconfigured default card and unknown provider record at cost 0 with version cited", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-meter-zero-"));
+  const daemon = makeDaemon(dataDir); // no card: explicit zero-price default
+  const owner = ownerBreakglassPrincipal("meter-tenant");
+  try {
+    const created = await daemon.createSession({ environment: "default", principal: owner });
+    await daemon.stopSession(created.session_id, owner);
+    const [rec] = daemon.store.listMeteringRecords("meter-tenant");
+    assert.equal(rec.rateCardVersion, "v0-unmetered");
+    assert.equal(rec.costMicros, 0);
+    assert.ok(rec.lifetimeMs >= 0, "real lifetime recorded even at zero price");
+
+    // A registry row naming an unpriced provider still settles, at cost 0.
+    daemon.store.registerSession({
+      tenant_id: "meter-tenant",
+      session_id: "sess-unknown-provider",
+      environment: "default",
+      project: "p",
+      provider: "mystery-provider",
+      provider_ref: null,
+      workdir: "/tmp/sess-unknown-provider",
+      kind: "run",
+    });
+    assert.equal(
+      daemon.settleSession("meter-tenant", "sess-unknown-provider", new Date().toISOString(), "reconcile"),
+      true,
+    );
+    const unknown = daemon.store
+      .listMeteringRecords("meter-tenant")
+      .find((r) => r.sessionId === "sess-unknown-provider");
+    assert.equal(unknown?.provider, "mystery-provider");
+    assert.equal(unknown?.costMicros, 0);
+    assert.equal(unknown?.rateCardVersion, "v0-unmetered");
+  } finally {
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("metering810 bootstrap-failure teardown settles with source bootstrap-failure", { timeout: 120_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-meter-bootfail-"));
+  const daemon = makeDaemon(dataDir, CARD_V1);
+  const owner = ownerBreakglassPrincipal("meter-tenant");
+  try {
+    const flag = join(dataDir, "boot-ok-flag");
+    writeFileSync(flag, "ok");
+    const script = [
+      "#!/bin/bash",
+      `if [ ! -f '${flag}' ]; then echo missing-flag >&2; exit 9; fi`,
+      "echo ok",
+    ].join("\n");
+    const { setupId } = await publishEnv(daemon, owner, "bootfail-env", script);
+    await waitFor("env published", () => envStatus(daemon, "meter-tenant", "bootfail-env") === "published");
+    await daemon.stopSession(setupId, owner);
+
+    rmSync(flag);
+    const created = await daemon.createSession({ environment: "bootfail-env", principal: owner });
+    assert.equal(created.status, "provisioning");
+    await waitFor("session failed", () => daemon.getState(created.session_id, owner)?.status === "failed");
+
+    const rec = daemon.store
+      .listMeteringRecords("meter-tenant")
+      .find((r) => r.sessionId === created.session_id);
+    assert.ok(rec, "bootstrap-failure session settled");
+    assert.equal(rec.kind, "session");
+    assert.equal(rec.source, "bootstrap-failure");
+    assert.equal(rec.environment, "bootfail-env");
+  } finally {
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("metering810 restart then dashboard reconcile settles with source reconcile", { timeout: 120_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-meter-reconcile-"));
+  const owner = ownerBreakglassPrincipal("meter-tenant");
+  let daemon = makeDaemon(dataDir, CARD_V1);
+  const created = await daemon.createSession({ environment: "default", principal: owner });
+  await daemon.shutdown();
+
+  daemon = makeDaemon(dataDir, CARD_V1);
+  try {
+    assert.equal(daemon.store.listMeteringRecords("meter-tenant").length, 0, "shutdown settles nothing");
+    const result = await daemon.stopSessionFromDashboard(created.session_id, owner);
+    assert.equal(result.was_live, false);
+    assert.equal(result.status, "stopped");
+    const records = daemon.store.listMeteringRecords("meter-tenant");
+    assert.equal(records.length, 1);
+    assert.equal(records[0].source, "reconcile");
+    assert.equal(records[0].sessionId, created.session_id);
+  } finally {
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("metering810 publish verify settles with attribution on success and failure, none when VM creation fails", { timeout: 180_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-meter-publish-"));
+  const daemon = makeDaemon(dataDir, CARD_V1);
+  const owner = ownerBreakglassPrincipal("meter-tenant");
+  const verifyRecords = (): ReturnType<typeof daemon.store.listMeteringRecords> =>
+    daemon.store.listMeteringRecords("meter-tenant").filter((r) => r.kind === "verify");
+  try {
+    // Success: exactly one verify record with publish attribution.
+    const ok = await publishEnv(daemon, owner, "pub-ok-env", "#!/bin/bash\necho verified\n");
+    await waitFor("pub-ok published", () => envStatus(daemon, "meter-tenant", "pub-ok-env") === "published");
+    assert.equal(verifyRecords().length, 1);
+    const okRec = verifyRecords()[0];
+    assert.equal(okRec.environment, "pub-ok-env");
+    assert.equal(okRec.provider, "local");
+    assert.equal(okRec.source, "publish");
+    assert.equal(okRec.rateCardVersion, "test-v1");
+    assert.equal(okRec.attribution?.setupSessionId, ok.setupId);
+    assert.equal(okRec.attribution?.verifySessionId, okRec.sessionId);
+    assert.equal(okRec.attribution?.targetVersion, 1);
+    assert.equal(okRec.attribution?.scriptRevision, ok.set.script_revision);
+    assert.ok(Date.parse(okRec.stoppedAt) >= Date.parse(okRec.startedAt));
+
+    // Failure (script exits nonzero): exactly one more verify record.
+    const bad = await publishEnv(daemon, owner, "pub-bad-env", "#!/bin/bash\nexit 17\n");
+    await waitFor("pub-bad back to approved", () => envStatus(daemon, "meter-tenant", "pub-bad-env") === "approved");
+    assert.equal(verifyRecords().length, 2);
+    const badRec = verifyRecords().find((r) => r.environment === "pub-bad-env");
+    assert.equal(badRec?.attribution?.setupSessionId, bad.setupId);
+    assert.equal(badRec?.source, "publish");
+
+    // VM-create failure: publish fails but no verify record settles.
+    const local = (daemon as unknown as { providers: Map<string, any> }).providers.get("local");
+    const origCreate = local.createSession.bind(local);
+    local.createSession = async (args: any) => {
+      if (args?.purpose === "verify") throw new Error("verify vm boom");
+      return origCreate(args);
+    };
+    try {
+      await publishEnv(daemon, owner, "pub-createfail-env", "#!/bin/bash\necho ok\n");
+      await waitFor("pub-createfail back to approved", () =>
+        envStatus(daemon, "meter-tenant", "pub-createfail-env") === "approved",
+      );
+    } finally {
+      local.createSession = origCreate;
+    }
+    assert.equal(verifyRecords().length, 2, "no verify record when VM creation threw");
+  } finally {
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("metering810 rows keep cited card versions across a card swap; usage sums cited costs without repricing", { timeout: 120_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-meter-pin-"));
+  const owner = ownerBreakglassPrincipal("meter-tenant");
+  let daemon = makeDaemon(dataDir, CARD_V1);
+  const first = await daemon.createSession({ environment: "default", principal: owner });
+  await daemon.stopSession(first.session_id, owner);
+  await daemon.shutdown();
+
+  daemon = makeDaemon(dataDir, CARD_V2);
+  try {
+    const second = await daemon.createSession({ environment: "default", principal: owner });
+    await daemon.stopSession(second.session_id, owner);
+
+    const records = daemon.store.listMeteringRecords("meter-tenant");
+    assert.equal(records.length, 2);
+    const byId = new Map(records.map((r) => [r.sessionId, r]));
+    assert.equal(byId.get(first.session_id)?.rateCardVersion, "test-v1");
+    assert.equal(byId.get(first.session_id)?.costMicros, computeCostMicros(byId.get(first.session_id)!.lifetimeMs, "local", CARD_V1));
+    assert.equal(byId.get(second.session_id)?.rateCardVersion, "test-v2");
+    assert.equal(byId.get(second.session_id)?.costMicros, computeCostMicros(byId.get(second.session_id)!.lifetimeMs, "local", CARD_V2));
+
+    const usage = daemon.getUsage(owner, WIDE);
+    assert.equal(usage.rateCardVersion, "test-v2", "response carries the current card version");
+    assert.equal(usage.totals.sessions, 2);
+    assert.equal(usage.totals.costMicros, records.reduce((sum, r) => sum + r.costMicros, 0), "no repricing");
+    assert.equal(usage.totals.lifetimeMs, records.reduce((sum, r) => sum + r.lifetimeMs, 0));
+    assert.equal(usage.totals.minutes, usage.totals.lifetimeMs / 60_000);
+    assert.deepEqual(usage.byProvider, [
+      {
+        provider: "local",
+        sessions: 2,
+        lifetimeMs: usage.totals.lifetimeMs,
+        costMicros: usage.totals.costMicros,
+      },
+    ]);
+    // A period excluding both starts answers zeros (started_at in [from, to)).
+    const empty = daemon.getUsage(owner, { from: "1999-01-01T00:00:00.000Z", to: "1999-02-01T00:00:00.000Z" });
+    assert.equal(empty.totals.sessions, 0);
+    assert.throws(() => daemon.getUsage(owner, { from: "nope" }), /invalid usage period/);
+    assert.throws(
+      () => daemon.getUsage(owner, { from: WIDE.to, to: WIDE.from }),
+      /invalid usage period/,
+    );
+  } finally {
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("metering810 getUsage normalizes offset/date-only/no-millis bounds to canonical ISO before the range filter", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-meter-normalize-"));
+  const daemon = makeDaemon(dataDir, CARD_V1);
+  const owner = ownerBreakglassPrincipal("meter-tenant");
+  try {
+    // One record starting exactly at 2026-12-01T00:00:00.000Z (canonical form).
+    const inserted = daemon.store.insertMeteringRecord({
+      tenantId: "meter-tenant",
+      sessionId: "sess-normalize-boundary",
+      kind: "session",
+      environment: "default",
+      provider: "local",
+      startedAt: "2026-12-01T00:00:00.000Z",
+      stoppedAt: "2026-12-01T01:00:00.000Z",
+      lifetimeMs: 3_600_000,
+      rateCardVersion: "test-v1",
+      costMicros: computeCostMicros(3_600_000, "local", CARD_V1),
+      currency: "USD",
+      source: "stop",
+      attribution: null,
+    });
+    assert.equal(inserted, true);
+
+    const canonical = daemon.getUsage(owner, { from: "2026-12-01T00:00:00.000Z", to: "2026-12-02T00:00:00.000Z" });
+    assert.equal(canonical.totals.sessions, 1, "record at exactly from is included ([from, to))");
+    assert.deepEqual(canonical.period, { from: "2026-12-01T00:00:00.000Z", to: "2026-12-02T00:00:00.000Z" });
+
+    // Offset-form from naming the same instant as the record start, plus a
+    // date-only to: selects the same row as the canonical bounds, and the
+    // echoed period is the canonical window actually queried.
+    const offset = daemon.getUsage(owner, { from: "2026-12-01T01:00:00+01:00", to: "2026-12-02" });
+    assert.equal(offset.totals.sessions, 1);
+    assert.equal(offset.totals.costMicros, canonical.totals.costMicros);
+    assert.deepEqual(offset.period, { from: "2026-12-01T00:00:00.000Z", to: "2026-12-02T00:00:00.000Z" });
+
+    // No-milliseconds from at the record start instant.
+    const noMillis = daemon.getUsage(owner, {
+      from: "2026-12-01T00:00:00Z",
+      to: "2026-12-02T00:00:00Z",
+    });
+    assert.equal(noMillis.totals.sessions, 1);
+    assert.deepEqual(noMillis.period, { from: "2026-12-01T00:00:00.000Z", to: "2026-12-02T00:00:00.000Z" });
+
+    // Bounds naming the record start as `to` exclude it, in offset and
+    // date-only form alike ([from, to), compared on parsed instants).
+    const toOffset = daemon.getUsage(owner, { from: "2026-11-30", to: "2026-12-01T01:00:00+01:00" });
+    assert.equal(toOffset.totals.sessions, 0, "record at exactly to is excluded");
+    assert.deepEqual(toOffset.period, { from: "2026-11-30T00:00:00.000Z", to: "2026-12-01T00:00:00.000Z" });
+    const toDateOnly = daemon.getUsage(owner, { from: "2026-11-30", to: "2026-12-01" });
+    assert.equal(toDateOnly.totals.sessions, 0);
+
+    // Invalid-period semantics unchanged, compared on parsed values:
+    // offset and date-only spellings of the same instant still throw.
+    assert.throws(
+      () => daemon.getUsage(owner, { from: "2026-12-01T01:00:00+01:00", to: "2026-12-01" }),
+      /invalid usage period/,
+    );
+    assert.throws(() => daemon.getUsage(owner, { from: "nope", to: "2026-12-02" }), /invalid usage period/);
+  } finally {
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("metering810 boot sweep settles orphaned verify with publish_started startedAt and publish_failed stoppedAt", { timeout: 120_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-meter-sweep-"));
+  const daemon = makeDaemon(dataDir, CARD_V1);
+  const tenant = "sweep-tenant";
+  try {
+    const script = "#!/bin/bash\necho ok\n";
+    const sha = sha256Hex(script);
+    const startedTs = "2026-01-01T00:00:10.000Z";
+    const seed = (seq: number, type: SessionEvent["type"], ts: string, payload: Record<string, unknown>): void => {
+      daemon.store.appendEvent({ tenant_id: tenant, session_id: "setup-sweep-1", seq, type, ts, payload });
+    };
+    daemon.store.upsertEnvironment(tenant, "sweep-env", "local");
+    daemon.store.registerSession({
+      tenant_id: tenant,
+      session_id: "setup-sweep-1",
+      environment: "sweep-env",
+      project: "sweep-env",
+      provider: "local",
+      provider_ref: null,
+      workdir: "/tmp/setup-sweep-1",
+      kind: "setup",
+    });
+    seed(1, "session.created", "2026-01-01T00:00:01.000Z", { environment: "sweep-env", project: "sweep-env", provider: "local", kind: "setup" });
+    seed(2, "env.setup_started", "2026-01-01T00:00:02.000Z", { environment: "sweep-env", provider: "local" });
+    seed(3, "env.script_updated", "2026-01-01T00:00:03.000Z", { environment: "sweep-env", script, script_revision: 1, script_sha256: sha });
+    seed(4, "env.approval_requested", "2026-01-01T00:00:04.000Z", { environment: "sweep-env", script_revision: 1, script_sha256: sha });
+    seed(5, "env.approved", "2026-01-01T00:00:05.000Z", { environment: "sweep-env", script_revision: 1, script_sha256: sha });
+    seed(6, "env.publish_started", startedTs, {
+      environment: "sweep-env",
+      provider: "local",
+      target_version: 1,
+      script_revision: 1,
+      script_sha256: sha,
+      verify_session_id: "verify-sweep-1",
+    });
+    assert.equal(daemon.store.foldEnvironmentState(tenant, "sweep-env")?.status, "publishing");
+
+    const result = await daemon.sweepOrphanedPublishes();
+    assert.deepEqual(result.failedEnvs, ["sweep-env"]);
+
+    const records = daemon.store.listMeteringRecords(tenant).filter((r) => r.kind === "verify");
+    assert.equal(records.length, 1);
+    const rec = records[0];
+    assert.equal(rec.sessionId, "verify-sweep-1");
+    assert.equal(rec.source, "boot-sweep");
+    assert.equal(rec.startedAt, startedTs, "startedAt is the publish_started ts");
+    const failedEv = daemon.store.getEvents(tenant, "setup-sweep-1").find((e) => e.type === "env.publish_failed");
+    assert.ok(failedEv, "sweep emitted publish_failed");
+    assert.equal(rec.stoppedAt, failedEv!.ts, "stoppedAt is the publish_failed ts");
+    assert.equal(rec.attribution?.setupSessionId, "setup-sweep-1");
+    assert.equal(rec.attribution?.targetVersion, 1);
+    assert.equal(rec.attribution?.scriptRevision, 1);
+  } finally {
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("metering810 cross-tenant: B never sees A's usage; tenant comes from the principal only", { timeout: 120_000 }, async () => {
+  const h = await makeTestHarness({ dataDirPrefix: "cac-meter-xenant-", rateCard: CARD_V1 });
+  const principalA = tenantPrincipal("tenant-a");
+  const wideQuery = `from=${WIDE.from}&to=${WIDE.to}`;
+  try {
+    const created = await h.daemon.createSession({ environment: "default", principal: principalA });
+    await h.daemon.stopSession(created.session_id, principalA);
+
+    const usageA = await (await fetch(`${h.base}/api/usage?${wideQuery}`, { headers: h.asA })).json();
+    assert.equal(usageA.tenantId, "tenant-a");
+    assert.equal(usageA.totals.sessions, 1);
+    assert.equal(usageA.rateCardVersion, "test-v1");
+
+    const resB = await fetch(`${h.base}/api/usage?${wideQuery}`, { headers: h.asB });
+    const usageB = await resB.json();
+    assert.equal(resB.status, 200);
+    assert.equal(usageB.tenantId, "tenant-b");
+    assert.deepEqual(usageB.totals, {
+      sessions: 0,
+      setupSessions: 0,
+      verifyRuns: 0,
+      lifetimeMs: 0,
+      minutes: 0,
+      costMicros: 0,
+    });
+    assert.deepEqual(usageB.byProvider, []);
+
+    // ?tenantId=<A> as B is ignored: B's own (empty) usage answers.
+    const usageBSpoof = await (
+      await fetch(`${h.base}/api/usage?${wideQuery}&tenantId=tenant-a`, { headers: h.asB })
+    ).json();
+    assert.equal(usageBSpoof.tenantId, "tenant-b");
+    assert.equal(usageBSpoof.totals.sessions, 0);
+
+    // Operator sees only the operator tenant's usage, never A's.
+    const usageOwner = await (await fetch(`${h.base}/api/usage?${wideQuery}`, { headers: h.asOwner })).json();
+    assert.equal(usageOwner.tenantId, h.owner.tenantId);
+    assert.equal(usageOwner.totals.sessions, 0);
+
+    // Default period (current UTC month) includes A's just-settled record.
+    const usageDefault = await (await fetch(`${h.base}/api/usage`, { headers: h.asA })).json();
+    assert.equal(usageDefault.totals.sessions, 1);
+
+    // Invalid period answers 400 with the standard error shape.
+    const bad = await fetch(`${h.base}/api/usage?from=nope&to=${WIDE.to}`, { headers: h.asA });
+    assert.equal(bad.status, 400);
+    assert.deepEqual(Object.keys(await bad.json()), ["error"]);
+
+    // Store-level isolation: B's list is empty; settling A's session under
+    // B inserts nothing (the registry lookup is tenant-scoped).
+    assert.equal(h.daemon.store.listMeteringRecords("tenant-a").length, 1);
+    assert.deepEqual(h.daemon.store.listMeteringRecords("tenant-b", WIDE.from, WIDE.to), []);
+    assert.equal(
+      h.daemon.settleSession("tenant-b", created.session_id, new Date().toISOString(), "reconcile"),
+      false,
+    );
+    assert.deepEqual(h.daemon.store.listMeteringRecords("tenant-b"), []);
+    assert.equal(h.daemon.store.listMeteringRecords("tenant-a").length, 1);
+  } finally {
+    await cleanupTestHarness(h);
+  }
+});
+
+test("metering810 config: cac.json section, CAC_RATE_CARD_JSON override, strict errors, unmasked redacted print", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "cac-meter-cfg-"));
+  try {
+    // Unconfigured: explicit zero-price default card.
+    const dflt = loadConfig({ cwd, env: {} });
+    assert.deepEqual(dflt.metering, {
+      version: "v0-unmetered",
+      currency: "USD",
+      perMinuteMicros: { local: 0, sprites: 0, "fly-machines": 0 },
+    });
+
+    // cac.json metering section merges over the zero-price defaults.
+    writeFileSync(
+      join(cwd, "cac.json"),
+      JSON.stringify({
+        metering: { rateCardVersion: "file-v1", currency: "EUR", providers: { local: 60_000, sprites: 90_000 } },
+      }),
+    );
+    const fromFile = loadConfig({ cwd, env: {} });
+    assert.equal(fromFile.metering.version, "file-v1");
+    assert.equal(fromFile.metering.currency, "EUR");
+    assert.equal(fromFile.metering.perMinuteMicros.local, 60_000);
+    assert.equal(fromFile.metering.perMinuteMicros.sprites, 90_000);
+    assert.equal(fromFile.metering.perMinuteMicros["fly-machines"], 0);
+
+    // CAC_RATE_CARD_JSON replaces the whole card.
+    const fromEnv = loadConfig({
+      cwd,
+      env: {
+        CAC_RATE_CARD_JSON: JSON.stringify({
+          version: "env-v9",
+          currency: "USD",
+          perMinuteMicros: { sprites: 42 },
+        }),
+      },
+    });
+    assert.deepEqual(fromEnv.metering, { version: "env-v9", currency: "USD", perMinuteMicros: { sprites: 42 } });
+
+    // Rates print unmasked.
+    const redacted = formatRedactedConfig(fromFile) as any;
+    assert.equal(redacted.metering.version, "file-v1");
+    assert.equal(redacted.metering.currency, "EUR");
+    assert.equal(redacted.metering.perMinuteMicros.local, 60_000);
+    assert.equal(redacted.metering.perMinuteMicros.sprites, 90_000);
+
+    // Strict validation: negative / non-number / fractional prices, empty
+    // version, malformed env JSON all throw "config error: ...".
+    writeFileSync(
+      join(cwd, "cac.json"),
+      JSON.stringify({ metering: { providers: { local: -1 } } }),
+    );
+    assert.throws(() => loadConfig({ cwd, env: {} }), /config error: metering\.providers\.local/);
+    writeFileSync(
+      join(cwd, "cac.json"),
+      JSON.stringify({ metering: { providers: { local: "soon" } } }),
+    );
+    assert.throws(() => loadConfig({ cwd, env: {} }), /config error: metering\.providers\.local/);
+    writeFileSync(
+      join(cwd, "cac.json"),
+      JSON.stringify({ metering: { rateCardVersion: "" } }),
+    );
+    assert.throws(() => loadConfig({ cwd, env: {} }), /config error: metering\.rateCardVersion/);
+    // Env-override cases run against a valid file so file errors cannot mask them.
+    writeFileSync(join(cwd, "cac.json"), JSON.stringify({ metering: { rateCardVersion: "file-v1" } }));
+    assert.throws(
+      () => loadConfig({ cwd, env: { CAC_RATE_CARD_JSON: "{nope" } }),
+      /config error: CAC_RATE_CARD_JSON/,
+    );
+    assert.throws(
+      () =>
+        loadConfig({
+          cwd,
+          env: { CAC_RATE_CARD_JSON: JSON.stringify({ version: "", perMinuteMicros: {} }) },
+        }),
+      /config error: CAC_RATE_CARD_JSON\.version/,
+    );
+    assert.throws(
+      () =>
+        loadConfig({
+          cwd,
+          env: {
+            CAC_RATE_CARD_JSON: JSON.stringify({ version: "v1", perMinuteMicros: { local: -5 } }),
+          },
+        }),
+      /config error: CAC_RATE_CARD_JSON\.perMinuteMicros\.local/,
+    );
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});

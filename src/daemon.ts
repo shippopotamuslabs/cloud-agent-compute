@@ -63,6 +63,14 @@ import {
 } from "./mcp-tokens.js";
 import type { McpTokenSummary } from "./store.js";
 import { EntitlementGate, type EntitlementStatus } from "./entitlement.js";
+import {
+  buildMeteringRecord,
+  DEFAULT_RATE_CARD,
+  defaultUsagePeriod,
+  type MeteringSource,
+  type PublishAttribution,
+  type RateCard,
+} from "./metering.js";
 import { isOperatorPrincipal, isTenantPrincipal, type Principal } from "./principal.js";
 import {
   CURATED_ENVIRONMENTS,
@@ -146,6 +154,12 @@ export interface DaemonOptions {
    * lives here now. A throwing observer never changes behavior.
    */
   spendObserver?: SpendObserver;
+  /**
+   * Usage metering rate card (ENC-810). Absent means the explicit
+   * zero-price default: records accumulate real lifetimes at cost 0,
+   * each citing the card version that priced it.
+   */
+  rateCard?: RateCard;
   /**
    * ENC-811 seam: notified once per sprite successfully reaped by the
    * orphan reconciler (shape only here; no billing or settlement events).
@@ -331,6 +345,7 @@ export class Daemon {
   private githubOpts: NonNullable<DaemonOptions["github"]>;
   private readonly entitlementGate: EntitlementGate;
   private readonly spendObserver?: SpendObserver;
+  private readonly rateCard: RateCard;
   private readonly onDeadSessionSettled?: DeadSessionSettledObserver;
   private readonly spriteReaperIntervalMs: number;
   private spriteReaperTimer: NodeJS.Timeout | null = null;
@@ -352,6 +367,7 @@ export class Daemon {
     this.githubOpts = opts.github ?? {};
     this.entitlementGate = opts.entitlementGate ?? new EntitlementGate({});
     this.spendObserver = opts.spendObserver;
+    this.rateCard = opts.rateCard ?? DEFAULT_RATE_CARD;
     this.onDeadSessionSettled = opts.onDeadSessionSettled;
     this.spriteReaperIntervalMs = opts.spriteReaper?.intervalMs ?? 60_000;
     this.secretManager = opts.secretManager;
@@ -540,6 +556,126 @@ export class Daemon {
     } catch (err) {
       report(err);
     }
+  }
+
+  /**
+   * ENC-810 settlement seam (ENC-809 reconciler calls this with
+   * source "reconcile"; nothing wires billing there yet): record one
+   * session lifetime under the current card. Idempotent, and NEVER
+   * throws into callers (logs and continues like notifySpend), so
+   * settlement can never break stop or publish.
+   */
+  settleSession(
+    tenantId: string,
+    sessionId: string,
+    stoppedAtIso: string,
+    source: MeteringSource = "stop",
+  ): boolean {
+    try {
+      const reg = this.store.getSessionRecord(tenantId, sessionId);
+      if (!reg) return false;
+      const inserted = this.store.insertMeteringRecord(
+        buildMeteringRecord({
+          tenantId,
+          sessionId,
+          kind: reg.kind === "setup" ? "setup" : "session",
+          environment: reg.environment,
+          provider: reg.provider,
+          startedAt: reg.created_at,
+          stoppedAt: stoppedAtIso,
+          source,
+          card: this.rateCard,
+        }),
+      );
+      return inserted;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[cac] metering settle failed (${source}, session ${sessionId}): ${msg}\n`);
+      return false;
+    }
+  }
+
+  /**
+   * ENC-810: settle one publish-verification VM lifetime as a kind
+   * "verify" record keyed by the verify session id, carrying publish
+   * attribution. Same never-throws contract as settleSession. Callers
+   * invoke this only when the verify VM was actually created.
+   */
+  private settleVerify(args: {
+    tenantId: string;
+    environment: string;
+    provider: string;
+    startedAt: string;
+    stoppedAt: string;
+    source: MeteringSource;
+    attribution: PublishAttribution;
+  }): boolean {
+    try {
+      return this.store.insertMeteringRecord(
+        buildMeteringRecord({
+          tenantId: args.tenantId,
+          sessionId: args.attribution.verifySessionId,
+          kind: "verify",
+          environment: args.environment,
+          provider: args.provider,
+          startedAt: args.startedAt,
+          stoppedAt: args.stoppedAt,
+          source: args.source,
+          attribution: args.attribution,
+          card: this.rateCard,
+        }),
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[cac] metering settle failed (${args.source}, verify ${args.attribution.verifySessionId}): ${msg}\n`);
+      return false;
+    }
+  }
+
+  /**
+   * Usage for the acting principal's tenant only (ENC-810); operators
+   * likewise see only their own tenant. Period is started_at in
+   * [from, to), defaulting to the current UTC month. Throws on an
+   * invalid period (the dashboard maps that to 400).
+   */
+  getUsage(principal: Principal, opts?: { from?: string; to?: string }): {
+    tenantId: string;
+    period: { from: string; to: string };
+    rateCardVersion: string;
+    currency: string;
+    totals: {
+      sessions: number;
+      setupSessions: number;
+      verifyRuns: number;
+      lifetimeMs: number;
+      minutes: number;
+      costMicros: number;
+    };
+    byProvider: { provider: string; sessions: number; lifetimeMs: number; costMicros: number }[];
+  } {
+    const defaults = defaultUsagePeriod();
+    const from = opts?.from ?? defaults.from;
+    const to = opts?.to ?? defaults.to;
+    const fromMs = Date.parse(from);
+    const toMs = Date.parse(to);
+    if (Number.isNaN(fromMs) || Number.isNaN(toMs) || fromMs >= toMs) {
+      throw new Error("invalid usage period: from/to must be ISO timestamps with from < to");
+    }
+    // The store filters started_at lexicographically and stored values are
+    // canonical toISOString() form, so normalize the bounds to that form:
+    // date-only, offset, and no-milliseconds inputs then select the window
+    // actually parsed here, and the echoed period states that window.
+    const fromIso = new Date(fromMs).toISOString();
+    const toIso = new Date(toMs).toISOString();
+    const { totals, byProvider } = this.store.queryUsage(principal.tenantId, fromIso, toIso);
+    return {
+      tenantId: principal.tenantId,
+      period: { from: fromIso, to: toIso },
+      rateCardVersion: this.rateCard.version,
+      currency: this.rateCard.currency,
+      totals: { ...totals, minutes: totals.lifetimeMs / 60_000 },
+      byProvider,
+    };
   }
 
   /**
@@ -921,6 +1057,8 @@ export class Daemon {
       });
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
+      // ENC-810: bootstrap failure bypasses stopSession; settle here.
+      this.settleSession(live.tenantId, sessionId, new Date().toISOString(), "bootstrap-failure");
       await live.provider.destroySession(live.providerSession).catch(() => undefined);
       if (this.live.get(live.tenantId, sessionId) === live) this.live.delete(live.tenantId, sessionId);
     } catch (err) {
@@ -938,6 +1076,8 @@ export class Daemon {
       });
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
+      // ENC-810: bootstrap failure bypasses stopSession; settle here.
+      this.settleSession(live.tenantId, sessionId, new Date().toISOString(), "bootstrap-failure");
       await live.provider.destroySession(live.providerSession).catch(() => undefined);
       if (this.live.get(live.tenantId, sessionId) === live) this.live.delete(live.tenantId, sessionId);
     }
@@ -1374,12 +1514,28 @@ export class Daemon {
     let verifySession: ProviderSession | null = null;
     let verifyDestroyed = false;
     let outcomeEmitted = false;
+    let verifyStartedAt: string | null = null;
 
     const destroyVerifySessionOnce = async (): Promise<void> => {
       if (verifySession && !verifyDestroyed) {
         verifyDestroyed = true;
         await provider.destroySession(verifySession).catch(() => undefined);
       }
+    };
+
+    // ENC-810: settle the verify lifetime after destroy, on either
+    // outcome. No record when VM creation itself failed.
+    const settleVerifyAtDestroy = (): void => {
+      if (!verifySession || !verifyStartedAt) return;
+      this.settleVerify({
+        tenantId,
+        environment: name,
+        provider: providerName,
+        startedAt: verifyStartedAt,
+        stoppedAt: new Date().toISOString(),
+        source: "publish",
+        attribution: { setupSessionId, verifySessionId, targetVersion, scriptRevision },
+      });
     };
 
     const releaseLock = (): void => {
@@ -1397,6 +1553,7 @@ export class Daemon {
       if (outcomeEmitted) return;
       outcomeEmitted = true;
       await destroyVerifySessionOnce();
+      settleVerifyAtDestroy();
       releaseLock();
       await this.emitEnvEvent(tenantId, setupSessionId, "env.publish_failed", {
         environment: name,
@@ -1423,6 +1580,7 @@ export class Daemon {
       }
 
       this.notifySpend({ kind: "verify", tenantId, environment: name, provider: providerName });
+      verifyStartedAt = new Date().toISOString();
       verifySession = await provider.createSession({
         tenant_id: tenantId,
         session_id: verifySessionId,
@@ -1479,6 +1637,7 @@ export class Daemon {
       if (outcomeEmitted) return;
       outcomeEmitted = true;
       await destroyVerifySessionOnce();
+      settleVerifyAtDestroy();
       releaseLock();
       await this.emitEnvEvent(tenantId, setupSessionId, "env.published", {
         environment: name,
@@ -1560,7 +1719,7 @@ export class Daemon {
         if (this.publishingEnvs.has(tenantId, envState.name)) continue;
         if (!envState.setup_session_id) continue;
         try {
-          await this.emitEnvEvent(tenantId, envState.setup_session_id, "env.publish_failed", {
+          const failedEv = await this.emitEnvEvent(tenantId, envState.setup_session_id, "env.publish_failed", {
             environment: envState.name,
             provider: envState.publishing?.provider ?? envState.provider,
             script_revision:
@@ -1574,6 +1733,27 @@ export class Daemon {
             timed_out: false,
             orphaned_on_boot: true,
           });
+          // ENC-810 (D7): settle the orphaned verify run. startedAt is
+          // the publish_started ts the fold carries at this call site
+          // (falling back to stoppedAt); stoppedAt is the ts of the
+          // publish_failed event just emitted. Skipped when the
+          // interrupted publish never recorded a verify session id.
+          if (envState.publishing?.verify_session_id) {
+            this.settleVerify({
+              tenantId,
+              environment: envState.name,
+              provider: envState.publishing.provider ?? envState.provider,
+              startedAt: envState.publishing.started_at ?? failedEv.ts,
+              stoppedAt: failedEv.ts,
+              source: "boot-sweep",
+              attribution: {
+                setupSessionId: envState.setup_session_id,
+                verifySessionId: envState.publishing.verify_session_id,
+                targetVersion: envState.publishing.target_version,
+                scriptRevision: envState.publishing.script_revision,
+              },
+            });
+          }
           failedEnvs.push(envState.name);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -2436,6 +2616,8 @@ export class Daemon {
       .getEvents(tenantId, sessionId)
       .some((e) => e.seq === ev.seq && e.type === "session.state_changed");
     if (!persisted) throw new Error("stop event was not persisted (broker delivery failed)");
+    // ENC-810: the reconcile branch settles with the reconcile event ts.
+    this.settleSession(tenantId, sessionId, ev.ts, "reconcile");
     return { stopped: true, was_live: false, status: "stopped" };
   }
 
@@ -2498,6 +2680,10 @@ export class Daemon {
     live.agent.emitState("stopped");
     await live.agent.flushEvents();
     await this.pump.drain();
+    // ENC-810: settle after the stopped event persisted, before VM
+    // destroy, so a destroy failure cannot lose the record. Never
+    // throws (settleSession logs and continues).
+    this.settleSession(tenantId, sessionId, new Date().toISOString(), "stop");
     await live.provider.destroySession(live.providerSession);
     this.live.delete(live.tenantId, sessionId);
     // A stopped session's vault credential dies with it.
