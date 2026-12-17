@@ -13,6 +13,9 @@ name: Deploy to Fly
 # secret named FLY_API_TOKEN on the "production" environment
 # (repo Settings -> Environments -> production -> Environment secrets).
 # A repository-level Actions secret of the same name also works.
+# The GHCR package must also be Public before the first automated
+# deploy: Fly's hosts pull the image independently of the runner's
+# registry login (see DEPLOY.md section 3 for the one-time flip).
 # The token is scoped to this one app and can be revoked at any time
 # from the Fly dashboard; rotate it before it expires.
 #
@@ -91,7 +94,11 @@ jobs:
           labels: org.opencontainers.image.revision=${{ github.sha }}
 
       - name: Set up flyctl
-        uses: superfly/flyctl-actions/setup-flyctl@master
+        # Pinned to a full commit SHA: this action installs the binary
+        # that runs with FLY_API_TOKEN in its environment, so a mutable
+        # ref must never be able to substitute it. SHA is the
+        # flyctl-actions master head as of 2026-12-18.
+        uses: superfly/flyctl-actions/setup-flyctl@bbcd1a56a152a17ba6a0f72011ea586b7364cbaa
 
       - name: Deploy the commit image to Fly
         env:
@@ -101,7 +108,7 @@ jobs:
       - name: Verify production answers
         run: |
           for attempt in 1 2 3 4 5 6; do
-            code=$(curl -s -o /dev/null -w '%{http_code}' https://cac.enclave-app.com/ || true)
+            code=$(curl -s --max-time 10 --connect-timeout 5 -o /dev/null -w '%{http_code}' https://cac.enclave-app.com/ || true)
             echo "attempt $attempt: HTTP $code"
             if [ "$code" = "200" ] || [ "$code" = "401" ]; then
               exit 0

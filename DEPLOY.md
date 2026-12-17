@@ -114,6 +114,11 @@ the Fly dashboard if it ever leaks. Without this secret the deploy job
 fails with a message naming the missing setup, and production stays on
 the previous release.
 
+The GHCR `cloud-agent-compute` package must be Public before the first
+automated deploy, the same one-time flip as section 3: Fly's hosts pull
+the image independently of the GitHub runner's registry login, so a
+private package fails the deploy at the pull step.
+
 The manual `fly deploy` commands in section 3 stay valid as a fallback
 when GitHub Actions is unavailable.
 
