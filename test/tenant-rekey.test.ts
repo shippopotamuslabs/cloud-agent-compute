@@ -148,6 +148,22 @@ async function seed(opts: { targetSession?: boolean } = {}): Promise<SeedResult>
     detail: { summary: "done" },
     created_at: TS,
   });
+  // ENC-810: a settled metering record moves with the tenant too.
+  store.insertMeteringRecord({
+    tenantId: FROM,
+    sessionId: RUN_SID,
+    kind: "session",
+    environment: "default",
+    provider: "local",
+    startedAt: TS,
+    stoppedAt: TS,
+    lifetimeMs: 0,
+    rateCardVersion: "v0-unmetered",
+    costMicros: 0,
+    currency: "USD",
+    source: "stop",
+    attribution: null,
+  });
 
   const pre = {
     sessions: store.listSessions(FROM),
@@ -182,6 +198,7 @@ async function seed(opts: { targetSession?: boolean } = {}): Promise<SeedResult>
       session_vault_credentials: 1,
       mcp_tokens: 1,
       github_installations: 1,
+      metering_records: 1,
       wake_records: 1,
     },
     expectedBroker: { queue: 1, dlq: 1 },
@@ -210,7 +227,7 @@ test("dry run reports counts and moves no rows", async () => {
     assert.equal(report.dryRun, true);
     assert.deepEqual(report.events, seeded.expectedEvents);
     assert.deepEqual(report.broker, seeded.expectedBroker);
-    assert.equal(report.totalRows, 14);
+    assert.equal(report.totalRows, 15);
     assert.equal(report.resumed, false);
     assert.equal(report.postChecks.zeroRowsRemainUnderFrom, null);
     assert.equal(report.postChecks.noStaleTenantPaths, null);
@@ -241,7 +258,7 @@ test("real run moves every table; folds under the new tenant match the old tenan
     const report = rekeyTenant(rekeyArgs(seeded, false));
     assert.deepEqual(report.events, seeded.expectedEvents);
     assert.deepEqual(report.broker, seeded.expectedBroker);
-    assert.equal(report.totalRows, 14);
+    assert.equal(report.totalRows, 15);
     assert.equal(report.resumed, false);
     assert.deepEqual(report.postChecks, {
       zeroRowsRemainUnderFrom: true,
@@ -290,6 +307,12 @@ test("real run moves every table; folds under the new tenant match the old tenan
       session_id: RUN_SID,
       environment: "default",
     });
+
+    // Metering records moved with the tenant (ENC-810).
+    assert.deepEqual(store.listMeteringRecords(FROM), [], "zero metering records remain under source");
+    assert.equal(store.listMeteringRecords(TO).length, 1, "metering record present under target");
+    assert.equal(store.listMeteringRecords(TO)[0]?.sessionId, RUN_SID);
+    assert.equal(store.listMeteringRecords(TO)[0]?.rateCardVersion, "v0-unmetered");
 
     // GitHub installation registration moved with the tenant (ENC-808).
     assert.equal(store.getGitHubInstallation(FROM), null);
@@ -376,7 +399,7 @@ test("missing events DB refuses; missing broker DB is skipped", async () => {
     const report = rekeyTenant(rekeyArgs(seeded, false));
     assert.equal(report.broker, null, "absent broker DB reported as null");
     assert.deepEqual(report.events, seeded.expectedEvents);
-    assert.equal(report.totalRows, 12);
+    assert.equal(report.totalRows, 13);
   } finally {
     cleanup(seeded);
   }
@@ -488,7 +511,7 @@ test("broker update failure rolls back the events database too", async () => {
     rawCleanup.exec(`DROP TRIGGER fail_rekey_queue;`);
     rawCleanup.close();
     const report = rekeyTenant(rekeyArgs(seeded, false));
-    assert.equal(report.totalRows, 14, "re-run succeeds after the failure is cleared");
+    assert.equal(report.totalRows, 15, "re-run succeeds after the failure is cleared");
   } finally {
     cleanup(seeded);
   }
@@ -510,7 +533,7 @@ test("rename failure after commit attaches the report; a re-run resumes the rena
     assert.ok(caught instanceof RekeyError, "rename failure throws RekeyError");
     assert.match(caught.message, /renaming the workspace directory failed/);
     assert.match(caught.message, /resume the rename/);
-    assert.equal(caught.report?.totalRows, 14, "partial report attached to the error");
+    assert.equal(caught.report?.totalRows, 15, "partial report attached to the error");
     assert.equal(caught.report?.workspaces?.moved, false);
 
     const store = new EventStore(seeded.eventsDbPath);
@@ -522,7 +545,7 @@ test("rename failure after commit attaches the report; a re-run resumes the rena
 
     const resumed = rekeyTenant(rekeyArgs(seeded, false));
     assert.equal(resumed.resumed, true, "second run is the resume path, not an empty-source refusal");
-    assert.equal(resumed.totalRows, 14);
+    assert.equal(resumed.totalRows, 15);
     assert.equal(resumed.workspaces?.moved, true);
     assert.equal(resumed.workspaces?.resumed, true);
     assert.deepEqual(resumed.postChecks, {
@@ -586,7 +609,7 @@ test("a stored path ending exactly in the tenant segment is rewritten", async ()
     store.close();
 
     const report = rekeyTenant(rekeyArgs(seeded, false));
-    assert.equal(report.totalRows, 15);
+    assert.equal(report.totalRows, 16);
     assert.equal(report.workspaces?.pathsUpdated, 2, "middle-segment and trailing-segment rows both rewritten");
     assert.equal(report.postChecks.noStaleTenantPaths, true);
 

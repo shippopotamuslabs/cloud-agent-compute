@@ -110,15 +110,28 @@ Clients discover the version from `GET /api/account`, which carries
 `managementApiVersion` (a number, currently `1`) for tenant and
 operator callers alike.
 
-## Usage: reserved, unavailable in v1
+## Usage
 
-Usage metering lands with ENC-810. Version 1 has no usage endpoint:
-`GET /api/usage` answers the standard 404 today, and the reserved
-path is `/api/usage` so ENC-810 has a documented home. Clients treat
-usage as unavailable in v1 and render no usage figures. A future
-version adds the usage read; v1 clients break nothing when it
-arrives, because the path currently answers 404 like any unknown
-route.
+`GET /api/usage` (ENC-810, additive within v1) reports the caller's
+own settled metering records: session, setup, and publish-verification
+lifetimes priced under the daemon's versioned rate card. Every
+principal, tenant and operator alike, sees only its own tenant's
+usage; the tenant comes from the principal, never from a query
+parameter.
+
+The period is `started_at` within `[from, to)`; both parameters are
+optional ISO timestamps and default to the current UTC calendar
+month. A session spanning a period boundary counts wholly in the
+period where it started. Costs are integer micro-dollars
+(`costMicros`) summed exactly as cited on each record when it
+settled; records are never repriced under a newer card. The response
+carries the daemon's current `rateCardVersion`, which may differ
+from the version cited on older rows in the period.
+
+Until the operator configures real prices, the default rate card
+prices every provider at zero: usage then shows real minutes at
+`costMicros: 0`. Zero means unconfigured, not free compute. See
+`GET /api/usage` in the endpoint reference.
 
 ## Endpoint reference
 
@@ -145,6 +158,31 @@ endpoint live in `docs/management-api.examples.json`.
 owner break-glass principal. `entitlement` is the gate verdict for
 tenants (`entitled`, `not-entitled`, or `unavailable`) and
 `"operator"` for break-glass. Errors: 401 unauthenticated.
+
+#### GET /api/usage
+
+200 with the caller's settled usage for one period:
+
+```json
+{
+  "tenantId": "example-tenant-id",
+  "period": { "from": "2026-01-01T00:00:00.000Z", "to": "2026-02-01T00:00:00.000Z" },
+  "rateCardVersion": "v1",
+  "currency": "USD",
+  "totals": { "sessions": 2, "setupSessions": 1, "verifyRuns": 1, "lifetimeMs": 3661000, "minutes": 61.01666666666667, "costMicros": 61000000 },
+  "byProvider": [{ "provider": "local", "sessions": 4, "lifetimeMs": 3661000, "costMicros": 61000000 }]
+}
+```
+
+Query: `from` and `to` are optional ISO timestamps selecting records
+whose `started_at` falls in `[from, to)`; both default to the
+current UTC calendar month. `totals.sessions` counts run sessions,
+`setupSessions` setup sessions, and `verifyRuns` publish
+verifications; `byProvider[].sessions` counts records of every kind
+for that provider. `minutes` is `lifetimeMs / 60000`. Errors: 401;
+400 for a malformed period (`from`/`to` unparseable or `from >= to`).
+Tenant parameters are not accepted: a `tenantId` query parameter is
+ignored and the caller's own usage answers.
 
 #### GET /api/account/github-installation
 
@@ -440,8 +478,8 @@ pattern.
 
 - `POST /api/sessions` answers 405 `{"error": "method not allowed on
   this route"}`. Session creation lives on MCP, from harnesses.
-- `GET /api/usage` answers 404 `{"error": "not found"}` in v1 (see
-  Usage above).
+- `GET /api/usage` answers the caller's own tenant usage only (see
+  Usage above); naming another tenant changes nothing.
 - An MCP token or a wake token presented as a Bearer credential on
   any endpoint in this document answers 401
   `{"error": "unauthorized: dashboard auth required"}`.

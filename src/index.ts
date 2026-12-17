@@ -123,6 +123,7 @@ const daemon = new Daemon({
   },
   entitlementGate,
   secretManager,
+  rateCard: cfg.metering,
 });
 daemon.start();
 const sweep = await daemon.waitForBootSweep();

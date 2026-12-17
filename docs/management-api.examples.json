@@ -6,6 +6,31 @@
     "entitlement": "entitled",
     "managementApiVersion": 1
   },
+  "GET /api/usage": {
+    "tenantId": "example-tenant-id",
+    "period": {
+      "from": "2026-01-01T00:00:00.000Z",
+      "to": "2026-02-01T00:00:00.000Z"
+    },
+    "rateCardVersion": "v1",
+    "currency": "USD",
+    "totals": {
+      "sessions": 2,
+      "setupSessions": 1,
+      "verifyRuns": 1,
+      "lifetimeMs": 3661000,
+      "minutes": 61.01666666666667,
+      "costMicros": 61000000
+    },
+    "byProvider": [
+      {
+        "provider": "local",
+        "sessions": 4,
+        "lifetimeMs": 3661000,
+        "costMicros": 61000000
+      }
+    ]
+  },
   "GET /api/sessions": [
     {
       "session_id": "example-session-id",
