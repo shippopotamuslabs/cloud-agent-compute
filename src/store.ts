@@ -21,13 +21,14 @@ import {
   type SessionEvent,
   type SessionKind,
   type SessionState,
-  type SessionStatus,
-  type TodoItem,
   type ToolCallRecord,
   type WakeCondition,
   type WakeRecord,
 } from "./types.js";
 import type { MeteringRecord } from "./metering.js";
+import { FoldCache, applySessionEvent, materializeSession, type SessionFoldAcc } from "./fold-cache.js";
+
+export { normalizeTodo } from "./fold-cache.js";
 
 export interface McpTokenSummary {
   id: string;
@@ -49,24 +50,6 @@ export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-/** Normalize one raw todo entry (as passed to session.set_todos) into a TodoItem. */
-export function normalizeTodo(raw: unknown): TodoItem {
-  if (typeof raw === "string") return { text: raw, status: "pending" };
-  if (raw && typeof raw === "object") {
-    const o = raw as Record<string, unknown>;
-    const text =
-      typeof o.text === "string" ? o.text
-      : typeof o.title === "string" ? o.title
-      : typeof o.label === "string" ? o.label
-      : JSON.stringify(raw);
-    const status =
-      typeof o.status === "string" ? o.status
-      : o.done === true ? "done"
-      : "pending";
-    return { text, status };
-  }
-  return { text: String(raw), status: "pending" };
-}
 
 export class EventValidationError extends Error {}
 
@@ -86,178 +69,13 @@ export interface StorageStats {
   files: { eventsDbBytes: number; eventsDbWalBytes: number } | null;
 }
 
-/** Bounded fold caches (ENC-812): a miss is always a plain refold. */
-const SESSION_CACHE_CAP = 512;
-const ENV_CACHE_CAP = 128;
-
-/** Mutable accumulator behind foldSessionState; shared by full folds and incremental appends. */
-interface SessionFoldAcc {
-  state: SessionState;
-  toolCalls: Map<string, ToolCallRecord>;
-  processes: Map<string, ProcessRecord>;
-}
-
-interface SessionCacheEntry {
-  acc: SessionFoldAcc;
-  lastSeq: number;
-}
-
-function cacheKey(tenantId: string, name: string): string {
-  return `${tenantId}\0${name}`;
-}
-
-/** Evict oldest-inserted entries until the map fits the cap (Map order is insertion order). */
-function pruneCache<V>(map: Map<string, V>, cap: number): void {
-  while (map.size > cap) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) return;
-    map.delete(oldest);
-  }
-}
-
-/** Refresh an entry's recency so eviction stays oldest-first. */
-function touchCache<V>(map: Map<string, V>, key: string, value: V): void {
-  map.delete(key);
-  map.set(key, value);
-}
-
-/**
- * Apply one event to a session accumulator. This single function drives
- * both the full fold replay and the incremental cache update on append,
- * so the two paths cannot drift (ENC-812 fold-cache identity).
- */
-function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
-  const state = acc.state;
-  state.last_seq = ev.seq;
-  state.event_count += 1;
-  if (ev.type !== "session.archived" && ev.type !== "session.unarchived") {
-    state.last_activity_at = ev.ts;
-  }
-  const p = ev.payload;
-  switch (ev.type) {
-    case "session.created":
-      state.status = p.initial_status === "provisioning" ? "provisioning" : "running";
-      if (typeof p.environment === "string") state.environment = p.environment;
-      if (typeof p.project === "string") state.project = p.project;
-      if (typeof p.provider === "string") state.provider = p.provider;
-      break;
-    case "session.state_changed": {
-      if (typeof p.status === "string") {
-        const next = p.status as SessionStatus;
-        // Terminal outcomes are sticky: session.stop emits a
-        // state_changed to "stopped" as teardown, and that must not
-        // erase a recorded completion/failure — "done" vs "stopped"
-        // is exactly how finished work is told from abandoned work.
-        const stickyOutcome =
-          (state.status === "done" || state.status === "failed") && next === "stopped";
-        if (!stickyOutcome) state.status = next;
-        if (next !== "waiting") state.waiting = null;
-      }
-      break;
-    }
-    case "session.waiting":
-      state.status = "waiting";
-      state.waiting = {
-        question: typeof p.question === "string" ? p.question : "",
-        since: ev.ts,
-      };
-      break;
-    case "session.resumed":
-      if (state.status === "waiting") state.status = "running";
-      state.waiting = null;
-      break;
-    case "session.completed":
-      state.status = "done";
-      state.waiting = null;
-      state.completion = { summary: typeof p.summary === "string" ? p.summary : null, at: ev.ts };
-      break;
-    case "session.failed":
-      state.status = "failed";
-      state.waiting = null;
-      state.failure = { error: typeof p.error === "string" ? p.error : null, at: ev.ts };
-      break;
-    case "todos.updated":
-      if (Array.isArray(p.todos)) state.todos = p.todos.map(normalizeTodo);
-      break;
-    case "message.posted":
-      if (typeof p.text === "string") state.messages.push({ ts: ev.ts, text: p.text });
-      break;
-    case "tool_call.started":
-      if (typeof p.call_id === "string") {
-        acc.toolCalls.set(p.call_id, {
-          call_id: p.call_id,
-          tool: String(p.tool ?? "unknown"),
-          target: typeof p.target === "string" ? p.target : undefined,
-          started_at: ev.ts,
-        });
-      }
-      break;
-    case "tool_call.finished": {
-      if (typeof p.call_id === "string") {
-        const rec = acc.toolCalls.get(p.call_id) ?? {
-          call_id: p.call_id,
-          tool: String(p.tool ?? "unknown"),
-          started_at: ev.ts,
-        };
-        rec.finished_at = ev.ts;
-        if (typeof p.duration_ms === "number") rec.duration_ms = p.duration_ms;
-        if (typeof p.exit_status === "number" || typeof p.exit_status === "string") rec.exit_status = p.exit_status;
-        if (typeof p.error === "string") rec.error = p.error;
-        acc.toolCalls.set(p.call_id, rec);
-      }
-      break;
-    }
-    case "process.started":
-      if (typeof p.process_id === "string") {
-        acc.processes.set(p.process_id, {
-          process_id: p.process_id,
-          command: String(p.command ?? ""),
-          pid: typeof p.pid === "number" ? p.pid : undefined,
-          started_at: ev.ts,
-        });
-      }
-      break;
-    case "process.exited": {
-      if (typeof p.process_id === "string") {
-        const rec = acc.processes.get(p.process_id);
-        if (rec) {
-          rec.exited_at = ev.ts;
-          rec.exit_code = typeof p.exit_code === "number" ? p.exit_code : null;
-        }
-      }
-      break;
-    }
-    case "intent.note_left":
-      if (typeof p.text === "string") state.intent_notes.push({ ts: ev.ts, text: p.text });
-      break;
-    case "session.archived":
-      state.archived = true;
-      state.archived_at = ev.ts;
-      break;
-    case "session.unarchived":
-      state.archived = false;
-      state.archived_at = null;
-      break;
-    default:
-      break; // checkpoint.created, session.heartbeat: recorded, no state change
-  }
-}
-
-/** Materialize an accumulator's Map-backed records into insertion-ordered arrays. */
-function materializeSession(acc: SessionFoldAcc): SessionState {
-  acc.state.tool_calls = [...acc.toolCalls.values()];
-  acc.state.processes = [...acc.processes.values()];
-  return acc.state;
-}
-
 export class EventStore {
   private db: DatabaseSync;
   private appendListeners = new Set<(ev: SessionEvent) => void>();
   private readonly dbPath: string;
   private readonly tenantEventBudgetBytes: number;
   private readonly maxEventBytes: number;
-  private sessionCache = new Map<string, SessionCacheEntry>();
-  private envCache = new Map<string, EnvironmentState>();
+  private foldCache = new FoldCache();
   private usageByTenant = new Map<string, { events: number; bytes: number }>();
 
   /**
@@ -377,13 +195,22 @@ export class EventStore {
   }
 
   close(): void {
-    this.sessionCache.clear();
-    this.envCache.clear();
+    this.foldCache.clear();
     this.usageByTenant.clear();
     this.db.close();
   }
 
   // ---- registry ----
+
+  /**
+   * Single write path for the environments registry: the SQL write and
+   * the env fold-cache invalidation run together here, so a future
+   * registry write cannot forget to drop the memoized fold (ENC-812).
+   */
+  private writeEnvironment(tenantId: string, name: string, write: () => void): void {
+    write();
+    this.foldCache.invalidateEnvironment(tenantId, name);
+  }
 
   upsertEnvironment(
     tenantId: string,
@@ -392,16 +219,18 @@ export class EventStore {
     checkpointRef: string | null = null,
     setupScript: string | null = null,
   ): void {
-    this.db
-      .prepare(
-        `INSERT INTO environments (tenant_id, name, provider, checkpoint_ref, setup_script, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (tenant_id, name) DO NOTHING`,
-      )
-      .run(tenantId, name, provider, checkpointRef, setupScript, new Date().toISOString());
     // Registry-seeded fold fields (provider/checkpoint_ref/created_at) can
-    // move here without any event; drop the memoized env fold (ENC-812).
-    this.envCache.delete(cacheKey(tenantId, name));
+    // move here without any event; writeEnvironment also drops the
+    // memoized env fold (ENC-812).
+    this.writeEnvironment(tenantId, name, () =>
+      this.db
+        .prepare(
+          `INSERT INTO environments (tenant_id, name, provider, checkpoint_ref, setup_script, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (tenant_id, name) DO NOTHING`,
+        )
+        .run(tenantId, name, provider, checkpointRef, setupScript, new Date().toISOString()),
+    );
   }
 
   getEnvironment(tenantId: string, name: string): { name: string; provider: string; checkpoint_ref: string | null } | null {
@@ -419,20 +248,20 @@ export class EventStore {
 
   /** Registry metadata update on publish (the state machine itself is folded from events). */
   updateEnvironmentCheckpoint(tenantId: string, name: string, checkpointRef: string | null): void {
-    this.db
-      .prepare(`UPDATE environments SET checkpoint_ref = ? WHERE tenant_id = ? AND name = ?`)
-      .run(checkpointRef, tenantId, name);
-    // checkpoint_ref seeds the env fold; drop the memoized fold (ENC-812).
-    this.envCache.delete(cacheKey(tenantId, name));
+    this.writeEnvironment(tenantId, name, () =>
+      this.db
+        .prepare(`UPDATE environments SET checkpoint_ref = ? WHERE tenant_id = ? AND name = ?`)
+        .run(checkpointRef, tenantId, name),
+    );
   }
 
   /** Registry metadata mirror of the latest setup script (the record itself lives in events). */
   updateEnvironmentScript(tenantId: string, name: string, script: string): void {
-    this.db
-      .prepare(`UPDATE environments SET setup_script = ? WHERE tenant_id = ? AND name = ?`)
-      .run(script, tenantId, name);
-    // Registry write for this environment; drop its memoized fold (ENC-812).
-    this.envCache.delete(cacheKey(tenantId, name));
+    this.writeEnvironment(tenantId, name, () =>
+      this.db
+        .prepare(`UPDATE environments SET setup_script = ? WHERE tenant_id = ? AND name = ?`)
+        .run(script, tenantId, name),
+    );
   }
 
   registerSession(row: {
@@ -974,7 +803,7 @@ export class EventStore {
     }
     // Fold caches move before listeners fire, so a fold-on-append reader
     // (the wake engine) already sees this event's state (ENC-812).
-    this.noteAppendedEvent(ev);
+    this.foldCache.noteAppendedEvent(ev);
     for (const fn of this.appendListeners) {
       try {
         fn(ev);
@@ -1013,40 +842,6 @@ export class EventStore {
       this.usageByTenant.set(tenantId, usage);
     }
     return usage;
-  }
-
-  /**
-   * Fold-cache upkeep for one newly persisted event (ENC-812). Runs only
-   * on the "appended" path, before listeners fire. Session entry: apply
-   * incrementally only when the seq is exactly contiguous (lastSeq + 1);
-   * any gap or reorder drops the entry so the next fold replays fully.
-   * Env entries: any env.* append drops the named environment's entry;
-   * an env event without a string environment field drops every entry
-   * for the tenant (fail-safe).
-   */
-  private noteAppendedEvent(ev: SessionEvent): void {
-    const key = cacheKey(ev.tenant_id, ev.session_id);
-    const entry = this.sessionCache.get(key);
-    if (entry) {
-      if (ev.seq === entry.lastSeq + 1) {
-        applySessionEvent(entry.acc, ev);
-        entry.lastSeq = ev.seq;
-        touchCache(this.sessionCache, key, entry);
-      } else {
-        this.sessionCache.delete(key);
-      }
-    }
-    if (ev.type.startsWith("env.")) {
-      const envName = ev.payload.environment;
-      if (typeof envName === "string") {
-        this.envCache.delete(cacheKey(ev.tenant_id, envName));
-      } else {
-        const prefix = `${ev.tenant_id}\0`;
-        for (const k of [...this.envCache.keys()]) {
-          if (k.startsWith(prefix)) this.envCache.delete(k);
-        }
-      }
-    }
   }
 
   /**
@@ -1124,15 +919,13 @@ export class EventStore {
   /**
    * Derive current session state by folding the append-only log in seq
    * order. The accumulator is cached in memory and updated incrementally
-   * on append (see noteAppendedEvent); a miss replays the full log
+   * on append (see FoldCache.noteAppendedEvent); a miss replays the full log
    * through the same applySessionEvent the incremental path uses.
    * Callers receive a deep clone: several mutate the returned state.
    */
   foldSessionState(tenantId: string, sessionId: string): SessionState | null {
-    const key = cacheKey(tenantId, sessionId);
-    const hit = this.sessionCache.get(key);
+    const hit = this.foldCache.sessionHit(tenantId, sessionId);
     if (hit) {
-      touchCache(this.sessionCache, key, hit);
       return structuredClone(materializeSession(hit.acc));
     }
     if (!this.sessionExists(tenantId, sessionId)) return null;
@@ -1173,8 +966,7 @@ export class EventStore {
     for (const ev of this.getEvents(tenantId, sessionId)) {
       applySessionEvent(acc, ev);
     }
-    this.sessionCache.set(key, { acc, lastSeq: acc.state.last_seq });
-    pruneCache(this.sessionCache, SESSION_CACHE_CAP);
+    this.foldCache.storeSession(tenantId, sessionId, acc);
     return structuredClone(materializeSession(acc));
   }
 
@@ -1330,10 +1122,8 @@ export class EventStore {
     // this environment (or lacking a string environment field, which
     // drops the tenant's entries) and by the environments registry
     // writes above. Callers receive a deep clone.
-    const key = cacheKey(tenantId, name);
-    const hit = this.envCache.get(key);
+    const hit = this.foldCache.envHit(tenantId, name);
     if (hit) {
-      touchCache(this.envCache, key, hit);
       return structuredClone(hit);
     }
     const reg = this.db
@@ -1549,8 +1339,7 @@ export class EventStore {
       state.archived = false;
       state.archived_at = null;
     }
-    this.envCache.set(key, state);
-    pruneCache(this.envCache, ENV_CACHE_CAP);
+    this.foldCache.storeEnv(tenantId, name, state);
     return structuredClone(state);
   }
 
