@@ -219,6 +219,14 @@ class TenantScopedMap<V> {
 /** A folded environment carrying a published snapshot (published fields narrowed non-null). */
 type PublishedEnvironmentState = PublishedEnvironmentSnapshot;
 
+/** A validated published snapshot ready for clean-room script replay. */
+interface PublishedReplay {
+  script: string;
+  sha256: string;
+  revision: number;
+  provider: string;
+}
+
 /**
  * Whether a folded state carries a published snapshot at all: version
  * >= 1 with every published field present. Shared by the throwing
@@ -417,25 +425,54 @@ export class Daemon {
   }
 
   /**
-   * Validate a folded environment for session replay against its
-   * published script, revision, SHA-256, and provider. Shared by the
-   * acting tenant's own environment and the curated fallback so both
-   * paths run the identical published validation.
+   * Resolve a named environment to its published replay. The acting
+   * tenant's own fold is inspected once, without exception-driven
+   * control flow: a usable own environment replays directly; otherwise
+   * the own-path error (unknown / not-published / archived / provider /
+   * SHA, in that precedence) stands unless a curated view exists, in
+   * which case the curated snapshot replays through the identical
+   * provider/SHA validation. Without a curated view the own-path error
+   * is thrown verbatim, so a non-curated operator environment reads
+   * exactly like a name that does not exist.
    */
-  private validatePublishedEnvironment(
-    envState: EnvironmentState | null,
+  private resolveEnvironmentReplay(
     environment: string,
+    principal: Principal,
     requestedProvider: string | undefined,
-  ): { script: string; sha256: string; revision: number; provider: string } {
-    if (!hasPublishedSnapshot(envState)) {
-      throw new Error(
-        `environment ${environment} is not published (status: ${envState?.status ?? "unknown"}); sessions can only start from a published environment`,
-      );
+  ): PublishedReplay {
+    const tenantId = principal.tenantId;
+    let ownError = new Error(
+      `unknown environment: ${environment} — named environments are created through the setup flow (env.setup_start) and must be published before use`,
+    );
+    if (this.store.getEnvironment(tenantId, environment)) {
+      const ownState = this.store.foldEnvironmentState(tenantId, environment);
+      if (!hasPublishedSnapshot(ownState)) {
+        ownError = new Error(
+          `environment ${environment} is not published (status: ${ownState?.status ?? "unknown"}); sessions can only start from a published environment`,
+        );
+      } else if (ownState.archived) {
+        ownError = new Error(`environment ${environment} is archived; unarchive it before starting sessions`);
+      } else {
+        const publishedProvider = ownState.published_provider ?? ownState.provider;
+        if (requestedProvider && requestedProvider !== publishedProvider) {
+          ownError = new Error(
+            `environment ${environment} was published for provider ${publishedProvider}, not ${requestedProvider}`,
+          );
+        } else if (sha256Hex(ownState.published_script) !== ownState.published_script_sha256) {
+          ownError = new Error(`environment ${environment} published script sha256 mismatch`);
+        } else {
+          return {
+            script: ownState.published_script,
+            sha256: ownState.published_script_sha256,
+            revision: ownState.published_script_revision,
+            provider: publishedProvider,
+          };
+        }
+      }
     }
-    if (envState.archived) {
-      throw new Error(`environment ${environment} is archived; unarchive it before starting sessions`);
-    }
-    return this.resolvePublishedReplay(envState, environment, requestedProvider);
+    const curated = this.curatedEnvironmentFor(environment, principal);
+    if (!curated) throw ownError;
+    return this.resolvePublishedReplay(curated, environment, requestedProvider);
   }
 
   /**
@@ -450,7 +487,7 @@ export class Daemon {
     envState: PublishedEnvironmentState,
     environment: string,
     requestedProvider: string | undefined,
-  ): { script: string; sha256: string; revision: number; provider: string } {
+  ): PublishedReplay {
     const publishedProvider = envState.published_provider ?? envState.provider;
     if (requestedProvider && requestedProvider !== publishedProvider) {
       throw new Error(
@@ -541,39 +578,12 @@ export class Daemon {
     let publishedScript: string | null = null;
     let publishedSha: string | null = null;
     let publishedRevision: number | null = null;
-    let env = this.store.getEnvironment(tenantId, environment);
+    let env = environment === "default" ? this.store.getEnvironment(tenantId, environment) : null;
     let providerName: string;
     if (environment === "default") {
       providerName = args.provider ?? env?.provider ?? this.resolveDefaultProvider();
     } else {
-      // Own environment first. When the acting tenant has no usable own
-      // environment of this name, a tenant principal falls back to the
-      // curated operator fold (ENC-806) and runs the identical published
-      // validation against it. Without a curated view, the own-path
-      // error stands byte-for-byte, so a non-curated operator
-      // environment reads exactly like a name that does not exist.
-      let ownError: Error | null = null;
-      let resolved: ReturnType<Daemon["validatePublishedEnvironment"]> | null = null;
-      if (!env) {
-        ownError = new Error(
-          `unknown environment: ${environment} — named environments are created through the setup flow (env.setup_start) and must be published before use`,
-        );
-      } else {
-        try {
-          resolved = this.validatePublishedEnvironment(
-            this.store.foldEnvironmentState(tenantId, environment),
-            environment,
-            args.provider,
-          );
-        } catch (err) {
-          ownError = err instanceof Error ? err : new Error(String(err));
-        }
-      }
-      if (!resolved) {
-        const curated = this.curatedEnvironmentFor(environment, principal);
-        if (!curated) throw ownError ?? new Error(`unknown environment: ${environment}`);
-        resolved = this.resolvePublishedReplay(curated, environment, args.provider);
-      }
+      const resolved = this.resolveEnvironmentReplay(environment, principal, args.provider);
       publishedScript = resolved.script;
       publishedSha = resolved.sha256;
       publishedRevision = resolved.revision;
