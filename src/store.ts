@@ -215,6 +215,11 @@ export class EventStore {
     if (!cols.some((c) => c.name === "kind")) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'run'`);
     }
+    // Seed usage counters now, at construction/boot — after the DDL
+    // above guarantees the events table exists, and before the daemon
+    // serves requests or appends — so the one-time grouped scan never
+    // blocks a request or an append (ENC-812).
+    this.seedUsageCounters();
   }
 
   close(): void {
@@ -867,11 +872,14 @@ export class EventStore {
    * append path). This is the only place the per-tenant payload
    * aggregate is computed from SQL.
    *
-   * The scan runs once per process, on first need (the first append or
-   * the first getStorageStats after boot) — unavoidable without a
-   * schema change, since pre-existing rows carry no stored byte
-   * counts. After seeding, counters are maintained incrementally on
-   * every appended event, so budget checks and storage stats are
+   * The scan runs once per process, at EventStore construction —
+   * after the DDL has run and before the daemon serves any request
+   * or append, so no request or append ever blocks on it. It remains
+   * unavoidable without a schema change (persisted counters), since
+   * pre-existing rows carry no stored byte counts, and its cost is
+   * paid once at startup. After seeding, counters are maintained
+   * incrementally on every appended event, so budget checks and
+   * storage stats are
    * O(tenants) reads instead of a synchronous full-table payload scan
    * per call (ENC-812). Process-local by design: the store already
    * assumes a single process, and a restart re-seeds from SQL.
@@ -891,9 +899,8 @@ export class EventStore {
     this.usageSeeded = true;
   }
 
-  /** Live counter for one tenant, seeding all tenants on first need. */
+  /** Live counter for one tenant (counters seeded at construction). */
   private tenantUsage(tenantId: string): { events: number; bytes: number } {
-    this.seedUsageCounters();
     let usage = this.usageByTenant.get(tenantId);
     if (!usage) {
       usage = { events: 0, bytes: 0 };
@@ -905,12 +912,11 @@ export class EventStore {
   /**
    * Stored-size snapshot for the operator system surface (ENC-812):
    * per-tenant event counts and payload bytes from the incrementally
-   * maintained counters (seeded once from SQL on first need — see
+   * maintained counters (seeded once from SQL at construction — see
    * seedUsageCounters), database size from page_count × page_size, and
    * events.db / -wal file sizes when the store is file-backed.
    */
   getStorageStats(): StorageStats {
-    this.seedUsageCounters();
     const tenants = [...this.usageByTenant.entries()]
       .filter(([, u]) => u.events > 0)
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
