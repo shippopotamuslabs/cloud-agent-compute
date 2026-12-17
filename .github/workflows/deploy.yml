@@ -120,14 +120,17 @@ jobs:
         run: flyctl deploy --image ghcr.io/shippopotamuslabs/cloud-agent-compute:${{ github.sha }} -a browntown-cac-daemon
 
       - name: Verify production answers
+        # 200 = dashboard served, 302 = the dashboard redirecting to
+        # its login page, 401 = auth wall answering. Any of the three
+        # proves the new release is up and responding.
         run: |
           for attempt in 1 2 3 4 5 6; do
             code=$(curl -s --max-time 10 --connect-timeout 5 -o /dev/null -w '%{http_code}' https://cac.enclave-app.com/ || true)
             echo "attempt $attempt: HTTP $code"
-            if [ "$code" = "200" ] || [ "$code" = "401" ]; then
+            if [ "$code" = "200" ] || [ "$code" = "302" ] || [ "$code" = "401" ]; then
               exit 0
             fi
             sleep 10
           done
-          echo "::error::Production did not answer with 200 or 401 after the deploy."
+          echo "::error::Production did not answer with 200, 302, or 401 after the deploy."
           exit 1
