@@ -917,8 +917,17 @@ export class Daemon {
     // Curated slugs are operator-owned (ENC-806): a tenant principal gets
     // the same unknown-environment answer as any other cross-tenant miss,
     // before any registry upsert or VM spend, so tenants cannot shadow a
-    // curated name. Operator principals create those slugs normally.
-    if (isTenantPrincipal(args.principal) && isCuratedEnvironmentSlug(name)) {
+    // curated name. Operator principals create those slugs normally, as
+    // does a tenant-kind principal whose tenantId is this.tenantId: the
+    // operator signed in as themselves (Firebase / per-user MCP token)
+    // owns the operator tenant and must be able to create and publish
+    // the curated environments (same owner-tenant exemption as
+    // curatedEnvironmentFor).
+    if (
+      isTenantPrincipal(args.principal) &&
+      args.principal.tenantId !== this.tenantId &&
+      isCuratedEnvironmentSlug(name)
+    ) {
       throw new Error(`unknown environment ${name}`);
     }
     const existingEnv = this.store.getEnvironment(tenantId, name);
