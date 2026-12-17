@@ -12,6 +12,7 @@ import {
   type RateCard,
 } from "./metering.js";
 import { resolveEnvWithDeprecation } from "./env.js";
+import type { StorageBudgetOptions } from "./store.js";
 
 export interface CacConfigFile {
   dataDir?: string;
@@ -84,6 +85,7 @@ export interface CacConfigFile {
     /** Provider name to integer micro-USD per minute. */
     providers?: Record<string, number>;
   };
+  storage?: StorageBudgetOptions;
   gcp?: {
     secretManagerProjectId?: string;
     serviceAccountEmail?: string;
@@ -188,6 +190,15 @@ export interface CacConfig {
    * unmasked. Unconfigured prices are all zero: real minutes at cost 0.
    */
   metering: RateCard;
+  /**
+   * Event-log growth budgets (ENC-812), fully resolved: cac.json
+   * `storage` section under the CAC_TENANT_EVENT_BUDGET_BYTES /
+   * CAC_MAX_EVENT_BYTES env overrides. Absent fields mean unlimited:
+   * the mechanism ships off and the operator sets a prod value after
+   * reading the /api/system storage numbers. Byte counts, not secrets:
+   * they print unmasked.
+   */
+  storage: StorageBudgetOptions;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -224,6 +235,26 @@ function parseTimeoutMs(raw: unknown, source: string): number {
   const n = typeof raw === "number" ? raw : Number.parseInt(String(raw), 10);
   if (!Number.isInteger(n) || n < 1) {
     throw new Error(`config error: ${source} must be a positive integer (ms)`);
+  }
+  return n;
+}
+
+/**
+ * Strict positive byte count (ENC-812): a JSON number must be an integer
+ * >= 1; a string (env vars) must be decimal digits only and >= 1. Zero
+ * is a config error here: "unlimited" is spelled by omitting the value.
+ */
+function parsePositiveBytes(raw: unknown, source: string): number {
+  let n: number;
+  if (typeof raw === "number") {
+    n = raw;
+  } else if (typeof raw === "string" && /^[0-9]+$/.test(raw)) {
+    n = Number(raw);
+  } else {
+    throw new Error(`config error: ${source} must be a positive integer (bytes)`);
+  }
+  if (!Number.isInteger(n) || n < 1) {
+    throw new Error(`config error: ${source} must be a positive integer (bytes)`);
   }
   return n;
 }
@@ -385,6 +416,19 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
       rateCardVersion,
       currency,
       providers: m.providers !== undefined ? parseProviderPrices(m.providers, "metering.providers") : undefined,
+    };
+  }
+
+  if (raw.storage !== undefined) {
+    if (!isRecord(raw.storage)) throw new Error("config error: storage must be an object");
+    const s = raw.storage;
+    out.storage = {
+      tenantEventBudgetBytes:
+        s.tenantEventBudgetBytes !== undefined
+          ? parsePositiveBytes(s.tenantEventBudgetBytes, "storage.tenantEventBudgetBytes")
+          : undefined,
+      maxEventBytes:
+        s.maxEventBytes !== undefined ? parsePositiveBytes(s.maxEventBytes, "storage.maxEventBytes") : undefined,
     };
   }
 
@@ -665,6 +709,17 @@ export function loadConfig(opts?: {
     rateCard = validateRateCard(parsedCard, "CAC_RATE_CARD_JSON");
   }
 
+  // Event-log growth budgets (ENC-812): env over cac.json `storage`;
+  // absent on both means unlimited (the mechanism ships off).
+  const tenantEventBudgetBytes =
+    env.CAC_TENANT_EVENT_BUDGET_BYTES !== undefined && env.CAC_TENANT_EVENT_BUDGET_BYTES !== ""
+      ? parsePositiveBytes(env.CAC_TENANT_EVENT_BUDGET_BYTES, "CAC_TENANT_EVENT_BUDGET_BYTES")
+      : file.storage?.tenantEventBudgetBytes;
+  const maxEventBytes =
+    env.CAC_MAX_EVENT_BYTES !== undefined && env.CAC_MAX_EVENT_BYTES !== ""
+      ? parsePositiveBytes(env.CAC_MAX_EVENT_BYTES, "CAC_MAX_EVENT_BYTES")
+      : file.storage?.maxEventBytes;
+
   return {
     configFile,
     dataDir: nonEmpty(env.CAC_DATA_DIR) ?? file.dataDir ?? join(cwd, ".data"),
@@ -736,6 +791,10 @@ export function loadConfig(opts?: {
       serviceAccountPrivateKeyPem: gcpPrivateKeyPem,
     },
     metering: rateCard,
+    storage: {
+      tenantEventBudgetBytes,
+      maxEventBytes,
+    },
     entitlement: {
       url: nonEmpty(env.CAC_ENTITLEMENT_URL) ?? file.entitlement?.url,
       token: nonEmpty(env.CAC_ENTITLEMENT_TOKEN) ?? file.entitlement?.token,
@@ -819,6 +878,10 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
       version: cfg.metering.version,
       currency: cfg.metering.currency,
       perMinuteMicros: cfg.metering.perMinuteMicros,
+    },
+    storage: {
+      tenantEventBudgetBytes: cfg.storage.tenantEventBudgetBytes ?? null,
+      maxEventBytes: cfg.storage.maxEventBytes ?? null,
     },
     entitlement: {
       url: cfg.entitlement.url ?? null,
