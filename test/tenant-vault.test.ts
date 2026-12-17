@@ -517,17 +517,34 @@ test("daemon tenant flow: upload, catalog, bind, unlock, pull; cross-tenant and 
     assert.deepEqual(pullB.secrets, {});
     assert.deepEqual(pullB.unavailable, [{ name: "CAC_VAULT_ALPHA", reason: "vault secret not found" }]);
 
-    // GitHub app key for a tenant: stored and bound, but never minted.
+    // GitHub app key for a tenant (ENC-808 deliberately changes the
+    // ENC-807 expectation): a Secret Manager entry under the name is
+    // ignored. Binding requires a registered installation (A has
+    // none on this daemon), and even a fold-level binding never
+    // decrypts or delivers the SM ciphertext; with no app config on
+    // this daemon the mint reports not-configured, token stays null.
     const ghCipher = encryptTenantSecret(dekA, "fake-app-key", GITHUB_APP_KEY_SECRET);
     await daemon.putTenantSecretCiphertext(tenantA, GITHUB_APP_KEY_SECRET, undefined, ghCipher);
-    await daemon.setVaultBinding("a-env", GITHUB_APP_KEY_SECRET, true, tenantA);
+    await assert.rejects(
+      () => daemon.setVaultBinding("a-env", GITHUB_APP_KEY_SECRET, true, tenantA),
+      /no github app installation is registered for this tenant/,
+    );
+    daemon.store.appendEvent({
+      tenant_id: "tenant-a",
+      session_id: "a-env-setup",
+      seq: 3,
+      type: "env.secret_bound",
+      ts: new Date().toISOString(),
+      payload: { environment: "a-env", secret_name: GITHUB_APP_KEY_SECRET, source: "dashboard" },
+    });
     daemon.putVaultDek(tenantA, dekA);
     pull = await daemon.pullVaultSecretsByCredential(credA);
     assert.equal(pull.github_installation_token, null);
     assert.deepEqual(pull.unavailable, [
-      { name: GITHUB_APP_KEY_SECRET, reason: "github app minting is not configured for tenant vault secrets" },
+      { name: GITHUB_APP_KEY_SECRET, reason: "github app minting is not configured on the daemon" },
     ]);
     assert.equal(pull.secrets.CAC_VAULT_ALPHA, plaintext);
+    assert.ok(!JSON.stringify(pull).includes("fake-app-key"), "SM ciphertext under the GitHub name is never delivered");
 
     // Curated-env tenant session folds no bindings under A: pull {}.
     const credCurated = await seedRunCredential(daemon, "tenant-a", "a-curated-run", "python-documents-data");

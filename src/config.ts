@@ -52,6 +52,7 @@ export interface CacConfigFile {
   };
   github?: {
     appId?: string;
+    /** Operator-tenant installation only (ENC-808); other tenants register their own. */
     installationId?: string;
     apiUrl?: string;
     /** Repository slug ("owner/repo") bound to an environment or project name. */
@@ -125,7 +126,9 @@ export interface CacConfig {
   /**
    * GitHub App minting (vault). Identifiers only: the app private key is
    * a vault secret (CAC_VAULT_GITHUB_APP_KEY) read from the daemon's
-   * environment at mint time, never a config value.
+   * environment at mint time, never a config value. `installationId`
+   * is the operator tenant's installation only (ENC-808); non-operator
+   * tenants register their own installation through the account API.
    */
   github: {
     appId?: string;

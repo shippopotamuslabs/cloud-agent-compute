@@ -47,6 +47,7 @@ const EXPECTED_EVENTS_TABLES = [
   "events",
   "session_vault_credentials",
   "mcp_tokens",
+  "github_installations",
   "wake_records",
 ] as const;
 
