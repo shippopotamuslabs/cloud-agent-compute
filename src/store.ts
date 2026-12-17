@@ -54,13 +54,35 @@ export function sha256Hex(text: string): string {
 export class EventValidationError extends Error {}
 
 /** Thrown by appendEvent when a growth budget rejects a new event (ENC-812). */
-export class TenantEventBudgetExceededError extends Error {}
+export class EventBudgetExceededError extends Error {}
 
-export interface EventStoreOptions {
-  /** Per-tenant stored-payload byte budget; 0 or absent means unlimited. */
+/**
+ * Event-log growth budget options (ENC-812), declared once here and
+ * referenced by config, the daemon, and the store. Absent means
+ * unlimited; a present value must be a positive integer byte count.
+ */
+export interface StorageBudgetOptions {
+  /** Per-tenant stored-payload byte budget; absent means unlimited. */
   tenantEventBudgetBytes?: number;
-  /** Per-event payload byte cap; 0 or absent means no cap. */
+  /** Per-event payload byte cap; absent means no cap. */
   maxEventBytes?: number;
+}
+
+export interface EventStoreOptions extends StorageBudgetOptions {}
+
+/**
+ * Normalize one budget option at the store boundary: absent maps to
+ * null (unlimited), matching config where unlimited is spelled by
+ * omitting the value. 0 is rejected rather than accepted as a second
+ * spelling of unlimited (config's parsePositiveBytes rejects it too),
+ * so a programmatic 0 cannot silently mean something different here.
+ */
+function normalizeBudgetOption(value: number | undefined, name: string): number | null {
+  if (value === undefined) return null;
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`EventStoreOptions.${name} must be a positive integer (bytes) or absent`);
+  }
+  return value;
 }
 
 export interface StorageStats {
@@ -73,10 +95,11 @@ export class EventStore {
   private db: DatabaseSync;
   private appendListeners = new Set<(ev: SessionEvent) => void>();
   private readonly dbPath: string;
-  private readonly tenantEventBudgetBytes: number;
-  private readonly maxEventBytes: number;
+  private readonly tenantEventBudgetBytes: number | null;
+  private readonly maxEventBytes: number | null;
   private foldCache = new FoldCache();
   private usageByTenant = new Map<string, { events: number; bytes: number }>();
+  private usageSeeded = false;
 
   /**
    * Subscribe to events at the moment they are persisted (not on duplicate
@@ -91,8 +114,8 @@ export class EventStore {
 
   constructor(path: string, opts: EventStoreOptions = {}) {
     this.dbPath = path;
-    this.tenantEventBudgetBytes = opts.tenantEventBudgetBytes ?? 0;
-    this.maxEventBytes = opts.maxEventBytes ?? 0;
+    this.tenantEventBudgetBytes = normalizeBudgetOption(opts.tenantEventBudgetBytes, "tenantEventBudgetBytes");
+    this.maxEventBytes = normalizeBudgetOption(opts.maxEventBytes, "maxEventBytes");
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.db.exec("PRAGMA journal_mode = WAL;");
@@ -197,6 +220,7 @@ export class EventStore {
   close(): void {
     this.foldCache.clear();
     this.usageByTenant.clear();
+    this.usageSeeded = false;
     this.db.close();
   }
 
@@ -762,33 +786,9 @@ export class EventStore {
     if (!this.sessionExists(ev.tenant_id, ev.session_id))
       throw new EventValidationError(`unknown session ${ev.session_id} for tenant ${ev.tenant_id}`);
 
-    // Growth budgets (ENC-812), enforced after validation and before the
-    // INSERT. Payload bytes are computed once and reused for the row.
-    // Ordering is load-bearing: an over-budget event is probed for an
-    // existing (tenant, session, seq) row FIRST, so a redelivery of an
-    // already-stored event still reports "duplicate" (pump success)
-    // instead of throwing on every retry. Only non-duplicates throw.
-    // session.archived / session.unarchived are exempt from tenant-budget
-    // rejection (still counted) so an over-budget tenant can always
-    // archive from the dashboard; the per-event cap applies to all types.
-    const payloadJson = JSON.stringify(ev.payload);
-    const payloadBytes = Buffer.byteLength(payloadJson, "utf8");
-    const budget = this.tenantEventBudgetBytes;
-    const exempt = ev.type === "session.archived" || ev.type === "session.unarchived";
-    const usage = budget > 0 ? this.tenantUsage(ev.tenant_id) : null;
-    const overBudget = usage !== null && !exempt && usage.bytes + payloadBytes > budget;
-    const overPerEvent = this.maxEventBytes > 0 && payloadBytes > this.maxEventBytes;
-    if (overBudget || overPerEvent) {
-      if (this.eventExists(ev.tenant_id, ev.session_id, ev.seq)) return "duplicate";
-      if (overBudget) {
-        throw new TenantEventBudgetExceededError(
-          `tenant event budget exceeded for tenant ${ev.tenant_id}: ${usage!.bytes + payloadBytes} > ${budget} payload bytes`,
-        );
-      }
-      throw new TenantEventBudgetExceededError(
-        `event payload exceeds maxEventBytes for tenant ${ev.tenant_id}: ${payloadBytes} > ${this.maxEventBytes} bytes`,
-      );
-    }
+    const checked = this.checkGrowthBudget(ev);
+    if (checked === "duplicate") return "duplicate";
+    const { payloadJson, payloadBytes, usage } = checked;
 
     const res = this.db
       .prepare(
@@ -797,10 +797,8 @@ export class EventStore {
       )
       .run(ev.tenant_id, ev.session_id, ev.seq, ev.type, ev.ts, payloadJson);
     if (Number(res.changes) !== 1) return "duplicate";
-    if (usage !== null) {
-      usage.bytes += payloadBytes;
-      usage.events += 1;
-    }
+    usage.bytes += payloadBytes;
+    usage.events += 1;
     // Fold caches move before listeners fire, so a fold-on-append reader
     // (the wake engine) already sees this event's state (ENC-812).
     this.foldCache.noteAppendedEvent(ev);
@@ -814,6 +812,46 @@ export class EventStore {
     return "appended";
   }
 
+  /**
+   * Growth budgets (ENC-812), checked after validation and before the
+   * INSERT. Payload bytes are computed once and reused for the row and
+   * the usage counter. Ordering is load-bearing: an over-budget event
+   * is probed for an existing (tenant, session, seq) row FIRST, so a
+   * redelivery of an already-stored event still reports "duplicate"
+   * (pump success) instead of throwing on every retry. Only
+   * non-duplicates throw. session.archived / session.unarchived are
+   * exempt from tenant-budget rejection (still counted) so an
+   * over-budget tenant can always archive from the dashboard; the
+   * per-event cap applies to all types.
+   *
+   * Returns the payload JSON/bytes plus the tenant's live usage
+   * counter (incremented by the caller only after a successful
+   * INSERT), or "duplicate" for an over-budget redelivery.
+   */
+  private checkGrowthBudget(ev: SessionEvent):
+    | { payloadJson: string; payloadBytes: number; usage: { events: number; bytes: number } }
+    | "duplicate" {
+    const payloadJson = JSON.stringify(ev.payload);
+    const payloadBytes = Buffer.byteLength(payloadJson, "utf8");
+    const budget = this.tenantEventBudgetBytes;
+    const exempt = ev.type === "session.archived" || ev.type === "session.unarchived";
+    const usage = this.tenantUsage(ev.tenant_id);
+    const overBudget = budget !== null && !exempt && usage.bytes + payloadBytes > budget;
+    const overPerEvent = this.maxEventBytes !== null && payloadBytes > this.maxEventBytes;
+    if (overBudget || overPerEvent) {
+      if (this.eventExists(ev.tenant_id, ev.session_id, ev.seq)) return "duplicate";
+      if (overBudget) {
+        throw new EventBudgetExceededError(
+          `tenant event budget exceeded for tenant ${ev.tenant_id}: ${usage.bytes + payloadBytes} > ${budget} payload bytes`,
+        );
+      }
+      throw new EventBudgetExceededError(
+        `event payload exceeds maxEventBytes for tenant ${ev.tenant_id}: ${payloadBytes} > ${this.maxEventBytes} bytes`,
+      );
+    }
+    return { payloadJson, payloadBytes, usage };
+  }
+
   /** True when a row already exists for (tenant, session, seq). */
   private eventExists(tenantId: string, sessionId: string, seq: number): boolean {
     const row = this.db
@@ -823,22 +861,42 @@ export class EventStore {
   }
 
   /**
-   * In-memory per-tenant payload counter for the budget check, lazily
-   * seeded once per tenant from the stored log (COUNT + byte-length sum;
-   * CAST to BLOB so LENGTH counts bytes, matching Buffer.byteLength on
-   * the append path). Process-local by design: the store already assumes
-   * a single process, and a restart re-seeds from SQL (ENC-812).
+   * Seed every tenant's in-memory payload counter from the stored log
+   * with ONE grouped scan (COUNT + byte-length sum per tenant; CAST to
+   * BLOB so LENGTH counts bytes, matching Buffer.byteLength on the
+   * append path). This is the only place the per-tenant payload
+   * aggregate is computed from SQL.
+   *
+   * The scan runs once per process, on first need (the first append or
+   * the first getStorageStats after boot) — unavoidable without a
+   * schema change, since pre-existing rows carry no stored byte
+   * counts. After seeding, counters are maintained incrementally on
+   * every appended event, so budget checks and storage stats are
+   * O(tenants) reads instead of a synchronous full-table payload scan
+   * per call (ENC-812). Process-local by design: the store already
+   * assumes a single process, and a restart re-seeds from SQL.
    */
+  private seedUsageCounters(): void {
+    if (this.usageSeeded) return;
+    const rows = this.db
+      .prepare(
+        `SELECT tenant_id, COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) AS b
+         FROM events GROUP BY tenant_id ORDER BY tenant_id`,
+      )
+      .all() as unknown as { tenant_id: string; n: number; b: number }[];
+    this.usageByTenant.clear();
+    for (const r of rows) {
+      this.usageByTenant.set(r.tenant_id, { events: Number(r.n), bytes: Number(r.b) });
+    }
+    this.usageSeeded = true;
+  }
+
+  /** Live counter for one tenant, seeding all tenants on first need. */
   private tenantUsage(tenantId: string): { events: number; bytes: number } {
+    this.seedUsageCounters();
     let usage = this.usageByTenant.get(tenantId);
     if (!usage) {
-      const row = this.db
-        .prepare(
-          `SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) AS b
-           FROM events WHERE tenant_id = ?`,
-        )
-        .get(tenantId) as { n: number; b: number };
-      usage = { events: Number(row.n), bytes: Number(row.b) };
+      usage = { events: 0, bytes: 0 };
       this.usageByTenant.set(tenantId, usage);
     }
     return usage;
@@ -846,17 +904,17 @@ export class EventStore {
 
   /**
    * Stored-size snapshot for the operator system surface (ENC-812):
-   * per-tenant event counts and payload bytes from SQL, database size
-   * from page_count × page_size, and events.db / -wal file sizes when
-   * the store is file-backed.
+   * per-tenant event counts and payload bytes from the incrementally
+   * maintained counters (seeded once from SQL on first need — see
+   * seedUsageCounters), database size from page_count × page_size, and
+   * events.db / -wal file sizes when the store is file-backed.
    */
   getStorageStats(): StorageStats {
-    const rows = this.db
-      .prepare(
-        `SELECT tenant_id, COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) AS b
-         FROM events GROUP BY tenant_id ORDER BY tenant_id`,
-      )
-      .all() as unknown as { tenant_id: string; n: number; b: number }[];
+    this.seedUsageCounters();
+    const tenants = [...this.usageByTenant.entries()]
+      .filter(([, u]) => u.events > 0)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([tenantId, u]) => ({ tenantId, events: u.events, payloadBytes: u.bytes }));
     const pragma = (name: string): number => {
       const row = this.db.prepare(`PRAGMA ${name}`).get() as Record<string, number> | undefined;
       return row ? Number(Object.values(row)[0]) : 0;
@@ -879,7 +937,7 @@ export class EventStore {
       };
     }
     return {
-      tenants: rows.map((r) => ({ tenantId: r.tenant_id, events: Number(r.n), payloadBytes: Number(r.b) })),
+      tenants,
       database: { bytes: pageCount * pageSize, freelistBytes: freelistCount * pageSize },
       files,
     };
