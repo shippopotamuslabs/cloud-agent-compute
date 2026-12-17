@@ -211,6 +211,34 @@ class TenantScopedMap<V> {
   }
 }
 
+/** A folded environment carrying a published snapshot (published fields narrowed non-null). */
+type PublishedEnvironmentState = EnvironmentState & {
+  published_script: string;
+  published_script_sha256: string;
+  published_script_revision: number;
+};
+
+/**
+ * Whether a folded state carries a published snapshot at all: version
+ * >= 1 with every published field present. Shared by the throwing
+ * replay validation (which layers its not-published / archived error
+ * distinction on top) and the curated fallback's null-return path.
+ */
+function hasPublishedSnapshot(envState: EnvironmentState | null): envState is PublishedEnvironmentState {
+  return (
+    envState !== null &&
+    envState.version >= 1 &&
+    envState.published_script !== null &&
+    envState.published_script_sha256 !== null &&
+    envState.published_script_revision !== null
+  );
+}
+
+/** hasPublishedSnapshot plus not archived: a runnable published snapshot. */
+function hasRunnablePublishedSnapshot(envState: EnvironmentState | null): envState is PublishedEnvironmentState {
+  return hasPublishedSnapshot(envState) && !envState.archived;
+}
+
 export class Daemon {
   readonly store: EventStore;
   readonly broker: Broker;
@@ -398,13 +426,7 @@ export class Daemon {
     environment: string,
     requestedProvider: string | undefined,
   ): { script: string; sha256: string; revision: number; provider: string } {
-    if (
-      !envState ||
-      envState.version < 1 ||
-      envState.published_script === null ||
-      envState.published_script_sha256 === null ||
-      envState.published_script_revision === null
-    ) {
+    if (!hasPublishedSnapshot(envState)) {
       throw new Error(
         `environment ${environment} is not published (status: ${envState?.status ?? "unknown"}); sessions can only start from a published environment`,
       );
@@ -412,6 +434,22 @@ export class Daemon {
     if (envState.archived) {
       throw new Error(`environment ${environment} is archived; unarchive it before starting sessions`);
     }
+    return this.resolvePublishedReplay(envState, environment, requestedProvider);
+  }
+
+  /**
+   * Provider-match and SHA-256 recompute for a state already known to
+   * carry a published snapshot. createSession's curated path reaches
+   * this directly (curatedEnvironmentFor only returns runnable
+   * snapshots), so provider/SHA validation runs exactly once on
+   * whatever state is replayed instead of re-running the snapshot
+   * checks the curated projection already applied.
+   */
+  private resolvePublishedReplay(
+    envState: PublishedEnvironmentState,
+    environment: string,
+    requestedProvider: string | undefined,
+  ): { script: string; sha256: string; revision: number; provider: string } {
     const publishedProvider = envState.published_provider ?? envState.provider;
     if (requestedProvider && requestedProvider !== publishedProvider) {
       throw new Error(
@@ -431,6 +469,23 @@ export class Daemon {
   }
 
   /**
+   * Whether this principal may see the curated fallback for this name
+   * (ENC-806): a tenant principal other than the operating tenant,
+   * for an allowlisted slug. Operator principals and the operating
+   * tenant itself are never eligible — they own the curated
+   * environments. Shared by curatedEnvironmentFor (read/run visibility)
+   * and startSetupSession's reservation (eligible tenants are exactly
+   * those who may not create the slug).
+   */
+  private maySeeCuratedEnvironment(name: string, principal: Principal): boolean {
+    return (
+      isTenantPrincipal(principal) &&
+      principal.tenantId !== this.tenantId &&
+      isCuratedEnvironmentSlug(name)
+    );
+  }
+
+  /**
    * Curated read/run fallback (ENC-806): the operating tenant's folded
    * state for an allowlisted slug, projected to its published snapshot
    * and annotated for a tenant principal. Returns null unless the
@@ -440,21 +495,10 @@ export class Daemon {
    * operator reads. Decisions never use this view; only reads and
    * session replay do.
    */
-  private curatedEnvironmentFor(name: string, principal: Principal): EnvironmentState | null {
-    if (!isTenantPrincipal(principal)) return null;
-    if (principal.tenantId === this.tenantId) return null;
-    if (!isCuratedEnvironmentSlug(name)) return null;
+  private curatedEnvironmentFor(name: string, principal: Principal): PublishedEnvironmentState | null {
+    if (!this.maySeeCuratedEnvironment(name, principal)) return null;
     const operatorState = this.store.foldEnvironmentState(this.tenantId, name);
-    if (
-      !operatorState ||
-      operatorState.version < 1 ||
-      operatorState.published_script === null ||
-      operatorState.published_script_sha256 === null ||
-      operatorState.published_script_revision === null ||
-      operatorState.archived
-    ) {
-      return null;
-    }
+    if (!hasRunnablePublishedSnapshot(operatorState)) return null;
     const view = structuredClone(operatorState);
     view.curated = true;
     view.display_name = curatedDisplayName(name) ?? null;
@@ -550,7 +594,7 @@ export class Daemon {
       if (!resolved) {
         const curated = this.curatedEnvironmentFor(environment, principal);
         if (!curated) throw ownError ?? new Error(`unknown environment: ${environment}`);
-        resolved = this.validatePublishedEnvironment(curated, environment, args.provider);
+        resolved = this.resolvePublishedReplay(curated, environment, args.provider);
       }
       publishedScript = resolved.script;
       publishedSha = resolved.sha256;
@@ -923,11 +967,7 @@ export class Daemon {
     // owns the operator tenant and must be able to create and publish
     // the curated environments (same owner-tenant exemption as
     // curatedEnvironmentFor).
-    if (
-      isTenantPrincipal(args.principal) &&
-      args.principal.tenantId !== this.tenantId &&
-      isCuratedEnvironmentSlug(name)
-    ) {
+    if (this.maySeeCuratedEnvironment(name, args.principal)) {
       throw new Error(`unknown environment ${name}`);
     }
     const existingEnv = this.store.getEnvironment(tenantId, name);
