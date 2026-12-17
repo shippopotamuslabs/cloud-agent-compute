@@ -11,18 +11,27 @@
 //  - the previous keyring key verifies during rotation
 //  - with no assertion secret configured, a presented assertion fails
 //    closed while the direct bearer path stays exactly as before
+//  - a present-but-empty assertion header fails closed as malformed;
+//    it never downgrades the call to the break-glass principal
+//  - an assertion presented with a per-user token is refused and
+//    logged, never silently ignored
+//  - the verifier enforces the documented lifetime: iat not
+//    future-dated beyond the skew allowance, window at most the TTL
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
 import { McpServer } from "../src/mcp.js";
+import { tenantPrincipal } from "../src/principal.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import {
   CAC_ASSERTION_AUDIENCE,
+  CAC_ASSERTION_CLOCK_SKEW_MS,
   CAC_ASSERTION_HEADER_NAME,
   CAC_ASSERTION_TTL_MS,
   InMemoryAssertionReplayCache,
@@ -137,6 +146,52 @@ function rpc(rig: Rig, body: unknown, opts: { credential?: string; assertion?: s
 /** A gateway call: service credential + a freshly minted assertion for the tenant. */
 function gateway(rig: Rig, body: unknown, tenant: string) {
   return rpc(rig, body, { credential: MCP, assertion: craftAssertion({ sub: tenant }) });
+}
+
+/**
+ * POSTs with an exact assertion header value, including values the
+ * `rpc` helper cannot express (empty, whitespace-only). Goes through
+ * node:http so the value reaches the server exactly as written.
+ */
+function rpcRawAssertion(
+  rig: Rig,
+  body: unknown,
+  opts: { credential?: string; assertionValue: string },
+): Promise<{ status: number; json: any }> {
+  const url = new URL(rig.base + "/mcp");
+  const payload = JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: url.hostname,
+        port: url.port,
+        path: url.pathname,
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "content-length": Buffer.byteLength(payload),
+          ...(opts.credential ? { authorization: `Bearer ${opts.credential}` } : {}),
+          [CAC_ASSERTION_HEADER_NAME]: opts.assertionValue,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          let json: any = null;
+          try {
+            json = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          } catch {
+            /* non-JSON body */
+          }
+          resolve({ status: res.statusCode ?? 0, json });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end(payload);
+  });
 }
 
 async function toolCall(
@@ -368,4 +423,143 @@ test("tenant assertion verifier: boundary and cache semantics", () => {
     }),
     { current: { kid: "k1", secret: "s1" }, previous: { kid: "k0", secret: "s0" } },
   );
+});
+
+test(
+  "gateway assertion: present-but-empty assertion header fails closed",
+  { timeout: 60_000 },
+  async () => {
+    const rig = await startRig(true);
+    try {
+      const list = { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} };
+
+      // Empty header value with the service credential: the header is
+      // present, so this is a presented assertion and the verifier
+      // refuses it as malformed. It must never fall through to the
+      // owner break-glass principal (which would answer 200).
+      const empty = await rpcRawAssertion(rig, list, { credential: MCP, assertionValue: "" });
+      assert.equal(empty.status, 401);
+      assert.equal(empty.json?.error, "assertion_malformed");
+
+      // Whitespace-only value: Node trims it to the empty string on
+      // the way in; presence, not the value, decides the branch.
+      const whitespace = await rpcRawAssertion(rig, list, {
+        credential: MCP,
+        assertionValue: "   ",
+      });
+      assert.equal(whitespace.status, 401);
+      assert.equal(whitespace.json?.error, "assertion_malformed");
+
+      // The direct path still works when the header is truly absent.
+      const direct = await rpc(rig, list, { credential: MCP });
+      assert.equal(direct.status, 200);
+      await direct.text();
+    } finally {
+      await rig.cleanup();
+    }
+  },
+);
+
+test(
+  "gateway assertion: assertion presented with a per-user token is refused and logged",
+  { timeout: 60_000 },
+  async () => {
+    const rig = await startRig(true);
+    try {
+      const list = { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} };
+      const minted = rig.daemon.createMcpToken(tenantPrincipal("tenant-a"), "gateway regression");
+
+      // The per-user token alone still drives its owner's surface.
+      const alone = await rpc(rig, list, { credential: minted.token });
+      assert.equal(alone.status, 200);
+      await alone.text();
+
+      // The same token plus an assertion header: the assertion is
+      // honored only behind the service credential, so the call is
+      // refused with a security event instead of silently running as
+      // the token owner's tenant.
+      const captured: string[] = [];
+      const originalWrite = process.stderr.write.bind(process.stderr);
+      process.stderr.write = ((chunk: unknown, ...rest: unknown[]) => {
+        captured.push(String(chunk));
+        return (originalWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+      }) as typeof process.stderr.write;
+      let withAssertion: Response;
+      try {
+        withAssertion = await rpc(rig, list, {
+          credential: minted.token,
+          assertion: craftAssertion({ sub: "tenant-b" }),
+        });
+      } finally {
+        process.stderr.write = originalWrite;
+      }
+      assert.equal(withAssertion.status, 401);
+      assert.equal(
+        ((await withAssertion.json()) as { error: string }).error,
+        "assertion_without_service_credential",
+      );
+      assert.ok(
+        captured.some((line) => line.includes("assertion_without_service_credential")),
+        "the refusal logs a security event",
+      );
+    } finally {
+      await rig.cleanup();
+    }
+  },
+);
+
+test("tenant assertion verifier: lifetime bounds are enforced", () => {
+  const cache = new InMemoryAssertionReplayCache();
+  const now = 1_700_000_000_000;
+
+  // Future-dated iat beyond the skew allowance: refused as malformed.
+  const future = craftAssertion({
+    sub: "tenant-a",
+    iat: now + CAC_ASSERTION_CLOCK_SKEW_MS + 1,
+    exp: now + CAC_ASSERTION_CLOCK_SKEW_MS + 1 + CAC_ASSERTION_TTL_MS,
+    jti: "jti-future",
+  });
+  assert.deepEqual(verifyTenantAssertion(future, KEYRING, cache, now), {
+    ok: false,
+    code: "malformed",
+  });
+
+  // iat inside the skew allowance verifies (ordinary clock drift
+  // between the gateway host and the daemon host).
+  const drifted = craftAssertion({
+    sub: "tenant-a",
+    iat: now + CAC_ASSERTION_CLOCK_SKEW_MS,
+    exp: now + CAC_ASSERTION_CLOCK_SKEW_MS + 1000,
+    jti: "jti-drift",
+  });
+  assert.deepEqual(verifyTenantAssertion(drifted, KEYRING, cache, now), {
+    ok: true,
+    tenantUid: "tenant-a",
+    jti: "jti-drift",
+  });
+
+  // Over-long window: a correctly signed token living past the TTL is
+  // refused as malformed, and the refusal burns no jti, so a
+  // well-formed token carrying the same jti still verifies.
+  const overLong = craftAssertion({
+    sub: "tenant-a",
+    iat: now,
+    exp: now + CAC_ASSERTION_TTL_MS + 1,
+    jti: "jti-long",
+  });
+  assert.deepEqual(verifyTenantAssertion(overLong, KEYRING, cache, now), {
+    ok: false,
+    code: "malformed",
+  });
+  const wellFormed = craftAssertion({
+    sub: "tenant-a",
+    iat: now,
+    exp: now + CAC_ASSERTION_TTL_MS,
+    jti: "jti-long",
+  });
+  assert.deepEqual(verifyTenantAssertion(wellFormed, KEYRING, cache, now), {
+    ok: true,
+    tenantUid: "tenant-a",
+    jti: "jti-long",
+  });
 });
