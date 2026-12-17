@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { LocalBroker } from "../src/broker.js";
 import { EventPump } from "../src/pump.js";
 import { formatRedactedConfig, loadConfig } from "../src/config.js";
-import { EventStore, TenantEventBudgetExceededError } from "../src/store.js";
+import { EventStore, EventBudgetExceededError } from "../src/store.js";
 import { tenantPrincipal } from "../src/principal.js";
 import type { SessionEvent } from "../src/types.js";
 import {
@@ -384,7 +384,7 @@ test("tenant budget boundary: exact-limit append passes, one byte over throws an
     assert.equal(store.appendEvent(ev(T, "s1", 2, "message.posted", p2)), "appended", "exact-limit append passes");
     assert.throws(
       () => store.appendEvent(ev(T, "s1", 3, "message.posted", { text: "z" })),
-      TenantEventBudgetExceededError,
+      EventBudgetExceededError,
     );
     assert.equal(store.countEvents(T, "s1"), 2, "rejected event not persisted");
     assert.equal(store.lastSeq(T, "s1"), 2);
@@ -415,11 +415,11 @@ test("duplicate probe precedes the budget throw (tenant budget and per-event cap
       assert.equal(store.countEvents(T, "s1"), 1);
       assert.throws(
         () => store.appendEvent(ev(T, "s1", 2, "message.posted", { text: "new" })),
-        TenantEventBudgetExceededError,
+        EventBudgetExceededError,
       );
       assert.throws(
         () => store.appendEvent(ev(T, "s1", 3, "message.posted", { text: "a much longer payload than the cap" })),
-        TenantEventBudgetExceededError,
+        EventBudgetExceededError,
         "per-event cap rejects new oversized events",
       );
     } finally {
@@ -446,7 +446,7 @@ test("archived/unarchived are exempt from rejection but still counted", () => {
     assert.equal(store.appendEvent(ev(T, "s1", 3, "session.unarchived", pArch)), "appended", "exempt even past the limit");
     assert.throws(
       () => store.appendEvent(ev(T, "s1", 4, "message.posted", pSmall)),
-      TenantEventBudgetExceededError,
+      EventBudgetExceededError,
       "exempt payloads counted toward the budget",
     );
     assert.equal(store.countEvents(T, "s1"), 3);
@@ -463,7 +463,7 @@ test("per-event cap boundary: exact passes, one byte over throws", () => {
     assert.equal(store.appendEvent(ev(T, "s1", 1, "message.posted", exact)), "appended");
     assert.throws(
       () => store.appendEvent(ev(T, "s1", 2, "message.posted", { text: "123456" })),
-      TenantEventBudgetExceededError,
+      EventBudgetExceededError,
     );
     assert.equal(store.countEvents(T, "s1"), 1);
   } finally {
@@ -481,7 +481,7 @@ test("budgets and folds are per-tenant: one tenant's usage never affects another
     store.appendEvent(ev("tenant-a", "shared-id", 1, "message.posted", p1));
     assert.throws(
       () => store.appendEvent(ev("tenant-a", "shared-id", 2, "message.posted", p1)),
-      TenantEventBudgetExceededError,
+      EventBudgetExceededError,
       "tenant-a is at its own limit",
     );
     assert.equal(store.appendEvent(ev("tenant-b", "shared-id", 1, "message.posted", { text: "b" })), "appended", "tenant-b has its own counter");
@@ -648,3 +648,50 @@ test("storage budgets in config: file, env override, strict validation, redacted
 
 
 
+
+test("storage stats after restart equal the seeded rows; repeated calls and appends stay consistent", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cac-growth-stats-restart-"));
+  const path = join(dir, "events.db");
+  try {
+    const a1 = { text: "alpha" };
+    const a2 = { text: "beta!" };
+    const b1 = { summary: "b" };
+    const a3 = { text: "gamma" };
+    const seed = new EventStore(path);
+    reg(seed, "tenant-a", "s1");
+    reg(seed, "tenant-b", "s1");
+    seed.appendEvent(ev("tenant-a", "s1", 1, "message.posted", a1));
+    seed.appendEvent(ev("tenant-a", "s1", 2, "message.posted", a2));
+    seed.appendEvent(ev("tenant-b", "s1", 1, "session.completed", b1));
+    seed.close();
+
+    // Reopened store: the one-time seed must reproduce exactly the
+    // per-tenant numbers of the rows already on disk.
+    const reopened = new EventStore(path);
+    try {
+      const expected = [
+        { tenantId: "tenant-a", events: 2, payloadBytes: payloadBytes(a1) + payloadBytes(a2) },
+        { tenantId: "tenant-b", events: 1, payloadBytes: payloadBytes(b1) },
+      ];
+      assert.deepEqual(reopened.getStorageStats().tenants, expected, "stats-after-restart equality");
+      assert.deepEqual(reopened.getStorageStats().tenants, expected, "repeated stats calls are identical");
+      // Appends after the seed accrue into the same counters.
+      reopened.appendEvent(ev("tenant-a", "s1", 3, "message.posted", a3));
+      const afterAppend = [
+        { tenantId: "tenant-a", events: 3, payloadBytes: payloadBytes(a1) + payloadBytes(a2) + payloadBytes(a3) },
+        { tenantId: "tenant-b", events: 1, payloadBytes: payloadBytes(b1) },
+      ];
+      assert.deepEqual(reopened.getStorageStats().tenants, afterAppend);
+      assert.deepEqual(reopened.getStorageStats().tenants, afterAppend, "repeated stats after append are identical");
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("EventStore rejects a 0 budget instead of treating it as unlimited", () => {
+  assert.throws(() => new EventStore(":memory:", { tenantEventBudgetBytes: 0 }), /positive integer/);
+  assert.throws(() => new EventStore(":memory:", { maxEventBytes: 0 }), /positive integer/);
+});

@@ -12,6 +12,7 @@ import {
   type RateCard,
 } from "./metering.js";
 import { resolveEnvWithDeprecation } from "./env.js";
+import type { StorageBudgetOptions } from "./store.js";
 
 export interface CacConfigFile {
   dataDir?: string;
@@ -84,12 +85,7 @@ export interface CacConfigFile {
     /** Provider name to integer micro-USD per minute. */
     providers?: Record<string, number>;
   };
-  storage?: {
-    /** Per-tenant event payload byte budget (ENC-812). Absent means unlimited. */
-    tenantEventBudgetBytes?: number;
-    /** Per-event payload byte cap (ENC-812). Absent means no cap. */
-    maxEventBytes?: number;
-  };
+  storage?: StorageBudgetOptions;
   gcp?: {
     secretManagerProjectId?: string;
     serviceAccountEmail?: string;
@@ -202,10 +198,7 @@ export interface CacConfig {
    * reading the /api/system storage numbers. Byte counts, not secrets:
    * they print unmasked.
    */
-  storage: {
-    tenantEventBudgetBytes?: number;
-    maxEventBytes?: number;
-  };
+  storage: StorageBudgetOptions;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {

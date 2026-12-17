@@ -11,7 +11,7 @@ import { Outbox } from "./outbox.js";
 import { EventPump } from "./pump.js";
 import { makeBootstrapFile, PUBLISH_STRATEGY, runBootstrapScript } from "./env-bootstrap.js";
 import { assertScriptHasNoSecrets, redactSecrets, validateSetupScriptSize } from "./script-safety.js";
-import { EventStore, sha256Hex, type StorageStats } from "./store.js";
+import { EventStore, sha256Hex, type StorageBudgetOptions, type StorageStats } from "./store.js";
 import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
   DEFAULT_TENANT,
@@ -196,10 +196,7 @@ export interface DaemonOptions {
    * Absent means unlimited: the mechanism ships off until the operator
    * sets a per-tenant budget from the /api/system storage numbers.
    */
-  storage?: {
-    tenantEventBudgetBytes?: number;
-    maxEventBytes?: number;
-  };
+  storage?: StorageBudgetOptions;
 }
 
 /** One impending provider spend (ENC-811 seam; see DaemonOptions.spendObserver). */
