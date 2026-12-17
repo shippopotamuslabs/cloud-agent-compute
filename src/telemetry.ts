@@ -105,8 +105,8 @@ export class Telemetry {
     metrics.push({name:"cac_uptime_seconds", gauge:{dataPoints:[{attributes:[], startTimeUnixNano:this.startedNano, timeUnixNano:nowNano, asDouble:(nowMs-this.startedAtMs)/1000}]}});
     return {resourceMetrics:[{resource:this.resource(), scopeMetrics:[{scope:{name:"cac-daemon"}, metrics}]}]};
   }
-  private logsPayload() {
-    return {resourceLogs:[{resource:this.resource(), scopeLogs:[{scope:{name:"cac-daemon"}, logRecords: this.logs.map(l=>({timeUnixNano:String(BigInt(l.timeMs)*1_000_000n), severityText:l.severity, body:{stringValue:l.body}, attributes:attrList(l.attrs)}))}]}]};
+  private logsPayload(records: {severity:string; body:string; attrs:TelemetryAttrs; timeMs:number}[]) {
+    return {resourceLogs:[{resource:this.resource(), scopeLogs:[{scope:{name:"cac-daemon"}, logRecords: records.map(l=>({timeUnixNano:String(BigInt(l.timeMs)*1_000_000n), severityText:l.severity, body:{stringValue:l.body}, attributes:attrList(l.attrs)}))}]}]};
   }
 
   async flush(): Promise<void> {
@@ -122,15 +122,22 @@ export class Telemetry {
         return res.ok;
       } catch { return false; } finally { clearTimeout(t); }
     };
-    const logsSnapshot = this.logs;
+    // Copy the buffer before any await: records logged while a POST is
+    // in flight belong to the next flush, and only the serialized
+    // records are cleared (by identity, so a drop-oldest shift during
+    // the flight cannot misalign the clear).
+    const logsSnapshot = [...this.logs];
     const okM = await post("/v1/metrics", this.metricsPayload(nowMs));
     let okL = true;
-    if (logsSnapshot.length) okL = await post("/v1/logs", this.logsPayload());
+    if (logsSnapshot.length) okL = await post("/v1/logs", this.logsPayload(logsSnapshot));
     if (okM && okL) {
       this.exportsSuccess++;
       // record after payload built so it appears on next flush
       this.counter("cac_telemetry_exports_total", {result:"success"});
-      if (logsSnapshot.length) this.logs = this.logs.slice(logsSnapshot.length);
+      if (logsSnapshot.length) {
+        const sent = new Set(logsSnapshot);
+        this.logs = this.logs.filter((l) => !sent.has(l));
+      }
     } else {
       this.exportsFailure++;
       this.counter("cac_telemetry_exports_total", {result:"failure"});

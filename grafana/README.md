@@ -31,6 +31,7 @@ Log label assumption: the Loki panel queries `{service_name="cac-daemon"} |= "pr
 ## Import steps
 
 1. Dashboard: Grafana > Dashboards > New > Import, upload `dashboard-cac-overview.json`, and pick the stack's Prometheus and Loki datasources for the two template variables.
+2. Alert rule datasource: `alerting/rules.yaml` names the hosted Prometheus datasource by its literal Grafana Cloud uid, `grafanacloud-prom`. If this stack's Prometheus datasource uid differs, replace that one value before provisioning the rule, or the rule never evaluates.
 2. Alerting: copy `alerting/` into the Grafana provisioning directory (`provisioning/alerting/`) and restart Grafana, or recreate the same rule, contact point, and policy through the Alerting API/UI. For Grafana Cloud, use the Alerting API where file provisioning is not available.
 
 ## Acceptance walkthrough

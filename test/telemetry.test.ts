@@ -146,3 +146,27 @@ test("mcp-http auth events: refused assertion and legacy success", async () => {
   }
   assert.deepEqual(events.at(-1), { outcome: "ok", auth: "legacy" });
 });
+
+test("logs emitted during an in-flight logs POST survive to the next flush", async () => {
+  const bodies: string[] = [];
+  let t: Telemetry;
+  const fetchFn = async (url: string, init?: Record<string, unknown>) => {
+    if (url.endsWith("/v1/logs")) {
+      bodies.push(String((init as { body: string }).body));
+      // A record logged while the POST is in flight must not be cleared
+      // by this flush: it was never in the serialized payload.
+      t.log("ERROR", "in-flight record", { environment: "prod" });
+    }
+    return { ok: true, status: 200 };
+  };
+  t = new Telemetry({ endpoint: "https://otlp.example/otlp", serviceVersion: "9.9.9", fetchFn });
+  t.log("ERROR", "first record", { environment: "prod" });
+  await t.flush();
+  assert.equal(bodies.length, 1);
+  assert.ok(bodies[0].includes("first record"));
+  assert.ok(!bodies[0].includes("in-flight record"));
+  await t.flush();
+  assert.equal(bodies.length, 2);
+  assert.ok(bodies[1].includes("in-flight record"));
+  assert.ok(!bodies[1].includes("first record"));
+});
