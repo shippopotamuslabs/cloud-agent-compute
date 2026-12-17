@@ -384,6 +384,23 @@ export class EventStore {
   }
 
   /**
+   * Registered session rows carrying a provider ref for one provider
+   * (ENC-809 orphan reconciler attribution; additive read, no schema
+   * change). Registry rows only: whether a session is live is decided by
+   * the daemon's in-memory live map, never by this read.
+   */
+  listSessionProviderRefs(
+    provider: string,
+  ): { tenant_id: string; session_id: string; provider_ref: string }[] {
+    return this.db
+      .prepare(
+        `SELECT tenant_id, session_id, provider_ref FROM sessions
+         WHERE provider = ? AND provider_ref IS NOT NULL ORDER BY tenant_id, session_id`,
+      )
+      .all(provider) as unknown as { tenant_id: string; session_id: string; provider_ref: string }[];
+  }
+
+  /**
    * Tenant owning an unexchanged, unexpired bootstrap digest for a session.
    * The vault HTTP exchange presents no other principal: the session's own
    * bootstrap token is the credential, and its row carries the tenant. The

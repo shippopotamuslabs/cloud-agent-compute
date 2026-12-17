@@ -27,6 +27,9 @@ export interface CacConfigFile {
       token?: string;
       tokenFile?: string;
       apiUrl?: string;
+      reaperIntervalMs?: number;
+      reaperGraceMs?: number;
+      reaperEnabled?: boolean;
     };
     flyMachines?: {
       token?: string;
@@ -100,6 +103,10 @@ export interface CacConfig {
       token?: string;
       tokenFile?: string;
       apiUrl: string;
+      /** Sprite orphan reconciler cadence (ENC-809); non-secret. */
+      reaperIntervalMs: number;
+      reaperGraceMs: number;
+      reaperEnabled: boolean;
     };
     flyMachines: {
       token?: string;
@@ -244,6 +251,15 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
         token: optionalString(sp, "token", "providers.sprites"),
         tokenFile: optionalString(sp, "tokenFile", "providers.sprites"),
         apiUrl: optionalString(sp, "apiUrl", "providers.sprites"),
+        reaperIntervalMs:
+          sp.reaperIntervalMs !== undefined
+            ? parseTimeoutMs(sp.reaperIntervalMs, "providers.sprites.reaperIntervalMs")
+            : undefined,
+        reaperGraceMs:
+          sp.reaperGraceMs !== undefined
+            ? parseTimeoutMs(sp.reaperGraceMs, "providers.sprites.reaperGraceMs")
+            : undefined,
+        reaperEnabled: optionalBoolean(sp, "reaperEnabled", "providers.sprites"),
       };
     }
     let flyMachines: NonNullable<CacConfigFile["providers"]>["flyMachines"];
@@ -528,6 +544,21 @@ export function loadConfig(opts?: {
           ? parseOverrideUids(file.entitlement.overrideUids, "entitlement.overrideUids")
           : []);
 
+  const spriteReaperIntervalMs =
+    env.CAC_SPRITE_REAPER_INTERVAL_MS !== undefined && env.CAC_SPRITE_REAPER_INTERVAL_MS !== ""
+      ? parseTimeoutMs(env.CAC_SPRITE_REAPER_INTERVAL_MS, "CAC_SPRITE_REAPER_INTERVAL_MS")
+      : (file.providers?.sprites?.reaperIntervalMs ?? 60_000);
+
+  const spriteReaperGraceMs =
+    env.CAC_SPRITE_REAPER_GRACE_MS !== undefined && env.CAC_SPRITE_REAPER_GRACE_MS !== ""
+      ? parseTimeoutMs(env.CAC_SPRITE_REAPER_GRACE_MS, "CAC_SPRITE_REAPER_GRACE_MS")
+      : (file.providers?.sprites?.reaperGraceMs ?? 600_000);
+
+  const spriteReaperEnabled =
+    env.CAC_SPRITE_REAPER_ENABLED !== undefined && env.CAC_SPRITE_REAPER_ENABLED !== ""
+      ? env.CAC_SPRITE_REAPER_ENABLED !== "0"
+      : (file.providers?.sprites?.reaperEnabled ?? true);
+
   const firebaseProjectId = nonEmpty(env.CAC_FIREBASE_PROJECT_ID) ?? file.firebase?.projectId ?? "enclave-497101";
 
   const gcpKeyFile = nonEmpty(env.CAC_GCP_SERVICE_ACCOUNT_KEY_FILE) ?? file.gcp?.serviceAccountKeyFile;
@@ -595,6 +626,9 @@ export function loadConfig(opts?: {
           /\/$/,
           "",
         ),
+        reaperIntervalMs: spriteReaperIntervalMs,
+        reaperGraceMs: spriteReaperGraceMs,
+        reaperEnabled: spriteReaperEnabled,
       },
       flyMachines: {
         token: flyToken,
@@ -675,6 +709,9 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
         token: maskSecret(cfg.providers.sprites.token),
         tokenFile: cfg.providers.sprites.tokenFile ?? null,
         apiUrl: cfg.providers.sprites.apiUrl,
+        reaperIntervalMs: cfg.providers.sprites.reaperIntervalMs,
+        reaperGraceMs: cfg.providers.sprites.reaperGraceMs,
+        reaperEnabled: cfg.providers.sprites.reaperEnabled,
       },
       flyMachines: {
         token: maskSecret(cfg.providers.flyMachines.token),

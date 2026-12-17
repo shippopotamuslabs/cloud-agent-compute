@@ -96,6 +96,11 @@ const daemon = new Daemon({
     token: cfg.providers.sprites.token,
     baseUrl: cfg.providers.sprites.apiUrl,
   },
+  spriteReaper: {
+    intervalMs: cfg.providers.sprites.reaperIntervalMs,
+    graceMs: cfg.providers.sprites.reaperGraceMs,
+    enabled: cfg.providers.sprites.reaperEnabled,
+  },
   flyMachines: {
     token: cfg.providers.flyMachines.token,
     app: cfg.providers.flyMachines.app,

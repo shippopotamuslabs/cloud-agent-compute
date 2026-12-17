@@ -74,6 +74,16 @@ import type { BootstrapFile, ComputeProvider, ProviderSession } from "./provider
 import { LocalProvider } from "./providers/local.js";
 import { SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
 import { FlyMachinesProvider, type FlyMachinesOptions } from "./providers/fly-machines.js";
+import {
+  SpriteReconciler,
+  type DeadSessionSettledObserver,
+  type SpriteReconcilerProvider,
+} from "./sprite-reconciler.js";
+
+export type { DeadSessionSettlement, DeadSessionSettledObserver } from "./sprite-reconciler.js";
+
+/** Sprites provider name; the single literal passed to the reconciler/deps (ENC-809). */
+const SPRITES_PROVIDER_NAME = "sprites";
 
 /** Published Management API version carried on /api/account (ENC-805). */
 export const MANAGEMENT_API_VERSION = 1;
@@ -136,6 +146,27 @@ export interface DaemonOptions {
    * lives here now. A throwing observer never changes behavior.
    */
   spendObserver?: SpendObserver;
+  /**
+   * ENC-811 seam: notified once per sprite successfully reaped by the
+   * orphan reconciler (shape only here; no billing or settlement events).
+   * Fired only on a successful reap — never on failure or already-gone.
+   * A throwing observer never blocks a reap (see SpriteReconciler.notifySettled).
+   */
+  onDeadSessionSettled?: DeadSessionSettledObserver;
+  /**
+   * Sprite orphan reconciler tuning (ENC-809). Defaults: interval 60s,
+   * grace 10min, enabled when the Sprites provider is available. `now`
+   * is an injectable clock for tests; first-seen grace is daemon-observed
+   * in memory, so a fresh boot reaps nothing until grace after first
+   * observation. Tests may pass grace/interval 0 (config floors at the
+   * config layer via parseTimeoutMs).
+   */
+  spriteReaper?: {
+    intervalMs?: number;
+    graceMs?: number;
+    enabled?: boolean;
+    now?: () => number;
+  };
   /**
    * GCP Secret Manager client for per-tenant vault ciphertext (ENC-807).
    * Absent means unconfigured: tenant vault surfaces answer as before
@@ -300,6 +331,10 @@ export class Daemon {
   private githubOpts: NonNullable<DaemonOptions["github"]>;
   private readonly entitlementGate: EntitlementGate;
   private readonly spendObserver?: SpendObserver;
+  private readonly onDeadSessionSettled?: DeadSessionSettledObserver;
+  private readonly spriteReaperIntervalMs: number;
+  private spriteReaperTimer: NodeJS.Timeout | null = null;
+  private readonly spriteReconciler: SpriteReconciler;
   /** Delivered bootstrap-file path per session (shred target at exchange). */
   private vaultDeliveredPaths = new TenantScopedMap<string>();
   private readonly secretManager?: SecretManagerLike;
@@ -317,6 +352,8 @@ export class Daemon {
     this.githubOpts = opts.github ?? {};
     this.entitlementGate = opts.entitlementGate ?? new EntitlementGate({});
     this.spendObserver = opts.spendObserver;
+    this.onDeadSessionSettled = opts.onDeadSessionSettled;
+    this.spriteReaperIntervalMs = opts.spriteReaper?.intervalMs ?? 60_000;
     this.secretManager = opts.secretManager;
     this.vaultDekTtlMs = opts.vaultDekTtlMs ?? VAULT_DEK_TTL_MS;
     this.store = new EventStore(join(opts.dataDir, "events.db"));
@@ -342,6 +379,22 @@ export class Daemon {
     this.providers.set(sprites.name, sprites);
     const flyMachines = new FlyMachinesProvider(opts.flyMachines);
     this.providers.set(flyMachines.name, flyMachines);
+    this.spriteReconciler = new SpriteReconciler({
+      store: this.store,
+      provider: () => this.spriteReaperProvider(),
+      providerName: SPRITES_PROVIDER_NAME,
+      ownerTenantId: this.tenantId,
+      liveRefs: () => this.spriteLiveRefs(),
+      liveTenants: () => {
+        const tenantIds: string[] = [];
+        for (const live of this.live.values()) tenantIds.push(live.tenantId);
+        return tenantIds;
+      },
+      now: opts.spriteReaper?.now ?? (() => Date.now()),
+      graceMs: opts.spriteReaper?.graceMs ?? 600_000,
+      enabled: opts.spriteReaper?.enabled ?? true,
+      onSettled: this.onDeadSessionSettled,
+    });
   }
 
   private wakeForTenant(tenantId: string): WakeEngine {
@@ -359,6 +412,27 @@ export class Daemon {
     if (!this.bootSweepPromise) {
       this.bootSweepPromise = this.sweepOrphanedPublishes().catch(() => ({ reapedVms: 0, failedEnvs: [] }));
     }
+    if (!this.spriteReaperTimer && this.spriteReconciler.armedProvider() && this.spriteReaperIntervalMs > 0) {
+      this.spriteReaperTimer = setInterval(() => {
+        void this.reconcileSpritesOnce().catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          process.stderr.write(`[cac] sprite reconciler: tick failed: ${msg}\n`);
+        });
+      }, this.spriteReaperIntervalMs);
+      this.spriteReaperTimer.unref();
+    }
+  }
+
+  /** Narrowed Sprites provider for the reconciler, or null when unavailable/uncapable. */
+  private spriteReaperProvider(): SpriteReconcilerProvider | null {
+    const sprites = this.providers.get(SPRITES_PROVIDER_NAME);
+    if (!sprites?.available()) return null;
+    const { listSessionVms, destroyByRef } = sprites;
+    if (!listSessionVms || !destroyByRef) return null;
+    return {
+      listSessionVms: () => listSessionVms.call(sprites),
+      destroyByRef: (providerRef: string) => destroyByRef.call(sprites, providerRef),
+    };
   }
 
   async waitForBootSweep(): Promise<{ reapedVms: number; failedEnvs: string[] }> {
@@ -380,6 +454,13 @@ export class Daemon {
     }
     if (this.bootSweepPromise) {
       inflight.push(this.bootSweepPromise.then(() => undefined));
+    }
+    if (this.spriteReaperTimer) {
+      clearInterval(this.spriteReaperTimer);
+      this.spriteReaperTimer = null;
+    }
+    if (this.spriteReconciler.inflight) {
+      inflight.push(this.spriteReconciler.inflight.then(() => undefined));
     }
     if (inflight.length > 0) await Promise.allSettled(inflight);
     this.pump.stop();
@@ -1503,6 +1584,24 @@ export class Daemon {
 
     return { reapedVms, failedEnvs };
   }
+
+  /** Provider refs that must never be reaped: in-memory live sessions plus active publishes. */
+  private spriteLiveRefs(): Set<string> {
+    const refs = new Set<string>();
+    for (const live of this.live.values()) {
+      if (live.provider.name === SPRITES_PROVIDER_NAME) refs.add(live.providerSession.provider_ref);
+    }
+    for (const pub of this.publishingEnvs.values()) {
+      if (pub.verifyProviderRef) refs.add(pub.verifyProviderRef);
+    }
+    return refs;
+  }
+
+  /** One sprite-orphan reconciliation tick (ENC-809); thin delegate to SpriteReconciler. */
+  async reconcileSpritesOnce(): Promise<{ reaped: number; candidates: number }> {
+    return this.spriteReconciler.reconcileOnce();
+  }
+
 
   /**
    * Append Sean's approval decision for an environment (dashboard

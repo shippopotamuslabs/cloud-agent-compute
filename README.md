@@ -381,7 +381,10 @@ present.
   },
   "providers": {
     "sprites": {
-      "apiUrl": "https://api.sprites.dev"
+      "apiUrl": "https://api.sprites.dev",
+      "reaperIntervalMs": 60000,
+      "reaperGraceMs": 600000,
+      "reaperEnabled": true
     },
     "flyMachines": {
       "app": "<your-worker-app>",
@@ -440,6 +443,9 @@ runtime.
 | `CAC_SPRITES_TOKEN` | `providers.sprites.token` | alternate name for the Sprites token | unset |
 | `CAC_SPRITES_TOKEN_FILE` | `providers.sprites.tokenFile` | file to read the Sprites token from instead | unset |
 | `CAC_SPRITES_API_URL` | `providers.sprites.apiUrl` | Sprites API base URL override (tests) | `https://api.sprites.dev` |
+| `CAC_SPRITE_REAPER_INTERVAL_MS` | `providers.sprites.reaperIntervalMs` | sprite orphan reconciler tick interval (ms) | `60000` |
+| `CAC_SPRITE_REAPER_GRACE_MS` | `providers.sprites.reaperGraceMs` | how long an orphaned sprite must be observed before it is reaped (ms) | `600000` |
+| `CAC_SPRITE_REAPER_ENABLED` | `providers.sprites.reaperEnabled` | `0` disables the sprite orphan reconciler; anything else enables it (when a Sprites token is set) | unset (enabled) |
 | `CAC_FLY_API_TOKEN` | `providers.flyMachines.token` | Fly Machines token (`FLY_API_TOKEN` also accepted); gates `fly-machines` | unset (provider unavailable) |
 | `FLY_API_TOKEN` | `providers.flyMachines.token` | fallback Fly token name | unset |
 | `CAC_FLY_TOKEN_FILE` | `providers.flyMachines.tokenFile` | file to read the Fly token from instead | unset |
@@ -472,6 +478,16 @@ runtime.
 | `CAC_GITHUB_ENV_REPOS` | `github.environmentRepos` | JSON object mapping environment or project names to `owner/repo` slugs for minted tokens | `{}` |
 | `CAC_DASHBOARD_URL` | — | `cac-hook` / `cac-doctor`: dashboard base URL | `http://127.0.0.1:8734` |
 | `CAC_HOOK_INTERVAL_S` | — | `cac-hook`: long-poll interval, seconds | `60` |
+
+Sprite orphan reconciler (ENC-809): when a Sprites token is configured,
+the daemon periodically lists session sprites and reaps any sprite it
+does not hold live (in-memory live sessions plus active publishes)
+after observing it for the grace period; each reap is logged to stderr.
+Grace is daemon-observed from first sighting, so a fresh boot reaps
+nothing for at least the grace period. This assumes a single daemon
+owns the data dir and the Sprites org scope. New sprites carry a new
+name shape (`cac-<readable>-<tenant-hash>-<unique>`); existing sprites
+keep their names and stay protected while live.
 
 Note: the HTTP listener (dashboard + `/mcp`) exists only when
 `CAC_DASHBOARD_PASSWORD` (`http.dashboardPassword`) is set. On `/mcp`,

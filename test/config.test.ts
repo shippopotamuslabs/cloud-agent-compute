@@ -24,6 +24,9 @@ test("loadConfig without file preserves defaults and env-only behavior", () => {
     assert.equal(cfg.broker.type, "local");
     assert.equal(cfg.providers.sprites.apiUrl, "https://api.sprites.dev");
     assert.equal(cfg.providers.sprites.token, undefined);
+    assert.equal(cfg.providers.sprites.reaperIntervalMs, 60_000);
+    assert.equal(cfg.providers.sprites.reaperGraceMs, 600_000);
+    assert.equal(cfg.providers.sprites.reaperEnabled, true);
     assert.equal(cfg.http.port, 8734);
     assert.equal(cfg.http.host, undefined);
     assert.equal(cfg.http.dashboardPassword, undefined);
@@ -226,6 +229,61 @@ test("formatRedactedConfig masks all secrets and --print-config exits cleanly wi
     assert.equal(printed.http.dashboardPassword, "***");
     assert.equal(printed.http.mcpPassword, "***");
     assert.equal(existsSync(join(cwd, ".data")), false, "--print-config must not create .data");
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("sprite reaper config: file form, env overrides, validation, and redacted print (ENC-809)", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "cac-cfg-reaper-"));
+  try {
+    writeFileSync(
+      join(cwd, "cac.json"),
+      JSON.stringify({
+        providers: {
+          sprites: { reaperIntervalMs: 1234, reaperGraceMs: 5678, reaperEnabled: false },
+        },
+      }),
+    );
+    const fromFile = loadConfig({ cwd, env: {} });
+    assert.equal(fromFile.providers.sprites.reaperIntervalMs, 1234);
+    assert.equal(fromFile.providers.sprites.reaperGraceMs, 5678);
+    assert.equal(fromFile.providers.sprites.reaperEnabled, false);
+
+    const overridden = loadConfig({
+      cwd,
+      env: {
+        CAC_SPRITE_REAPER_INTERVAL_MS: "2222",
+        CAC_SPRITE_REAPER_GRACE_MS: "3333",
+        CAC_SPRITE_REAPER_ENABLED: "1",
+      },
+    });
+    assert.equal(overridden.providers.sprites.reaperIntervalMs, 2222);
+    assert.equal(overridden.providers.sprites.reaperGraceMs, 3333);
+    assert.equal(overridden.providers.sprites.reaperEnabled, true);
+
+    const disabled = loadConfig({ cwd, env: { CAC_SPRITE_REAPER_ENABLED: "0" } });
+    assert.equal(disabled.providers.sprites.reaperEnabled, false);
+
+    const redacted = formatRedactedConfig(overridden) as any;
+    assert.equal(redacted.providers.sprites.reaperIntervalMs, 2222);
+    assert.equal(redacted.providers.sprites.reaperGraceMs, 3333);
+    assert.equal(redacted.providers.sprites.reaperEnabled, true);
+
+    // Config-layer floor goes through the shared timeout parser (>= 1ms).
+    assert.throws(
+      () => loadConfig({ cwd, env: { CAC_SPRITE_REAPER_INTERVAL_MS: "abc" } }),
+      /config error: CAC_SPRITE_REAPER_INTERVAL_MS/,
+    );
+    assert.throws(
+      () => loadConfig({ cwd, env: { CAC_SPRITE_REAPER_GRACE_MS: "0" } }),
+      /config error: CAC_SPRITE_REAPER_GRACE_MS/,
+    );
+    writeFileSync(
+      join(cwd, "cac.json"),
+      JSON.stringify({ providers: { sprites: { reaperGraceMs: 0 } } }),
+    );
+    assert.throws(() => loadConfig({ cwd, env: {} }), /config error: providers\.sprites\.reaperGraceMs/);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
