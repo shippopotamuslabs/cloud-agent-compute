@@ -691,6 +691,41 @@ test("storage stats after restart equal the seeded rows; repeated calls and appe
   }
 });
 
+test("usage counters are seeded at construction, not lazily on first stats/append", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cac-growth-seed-construction-"));
+  const path = join(dir, "events.db");
+  try {
+    const a1 = { text: "alpha" };
+    const seed = new EventStore(path);
+    reg(seed, "tenant-a", "s1");
+    seed.appendEvent(ev("tenant-a", "s1", 1, "message.posted", a1));
+    seed.close();
+
+    // Fresh store on the pre-populated file: no append and no prior
+    // stats call on THIS store before the assertion below. A second
+    // store then appends behind its back — if seeding were lazy, this
+    // store's first stats call would pick that row up; construction-
+    // time seeding means it must not.
+    const fresh = new EventStore(path);
+    try {
+      const other = new EventStore(path);
+      try {
+        // Session already registered by the seed store; append directly.
+        other.appendEvent(ev("tenant-a", "s1", 2, "message.posted", { text: "sneaky" }));
+      } finally {
+        other.close();
+      }
+      assert.deepEqual(fresh.getStorageStats().tenants, [
+        { tenantId: "tenant-a", events: 1, payloadBytes: payloadBytes(a1) },
+      ]);
+    } finally {
+      fresh.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("EventStore rejects a 0 budget instead of treating it as unlimited", () => {
   assert.throws(() => new EventStore(":memory:", { tenantEventBudgetBytes: 0 }), /positive integer/);
   assert.throws(() => new EventStore(":memory:", { maxEventBytes: 0 }), /positive integer/);
