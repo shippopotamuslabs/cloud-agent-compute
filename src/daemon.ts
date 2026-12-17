@@ -35,9 +35,15 @@ import {
   listVaultSecretNames,
   newVaultToken,
   vaultBootstrapPath,
-  verifyGitHubInstallation,
   type VaultPullResult,
 } from "./vault.js";
+import {
+  getGitHubInstallationFor as getGitHubInstallationForTenant,
+  registerGitHubInstallation as registerGitHubInstallationForTenant,
+  unregisterGitHubInstallation as unregisterGitHubInstallationForTenant,
+  type GitHubInstallationOptions,
+  type GitHubInstallationSummary,
+} from "./github-installations.js";
 import { isLabelSafeAlias, type SecretManagerLike, type TenantCiphertext } from "./secret-manager.js";
 
 /** How long an unlocked tenant vault key stays in daemon memory (ENC-807). */
@@ -47,13 +53,7 @@ export const VAULT_CATALOG_TTL_MS = 60_000;
 /** Largest tenant ciphertext the daemon accepts (matches the request-body budget). */
 export const MAX_TENANT_CIPHERTEXT_BYTES = 16_384;
 
-/** Account-surface shape for one tenant's GitHub App installation (ENC-808). */
-export interface GitHubInstallationSummary {
-  installationId: string | null;
-  accountLogin: string | null;
-  accountId: string | null;
-  registeredAt: string | null;
-}
+export type { GitHubInstallationSummary } from "./github-installations.js";
 import {
   createMcpToken as mintMcpTokenForTenant,
   listMcpTokens as listMcpTokensForTenant,
@@ -2172,45 +2172,25 @@ export class Daemon {
   }
 
   // ---- per-tenant GitHub App installations (ENC-808) ----
-  // The operator tenant stays config-only: registration, read-back,
-  // and unregister are tenant-only surfaces with one plain error for
-  // the operator. Registration verifies the installation against
-  // GitHub with the app JWT; every verification failure (not found,
-  // suspended, already registered, or the operator's config id)
-  // answers the same uniform message, so the surface is no oracle
-  // for installation existence or ownership. v1 verifies existence
-  // for this App only; the strong setup-redirect ownership proof is
-  // a named follow-up.
+  // Domain logic lives in github-installations.ts (mirroring
+  // mcp-tokens.ts); these methods delegate with the daemon's store,
+  // operator tenant, GitHub options, and vault app key.
 
-  private assertGitHubRegistrationTenant(principal: Principal): string {
-    if (!isTenantPrincipal(principal) || principal.tenantId === this.tenantId) {
-      throw new VaultValidationError("github installation registration is tenant-only");
-    }
-    return principal.tenantId;
-  }
-
-  private normalizeGitHubInstallationId(value: unknown): string {
-    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return String(value);
-    if (typeof value === "string" && /^[0-9]+$/.test(value)) {
-      const normalized = value.replace(/^0+/, "");
-      if (normalized !== "") return normalized;
-    }
-    throw new VaultValidationError("github app installation id must be a positive integer");
+  private githubInstallationOpts(): GitHubInstallationOptions {
+    const { appId, installationId, apiUrl, fetchFn } = this.githubOpts;
+    return {
+      operatorTenantId: this.tenantId,
+      configInstallationId: installationId,
+      appId,
+      apiUrl,
+      fetchFn,
+      privateKeyPem: this.vaultEnv[GITHUB_APP_KEY_SECRET],
+    };
   }
 
   /** The caller's registered installation, or all-null fields when none. */
   getGitHubInstallationFor(principal: Principal): GitHubInstallationSummary {
-    const tenantId = this.assertGitHubRegistrationTenant(principal);
-    const row = this.store.getGitHubInstallation(tenantId);
-    if (!row) {
-      return { installationId: null, accountLogin: null, accountId: null, registeredAt: null };
-    }
-    return {
-      installationId: row.installationId,
-      accountLogin: row.accountLogin,
-      accountId: row.accountId,
-      registeredAt: row.createdAt,
-    };
+    return getGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal);
   }
 
   /**
@@ -2220,47 +2200,12 @@ export class Daemon {
    * config-only). The app key stays in vaultEnv and is never logged.
    */
   async registerGitHubInstallation(principal: Principal, installationId: unknown): Promise<GitHubInstallationSummary> {
-    const tenantId = this.assertGitHubRegistrationTenant(principal);
-    const uniform = "github app installation could not be verified";
-    const id = this.normalizeGitHubInstallationId(installationId);
-    const configInstallationId = this.githubOpts.installationId;
-    if (configInstallationId && /^[0-9]+$/.test(configInstallationId) && id === configInstallationId.replace(/^0+/, "")) {
-      throw new VaultValidationError(uniform);
-    }
-    if (this.store.getGitHubInstallation(tenantId) || this.store.isGitHubInstallationTaken(id)) {
-      throw new VaultValidationError(uniform);
-    }
-    const { appId, apiUrl, fetchFn } = this.githubOpts;
-    const key = this.vaultEnv[GITHUB_APP_KEY_SECRET];
-    if (!appId || typeof key !== "string" || key === "") {
-      throw new VaultValidationError("github app minting is not configured on the daemon");
-    }
-    let verified;
-    try {
-      verified = await verifyGitHubInstallation({ appId, privateKeyPem: key, apiUrl, fetchFn }, id);
-    } catch {
-      throw new VaultValidationError(uniform);
-    }
-    const createdAt = new Date().toISOString();
-    const stored = this.store.registerGitHubInstallation(tenantId, {
-      installationId: verified.installationId,
-      accountLogin: verified.accountLogin,
-      accountId: verified.accountId,
-      createdAt,
-    });
-    if (!stored) throw new VaultValidationError(uniform);
-    return {
-      installationId: verified.installationId,
-      accountLogin: verified.accountLogin,
-      accountId: verified.accountId,
-      registeredAt: createdAt,
-    };
+    return registerGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal, installationId);
   }
 
   /** Remove the caller's registration. True only when a row was removed. */
   unregisterGitHubInstallation(principal: Principal): boolean {
-    const tenantId = this.assertGitHubRegistrationTenant(principal);
-    return this.store.unregisterGitHubInstallation(tenantId);
+    return unregisterGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal);
   }
 
   /**

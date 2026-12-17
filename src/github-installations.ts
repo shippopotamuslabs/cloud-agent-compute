@@ -1,0 +1,155 @@
+// Per-tenant GitHub App installations (ENC-808): registration domain
+// logic, mirroring mcp-tokens.ts with the Daemon keeping thin
+// delegating methods.
+//
+// ---- per-tenant GitHub App installations (ENC-808) ----
+// The operator tenant stays config-only: registration, read-back,
+// and unregister are tenant-only surfaces with one plain error for
+// the operator. Registration verifies the installation against
+// GitHub with the app JWT; every verification failure (not found,
+// suspended, already registered, or the operator's config id)
+// answers the same uniform message, so the surface is no oracle
+// for installation existence or ownership. v1 verifies existence
+// for this App only; the strong setup-redirect ownership proof is
+// a named follow-up.
+
+import { isTenantPrincipal, type Principal } from "./principal.js";
+import type { EventStore } from "./store.js";
+import { VaultValidationError, verifyGitHubInstallation } from "./vault.js";
+
+/** Account-surface shape for one tenant's GitHub App installation (ENC-808). */
+export interface GitHubInstallationSummary {
+  installationId: string | null;
+  accountLogin: string | null;
+  accountId: string | null;
+  registeredAt: string | null;
+}
+
+export type GitHubInstallationStore = Pick<
+  EventStore,
+  "getGitHubInstallation" | "registerGitHubInstallation" | "unregisterGitHubInstallation" | "isGitHubInstallationTaken"
+>;
+
+/** Everything registration needs besides the store and the caller. */
+export interface GitHubInstallationOptions {
+  /** The operator tenant id; that tenant (and break-glass) stays config-only. */
+  operatorTenantId: string;
+  /** The operator's config installation id, rejected through the same normalization as caller input. */
+  configInstallationId?: string;
+  appId?: string;
+  apiUrl?: string;
+  fetchFn?: typeof fetch;
+  /** The app private key from the vault env; never logged. */
+  privateKeyPem?: string;
+}
+
+const UNIFORM_FAILURE = "github app installation could not be verified";
+
+function assertGitHubRegistrationTenant(principal: Principal, operatorTenantId: string): string {
+  if (!isTenantPrincipal(principal) || principal.tenantId === operatorTenantId) {
+    throw new VaultValidationError("github installation registration is tenant-only");
+  }
+  return principal.tenantId;
+}
+
+/**
+ * Non-throwing normalization shared by caller input and the config
+ * installation id comparison: a positive safe integer or a digit
+ * string (leading zeros stripped) normalizes to its digit string;
+ * anything else is null.
+ */
+function normalizeGitHubInstallationIdOrNull(value: unknown): string | null {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return String(value);
+  if (typeof value === "string" && /^[0-9]+$/.test(value)) {
+    const normalized = value.replace(/^0+/, "");
+    if (normalized !== "") return normalized;
+  }
+  return null;
+}
+
+function normalizeGitHubInstallationId(value: unknown): string {
+  const normalized = normalizeGitHubInstallationIdOrNull(value);
+  if (normalized !== null) return normalized;
+  throw new VaultValidationError("github app installation id must be a positive integer");
+}
+
+/** The caller's registered installation, or all-null fields when none. */
+export function getGitHubInstallationFor(
+  store: GitHubInstallationStore,
+  opts: Pick<GitHubInstallationOptions, "operatorTenantId">,
+  principal: Principal,
+): GitHubInstallationSummary {
+  const tenantId = assertGitHubRegistrationTenant(principal, opts.operatorTenantId);
+  const row = store.getGitHubInstallation(tenantId);
+  if (!row) {
+    return { installationId: null, accountLogin: null, accountId: null, registeredAt: null };
+  }
+  return {
+    installationId: row.installationId,
+    accountLogin: row.accountLogin,
+    accountId: row.accountId,
+    registeredAt: row.createdAt,
+  };
+}
+
+/**
+ * Register the GitHub App installation the caller's tenant will
+ * mint under. Tenant principals only (operator-tenant tenant
+ * principals included in the rejection: the operator stays
+ * config-only). The app key stays in the caller's vault env and is
+ * never logged.
+ */
+export async function registerGitHubInstallation(
+  store: GitHubInstallationStore,
+  opts: GitHubInstallationOptions,
+  principal: Principal,
+  installationId: unknown,
+): Promise<GitHubInstallationSummary> {
+  const tenantId = assertGitHubRegistrationTenant(principal, opts.operatorTenantId);
+  const uniform = UNIFORM_FAILURE;
+  const id = normalizeGitHubInstallationId(installationId);
+  const configInstallationId = normalizeGitHubInstallationIdOrNull(opts.configInstallationId);
+  if (configInstallationId !== null && id === configInstallationId) {
+    throw new VaultValidationError(uniform);
+  }
+  if (store.getGitHubInstallation(tenantId) || store.isGitHubInstallationTaken(id)) {
+    throw new VaultValidationError(uniform);
+  }
+  const key = opts.privateKeyPem;
+  if (!opts.appId || typeof key !== "string" || key === "") {
+    throw new VaultValidationError("github app minting is not configured on the daemon");
+  }
+  let verified;
+  try {
+    verified = await verifyGitHubInstallation(
+      { appId: opts.appId, privateKeyPem: key, apiUrl: opts.apiUrl, fetchFn: opts.fetchFn },
+      id,
+    );
+  } catch {
+    throw new VaultValidationError(uniform);
+  }
+  const createdAt = new Date().toISOString();
+  const stored = store.registerGitHubInstallation(tenantId, {
+    installationId: verified.installationId,
+    accountLogin: verified.accountLogin,
+    accountId: verified.accountId,
+    createdAt,
+  });
+  if (!stored) throw new VaultValidationError(uniform);
+  return {
+    installationId: verified.installationId,
+    accountLogin: verified.accountLogin,
+    accountId: verified.accountId,
+    registeredAt: createdAt,
+  };
+}
+
+/** Remove the caller's registration. True only when a row was removed. */
+export function unregisterGitHubInstallation(
+  store: GitHubInstallationStore,
+  opts: Pick<GitHubInstallationOptions, "operatorTenantId">,
+  principal: Principal,
+): boolean {
+  const tenantId = assertGitHubRegistrationTenant(principal, opts.operatorTenantId);
+  return store.unregisterGitHubInstallation(tenantId);
+}

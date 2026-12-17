@@ -15,6 +15,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { sha256Hex } from "../src/store.js";
 import { GITHUB_APP_KEY_SECRET } from "../src/vault.js";
 import { fakeGitHubApi } from "./helpers/github-fake.js";
+import { InMemorySecretManager } from "./helpers/tenant-vault.js";
 import type { EventType } from "../src/types.js";
 import { TEST_OWNER_TENANT as OWNER_TENANT } from "./helpers/firebase-auth.js";
 import {
@@ -78,37 +79,19 @@ const SCRIPT = "#!/bin/bash\necho ready\n";
 const SCRIPT_SHA = sha256Hex(SCRIPT);
 const ts = (seconds: number): string => new Date(Date.parse("2026-01-01T00:00:00.000Z") + seconds * 1000).toISOString();
 
-/** In-memory ENC-807 secret store fake: tenant A owns one example name. */
-function fakeSecretManager() {
-  const store = new Map<string, { alias: string; bytes: Buffer }>();
-  store.set(`${TENANT_A}:CAC_VAULT_EXAMPLE`, { alias: "CAC_VAULT_EXAMPLE", bytes: Buffer.alloc(32, 1) });
-  return {
-    async listTenantSecretNames(uid: string): Promise<string[]> {
-      return [...store.keys()].filter((k) => k.startsWith(`${uid}:`)).map((k) => k.slice(uid.length + 1)).sort();
-    },
-    async getCiphertext(uid: string, name: string) {
-      const hit = store.get(`${uid}:${name}`);
-      return hit ? { bytes: hit.bytes, alias: hit.alias } : null;
-    },
-    async putCiphertext(uid: string, name: string, alias: string, bytes: Buffer): Promise<void> {
-      store.set(`${uid}:${name}`, { alias, bytes });
-    },
-    async exists(uid: string, name: string): Promise<boolean> {
-      return store.has(`${uid}:${name}`);
-    },
-  };
-}
-
 async function makeHarness(): Promise<Harness> {
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const appKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  // In-memory ENC-807 secret store fake: tenant A owns one example name.
+  const secretManager = new InMemorySecretManager();
+  await secretManager.putCiphertext(TENANT_A, "CAC_VAULT_EXAMPLE", "CAC_VAULT_EXAMPLE", Buffer.alloc(32, 1));
   return makeTestHarness({
     dataDirPrefix: "cac-contract805-",
     tenantId: OWNER_TENANT,
     tenantA: TENANT_A,
     tenantB: TENANT_B,
     mcpToken: MCP_LEGACY,
-    secretManager: fakeSecretManager(),
+    secretManager,
     // ENC-808: tenant GitHub installation registration verifies
     // against this fake (installation 555 rigged in the helper).
     vaultEnv: { [GITHUB_APP_KEY_SECRET]: appKeyPem },

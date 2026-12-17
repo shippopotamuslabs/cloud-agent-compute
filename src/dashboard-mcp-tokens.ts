@@ -4,33 +4,11 @@
 // handler dispatches here with one call and falls through when this
 // handler returns false.
 
-import type { IncomingMessage, ServerResponse } from "node:http";
-import type { Daemon } from "./daemon.js";
 import { McpTokenValidationError } from "./mcp-tokens.js";
-import type { Principal } from "./principal.js";
+import type { DashboardHandlerRequest } from "./dashboard-handler-types.js";
 
-export type DashboardSendJson = (res: ServerResponse, status: number, value: unknown) => void;
-export type DashboardReadRequestBody = (
-  req: IncomingMessage,
-  res: ServerResponse,
-  tooLargeMsg: string,
-) => Promise<string | null>;
-export type DashboardParseJsonObject = (
-  body: string,
-  res: ServerResponse,
-  errorMessage: string,
-) => Record<string, unknown> | null;
-
-export interface DashboardMcpTokensRequest {
-  daemon: Daemon;
-  principal: Principal;
-  req: IncomingMessage;
-  res: ServerResponse;
-  path: string;
-  sendJson: DashboardSendJson;
-  readRequestBody: DashboardReadRequestBody;
-  parseJsonObject: DashboardParseJsonObject;
-}
+export type { DashboardParseJsonObject, DashboardReadRequestBody, DashboardSendJson } from "./dashboard-handler-types.js";
+export type DashboardMcpTokensRequest = DashboardHandlerRequest;
 
 /** Returns true when the request was a token route and was handled. */
 export async function handleDashboardMcpTokens(
