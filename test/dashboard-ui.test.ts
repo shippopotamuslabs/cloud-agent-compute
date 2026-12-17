@@ -14,6 +14,7 @@ import { SessionTree } from "../src/web/components/SessionTree.js";
 import { Sidebar } from "../src/web/components/Sidebar.js";
 import { DashboardActionsContext } from "../src/web/context.js";
 import { SessionsPage } from "../src/web/pages/SessionsPage.js";
+import { SessionDetailPage } from "../src/web/pages/SessionDetailPage.js";
 import { AccountPage } from "../src/web/pages/AccountPage.js";
 import { AdminPage } from "../src/web/pages/AdminPage.js";
 import { SystemHooksPage, SystemOverviewPage, SystemStoragePage } from "../src/web/pages/SystemPage.js";
@@ -2800,6 +2801,193 @@ test("sessions table session cell shows the title instead of the short id, keepi
     assert.ok(untitledCell, "untitled session cell link renders");
     assert.equal(untitledCell.textContent, "bbbb2222\u2026", "untitled cell falls back to the short id");
     assert.equal(untitledCell.getAttribute("title"), "bbbb22223333", "untitled title attribute is the session id as before");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+function detailFixture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const now = Date.now();
+  return {
+    tenant_id: "test-tenant",
+    session_id: "test-detail-1",
+    kind: "run",
+    status: "done",
+    environment: "default",
+    project: "demo",
+    provider: "local",
+    title: null,
+    created_at: new Date(now - 7_200_000).toISOString(),
+    last_activity_at: new Date(now - 3_600_000).toISOString(),
+    todos: [],
+    messages: [],
+    tool_calls: [],
+    processes: [],
+    intent_notes: [],
+    waiting: null,
+    completion: { summary: "Done", at: new Date(now - 3_600_000).toISOString() },
+    failure: null,
+    diff: null,
+    archived: false,
+    archived_at: null,
+    last_seq: 1,
+    event_count: 3,
+    live: false,
+    ...overrides,
+  };
+}
+
+async function renderSessionDetail(detail: Record<string, unknown>) {
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/sessions/test-detail-1",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/sessions/test-detail-1/events") {
+        return { ok: true, json: async () => ({ events: [] }) };
+      }
+      if (url === "/api/sessions/test-detail-1") {
+        return { ok: true, json: async () => detail };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  const view = dom.render(
+    React.createElement(SessionDetailPage, {
+      sessionId: "test-detail-1",
+      refreshTick: 0,
+      draftNotesMap: new Map(),
+      toolFilterMap: new Map(),
+      eventLogOpenMap: new Map(),
+    }),
+  );
+  await dom.flush(30);
+  return { dom, view };
+}
+
+function filesChangedSection(container: ParentNode): Element | null {
+  return (
+    Array.from(container.querySelectorAll("section")).find(
+      (s) => s.querySelector("h2")?.textContent === "Files changed",
+    ) ?? null
+  );
+}
+
+test("session detail Files changed: captured diff renders files, counts, truncated note, and expandable hunks (ENC-1014)", { timeout: 30_000 }, async () => {
+  const diffText = [
+    "diff --git a/src/a.ts b/src/a.ts",
+    "--- a/src/a.ts",
+    "+++ b/src/a.ts",
+    "@@ -1,2 +1,3 @@",
+    " const keep = 1;",
+    "-const old = 2;",
+    "+const next = 3;",
+    "+const extra = 4;",
+    "diff --git a/src/new.ts b/src/new.ts",
+    "new file mode 100644",
+    "--- /dev/null",
+    "+++ b/src/new.ts",
+    "@@ -0,0 +1,1 @@",
+    "+hello",
+  ].join("\n");
+  const { dom, view } = await renderSessionDetail(
+    detailFixture({
+      diff: { base: "abc1234", diff: diffText, truncated: true },
+      tool_calls: [
+        {
+          call_id: "c1",
+          tool: "session.write",
+          target: "src/unrelated.ts",
+          started_at: new Date(Date.now() - 3_600_000).toISOString(),
+          finished_at: new Date(Date.now() - 3_599_000).toISOString(),
+          exit_status: 0,
+        },
+      ],
+    }),
+  );
+  try {
+    const section = filesChangedSection(view.container);
+    assert.ok(section, "renders the Files changed section");
+
+    // Placement: after Tool calls, before Processes, in the main column.
+    const headings = Array.from(view.container.querySelectorAll(".session-detail-main > section > h2")).map(
+      (h) => h.textContent,
+    );
+    const toolIdx = headings.indexOf("Tool calls");
+    const filesIdx = headings.indexOf("Files changed");
+    const procIdx = headings.indexOf("Processes");
+    assert.ok(toolIdx !== -1 && filesIdx > toolIdx && procIdx > filesIdx, `section order is Tool calls, Files changed, Processes (got ${headings.join(", ")})`);
+
+    const sectionText = section.textContent || "";
+    assert.ok(sectionText.includes("src/a.ts"), "diff mode lists the modified path");
+    assert.ok(sectionText.includes("src/new.ts"), "diff mode lists the added path");
+    assert.ok(sectionText.includes("Modified"), "diff mode shows the status word");
+    assert.ok(sectionText.includes("Added"), "diff mode shows the added status word");
+    assert.ok(sectionText.includes("+2"), "diff mode shows addition count for src/a.ts");
+    assert.ok(sectionText.includes("-1"), "diff mode shows deletion count for src/a.ts");
+    assert.ok(sectionText.includes("Diff truncated at capture."), "truncated note renders under the heading");
+    assert.equal(sectionText.includes("src/unrelated.ts"), false, "diff mode does not fall back to tool-call files");
+
+    // Default collapsed: no diff body until the row toggle expands it.
+    assert.equal(section.querySelector(".diff-block"), null, "diff body starts collapsed");
+    const toggle = section.querySelectorAll(".diff-file-toggle")[0];
+    assert.equal(toggle.getAttribute("aria-expanded"), "false", "file toggle starts collapsed");
+    dom.fireEvent.click(toggle);
+    await dom.flush(10);
+    assert.equal(toggle.getAttribute("aria-expanded"), "true", "file toggle expands on click");
+    const addLine = section.querySelector(".diff-line.diff-add");
+    const delLine = section.querySelector(".diff-line.diff-del");
+    const hunkLine = section.querySelector(".diff-line.diff-hunk");
+    assert.ok(addLine?.textContent?.includes("+const next = 3;"), "expanded body shows the added line");
+    assert.ok(delLine?.textContent?.includes("-const old = 2;"), "expanded body shows the deleted line");
+    assert.ok(hunkLine?.textContent?.includes("@@"), "expanded body shows the hunk header");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail Files changed: without a diff, write/edit tool calls group into fallback rows and exec targets stay out (ENC-1014)", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const { dom, view } = await renderSessionDetail(
+    detailFixture({
+      diff: undefined,
+      tool_calls: [
+        { call_id: "c1", tool: "session.write", target: "src/a.ts", started_at: new Date(now - 7_200_000).toISOString(), finished_at: new Date(now - 7_199_000).toISOString(), exit_status: 0 },
+        { call_id: "c2", tool: "session.exec", target: "npm test", started_at: new Date(now - 5_400_000).toISOString(), finished_at: new Date(now - 5_399_000).toISOString(), exit_status: 0 },
+        { call_id: "c3", tool: "session.edit", target: "src/a.ts", started_at: new Date(now - 1_800_000).toISOString(), finished_at: new Date(now - 1_799_000).toISOString(), exit_status: 0 },
+        { call_id: "c4", tool: "session.edit", target: "src/b.ts", started_at: new Date(now - 600_000).toISOString(), finished_at: new Date(now - 599_000).toISOString(), exit_status: 0 },
+      ],
+    }),
+  );
+  try {
+    const section = filesChangedSection(view.container);
+    assert.ok(section, "renders the Files changed section in fallback mode");
+    const sectionText = section.textContent || "";
+    assert.ok(sectionText.includes("No diff was recorded for this session."), "fallback note renders");
+    assert.equal(sectionText.includes("npm test"), false, "session.exec targets are commands, not files");
+
+    const rows = Array.from(section.querySelectorAll(".diff-fallback-row"));
+    assert.equal(rows.length, 2, "edits group by target path");
+    assert.ok((rows[0].textContent || "").includes("src/a.ts"), "first-seen group order keeps src/a.ts first");
+    assert.ok((rows[0].textContent || "").includes("2 edits"), "group shows the edit count");
+    assert.match(rows[0].textContent || "", /\d+m ago/, "group shows the most recent edit time as a relative hint");
+    assert.ok((rows[1].textContent || "").includes("src/b.ts"), "second group is src/b.ts");
+    assert.ok((rows[1].textContent || "").includes("1 edit"), "single edit uses singular wording");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail Files changed: no diff and no structured file tools renders no section (ENC-1014)", { timeout: 30_000 }, async () => {
+  const { dom, view } = await renderSessionDetail(
+    detailFixture({
+      diff: undefined,
+      tool_calls: [
+        { call_id: "c1", tool: "session.exec", target: "ls -la", started_at: new Date(Date.now() - 3_600_000).toISOString(), finished_at: new Date(Date.now() - 3_599_000).toISOString(), exit_status: 0 },
+      ],
+    }),
+  );
+  try {
+    assert.equal(filesChangedSection(view.container), null, "no Files changed heading when there is nothing to show");
+    assert.equal((view.container.textContent || "").includes("Files changed"), false, "page text carries no Files changed heading");
   } finally {
     await dom.cleanup();
   }

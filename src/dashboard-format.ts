@@ -906,6 +906,210 @@ export function filterEnvironments<T extends FilterableEnvironment>(
 /**
  * Count environments across lifecycle statuses (excluding archived from main total).
  */
+export type ParsedDiffLineKind = "context" | "add" | "del" | "hunk";
+
+export interface ParsedDiffLine {
+  kind: ParsedDiffLineKind;
+  text: string;
+}
+
+export type ParsedDiffFileStatus = "added" | "deleted" | "modified";
+
+export interface ParsedDiffFile {
+  path: string;
+  /** Previous path, present only when the file was renamed (old path differs from path). */
+  oldPath?: string;
+  status: ParsedDiffFileStatus;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+  lines: ParsedDiffLine[];
+}
+
+/**
+ * Parse unified git diff text into per-file entries (ENC-1014). Handles
+ * `diff --git a/X b/Y` headers, new/deleted file modes, ---/+++ lines
+ * (including /dev/null), rename/copy from-to lines, and binary files
+ * (flagged with no hunks). Addition/deletion counts cover hunk body lines
+ * only, never the +++/--- header lines. Lines before the first @@ of a
+ * file are headers, not counts. Empty input returns []. CRLF input is
+ * tolerated. Pure and self-contained (no module-scope state).
+ */
+export function parseUnifiedDiff(diffText: string | null | undefined): ParsedDiffFile[] {
+  if (typeof diffText !== "string" || !diffText.trim()) return [];
+
+  function unquote(p: string): string {
+    const t = p.trim();
+    if (t.length >= 2 && t.charAt(0) === '"' && t.charAt(t.length - 1) === '"') {
+      try {
+        const parsed = JSON.parse(t);
+        if (typeof parsed === "string") return parsed;
+      } catch {
+        return t.slice(1, -1);
+      }
+    }
+    return t;
+  }
+
+  function stripPrefix(p: string, prefix: string): string {
+    let t = unquote(p.split("\t")[0]);
+    if (t.startsWith(prefix)) t = t.slice(prefix.length);
+    return t;
+  }
+
+  function parseGitHeader(line: string): { oldPath: string; newPath: string } | null {
+    const rest = line.slice("diff --git ".length).trim();
+    if (!rest) return null;
+    if (rest.charAt(0) === '"') {
+      const firstEnd = rest.indexOf('" ', 1);
+      if (firstEnd === -1) return null;
+      return {
+        oldPath: stripPrefix(rest.slice(0, firstEnd + 1), "a/"),
+        newPath: stripPrefix(rest.slice(firstEnd + 2), "b/"),
+      };
+    }
+    const sep = rest.indexOf(" b/");
+    if (sep === -1) {
+      const sep2 = rest.indexOf(" ");
+      if (sep2 === -1) return null;
+      return { oldPath: stripPrefix(rest.slice(0, sep2), "a/"), newPath: stripPrefix(rest.slice(sep2 + 1), "b/") };
+    }
+    return { oldPath: stripPrefix(rest.slice(0, sep), "a/"), newPath: stripPrefix(rest.slice(sep + 1), "b/") };
+  }
+
+  interface DraftFile {
+    oldPath: string;
+    newPath: string;
+    added: boolean;
+    deleted: boolean;
+    oldIsDevNull: boolean;
+    newIsDevNull: boolean;
+    binary: boolean;
+    additions: number;
+    deletions: number;
+    lines: ParsedDiffLine[];
+    inHunks: boolean;
+  }
+
+  const drafts: DraftFile[] = [];
+  let current: DraftFile | null = null;
+
+  function startFile(): DraftFile {
+    current = {
+      oldPath: "",
+      newPath: "",
+      added: false,
+      deleted: false,
+      oldIsDevNull: false,
+      newIsDevNull: false,
+      binary: false,
+      additions: 0,
+      deletions: 0,
+      lines: [],
+      inHunks: false,
+    };
+    drafts.push(current);
+    return current;
+  }
+
+  const rawLines = diffText.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") rawLines.pop();
+  for (const line of rawLines) {
+    if (line.startsWith("diff --git ")) {
+      const file = startFile();
+      const parsed = parseGitHeader(line);
+      if (parsed) {
+        file.oldPath = parsed.oldPath;
+        file.newPath = parsed.newPath;
+      }
+      continue;
+    }
+    if (line.startsWith("Binary files ") && line.endsWith(" differ")) {
+      const file = current || startFile();
+      file.binary = true;
+      const body = line.slice("Binary files ".length, line.length - " differ".length);
+      const sep = body.indexOf(" and ");
+      if (sep !== -1) {
+        const left = stripPrefix(body.slice(0, sep), "a/");
+        const right = stripPrefix(body.slice(sep + 5), "b/");
+        if (left !== "/dev/null") file.oldPath = left;
+        else file.oldIsDevNull = true;
+        if (right !== "/dev/null") file.newPath = right;
+        else file.newIsDevNull = true;
+      }
+      continue;
+    }
+    if (!current) {
+      if (line.startsWith("--- ")) startFile();
+      else continue;
+    }
+    const file: DraftFile = current ?? startFile();
+    if (!file.inHunks) {
+      if (line.startsWith("new file mode")) {
+        file.added = true;
+      } else if (line.startsWith("deleted file mode")) {
+        file.deleted = true;
+      } else if (line.startsWith("GIT binary patch")) {
+        file.binary = true;
+      } else if (line.startsWith("rename from ")) {
+        file.oldPath = stripPrefix(line.slice("rename from ".length), "a/");
+      } else if (line.startsWith("rename to ")) {
+        file.newPath = stripPrefix(line.slice("rename to ".length), "b/");
+      } else if (line.startsWith("copy from ")) {
+        file.oldPath = stripPrefix(line.slice("copy from ".length), "a/");
+      } else if (line.startsWith("copy to ")) {
+        file.newPath = stripPrefix(line.slice("copy to ".length), "b/");
+      } else if (line.startsWith("--- ")) {
+        const p = stripPrefix(line.slice(4), "a/");
+        if (p === "/dev/null") file.oldIsDevNull = true;
+        else if (p) file.oldPath = p;
+      } else if (line.startsWith("+++ ")) {
+        const p = stripPrefix(line.slice(4), "b/");
+        if (p === "/dev/null") file.newIsDevNull = true;
+        else if (p) file.newPath = p;
+      } else if (line.startsWith("@@")) {
+        file.inHunks = true;
+        file.lines.push({ kind: "hunk", text: line });
+      }
+      continue;
+    }
+    if (line.startsWith("@@")) {
+      file.lines.push({ kind: "hunk", text: line });
+    } else if (line.startsWith("+")) {
+      file.additions += 1;
+      file.lines.push({ kind: "add", text: line });
+    } else if (line.startsWith("-")) {
+      file.deletions += 1;
+      file.lines.push({ kind: "del", text: line });
+    } else if (line.startsWith("\\")) {
+      // "\ No newline at end of file" marker: metadata, not a content line.
+      continue;
+    } else {
+      file.lines.push({ kind: "context", text: line });
+    }
+  }
+
+  const files: ParsedDiffFile[] = [];
+  for (const d of drafts) {
+    const added = d.added || d.oldIsDevNull;
+    const deleted = d.deleted || d.newIsDevNull;
+    const status: ParsedDiffFileStatus = added ? "added" : deleted ? "deleted" : "modified";
+    let path = d.newPath || d.oldPath;
+    if (status === "deleted" && d.oldPath) path = d.oldPath;
+    const file: ParsedDiffFile = {
+      path,
+      status,
+      additions: d.additions,
+      deletions: d.deletions,
+      binary: d.binary,
+      lines: d.lines,
+    };
+    if (d.oldPath && d.oldPath !== path && !added) file.oldPath = d.oldPath;
+    files.push(file);
+  }
+  return files;
+}
+
 export function computeEnvironmentCounts(envs: readonly FilterableEnvironment[]): EnvironmentCounts {
   const counts: EnvironmentCounts = {
     total: 0,

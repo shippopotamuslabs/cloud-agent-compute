@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { filterToolCalls, formatDuration, isZombieSession } from "../../dashboard-format.js";
+import {
+  filterToolCalls,
+  formatDuration,
+  isZombieSession,
+  parseUnifiedDiff,
+  type ParsedDiffFile,
+} from "../../dashboard-format.js";
 import { api } from "../api.js";
 import { CopyButton } from "../components/CopyButton.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
@@ -11,6 +17,12 @@ import type { SessionDetail, SessionEventRow, ToolCallFilterState } from "../typ
 function isTerminalStatus(status: string): boolean {
   return status === "done" || status === "failed" || status === "stopped";
 }
+
+const DIFF_STATUS_WORD: Record<ParsedDiffFile["status"], string> = {
+  added: "Added",
+  deleted: "Deleted",
+  modified: "Modified",
+};
 
 /** Compact wall-clock runtime from two timestamps already carried by state. */
 function formatRuntime(ms: number): string {
@@ -64,6 +76,8 @@ export function SessionDetailPage({
   const [eventsLoading, setEventsLoading] = useState(false);
   const [eventsError, setEventsError] = useState<string | null>(null);
 
+  const [expandedDiffFiles, setExpandedDiffFiles] = useState<ReadonlySet<string>>(new Set());
+
   const [noteDraft, setNoteDraft] = useState<string>(() => draftNotesMap.get(sessionId) || "");
   const [noteStatus, setNoteStatus] = useState("");
   const [noteBusy, setNoteBusy] = useState(false);
@@ -80,6 +94,7 @@ export function SessionDetailPage({
     setEventsOpen(Boolean(eventLogOpenMap.get(sessionId)));
     setEvents(null);
     setEventsError(null);
+    setExpandedDiffFiles(new Set());
     setNoteDraft(draftNotesMap.get(sessionId) || "");
     setNoteStatus("");
   }, [sessionId, draftNotesMap, toolFilterMap, eventLogOpenMap]);
@@ -150,6 +165,15 @@ export function SessionDetailPage({
     setEventsOpen(next);
   };
 
+  const toggleDiffFile = useCallback((key: string) => {
+    setExpandedDiffFiles((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+
   const handleOpenFullEventLog = (e: { preventDefault: () => void }) => {
     e.preventDefault();
     eventLogOpenMap.set(sessionId, true);
@@ -204,6 +228,31 @@ export function SessionDetailPage({
     () => (st ? filterToolCalls(st.tool_calls, tcFilter) : []),
     [st, tcFilter],
   );
+  const parsedDiffFiles = useMemo(
+    () => (st && st.diff && st.diff.diff ? parseUnifiedDiff(st.diff.diff) : []),
+    [st],
+  );
+  // Fallback file list (ENC-1014): structured file tools only. session.exec
+  // targets are commands, never paths, so they stay out. Groups keep
+  // first-seen order (the order tool_calls carry them).
+  const fallbackFileGroups = useMemo(() => {
+    const groups: Array<{ path: string; edits: number; mostRecent: string }> = [];
+    const indexByPath = new Map<string, number>();
+    for (const c of st?.tool_calls ?? []) {
+      if ((c.tool !== "session.write" && c.tool !== "session.edit") || !c.target) continue;
+      const existingIdx = indexByPath.get(c.target);
+      if (existingIdx === undefined) {
+        indexByPath.set(c.target, groups.length);
+        groups.push({ path: c.target, edits: 1, mostRecent: c.started_at });
+      } else {
+        const group = groups[existingIdx];
+        group.edits += 1;
+        if (Date.parse(c.started_at) >= Date.parse(group.mostRecent)) group.mostRecent = c.started_at;
+      }
+    }
+    return groups;
+  }, [st]);
+
   const avgDuration = useMemo(() => {
     if (!st) return null;
     const durs = st.tool_calls
@@ -545,6 +594,98 @@ export function SessionDetailPage({
           )}
         </div>
       </section>
+
+      {(parsedDiffFiles.length > 0 || fallbackFileGroups.length > 0) && (
+        <section>
+          <h2>Files changed</h2>
+          <div className="body">
+            {parsedDiffFiles.length > 0 ? (
+              <>
+                {st.diff?.truncated && <p className="muted small diff-note">Diff truncated at capture.</p>}
+                <div>
+                  {parsedDiffFiles.map((file, idx) => {
+                    const fileKey = `${idx}:${file.oldPath ?? ""}->${file.path}`;
+                    const expanded = expandedDiffFiles.has(fileKey);
+                    return (
+                      <div key={fileKey} className="diff-file">
+                        <button
+                          type="button"
+                          className="diff-file-toggle"
+                          aria-expanded={expanded}
+                          onClick={() => toggleDiffFile(fileKey)}
+                        >
+                          <svg
+                            className="row-chevron diff-chevron"
+                            width="14"
+                            height="14"
+                            viewBox="0 0 16 16"
+                            aria-hidden="true"
+                          >
+                            <path
+                              d="M6 3.5L10.5 8L6 12.5"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.75"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                          <span className="diff-file-path mono">
+                            {file.oldPath && (
+                              <>
+                                <span>{file.oldPath}</span>
+                                <span className="muted" aria-hidden="true">{" -> "}</span>
+                              </>
+                            )}
+                            <span>{file.path}</span>
+                          </span>
+                          <span className="muted small">{DIFF_STATUS_WORD[file.status]}</span>
+                          {file.binary ? (
+                            <span className="muted small">Binary file</span>
+                          ) : (
+                            <span className="diff-counts small">
+                              <span className="exit-ok">{`+${file.additions}`}</span>{" "}
+                              <span className="exit-fail">{`-${file.deletions}`}</span>
+                            </span>
+                          )}
+                        </button>
+                        {expanded && (
+                          <div className="diff-block mono">
+                            {file.binary ? (
+                              <div className="diff-line diff-context">Binary file</div>
+                            ) : (
+                              file.lines.map((line, lineIdx) => (
+                                <div key={lineIdx} className={`diff-line diff-${line.kind}`}>
+                                  {line.text ? line.text : " "}
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="muted small diff-note">No diff was recorded for this session.</p>
+                <div>
+                  {fallbackFileGroups.map((group) => (
+                    <div key={group.path} className="call diff-fallback-row">
+                      <span className="diff-file-path mono">{group.path}</span>
+                      <span className="meta">
+                        {`  · ${group.edits} ${group.edits === 1 ? "edit" : "edits"} · `}
+                        <TimeDisplay iso={group.mostRecent} includeRelative />
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        </section>
+      )}
 
       <section>
         <h2>Processes</h2>

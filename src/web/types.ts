@@ -1,7 +1,7 @@
 import type { MANAGEMENT_API_VERSION } from "../daemon.js";
 import type { MintedMcpToken } from "../mcp-tokens.js";
 import type { McpTokenSummary } from "../store.js";
-import type { EnvironmentState, SessionState } from "../types.js";
+import type { EnvironmentState, SessionDiffInfo, SessionState } from "../types.js";
 
 export interface SessionSummary {
   session_id: string;
@@ -24,8 +24,10 @@ export interface SessionSummary {
   completion_summary?: string | null;
 }
 
-export type SessionDetail = SessionState & {
+export type SessionDetail = Omit<SessionState, "diff"> & {
   live?: boolean;
+  /** Settle-time diff capture (ENC-1013). Optional because detail responses served before that deploy carry no diff field. */
+  diff?: SessionDiffInfo | null;
 };
 
 export interface SessionEventRow {

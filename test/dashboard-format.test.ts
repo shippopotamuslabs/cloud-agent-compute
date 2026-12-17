@@ -28,6 +28,7 @@ import {
   groupSessionsForTree,
   isCuratedDefaultEnvironment,
   isZombieSession,
+  parseUnifiedDiff,
   partitionEnvironmentsByCurated,
   publishErrorMessage,
   resolveDashboardRoute,
@@ -757,4 +758,114 @@ test("groupSessionsForTree groups by project/environment/status/none with archiv
     "s-archived-newest",
     "s-created-only",
   ]);
+});
+
+test("parseUnifiedDiff parses modified, added, deleted, binary, and renamed files with header-excluded counts (ENC-1014)", () => {
+  const diff = [
+    "diff --git a/src/a.ts b/src/a.ts",
+    "index 1111111..2222222 100644",
+    "--- a/src/a.ts",
+    "+++ b/src/a.ts",
+    "@@ -1,3 +1,3 @@",
+    " const keep = 1;",
+    "-const old = 2;",
+    "+const next = 3;",
+    "+const extra = 4;",
+    "diff --git a/src/new.ts b/src/new.ts",
+    "new file mode 100644",
+    "index 0000000..3333333",
+    "--- /dev/null",
+    "+++ b/src/new.ts",
+    "@@ -0,0 +1,2 @@",
+    "+hello",
+    "+world",
+    "diff --git a/src/gone.ts b/src/gone.ts",
+    "deleted file mode 100644",
+    "index 4444444..0000000",
+    "--- a/src/gone.ts",
+    "+++ /dev/null",
+    "@@ -1,2 +0,0 @@",
+    "-bye",
+    "-now",
+    "diff --git a/assets/logo.png b/assets/logo.png",
+    "index 5555555..6666666 100644",
+    "Binary files a/assets/logo.png and b/assets/logo.png differ",
+    "diff --git a/src/old-name.ts b/src/new-name.ts",
+    "similarity index 90%",
+    "rename from src/old-name.ts",
+    "rename to src/new-name.ts",
+    "--- a/src/old-name.ts",
+    "+++ b/src/new-name.ts",
+    "@@ -1,1 +1,1 @@",
+    "-before",
+    "+after",
+  ].join("\n");
+
+  const files = parseUnifiedDiff(diff);
+  assert.equal(files.length, 5);
+
+  assert.equal(files[0].path, "src/a.ts");
+  assert.equal(files[0].status, "modified");
+  assert.equal(files[0].oldPath, undefined);
+  assert.equal(files[0].additions, 2);
+  assert.equal(files[0].deletions, 1);
+  assert.equal(files[0].binary, false);
+  assert.deepEqual(
+    files[0].lines.map((l) => l.kind),
+    ["hunk", "context", "del", "add", "add"],
+  );
+
+  assert.equal(files[1].path, "src/new.ts");
+  assert.equal(files[1].status, "added");
+  assert.equal(files[1].additions, 2);
+  assert.equal(files[1].deletions, 0);
+
+  assert.equal(files[2].path, "src/gone.ts");
+  assert.equal(files[2].status, "deleted");
+  assert.equal(files[2].additions, 0);
+  assert.equal(files[2].deletions, 2);
+
+  assert.equal(files[3].path, "assets/logo.png");
+  assert.equal(files[3].binary, true);
+  assert.deepEqual(files[3].lines, []);
+  assert.equal(files[3].additions, 0);
+  assert.equal(files[3].deletions, 0);
+
+  assert.equal(files[4].path, "src/new-name.ts");
+  assert.equal(files[4].oldPath, "src/old-name.ts");
+  assert.equal(files[4].status, "modified");
+  assert.equal(files[4].additions, 1);
+  assert.equal(files[4].deletions, 1);
+});
+
+test("parseUnifiedDiff handles empty input, missing trailing newline, and CRLF line endings (ENC-1014)", () => {
+  assert.deepEqual(parseUnifiedDiff(""), []);
+  assert.deepEqual(parseUnifiedDiff(null), []);
+  assert.deepEqual(parseUnifiedDiff(undefined), []);
+  assert.deepEqual(parseUnifiedDiff("  \n"), []);
+
+  const noTrailing = parseUnifiedDiff(
+    "diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n@@ -1,1 +1,1 @@\n-old\n+new",
+  );
+  assert.equal(noTrailing.length, 1);
+  assert.equal(noTrailing[0].additions, 1);
+  assert.equal(noTrailing[0].deletions, 1);
+  assert.deepEqual(
+    noTrailing[0].lines.map((l) => l.text),
+    ["@@ -1,1 +1,1 @@", "-old", "+new"],
+  );
+
+  const crlf = parseUnifiedDiff(
+    "diff --git a/x.txt b/x.txt\r\n--- a/x.txt\r\n+++ b/x.txt\r\n@@ -1,1 +1,1 @@\r\n-old\r\n+new\r\n",
+  );
+  assert.equal(crlf.length, 1);
+  assert.equal(crlf[0].path, "x.txt");
+  assert.deepEqual(
+    crlf[0].lines.map((l) => [l.kind, l.text]),
+    [
+      ["hunk", "@@ -1,1 +1,1 @@"],
+      ["del", "-old"],
+      ["add", "+new"],
+    ],
+  );
 });
