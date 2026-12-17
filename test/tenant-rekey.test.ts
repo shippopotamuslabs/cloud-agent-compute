@@ -50,7 +50,7 @@ interface SeedResult {
 
 function normalizeTenantIds(value: unknown): unknown {
   return JSON.parse(
-    JSON.stringify(value, (key, v) => (key === "tenant_id" ? "TENANT" : v)),
+    JSON.stringify(value, (key, v) => (key === "tenant_id" || key === "owner_tenant_id" ? "TENANT" : v)),
   );
 }
 

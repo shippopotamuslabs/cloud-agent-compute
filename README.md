@@ -299,6 +299,16 @@ replayed asynchronously when run sessions start:
 The `default` environment is implicitly published (empty workspace), so
 none of this is required to start.
 
+Curated environments (ENC-806) are the operator-published environments
+every tenant may read and run: `python-documents-data` and
+`node-typescript` (allowlist in `src/curated-envs.ts`, operator setup
+scripts in `docs/curated-environments/`). A tenant sees a published
+curated environment with its display name and a Curated badge, and
+`session.create` replays the published script under the tenant. Reads
+and runs only: approve, reject, publish, archive, and setup against a
+curated name answer the same unknown-environment error as a name that
+does not exist. Every other operator environment stays operator-only.
+
 ### 8. Wake notifications: webhook or `cac-hook` (optional)
 
 The daemon records a durable wake whenever a session completes, fails,

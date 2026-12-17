@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { formatDuration, sortSessionsByActivity } from "../../dashboard-format.js";
+import { environmentDisplayName, formatDuration, sortSessionsByActivity } from "../../dashboard-format.js";
 import { api } from "../api.js";
 import { CopyButton } from "../components/CopyButton.js";
 import {
@@ -10,7 +10,7 @@ import {
   shortSha,
 } from "../components/EnvCardParts.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
-import { StatusBadge } from "../components/StatusBadge.js";
+import { CuratedBadge, StatusBadge } from "../components/StatusBadge.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
 import { useDashboardActions } from "../context.js";
 import type { EnvironmentView, SessionSummary } from "../types.js";
@@ -78,8 +78,9 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
   return (
     <>
       <div className="detail-head">
-        <span className="tool">{env.name}</span>
+        <span className="tool">{environmentDisplayName(env)}</span>
         <StatusBadge status={env.status} />
+        {env.curated && <CuratedBadge />}
         {env.archived && <span className="tag tag-archived">Archived</span>}
         {env.provider && <span className="muted small">{env.provider}</span>}
         <a className="back-link" href="/environments">
@@ -178,12 +179,14 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
         </div>
       </section>
 
-      <section>
-        <h2>Vault secrets</h2>
-        <div className="body">
-          <EnvVaultBindings env={env} />
-        </div>
-      </section>
+      {!env.curated && (
+        <section>
+          <h2>Vault secrets</h2>
+          <div className="body">
+            <EnvVaultBindings env={env} />
+          </div>
+        </section>
+      )}
 
       <section>
         <h2>Setup scripts</h2>

@@ -416,6 +416,18 @@ export function filterToolCalls<T extends FilterableToolCall>(
   return o.newestFirst ? [...out].reverse() : out;
 }
 
+export interface DisplayableEnvironment {
+  name?: string | null;
+  curated?: boolean;
+  display_name?: string | null;
+}
+
+/** Display name for an environment: the curated friendly name when present, else the slug. */
+export function environmentDisplayName(env: DisplayableEnvironment | null | undefined): string {
+  if (env && env.curated && env.display_name) return env.display_name;
+  return (env && env.name) || "";
+}
+
 export interface FilterableEnvironment {
   name?: string | null;
   provider?: string | null;

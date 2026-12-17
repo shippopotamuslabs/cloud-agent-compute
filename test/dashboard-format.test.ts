@@ -14,6 +14,7 @@ import {
   computeEnvironmentCounts,
   computeSessionCounts,
   dedupeEnvironments,
+  environmentDisplayName,
   filterEnvironments,
   filterSessions,
   filterToolCalls,
@@ -328,6 +329,18 @@ function collectWebSources(dir: string): string[] {
   }
   return files;
 }
+
+test("environmentDisplayName prefers the curated display name and falls back to the slug", () => {
+  assert.equal(
+    environmentDisplayName({ name: "python-documents-data", curated: true, display_name: "Python (documents & data)" }),
+    "Python (documents & data)",
+  );
+  assert.equal(environmentDisplayName({ name: "own-env", curated: false, display_name: null }), "own-env");
+  assert.equal(environmentDisplayName({ name: "node-typescript", curated: true, display_name: null }), "node-typescript");
+  assert.equal(environmentDisplayName({ name: "plain-env" }), "plain-env");
+  assert.equal(environmentDisplayName(null), "");
+  assert.equal(environmentDisplayName(undefined), "");
+});
 
 test("dashboard serves valid React bundle JS and TimeDisplay renders formatTimestamp without innerHTML", { timeout: 30_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-fmt-"));

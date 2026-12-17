@@ -6,7 +6,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Daemon } from "../../src/daemon.js";
+import { Daemon, type SpendObserver } from "../../src/daemon.js";
 import { McpServer } from "../../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../../src/dashboard.js";
 import { hashPassword } from "../../src/password.js";
@@ -46,6 +46,8 @@ export interface TestHarnessOptions {
   mcpToken?: string;
   tenantA?: string;
   tenantB?: string;
+  /** ENC-811 spend seam observer for the daemon under test. */
+  spendObserver?: SpendObserver;
   fetchJwks?: Parameters<typeof makeTestVerifier>[0];
 }
 
@@ -66,6 +68,7 @@ export async function makeTestHarness(opts: TestHarnessOptions): Promise<TestDas
     tenantId: opts.tenantId ?? TEST_OWNER_TENANT,
     entitlementGate: opts.gate ?? makeEntitledGate(),
     ...(opts.vaultEnv ? { vaultEnv: opts.vaultEnv } : {}),
+    ...(opts.spendObserver ? { spendObserver: opts.spendObserver } : {}),
   });
   daemon.start();
   const dash = await startDashboard(daemon, {
