@@ -6,5 +6,5 @@ contactPoints:
       - uid: cac-alerts-email-receiver
         type: email
         settings:
-          # Destination confirmed by operator at import time; replace if alerts should go elsewhere.
+          # Destination confirmed by Sean on 2026-12-18: CAC alerts go to this address.
           addresses: browntown.development@gmail.com
