@@ -1,0 +1,119 @@
+name: Deploy to Fly
+
+# Continuous deployment for the production daemon.
+#
+# Every push to main runs the full build and test suite first. Only a
+# green run builds the container image, publishes it to GHCR under the
+# commit SHA, and deploys that exact image to the Fly app. A red test
+# run therefore never reaches production.
+#
+# One-time setup (owner, from a laptop with flyctl signed in):
+#   fly tokens create deploy -a browntown-cac-daemon -x 8760h
+# Copy the whole token (including the "FlyV1 " prefix) into a GitHub
+# secret named FLY_API_TOKEN on the "production" environment
+# (repo Settings -> Environments -> production -> Environment secrets).
+# A repository-level Actions secret of the same name also works.
+# The GHCR package must also be Public before the first automated
+# deploy: Fly's hosts pull the image independently of the runner's
+# registry login (see DEPLOY.md section 3 for the one-time flip).
+# The token is scoped to this one app and can be revoked at any time
+# from the Fly dashboard; rotate it before it expires.
+#
+# Manual runs (workflow_dispatch) deploy the selected ref the same way,
+# which is also the rollback path: run this workflow from the last good
+# commit's ref and that commit's image goes back to production.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build and test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies, build, and test
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+  deploy:
+    name: Deploy browntown-cac-daemon
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Require the Fly deploy token
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          if [ -z "$FLY_API_TOKEN" ]; then
+            echo "::error::FLY_API_TOKEN is not set. Create a deploy token with 'fly tokens create deploy -a browntown-cac-daemon' and save it as the FLY_API_TOKEN secret on the production environment."
+            exit 1
+          fi
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the commit image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ghcr.io/shippopotamuslabs/cloud-agent-compute:${{ github.sha }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Set up flyctl
+        # Pinned to a full commit SHA: this action installs the binary
+        # that runs with FLY_API_TOKEN in its environment, so a mutable
+        # ref must never be able to substitute it. SHA is the
+        # flyctl-actions master head as of 2026-12-18.
+        uses: superfly/flyctl-actions/setup-flyctl@bbcd1a56a152a17ba6a0f72011ea586b7364cbaa
+
+      - name: Deploy the commit image to Fly
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: flyctl deploy --image ghcr.io/shippopotamuslabs/cloud-agent-compute:${{ github.sha }} -a browntown-cac-daemon
+
+      - name: Verify production answers
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            code=$(curl -s --max-time 10 --connect-timeout 5 -o /dev/null -w '%{http_code}' https://cac.enclave-app.com/ || true)
+            echo "attempt $attempt: HTTP $code"
+            if [ "$code" = "200" ] || [ "$code" = "401" ]; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Production did not answer with 200 or 401 after the deploy."
+          exit 1

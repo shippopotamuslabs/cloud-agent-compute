@@ -106,8 +106,13 @@ step. Runtime code paths keep events append-only.
   API response alone is not proof.
 - Releases: bump the version in package.json + package-lock.json,
   merge, tag `v*` on the merge commit. The tag publishes the GHCR
-  image. Production deployment (`fly deploy --image ...`) is the
-  owner's step unless he explicitly hands it over.
+  image. Production deployment is automated (owner's call,
+  2026-12-18): the Deploy to Fly workflow runs on every push to main,
+  and only a green build + test run deploys that commit's GHCR image
+  to `browntown-cac-daemon`. The workflow's `FLY_API_TOKEN` deploy
+  token (production environment secret) is the owner's to mint and
+  rotate; a manual `fly deploy --image ...` stays the fallback when
+  GitHub Actions is unavailable.
 
 ## Commands
 
