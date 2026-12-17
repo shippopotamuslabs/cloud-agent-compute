@@ -259,7 +259,7 @@ export function EnvManagementControls({
         </div>
       )}
 
-      {env.name !== "default" && env.status !== "publishing" && !env.setup_session_live && (
+      {!env.curated && env.name !== "default" && env.status !== "publishing" && !env.setup_session_live && (
         <div className="env-actions">
           {!env.archived ? (
             <button
@@ -297,6 +297,10 @@ export function EnvVaultBindings({ env }: { env: EnvironmentView }) {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [selected, setSelected] = useState("");
+
+  // Curated environments carry their owner's vault scope; the tenant
+  // view shows vault controls for owned environments only.
+  if (env.curated) return null;
 
   const bound = env.vault_secrets ?? [];
   const available = (env.vault_secret_names ?? []).filter((n) => !bound.includes(n));

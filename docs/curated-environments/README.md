@@ -1,0 +1,52 @@
+# Curated environments
+
+Curated environments are operator-published environments that every
+tenant may read and run (ENC-806). The allowlist lives in
+`src/curated-envs.ts`; Sean names additions there. Every other
+operator environment stays operator-only, including the published
+Enclave environment.
+
+| Slug | Display name | Setup script |
+|---|---|---|
+| `python-documents-data` | Python (documents & data) | `python-documents-data.sh` |
+| `node-typescript` | Node / TypeScript | `node-typescript.sh` |
+
+These scripts are operator-published definitions. CAC never seeds
+them automatically and never synthesizes them at boot: an operator
+publishes each one through the normal approval flow, and tenants see
+the environment only once that publish completes.
+
+## Execution model
+
+Publish verification and session replay run the exact approved
+script on a fresh VM with `bash -euo pipefail`, a scrubbed
+environment (`env -i` with minimal POSIX variables and
+`DEBIAN_FRONTEND=noninteractive`), and stdin from `/dev/null`
+(see `src/env-bootstrap.ts`). Scripts stay idempotent: every
+provisioning step keeps working when it runs again on a machine
+that already has the tool. Scripts fail loudly: a missing tool at
+the end of the script exits nonzero, verification records
+`env.publish_failed`, and no version publishes.
+
+## Publish steps
+
+For each curated slug, as the operator:
+
+1. Call `env.setup_start` with the slug, for example
+   `{"environment": "python-documents-data"}`.
+2. Call `env.set_script` on the setup session with the full text of
+   the matching script in this directory.
+3. Call `env.request_approval` on the setup session.
+4. In the dashboard, review the exact script revision and SHA-256
+   and click Approve. Approval binds to that one revision.
+5. Call `env.publish` on the setup session (or Publish in the
+   dashboard). CAC verifies the approved script on a fresh
+   disposable VM and records `env.published` on success.
+6. Tenants now see the environment in their environment list with
+   its display name and a Curated badge, and `session.create` with
+   the slug replays the published script.
+
+A later script edit starts a new draft revision and voids the
+outstanding approval. The last published version keeps serving
+tenant sessions until a new version publishes through the same
+flow.

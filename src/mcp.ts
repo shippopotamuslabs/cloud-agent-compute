@@ -392,6 +392,9 @@ export class McpServer {
             publishing: e.publishing,
             last_publish_error: e.last_publish_error,
             setup_session_id: e.setup_session_id,
+            curated: e.curated ?? false,
+            display_name: e.display_name ?? null,
+            owner_tenant_id: e.owner_tenant_id ?? e.tenant_id,
             updated_at: e.updated_at,
           }));
           return textResult(envs);

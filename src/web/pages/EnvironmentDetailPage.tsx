@@ -78,8 +78,9 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
   return (
     <>
       <div className="detail-head">
-        <span className="tool">{env.name}</span>
+        <span className="tool">{env.curated && env.display_name ? env.display_name : env.name}</span>
         <StatusBadge status={env.status} />
+        {env.curated && <span className="tag">Curated</span>}
         {env.archived && <span className="tag tag-archived">Archived</span>}
         {env.provider && <span className="muted small">{env.provider}</span>}
         <a className="back-link" href="/environments">
@@ -178,12 +179,14 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
         </div>
       </section>
 
-      <section>
-        <h2>Vault secrets</h2>
-        <div className="body">
-          <EnvVaultBindings env={env} />
-        </div>
-      </section>
+      {!env.curated && (
+        <section>
+          <h2>Vault secrets</h2>
+          <div className="body">
+            <EnvVaultBindings env={env} />
+          </div>
+        </section>
+      )}
 
       <section>
         <h2>Setup scripts</h2>
