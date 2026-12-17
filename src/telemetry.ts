@@ -92,13 +92,8 @@ export class Telemetry {
     // group counters by name
     const byName = new Map<string, {name:string; attrs:TelemetryAttrs; value:number}[]>();
     for (const c of this.counters.values()) { const arr = byName.get(c.name) ?? []; arr.push(c); byName.set(c.name, arr); }
-    // self counter
-    const selfArr = byName.get("cac_telemetry_exports_total") ?? [];
-    // include current export counters as snapshot entries (merged)
-    const merged = new Map<string, number>();
-    for (const c of selfArr) merged.set(keyOf(c.name,c.attrs), c.value);
-    // add internal counts under result attrs if not already tracked via counter()
-    // We track exports via counter() in flush, so selfArr already reflects prior flushes.
+    // cac_telemetry_exports_total is recorded via counter() in flush(),
+    // so it already reflects prior flushes in byName.
     for (const [name, arr] of byName) {
       metrics.push({name, sum:{aggregationTemporality:2, isMonotonic:true, dataPoints: arr.map(c=>({attributes:attrList(c.attrs), startTimeUnixNano:this.startedNano, timeUnixNano:nowNano, asDouble:c.value}))}});
     }
