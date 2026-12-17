@@ -211,7 +211,7 @@ test("secret manager: list paginates and filters by tenant prefix; put stores by
   assert.equal(stored.alias, "my-alias");
   assert.equal(await client.getCiphertext("tenant-a", "CAC_VAULT_MISSING"), null);
 
-  // putCiphertext: create once with labels, then addVersion with bytes unchanged.
+  // putCiphertext: create once with labels + automatic replication, then addVersion.
   const bytes = randomBytes(40);
   await client.putCiphertext("tenant-a", "CAC_VAULT_GAMMA", "gamma-alias", bytes);
   await client.putCiphertext("tenant-a", "CAC_VAULT_GAMMA", "gamma-alias", bytes);
@@ -221,6 +221,17 @@ test("secret manager: list paginates and filters by tenant prefix; put stores by
   assert.deepEqual(secret.versions, [bytes, bytes]);
   assert.equal(secret.labels.managed_by, "cac");
   assert.equal(secret.labels.alias, "gamma-alias");
+  const createCall = fake.calls.find((c) => c.method === "POST" && c.url.includes("secretId="));
+  assert.ok(createCall, "create request recorded");
+  const createBody = JSON.parse(createCall.body!) as {
+    labels?: Record<string, string>;
+    replication?: unknown;
+  };
+  assert.deepEqual(createBody.replication, { automatic: {} });
+  assert.equal(createBody.labels?.managed_by, "cac");
+  assert.equal(createBody.labels?.alias, "gamma-alias");
+  assert.equal(createBody.labels?.tenant_id, "tenant-a");
+  assert.equal(createBody.labels?.vault_name, "cac_vault_gamma");
   const addCall = fake.calls.filter((c) => c.url.includes(":addVersion")).at(-1);
   assert.deepEqual(Buffer.from((JSON.parse(addCall!.body!) as { payload: { data: string } }).payload.data, "base64"), bytes);
 

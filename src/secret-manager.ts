@@ -234,6 +234,7 @@ export class SecretManagerClient implements SecretManagerLike {
       const create = await this.api(`/secrets?secretId=${encodeURIComponent(id)}`, {
         method: "POST",
         body: JSON.stringify({
+          replication: { automatic: {} },
           labels: {
             tenant_id: labelValue(uid),
             vault_name: labelValue(name),
