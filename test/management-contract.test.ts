@@ -75,6 +75,27 @@ const SCRIPT = "#!/bin/bash\necho ready\n";
 const SCRIPT_SHA = sha256Hex(SCRIPT);
 const ts = (seconds: number): string => new Date(Date.parse("2026-01-01T00:00:00.000Z") + seconds * 1000).toISOString();
 
+/** In-memory ENC-807 secret store fake: tenant A owns one example name. */
+function fakeSecretManager() {
+  const store = new Map<string, { alias: string; bytes: Buffer }>();
+  store.set(`${TENANT_A}:CAC_VAULT_EXAMPLE`, { alias: "CAC_VAULT_EXAMPLE", bytes: Buffer.alloc(32, 1) });
+  return {
+    async listTenantSecretNames(uid: string): Promise<string[]> {
+      return [...store.keys()].filter((k) => k.startsWith(`${uid}:`)).map((k) => k.slice(uid.length + 1)).sort();
+    },
+    async getCiphertext(uid: string, name: string) {
+      const hit = store.get(`${uid}:${name}`);
+      return hit ? { bytes: hit.bytes, alias: hit.alias } : null;
+    },
+    async putCiphertext(uid: string, name: string, alias: string, bytes: Buffer): Promise<void> {
+      store.set(`${uid}:${name}`, { alias, bytes });
+    },
+    async exists(uid: string, name: string): Promise<boolean> {
+      return store.has(`${uid}:${name}`);
+    },
+  };
+}
+
 async function makeHarness(): Promise<Harness> {
   return makeTestHarness({
     dataDirPrefix: "cac-contract805-",
@@ -82,6 +103,7 @@ async function makeHarness(): Promise<Harness> {
     tenantA: TENANT_A,
     tenantB: TENANT_B,
     mcpToken: MCP_LEGACY,
+    secretManager: fakeSecretManager(),
   });
 }
 
@@ -211,6 +233,26 @@ test("management contract805: documented GETs match the fixture; account carries
     const envDetail = await call(h, "GET", "/api/environments/contract-env", { headers: h.asA });
     assert.equal(envDetail.status, 200);
     assertStructural(fixture["GET /api/environments/:name"], envDetail.body, "GET /api/environments/:name");
+
+    // ENC-807 tenant vault (additive v1): own catalog, ciphertext
+    // upload, and unlock carry the documented shapes.
+    const vaultNames = await call(h, "GET", "/api/vault/secrets", { headers: h.asA });
+    assert.equal(vaultNames.status, 200);
+    assertStructural(fixture["GET /api/vault/secrets"], vaultNames.body, "GET /api/vault/secrets");
+
+    const vaultUpload = await call(h, "POST", "/api/vault/secrets/CAC_VAULT_EXAMPLE/ciphertext", {
+      headers: json,
+      body: { ciphertext_b64: Buffer.alloc(32, 1).toString("base64") },
+    });
+    assert.equal(vaultUpload.status, 201);
+    assertStructural(fixture["POST /api/vault/secrets/:name/ciphertext"], vaultUpload.body, "POST ciphertext");
+
+    const vaultUnlock = await call(h, "POST", "/api/vault/unlock", {
+      headers: json,
+      body: { dek_b64: Buffer.alloc(32, 2).toString("base64") },
+    });
+    assert.equal(vaultUnlock.status, 200);
+    assertStructural(fixture["POST /api/vault/unlock"], vaultUnlock.body, "POST unlock");
 
     const tokensEmpty = await call(h, "GET", "/api/mcp-tokens", { headers: h.asA });
     assert.equal(tokensEmpty.status, 200);

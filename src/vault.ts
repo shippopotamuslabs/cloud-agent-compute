@@ -19,7 +19,7 @@
 // Nothing in this module logs. Callers must uphold the same rule: secret
 // values and vault tokens never appear in logs, events, or error text.
 
-import { createHash, createSign, randomBytes } from "node:crypto";
+import { createDecipheriv, createHash, createSign, randomBytes } from "node:crypto";
 import { constants } from "node:crypto";
 
 export const VAULT_PREFIX = "CAC_VAULT_";
@@ -241,6 +241,45 @@ export class GitHubAppMinter {
     return { token: parsed.token, expires_at: parsed.expires_at };
   }
 
+}
+
+/**
+ * AAD for per-tenant ciphertext (ENC-807), byte-compatible with the
+ * Enclave client's format: AES-256-GCM over iv(12) || ciphertext ||
+ * tag(16), bound to the client-side alias. Exported so tests pin it.
+ */
+export function vaultSecretAad(alias: string): Buffer {
+  return Buffer.from(`ApiKeyManager|api_key_value|${alias}`, "utf8");
+}
+
+/**
+ * Decrypt one tenant vault ciphertext with the tenant DEK (raw 32-byte
+ * key the client holds after unlock). Tries the AAD form first, then
+ * the legacy null-AAD form, matching Enclave's dual-read. Throws a
+ * plain error on failure; messages carry no key or ciphertext material.
+ */
+export function decryptTenantSecret(dek: Buffer, bytes: Buffer, alias: string): string {
+  if (!Buffer.isBuffer(dek) || dek.length !== 32) {
+    throw new Error("secret could not be decrypted");
+  }
+  if (!Buffer.isBuffer(bytes) || bytes.length < 28) {
+    throw new Error("secret could not be decrypted");
+  }
+  const iv = bytes.subarray(0, 12);
+  const tag = bytes.subarray(bytes.length - 16);
+  const ciphertext = bytes.subarray(12, bytes.length - 16);
+  const attempts: Array<Buffer | null> = [vaultSecretAad(alias), null];
+  for (const aad of attempts) {
+    try {
+      const decipher = createDecipheriv("aes-256-gcm", dek, iv);
+      if (aad) decipher.setAAD(aad);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    } catch {
+      // fall through to the legacy form, then fail plainly
+    }
+  }
+  throw new Error("secret could not be decrypted");
 }
 
 /** One secret a session asked for that the daemon cannot serve, with the reason (shapes only, never values). */

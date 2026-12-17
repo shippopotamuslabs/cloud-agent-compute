@@ -68,6 +68,14 @@ export interface CacConfigFile {
     timeoutMs?: number;
     cacheTtlMs?: number;
   };
+  gcp?: {
+    secretManagerProjectId?: string;
+    serviceAccountEmail?: string;
+    /** Service-account JSON (secret). Prefer env or a key file over committing this. */
+    serviceAccountKeyJson?: string;
+    /** Path to a service-account JSON file (or a PEM file). */
+    serviceAccountKeyFile?: string;
+  };
 }
 
 export interface CacConfig {
@@ -135,6 +143,21 @@ export interface CacConfig {
     overrideUids: string[];
     timeoutMs: number;
     cacheTtlMs: number;
+  };
+  /**
+   * GCP Secret Manager for per-tenant vault ciphertext (ENC-807).
+   * Ciphertext storage only: GCP never sees plaintext values or vault
+   * keys. Unconfigured (no service-account key material) keeps tenant
+   * vault behavior as before. Key material fields are SECRET: masked
+   * in prints, never logged.
+   */
+  gcp: {
+    secretManagerProjectId?: string;
+    serviceAccountEmail?: string;
+    serviceAccountKeyJson?: string;
+    serviceAccountKeyFile?: string;
+    /** Resolved SA private key PEM. SECRET: masked in prints, never logged. */
+    serviceAccountPrivateKeyPem?: string;
   };
 }
 
@@ -290,6 +313,17 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
     };
   }
 
+  if (raw.gcp !== undefined) {
+    if (!isRecord(raw.gcp)) throw new Error("config error: gcp must be an object");
+    const g = raw.gcp;
+    out.gcp = {
+      secretManagerProjectId: optionalString(g, "secretManagerProjectId", "gcp"),
+      serviceAccountEmail: optionalString(g, "serviceAccountEmail", "gcp"),
+      serviceAccountKeyJson: optionalString(g, "serviceAccountKeyJson", "gcp"),
+      serviceAccountKeyFile: optionalString(g, "serviceAccountKeyFile", "gcp"),
+    };
+  }
+
   if (raw.entitlement !== undefined) {
     if (!isRecord(raw.entitlement)) throw new Error("config error: entitlement must be an object");
     const e = raw.entitlement;
@@ -332,6 +366,50 @@ function readTokenFile(filePath: string | undefined, throwOnError: boolean): str
     }
     return undefined;
   }
+}
+
+interface ServiceAccountMaterial {
+  clientEmail?: string;
+  privateKeyPem?: string;
+}
+
+/**
+ * Parse service-account material from a JSON string (or a PEM string).
+ * Error messages carry no key material.
+ */
+function parseServiceAccountMaterial(raw: string, source: string): ServiceAccountMaterial {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error(`config error: ${source} must be valid service-account JSON`);
+    }
+    if (!isRecord(parsed)) throw new Error(`config error: ${source} must be valid service-account JSON`);
+    const email = typeof parsed.client_email === "string" && parsed.client_email !== "" ? parsed.client_email : undefined;
+    const pemRaw = typeof parsed.private_key === "string" ? parsed.private_key : undefined;
+    // JSON transport often carries literal "\n" escapes inside the PEM.
+    const privateKeyPem = pemRaw !== undefined ? (pemRaw.includes("\\n") ? pemRaw.replaceAll("\\n", "\n") : pemRaw) : undefined;
+    return { clientEmail: email, privateKeyPem: nonEmpty(privateKeyPem) };
+  }
+  if (trimmed.includes("PRIVATE KEY")) {
+    return { privateKeyPem: trimmed.includes("\\n") ? trimmed.replaceAll("\\n", "\n") : trimmed };
+  }
+  throw new Error(`config error: ${source} must be service-account JSON or a PEM private key`);
+}
+
+function readServiceAccountKeyFile(filePath: string | undefined): ServiceAccountMaterial {
+  if (!filePath) return {};
+  let content: string;
+  try {
+    content = readFileSync(filePath, "utf8");
+  } catch (err) {
+    throw new Error(
+      `failed to read GCP service account key file ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return parseServiceAccountMaterial(content, `service account key file ${filePath}`);
 }
 
 export function loadConfig(opts?: {
@@ -447,6 +525,28 @@ export function loadConfig(opts?: {
           ? parseOverrideUids(file.entitlement.overrideUids, "entitlement.overrideUids")
           : []);
 
+  const firebaseProjectId = nonEmpty(env.CAC_FIREBASE_PROJECT_ID) ?? file.firebase?.projectId ?? "enclave-497101";
+
+  const gcpKeyFile = nonEmpty(env.CAC_GCP_SERVICE_ACCOUNT_KEY_FILE) ?? file.gcp?.serviceAccountKeyFile;
+  const gcpKeyJsonRaw = nonEmpty(env.CAC_GCP_SERVICE_ACCOUNT_KEY_JSON) ?? file.gcp?.serviceAccountKeyJson;
+  const gcpFromJson: ServiceAccountMaterial = gcpKeyJsonRaw
+    ? parseServiceAccountMaterial(gcpKeyJsonRaw, "CAC_GCP_SERVICE_ACCOUNT_KEY_JSON")
+    : {};
+  const gcpFromFile: ServiceAccountMaterial =
+    !gcpFromJson.privateKeyPem && gcpKeyFile ? readServiceAccountKeyFile(gcpKeyFile) : {};
+  const gcpFromPemEnv: ServiceAccountMaterial =
+    !gcpFromJson.privateKeyPem && !gcpFromFile.privateKeyPem && nonEmpty(env.CAC_GCP_SERVICE_ACCOUNT_PRIVATE_KEY_PEM)
+      ? parseServiceAccountMaterial(env.CAC_GCP_SERVICE_ACCOUNT_PRIVATE_KEY_PEM as string, "CAC_GCP_SERVICE_ACCOUNT_PRIVATE_KEY_PEM")
+      : {};
+  const gcpPrivateKeyPem = gcpFromJson.privateKeyPem ?? gcpFromFile.privateKeyPem ?? gcpFromPemEnv.privateKeyPem;
+  const gcpSecretManagerProjectId =
+    nonEmpty(env.CAC_GCP_SECRET_MANAGER_PROJECT_ID) ?? file.gcp?.secretManagerProjectId ?? firebaseProjectId;
+  const gcpServiceAccountEmail =
+    nonEmpty(env.CAC_GCP_SERVICE_ACCOUNT_EMAIL) ??
+    file.gcp?.serviceAccountEmail ??
+    gcpFromJson.clientEmail ??
+    gcpFromFile.clientEmail;
+
   let envReposOverride: Record<string, string> | undefined;
   const envReposRaw = nonEmpty(env.CAC_GITHUB_ENV_REPOS);
   if (envReposRaw !== undefined) {
@@ -526,7 +626,14 @@ export function loadConfig(opts?: {
       environmentRepos: envReposOverride ?? file.github?.environmentRepos ?? {},
     },
     firebase: {
-      projectId: nonEmpty(env.CAC_FIREBASE_PROJECT_ID) ?? file.firebase?.projectId ?? "enclave-497101",
+      projectId: firebaseProjectId,
+    },
+    gcp: {
+      secretManagerProjectId: gcpSecretManagerProjectId,
+      serviceAccountEmail: gcpServiceAccountEmail,
+      serviceAccountKeyJson: gcpKeyJsonRaw,
+      serviceAccountKeyFile: gcpKeyFile,
+      serviceAccountPrivateKeyPem: gcpPrivateKeyPem,
     },
     entitlement: {
       url: nonEmpty(env.CAC_ENTITLEMENT_URL) ?? file.entitlement?.url,
@@ -596,6 +703,13 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
     },
     firebase: {
       projectId: cfg.firebase.projectId,
+    },
+    gcp: {
+      secretManagerProjectId: cfg.gcp.secretManagerProjectId ?? null,
+      serviceAccountEmail: cfg.gcp.serviceAccountEmail ?? null,
+      serviceAccountKeyJson: maskSecret(cfg.gcp.serviceAccountKeyJson),
+      serviceAccountKeyFile: cfg.gcp.serviceAccountKeyFile ?? null,
+      serviceAccountPrivateKeyPem: maskSecret(cfg.gcp.serviceAccountPrivateKeyPem),
     },
     entitlement: {
       url: cfg.entitlement.url ?? null,
