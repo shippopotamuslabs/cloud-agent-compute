@@ -21,6 +21,7 @@ import { startDashboard, type RunningDashboard } from "./dashboard.js";
 import { CloudflareQueuesBroker } from "./cf-broker.js";
 import { formatRedactedConfig, loadConfig, type CacConfig } from "./config.js";
 import { FirebaseIdTokenVerifier } from "./firebase-auth.js";
+import { assertionKeyringFromConfig } from "./tenant-assertion.js";
 import { EntitlementGate, HttpEntitlementClient } from "./entitlement.js";
 import { SecretManagerClient, type SecretManagerLike } from "./secret-manager.js";
 import type { Broker } from "./broker.js";
@@ -164,6 +165,7 @@ if (dashboardPassword || dashboardPasswordHash) {
     mcp: {
       server: mcpServer,
       token: mcpPassword || undefined,
+      assertionKeyring: assertionKeyringFromConfig(cfg.http),
     },
     brokerLabel,
     version: packageVersion,
@@ -173,7 +175,7 @@ if (dashboardPassword || dashboardPasswordHash) {
     `[cac] dashboard: http://${host ?? "127.0.0.1"}:${dashboard.port}/ (${dashboardPasswordHash ? "login form (hashed password)" : "password auth"}, session & environment management)\n`,
   );
   process.stderr.write(
-    `[cac] mcp http: http://${host ?? "127.0.0.1"}:${dashboard.port}/mcp (bearer auth: per-user tokens${mcpPassword ? " and legacy owner break-glass" : ""})\n`,
+    `[cac] mcp http: http://${host ?? "127.0.0.1"}:${dashboard.port}/mcp (bearer auth: per-user tokens${mcpPassword ? " and legacy owner break-glass" : ""}${cfg.http.assertionSecret ? ", gateway tenant assertions" : ""})\n`,
   );
 } else {
   process.stderr.write("[cac] dashboard: disabled (neither CAC_DASHBOARD_PASSWORD nor CAC_DASHBOARD_PASSWORD_HASH set)\n");
