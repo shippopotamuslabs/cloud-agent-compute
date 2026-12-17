@@ -3,6 +3,7 @@
 // The MCP layer (mcp.ts) is a thin protocol shell over this class.
 
 import { randomUUID } from "node:crypto";
+import { statfsSync } from "node:fs";
 import { join } from "node:path";
 import { SessionAgent } from "./agent.js";
 import { LocalBroker, type Broker, type DlqEntry } from "./broker.js";
@@ -10,7 +11,7 @@ import { Outbox } from "./outbox.js";
 import { EventPump } from "./pump.js";
 import { makeBootstrapFile, PUBLISH_STRATEGY, runBootstrapScript } from "./env-bootstrap.js";
 import { assertScriptHasNoSecrets, redactSecrets, validateSetupScriptSize } from "./script-safety.js";
-import { EventStore, sha256Hex } from "./store.js";
+import { EventStore, sha256Hex, type StorageStats } from "./store.js";
 import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
   DEFAULT_TENANT,
@@ -190,6 +191,15 @@ export interface DaemonOptions {
   secretManager?: SecretManagerLike;
   /** Vault DEK memory TTL override in ms (tests). Defaults to VAULT_DEK_TTL_MS. */
   vaultDekTtlMs?: number;
+  /**
+   * Event-log growth budgets (ENC-812), passed to the event store.
+   * Absent means unlimited: the mechanism ships off until the operator
+   * sets a per-tenant budget from the /api/system storage numbers.
+   */
+  storage?: {
+    tenantEventBudgetBytes?: number;
+    maxEventBytes?: number;
+  };
 }
 
 /** One impending provider spend (ENC-811 seam; see DaemonOptions.spendObserver). */
@@ -331,6 +341,7 @@ export class Daemon {
    * Principal, never from this field.
    */
   readonly tenantId: string;
+  private readonly dataDir: string;
   readonly startedAt = new Date().toISOString();
   private providers = new Map<string, ComputeProvider>();
   private live = new TenantScopedMap<LiveSession>();
@@ -372,7 +383,8 @@ export class Daemon {
     this.spriteReaperIntervalMs = opts.spriteReaper?.intervalMs ?? 60_000;
     this.secretManager = opts.secretManager;
     this.vaultDekTtlMs = opts.vaultDekTtlMs ?? VAULT_DEK_TTL_MS;
-    this.store = new EventStore(join(opts.dataDir, "events.db"));
+    this.dataDir = opts.dataDir;
+    this.store = new EventStore(join(opts.dataDir, "events.db"), opts.storage ?? {});
     this.broker = opts.broker ?? new LocalBroker(join(opts.dataDir, "broker.db"));
     this.pump = new EventPump(this.broker, this.store);
     // Phase 4: the wake engine backfills from the persisted log and then
@@ -524,6 +536,27 @@ export class Daemon {
       available: p.available(),
       reason: p.unavailableReason(),
     }));
+  }
+
+  /**
+   * Storage snapshot for the operator system surface (ENC-812): the
+   * store's per-tenant counts and file sizes plus free bytes on the
+   * dataDir volume (workspaces and the local broker share it). Operator
+   * principals only, mirroring getAccount's break-glass read; the
+   * dashboard route additionally 404s tenant principals before calling.
+   */
+  getStorageStats(principal: Principal): StorageStats & { dataDirFreeBytes: number | null } {
+    if (!isOperatorPrincipal(principal)) {
+      throw new Error("storage stats are operator-only");
+    }
+    let dataDirFreeBytes: number | null = null;
+    try {
+      const stats = statfsSync(this.dataDir);
+      dataDirFreeBytes = Number(stats.bavail) * Number(stats.bsize);
+    } catch {
+      dataDirFreeBytes = null;
+    }
+    return { ...this.store.getStorageStats(), dataDirFreeBytes };
   }
 
   private resolveDefaultProvider(): string {
