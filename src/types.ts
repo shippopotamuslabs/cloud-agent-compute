@@ -91,6 +91,7 @@ export interface ToolCallRecord {
   call_id: string;
   tool: string;
   target?: string;
+  process_id?: string;
   started_at: string;
   finished_at?: string;
   duration_ms?: number;

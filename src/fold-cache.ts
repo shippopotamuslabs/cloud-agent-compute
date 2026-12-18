@@ -167,6 +167,7 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
         if (typeof p.duration_ms === "number") rec.duration_ms = p.duration_ms;
         if (typeof p.exit_status === "number" || typeof p.exit_status === "string") rec.exit_status = p.exit_status;
         if (typeof p.error === "string") rec.error = p.error;
+        if (typeof p.process_id === "string" && p.process_id) rec.process_id = p.process_id;
         acc.toolCalls.set(p.call_id, rec);
       }
       break;

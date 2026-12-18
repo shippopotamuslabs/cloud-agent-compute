@@ -5,7 +5,7 @@ import { Sidebar } from "./components/Sidebar.js";
 import { QuickJumpModal } from "./components/QuickJumpModal.js";
 import { ToastHost } from "./components/ToastHost.js";
 import { api } from "./api.js";
-import { DashboardActionsContext, NowContext } from "./context.js";
+import { DashboardActionsContext, NowProvider } from "./context.js";
 import { AccountPage } from "./pages/AccountPage.js";
 import { AdminPage } from "./pages/AdminPage.js";
 import { EnvironmentDetailPage } from "./pages/EnvironmentDetailPage.js";
@@ -70,7 +70,7 @@ export function App({ hashMode = false }: AppProps) {
     search: typeof location !== "undefined" && typeof location.search === "string" ? location.search : "",
   }));
   const [refreshTick, setRefreshTick] = useState(0);
-  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [detailRefreshTick, setDetailRefreshTick] = useState(0);
   const [themePref, setThemePref] = useState<ThemePref>(() => readThemePref());
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
     readSidebarCollapsed(),
@@ -91,12 +91,13 @@ export function App({ hashMode = false }: AppProps) {
   const toastTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const draftNotesRef = useRef<Map<string, string>>(new Map());
   const toolFilterRef = useRef<Map<string, ToolCallFilterState>>(new Map());
-  const eventLogOpenRef = useRef<Map<string, boolean>>(new Map());
 
   const route = useMemo(
     () => resolveDashboardRoute(urlState.pathname) || { page: "sessions" as const, sessionId: null },
     [urlState.pathname],
   );
+  const routedSessionIdRef = useRef<string | null>(null);
+  routedSessionIdRef.current = route.sessionId ?? null;
 
   useEffect(() => {
     applyThemeToRoot(themePref);
@@ -169,6 +170,7 @@ export function App({ hashMode = false }: AppProps) {
 
   const triggerRefresh = useCallback(() => {
     setRefreshTick((t) => t + 1);
+    setDetailRefreshTick((t) => t + 1);
   }, []);
 
   const navigate = useCallback((href: string) => {
@@ -265,13 +267,6 @@ export function App({ hashMode = false }: AppProps) {
   }, [navigate]);
 
   useEffect(() => {
-    const interval = setInterval(() => {
-      setNowTick(Date.now());
-    }, 60_000);
-    return () => clearInterval(interval);
-  }, []);
-
-  useEffect(() => {
     if (typeof EventSource === "undefined") return;
     const es = new EventSource("/api/events");
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -287,11 +282,28 @@ export function App({ hashMode = false }: AppProps) {
           : "Disconnected",
       );
     };
-    es.onmessage = () => {
+    let pendingSessionId: string | null = null;
+    es.onmessage = (e: MessageEvent) => {
       if (refreshTimer) return;
+      let parsedSessionId: string | null = null;
+      try {
+        const parsed: unknown = JSON.parse(String(e.data ?? ""));
+        if (parsed && typeof parsed === "object") {
+          const sid = (parsed as Record<string, unknown>).session_id;
+          if (typeof sid === "string" && sid) parsedSessionId = sid;
+        }
+      } catch {
+        parsedSessionId = null;
+      }
+      pendingSessionId = parsedSessionId;
       refreshTimer = setTimeout(() => {
         refreshTimer = null;
+        const sid = pendingSessionId;
+        pendingSessionId = null;
         setRefreshTick((t) => t + 1);
+        if (sid && sid === routedSessionIdRef.current) {
+          setDetailRefreshTick((t) => t + 1);
+        }
       }, 150);
     };
     return () => {
@@ -321,7 +333,7 @@ export function App({ hashMode = false }: AppProps) {
 
   return (
     <DashboardActionsContext.Provider value={actions}>
-      <NowContext.Provider value={nowTick}>
+      <NowProvider>
         <a className="skip-link" href="#main">
           Skip to content
         </a>
@@ -344,10 +356,10 @@ export function App({ hashMode = false }: AppProps) {
           {route.page === "session_detail" && route.sessionId ? (
             <SessionDetailPage
               sessionId={route.sessionId}
-              refreshTick={refreshTick}
+              refreshTick={detailRefreshTick}
+              urlSearch={urlState.search}
               draftNotesMap={draftNotesRef.current}
               toolFilterMap={toolFilterRef.current}
-              eventLogOpenMap={eventLogOpenRef.current}
             />
           ) : route.page === "environment_detail" && route.envName ? (
             <EnvironmentDetailPage envName={route.envName} refreshTick={refreshTick} />
@@ -390,7 +402,7 @@ export function App({ hashMode = false }: AppProps) {
           onClose={() => setQuickJumpOpen(false)}
           accountKind={account?.kind ?? null}
         />
-      </NowContext.Provider>
+      </NowProvider>
     </DashboardActionsContext.Provider>
   );
 }

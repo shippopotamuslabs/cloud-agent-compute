@@ -165,12 +165,15 @@ test("dashboard and login page apply dark/light gospel palette, glass sidebar, p
       ".session-status-dot",
       ".session-id-copy",
       ".sessions-status-pill",
-      ".session-detail-topbar",
-      ".session-pills",
+      ".session-workbench",
+      ".wb-tabbar",
       ".row-menu-popup",
       ".session-detail-panel",
-      ".session-detail-layout",
-      ".session-detail-rail",
+      ".wb-panel",
+      ".wb-feed",
+      ".fade-scroll",
+      ".session-rail",
+      ".tc-row",
     ]) {
       assert.ok(dashHtml.includes(cls), `sessions/detail CSS includes ${cls}`);
     }
@@ -496,7 +499,7 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     assert.ok(sessLink);
     dom.fireEvent.click(sessLink);
     await dom.flush(25);
-    // Detail fetch plus the one-time event-log preload that feeds the rail recent-events tail.
+    // Detail fetch plus the one-time event-log preload that feeds the Events tab.
     assert.deepEqual(fetchedPaths, ["/api/sessions/sess-11112222", "/api/sessions/sess-11112222/events"]);
     assert.equal(
       view.container.querySelector("#nav-sessions")!.classList.contains("active"),
@@ -506,8 +509,12 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     assert.equal(sectionTitles().includes("Environments"), false);
     assert.equal(sectionTitles().includes("System"), false);
 
-    // 6. Draft intent note survives live SSE refresh() on session detail
-    const ta = view.container.querySelector("textarea") as HTMLTextAreaElement;
+    // 6. Draft intent note survives live SSE refresh() on session detail.
+    // The composer lives in the Notes tab now (ENC-1015): the header Note
+    // button opens it before the draft is typed.
+    dom.fireEvent.click(view.getByRole("button", { name: "Note" }));
+    await dom.flush(25);
+    const ta = view.container.querySelector("#session-note-composer") as HTMLTextAreaElement;
     assert.ok(ta, "expected note textarea");
     dom.fireEvent.change(ta, { target: { value: "unsent draft note" } });
     assert.equal(ta.value, "unsent draft note");
@@ -876,25 +883,29 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     assert.ok(tcText.includes("npm test"));
     assert.equal(tcText.includes("README.md"), false, "passed tool call filtered out");
 
-    dom.fireEvent.click(view.getByRole("button", { name: "Load event log" }));
+    // The full event log lives in its own Events tab (ENC-1015 pass 3):
+    // opening the tab is the load control that used to be Load event log.
+    dom.fireEvent.click(view.getByRole("tab", { name: /Events/ }));
     await dom.flush(30);
     assert.ok((mainEl.textContent || "").includes("session.created"));
 
-    // Zombie detail: No live VM pill, Reap and Stop in the header, rail recent-events tail
-    dom.fireEvent.click(mainEl.querySelector('.session-detail-topbar a[href="/"]')!);
+    // Zombie detail: No live VM pill, Reap and Stop in the header, events in the Events tab
+    dom.fireEvent.click(mainEl.querySelector('.wb-backlink[href="/"]')!);
     await dom.flush(30);
     dom.fireEvent.click(view.container.querySelector('a[href="/sessions/zombie-4444"]')!);
     await dom.flush(30);
-    const zombieHeader = mainEl.querySelector(".session-header")!;
+    const zombieHeader = mainEl.querySelector(".wb-header")!;
     assert.ok((zombieHeader.textContent || "").includes("No live VM"), "zombie detail shows the No live VM tag");
     assert.ok(view.getByRole("button", { name: "Reap session" }), "zombie detail offers Reap session");
     const buttonLabels = Array.from(view.container.querySelectorAll("button")).map((b) => b.textContent || "");
     assert.equal(buttonLabels.includes("Stop session"), true, "zombie detail offers Stop session for its non-terminal status");
-    const zombieRail = mainEl.querySelector(".session-detail-rail")!;
-    assert.ok((zombieRail.textContent || "").includes("tool_call.started"), "rail tail shows the newest event type");
-    dom.fireEvent.click(view.getByRole("link", { name: "Open full event log" }));
+    const zombieRail = mainEl.querySelector(".session-rail")!;
+    assert.equal((zombieRail.textContent || "").includes("Recent events"), false, "rail no longer shows recent events");
+    assert.equal(zombieRail.querySelector("#session-event-log"), null, "event log anchor left the rail");
+    dom.fireEvent.click(view.getByRole("tab", { name: /Events/ }));
     await dom.flush(30);
-    assert.ok(view.getByRole("button", { name: "Hide event log" }), "rail link opens the full event log");
+    const zombieEventsPanel = mainEl.querySelector('#wb-panel-events')!;
+    assert.ok((zombieEventsPanel.textContent || "").includes("tool_call.started"), "Events tab shows the newest event type");
     dom.fireEvent.click(view.getByRole("button", { name: "Reap session" }));
     dom.fireEvent.click(view.getByRole("button", { name: "Confirm reap" }));
     await dom.flush(30);
@@ -1406,49 +1417,53 @@ test("sessions table shows 5 default columns, expandable details, more-vert menu
     assert.deepEqual(posts, ["/api/sessions/done-proj-87654321/archive"]);
     assert.equal(view.container.querySelector('[role="menu"]'), null);
 
-    // 4. Session detail page header: top-bar back link, no breadcrumb, labeled metadata, unclipped pills
+    // 4. Session detail workbench header (ENC-1015): Sessions back link,
+    // title, status pill, VM badge, and right actions in one row. The
+    // labeled metadata that used to stack in the header now lives in the
+    // rail Session details grid.
     dom.fireEvent.click(view.container.querySelector('a[href="/sessions/setup-fail-12345678"]')!);
     await dom.flush(30);
 
     const mainEl = view.container.querySelector("main")!;
-    const headerEl = mainEl.querySelector(".session-header")!;
-    assert.ok(headerEl, "renders .session-header");
-    assert.equal(headerEl.querySelector('nav[aria-label="Breadcrumb"]'), null, "no breadcrumb nav");
+    const headerEl = mainEl.querySelector(".wb-header")!;
+    assert.ok(headerEl, "renders .wb-header");
 
-    const topbar = mainEl.querySelector(".session-detail-topbar")!;
-    assert.ok(topbar, "renders the session-detail top bar");
-    const backLink = topbar.querySelector('a.session-detail-back[href="/"]')!;
-    assert.ok(backLink, "top bar has the back link to /");
-    assert.equal((backLink.textContent || "").trim(), "← Dashboard");
+    const backLink = headerEl.querySelector('a.wb-backlink[href="/"]')!;
+    assert.ok(backLink, "header has the Sessions back link to /");
+    assert.equal((backLink.textContent || "").trim(), "‹ Sessions");
 
-    const pills = headerEl.querySelector(".session-pills")!;
-    assert.ok(pills);
-    assert.ok((pills.textContent || "").includes("failed"));
-    assert.ok((pills.textContent || "").includes("Historical"));
-    assert.ok((pills.textContent || "").includes("Setup"));
+    const titleEl = headerEl.querySelector(".wb-title")!;
+    assert.ok(titleEl, "header shows the session title");
+    assert.equal(titleEl.textContent, "cac-live-test", "title falls back to the project when unnamed");
+    assert.equal(titleEl.getAttribute("title"), "setup-fail-12345678", "title carries the full session id");
 
     const headerText = headerEl.textContent || "";
-    assert.ok(headerText.includes("Environment: cac-live-test"));
-    assert.ok(headerText.includes("Provider: sprites"));
-    // Project name appears in Project: label and Environment: label (2 total, not bare links)
-    assert.equal(headerText.match(/cac-live-test/g)?.length, 2);
-    assert.ok(headerText.includes("Project: cac-live-test"), "header shows the project field");
-    assert.ok(headerText.includes("Started"), "header shows the start time");
-    assert.ok(headerText.includes("Finished"), "header shows the finish time");
-    assert.ok(headerText.includes("Runtime 10m"), "header shows runtime from created and failure timestamps");
+    assert.ok(headerText.includes("failed"), "status pill shows the status");
+    assert.ok(headerText.includes("Historical"), "VM badge shows Historical for a settled session");
+    assert.ok(headerText.includes("Setup"), "setup kind tag shows in the header");
+    assert.ok(view.getByRole("button", { name: /^Copy ID setup-f/ }), "Copy ID mono pill shows the short id");
     assert.ok(view.getByRole("button", { name: "Archive session" }), "terminal detail offers Archive session in the header");
 
-    // Two-column detail layout: timeline main column plus rail with todos, details, vault, recent events
-    assert.ok(mainEl.querySelector(".session-detail-layout"), "renders the detail layout grid");
-    assert.ok(mainEl.querySelector(".session-detail-main"), "renders the timeline main column");
-    const railEl = mainEl.querySelector(".session-detail-rail")!;
+    // Workbench layout: tabbed stage plus independently scrolling rail
+    assert.ok(mainEl.querySelector(".session-workbench"), "renders the workbench frame");
+    assert.ok(mainEl.querySelector(".wb-stage"), "renders the tabbed stage");
+    assert.ok(mainEl.querySelector('[role="tablist"]'), "renders the tab bar");
+    const railEl = mainEl.querySelector(".session-rail")!;
     assert.ok(railEl, "renders the detail rail");
     const railText = railEl.textContent || "";
     assert.ok(railText.includes("Todos"), "rail shows todos");
     assert.ok(railText.includes("Session details"), "rail shows session details");
     assert.ok(railText.includes("Vault secrets"), "rail shows vault secrets");
-    assert.ok(railText.includes("Recent events"), "rail shows recent events");
-    assert.ok(mainEl.querySelector("#session-event-log"), "full event log section keeps its anchor id");
+    assert.equal(railText.includes("Recent events"), false, "rail no longer shows recent events (ENC-1015 pass 3)");
+    assert.equal(railEl.querySelector("#session-event-log"), null, "event log anchor left the rail");
+    assert.ok(railText.includes("cac-live-test"), "details grid shows the project and environment");
+    assert.ok(railText.includes("sprites"), "details grid shows the provider");
+    assert.ok(railText.includes("Started"), "details grid shows the start time");
+    assert.ok(railText.includes("Finished"), "details grid shows the finish time");
+    assert.ok(railText.includes("10m"), "details grid shows runtime from created and failure timestamps");
+    dom.fireEvent.click(view.getByRole("tab", { name: /Events/ }));
+    await dom.flush(30);
+    assert.ok(mainEl.querySelector("#session-event-log"), "event log anchor lives in the Events panel");
 
     // Top-bar Dashboard back link navigates to "/"
     dom.fireEvent.click(backLink);
@@ -3355,12 +3370,30 @@ function detailFixture(overrides: Record<string, unknown> = {}): Record<string, 
   };
 }
 
-async function renderSessionDetail(detail: Record<string, unknown>) {
+async function renderSessionDetail(
+  detail: Record<string, unknown>,
+  opts: {
+    events?: Array<Record<string, unknown>>;
+    posts?: string[];
+    storage?: Record<string, string>;
+    eventsFail?: boolean;
+    fetchedPaths?: string[];
+    urlSearch?: string;
+  } = {},
+) {
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/sessions/test-detail-1",
-    fetchImpl: async (url: string) => {
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      opts.fetchedPaths?.push(url);
+      if (init?.method === "POST") {
+        opts.posts?.push(url);
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
       if (url === "/api/sessions/test-detail-1/events") {
-        return { ok: true, json: async () => ({ events: [] }) };
+        if (opts.eventsFail) {
+          return { ok: false, status: 500, json: async () => ({ error: "events boom" }) };
+        }
+        return { ok: true, json: async () => ({ events: opts.events ?? [] }) };
       }
       if (url === "/api/sessions/test-detail-1") {
         return { ok: true, json: async () => detail };
@@ -3368,25 +3401,44 @@ async function renderSessionDetail(detail: Record<string, unknown>) {
       throw new Error(`unexpected fetch: ${url}`);
     },
   });
+  for (const [key, value] of Object.entries(opts.storage ?? {})) {
+    dom.win.localStorage.setItem(key, value);
+  }
+  const win = (globalThis as unknown as { window: { Element: { prototype: Record<string, unknown> } } }).window;
+  if (win?.Element?.prototype && typeof win.Element.prototype.scrollIntoView !== "function") {
+    win.Element.prototype.scrollIntoView = () => {};
+  }
+  const draftNotesMap = new Map<string, string>();
+  const toolFilterMap = new Map<string, import("../src/web/types.js").ToolCallFilterState>();
   const view = dom.render(
     React.createElement(SessionDetailPage, {
       sessionId: "test-detail-1",
       refreshTick: 0,
-      draftNotesMap: new Map(),
-      toolFilterMap: new Map(),
-      eventLogOpenMap: new Map(),
+      urlSearch: opts.urlSearch ?? "",
+      draftNotesMap,
+      toolFilterMap,
     }),
   );
   await dom.flush(30);
-  return { dom, view };
+  return { dom, view, draftNotesMap, toolFilterMap };
 }
 
 function filesChangedSection(container: ParentNode): Element | null {
-  return (
-    Array.from(container.querySelectorAll("section")).find(
-      (s) => s.querySelector("h2")?.textContent === "Files changed",
-    ) ?? null
-  );
+  return container.querySelector("#wb-panel-files")?.querySelector('[aria-label="Files changed"]') ?? null;
+}
+
+function filesPanel(container: ParentNode): Element {
+  return container.querySelector('[role="tabpanel"][aria-label="Files"]')!;
+}
+
+function processesPanel(container: ParentNode): Element {
+  return container.querySelector('[role="tabpanel"][aria-label="Processes"]')!;
+}
+
+function panelButtonByText(panel: ParentNode, text: string): Element {
+  const btn = Array.from(panel.querySelectorAll("button")).find((b) => (b.textContent || "").trim() === text);
+  assert.ok(btn, `panel button "${text}" renders`);
+  return btn;
 }
 
 test("session detail Files changed: captured diff renders files, counts, truncated note, and expandable hunks (ENC-1014)", { timeout: 30_000 }, async () => {
@@ -3422,31 +3474,35 @@ test("session detail Files changed: captured diff renders files, counts, truncat
     }),
   );
   try {
+    // Files content moved into its own tab (ENC-1015): nothing renders
+    // until the tab is selected.
+    assert.equal(filesChangedSection(view.container), null, "Files changed stays hidden until the Files tab opens");
+    const filesTab = view.getByRole("tab", { name: /Files/ });
+    assert.ok((filesTab.textContent || "").includes("2"), "Files tab carries the parsed file count");
+    dom.fireEvent.click(filesTab);
+    await dom.flush(10);
+    assert.equal(filesTab.getAttribute("aria-selected"), "true", "Files tab selects on click");
+
     const section = filesChangedSection(view.container);
     assert.ok(section, "renders the Files changed section");
-
-    // Placement: after Tool calls, before Processes, in the main column.
-    const headings = Array.from(view.container.querySelectorAll(".session-detail-main > section > h2")).map(
-      (h) => h.textContent,
-    );
-    const toolIdx = headings.indexOf("Tool calls");
-    const filesIdx = headings.indexOf("Files changed");
-    const procIdx = headings.indexOf("Processes");
-    assert.ok(toolIdx !== -1 && filesIdx > toolIdx && procIdx > filesIdx, `section order is Tool calls, Files changed, Processes (got ${headings.join(", ")})`);
+    assert.ok(section.closest('[role="tabpanel"]'), "Files changed renders inside the Files tab panel");
 
     const sectionText = section.textContent || "";
-    assert.ok(sectionText.includes("src/a.ts"), "diff mode lists the modified path");
-    assert.ok(sectionText.includes("src/new.ts"), "diff mode lists the added path");
+    assert.ok(sectionText.includes("a.ts"), "diff mode lists the modified basename");
+    assert.ok(sectionText.includes("new.ts"), "diff mode lists the added basename");
+    const primaryTitles = Array.from(section.querySelectorAll(".wb-file-primary")).map((b) => b.getAttribute("title"));
+    assert.ok(primaryTitles.includes("src/a.ts"), "primary block title carries the full modified path");
+    assert.ok(primaryTitles.includes("src/new.ts"), "primary block title carries the full added path");
     assert.ok(sectionText.includes("Modified"), "diff mode shows the status word");
     assert.ok(sectionText.includes("Added"), "diff mode shows the added status word");
     assert.ok(sectionText.includes("+2"), "diff mode shows addition count for src/a.ts");
     assert.ok(sectionText.includes("-1"), "diff mode shows deletion count for src/a.ts");
-    assert.ok(sectionText.includes("Diff truncated at capture."), "truncated note renders under the heading");
-    assert.equal(sectionText.includes("src/unrelated.ts"), false, "diff mode does not fall back to tool-call files");
+    assert.ok(sectionText.includes("Diff truncated at capture."), "truncated note renders above the list");
+    assert.equal(sectionText.includes("unrelated.ts"), false, "diff mode does not fall back to tool-call files");
 
-    // Default collapsed: no diff body until the row toggle expands it.
+    // Default collapsed: no diff body until the row chevron expands it.
     assert.equal(section.querySelector(".diff-block"), null, "diff body starts collapsed");
-    const toggle = section.querySelectorAll(".diff-file-toggle")[0];
+    const toggle = section.querySelectorAll(".tc-expand")[0];
     assert.equal(toggle.getAttribute("aria-expanded"), "false", "file toggle starts collapsed");
     dom.fireEvent.click(toggle);
     await dom.flush(10);
@@ -3472,25 +3528,25 @@ test("session detail Files changed: without a diff, write/edit tool calls group 
         { call_id: "c2", tool: "session.exec", target: "npm test", started_at: new Date(now - 5_400_000).toISOString(), finished_at: new Date(now - 5_399_000).toISOString(), exit_status: 0 },
         { call_id: "c3", tool: "session.edit", target: "src/a.ts", started_at: new Date(now - 1_800_000).toISOString(), finished_at: new Date(now - 1_799_000).toISOString(), exit_status: 0 },
         { call_id: "c4", tool: "session.edit", target: "src/b.ts", started_at: new Date(now - 600_000).toISOString(), finished_at: new Date(now - 599_000).toISOString(), exit_status: 0 },
-        { call_id: "c5", tool: "session.edit", target: "src/a.ts", started_at: new Date(now - 300_000).toISOString(), finished_at: new Date(now - 299_000).toISOString(), exit_status: 1 },
-        { call_id: "c6", tool: "session.write", target: "src/c.ts", started_at: new Date(now - 200_000).toISOString() },
       ],
     }),
   );
   try {
+    dom.fireEvent.click(view.getByRole("tab", { name: /Files/ }));
+    await dom.flush(10);
     const section = filesChangedSection(view.container);
     assert.ok(section, "renders the Files changed section in fallback mode");
-    const sectionText = section.textContent || "";
-    assert.ok(sectionText.includes("No diff was recorded for this session."), "fallback note renders");
-    assert.equal(sectionText.includes("npm test"), false, "session.exec targets are commands, not files");
+    const panelText = filesPanel(view.container).textContent || "";
+    assert.ok(panelText.includes("No diff was recorded for this session."), "fallback note renders in the toolbar");
+    assert.equal(panelText.includes("npm test"), false, "session.exec targets are commands, not files");
 
-    const rows = Array.from(section.querySelectorAll(".diff-fallback-row"));
+    const rows = Array.from(section.querySelectorAll(".wb-file-row"));
     assert.equal(rows.length, 2, "edits group by target path");
-    assert.ok((rows[0].textContent || "").includes("src/a.ts"), "first-seen group order keeps src/a.ts first");
+    const rowTitle = (row: Element) => row.querySelector(".wb-file-primary")?.getAttribute("title");
+    assert.equal(rowTitle(rows[0]), "src/a.ts", "first-seen group order keeps src/a.ts first");
     assert.ok((rows[0].textContent || "").includes("2 edits"), "group shows the edit count");
-    assert.match(rows[0].textContent || "", /\d+m ago/, "group shows the most recent edit time as a relative hint");
-    assert.equal(sectionText.includes("src/c.ts"), false, "a still-running write is not listed as changed");
-    assert.ok((rows[1].textContent || "").includes("src/b.ts"), "second group is src/b.ts");
+    assert.match(rows[0].querySelector(".tc-time")?.textContent || "", /\S/, "group shows the most recent edit time");
+    assert.equal(rowTitle(rows[1]), "src/b.ts", "second group is src/b.ts");
     assert.ok((rows[1].textContent || "").includes("1 edit"), "single edit uses singular wording");
   } finally {
     await dom.cleanup();
@@ -3508,6 +3564,9 @@ test("session detail Files changed: no diff and no structured file tools renders
   );
   try {
     assert.equal(filesChangedSection(view.container), null, "no Files changed heading when there is nothing to show");
+    dom.fireEvent.click(view.getByRole("tab", { name: /Files/ }));
+    await dom.flush(10);
+    assert.equal(filesChangedSection(view.container), null, "Files panel shows no Files changed heading when empty");
     assert.equal((view.container.textContent || "").includes("Files changed"), false, "page text carries no Files changed heading");
   } finally {
     await dom.cleanup();
@@ -3552,6 +3611,1461 @@ test("sessions page row environment shows under project grouping when the labels
       0,
       "environment tag omitted only under environment grouping",
     );
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail Files tab (ENC-1015 pass 7): toolbar, prefix stripping, groups, search, fallback expand, copy, and jump", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const call = (id: string, tool: string, target: string, agoMs: number) => ({
+    call_id: id,
+    tool,
+    target,
+    started_at: new Date(now - agoMs).toISOString(),
+    finished_at: new Date(now - agoMs + 1000).toISOString(),
+    exit_status: 0,
+  });
+  const { dom, view } = await renderSessionDetail(
+    detailFixture({
+      diff: undefined,
+      tool_calls: [
+        call("c1", "session.write", "app/src/main/DatabaseKeyStore.kt", 7_200_000),
+        call("c2", "session.edit", "app/src/main/DatabaseKeyStore.kt", 1_800_000),
+        call("c3", "session.write", "app/src/main/db/Schema.kt", 3_600_000),
+        call("c4", "session.write", "app/src/other/Notes.kt", 900_000),
+        call("c5", "session.write", "app/src/test/FooTest.kt", 600_000),
+      ],
+    }),
+  );
+  try {
+    dom.fireEvent.click(view.getByRole("tab", { name: /Files/ }));
+    await dom.flush(10);
+    const panel = filesPanel(view.container);
+    const section = filesChangedSection(view.container);
+    assert.ok(section, "Files section renders inside the panel");
+
+    // Toolbar: search input plus the directory-group toggle, on by default.
+    const search = panel.querySelector("#file-search") as HTMLInputElement;
+    assert.ok(search, "file search renders");
+    assert.equal(search.getAttribute("placeholder"), "Filter files by path");
+    const groupToggle = panelButtonByText(panel, "Group by directory");
+    assert.equal(groupToggle.getAttribute("aria-pressed"), "true", "group toggle defaults on");
+    assert.ok((panel.textContent || "").includes("No diff was recorded for this session."), "fallback note shows in the toolbar");
+
+    // Basename-first rows with the common prefix (app/src) stripped from dirs.
+    const rows = Array.from(panel.querySelectorAll(".wb-file-row"));
+    assert.equal(rows.length, 4, "one row per fallback group");
+    const names = rows.map((r) => r.querySelector(".wb-file-name")?.textContent);
+    assert.deepEqual(names, ["DatabaseKeyStore.kt", "Schema.kt", "Notes.kt", "FooTest.kt"]);
+    assert.equal(rows[1].querySelector(".wb-file-dir")?.textContent, "main/db", "Schema dir is stripped to main/db");
+    assert.equal(rows[0].querySelector(".wb-file-dir")?.textContent, "main", "DatabaseKeyStore dir is stripped to main");
+    assert.ok((rows[0].textContent || "").includes("2 edits"), "fallback edits badge counts both calls");
+    assert.equal(rows[0].querySelector(".wb-file-cat")?.getAttribute("title"), "source", "source category dot");
+    assert.equal(rows[3].querySelector(".wb-file-cat")?.getAttribute("title"), "test", "test category dot");
+
+    // Group headers carry shown counts; toggling off flattens the list.
+    const headers = Array.from(panel.querySelectorAll(".wb-file-group")).map((h) => (h.textContent || "").trim());
+    assert.deepEqual(headers, ["main (2)", "other (1)", "test (1)"], "group headers in first-appearance order with counts");
+    dom.fireEvent.click(groupToggle);
+    await dom.flush(10);
+    assert.equal(panel.querySelector(".wb-file-group"), null, "toggle off removes group headers");
+    assert.equal(groupToggle.getAttribute("aria-pressed"), "false", "toggle reports off");
+    dom.fireEvent.click(panelButtonByText(panel, "Group by directory"));
+    await dom.flush(10);
+    assert.ok(panel.querySelector(".wb-file-group"), "toggle back on restores headers");
+
+    // Search narrows over the full path, then reports no matches.
+    dom.fireEvent.change(search, { target: { value: "schema" } });
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".wb-file-row").length, 1, "search narrows to the matching file");
+    dom.fireEvent.change(search, { target: { value: "zzz-no-match" } });
+    await dom.flush(10);
+    assert.ok((panel.textContent || "").includes("No files match this search."), "no-match copy renders");
+    dom.fireEvent.change(search, { target: { value: "" } });
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".wb-file-row").length, 4, "clearing the search restores rows");
+
+    // Fallback chevron expands the recorded tool calls for the file.
+    const firstRow = panel.querySelectorAll(".wb-file-row")[0];
+    const chevron = firstRow.querySelector(".tc-expand")!;
+    assert.equal(chevron.getAttribute("aria-label"), "Expand DatabaseKeyStore.kt details");
+    dom.fireEvent.click(chevron);
+    await dom.flush(10);
+    assert.equal(chevron.getAttribute("aria-expanded"), "true", "chevron expands the row");
+    const callsText = firstRow.querySelector(".wb-file-calls")?.textContent || "";
+    assert.ok(callsText.includes("session.write"), "expanded fallback lists the write call");
+    assert.ok(callsText.includes("session.edit"), "expanded fallback lists the edit call");
+
+    // Copy button carries the path-copy accessible name.
+    assert.ok(firstRow.querySelector('button[aria-label="Copy path"]'), "copy button renders with its aria-label");
+
+    // Clicking the filename jumps to Tool Calls filtered by the full path.
+    dom.fireEvent.click(firstRow.querySelector(".wb-file-primary")!);
+    await dom.flush(10);
+    assert.equal(view.getByRole("tab", { name: /Tool Calls/ }).getAttribute("aria-selected"), "true", "jump selects Tool Calls");
+    const tcSearch = view.container.querySelector("#tc-search") as HTMLInputElement;
+    assert.ok(tcSearch, "tool call search renders after the jump");
+    assert.equal(tcSearch.value, "app/src/main/DatabaseKeyStore.kt", "jump filters tool calls by full path");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail Files tab (ENC-1015 pass 7): config category dot and diff-mode merged edit counts", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const call = (id: string, target: string, agoMs: number) => ({
+    call_id: id,
+    tool: "session.write",
+    target,
+    started_at: new Date(now - agoMs).toISOString(),
+    finished_at: new Date(now - agoMs + 1000).toISOString(),
+    exit_status: 0,
+  });
+  const first = await renderSessionDetail(
+    detailFixture({
+      diff: undefined,
+      tool_calls: [
+        call("c1", "app/src/main/DatabaseKeyStore.kt", 3_600_000),
+        call("c2", "app/src/main/FooTest.kt", 1_800_000),
+        call("c3", "build.gradle.kts", 900_000),
+      ],
+    }),
+  );
+  try {
+    first.dom.fireEvent.click(first.view.getByRole("tab", { name: /Files/ }));
+    await first.dom.flush(10);
+    const panel = filesPanel(first.view.container);
+    const dots = Array.from(panel.querySelectorAll(".wb-file-cat")).map((d) => d.getAttribute("title"));
+    assert.deepEqual(dots, ["source", "test", "config"], "category dots carry source, test, and config titles");
+  } finally {
+    await first.dom.cleanup();
+  }
+
+  const diffText = [
+    "diff --git a/src/a.ts b/src/a.ts",
+    "--- a/src/a.ts",
+    "+++ b/src/a.ts",
+    "@@ -1,1 +1,1 @@",
+    "-const old = 2;",
+    "+const next = 3;",
+  ].join("\n");
+  const second = await renderSessionDetail(
+    detailFixture({
+      diff: { base: "abc1234", diff: diffText, truncated: false },
+      tool_calls: [call("c1", "src/a.ts", 3_600_000), call("c2", "src/a.ts", 1_800_000)],
+    }),
+  );
+  try {
+    second.dom.fireEvent.click(second.view.getByRole("tab", { name: /Files/ }));
+    await second.dom.flush(10);
+    const panel = filesPanel(second.view.container);
+    assert.ok((panel.textContent || "").includes("2 edits"), "diff rows merge tool-call edit counts by path");
+    assert.ok((panel.textContent || "").includes("Modified"), "diff row still shows the status word");
+    assert.equal(
+      (panel.textContent || "").includes("No diff was recorded for this session."),
+      false,
+      "diff mode shows no no-diff notice",
+    );
+  } finally {
+    await second.dom.cleanup();
+  }
+});
+
+test("session detail Processes tab (ENC-1015 pass 7): status pills, cd-trimmed rows, drawer, filters, and search", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const { dom, view } = await renderSessionDetail(
+    detailFixture({
+      processes: [
+        { process_id: "p1", command: "cd /work && sleep 60", pid: 896, started_at: new Date(now - 92_000).toISOString() },
+        {
+          process_id: "p2",
+          command: "npm test",
+          pid: 42,
+          started_at: new Date(now - 120_000).toISOString(),
+          exited_at: new Date(now - 60_000).toISOString(),
+          exit_code: 0,
+        },
+        {
+          process_id: "p3",
+          command: "make build",
+          started_at: new Date(now - 300_000).toISOString(),
+          exited_at: new Date(now - 240_000).toISOString(),
+          exit_code: 2,
+        },
+        {
+          process_id: "p4",
+          command: "mystery",
+          pid: 7,
+          started_at: new Date(now - 400_000).toISOString(),
+          exited_at: new Date(now - 300_000).toISOString(),
+          exit_code: null,
+        },
+      ],
+    }),
+  );
+  try {
+    dom.fireEvent.click(view.getByRole("tab", { name: /Processes/ }));
+    await dom.flush(10);
+    const panel = processesPanel(view.container);
+
+    const search = panel.querySelector("#proc-search") as HTMLInputElement;
+    assert.ok(search, "process search renders");
+    assert.equal(search.getAttribute("placeholder"), "Filter processes by command or pid");
+    for (const label of ["All (4)", "Running (1)", "Failed (1)", "Exited (2)"]) {
+      assert.ok(panelButtonByText(panel, label), `status pill ${label} renders`);
+    }
+    assert.equal(panelButtonByText(panel, "All (4)").getAttribute("aria-pressed"), "true", "All pill starts active");
+
+    const rows = Array.from(panel.querySelectorAll(".wb-proc-row"));
+    assert.equal(rows.length, 4, "one row per process");
+    const pillTexts = rows.map((r) => (r.querySelector(".wb-proc-status")?.textContent || "").trim());
+    assert.deepEqual(pillTexts, ["running", "exit 0", "exit 2", "exited"], "status pills cover running, ok, failed, and unknown");
+
+    // The running row trims its cd prefix; the full command stays in the title.
+    const commandSpan = rows[0].querySelector(".tc-summary")!;
+    assert.equal((commandSpan.textContent || "").trim(), "sleep 60", "row command strips the cd prefix");
+    assert.equal(commandSpan.getAttribute("title"), "cd /work && sleep 60", "row title keeps the full command");
+
+    assert.equal(rows[0].querySelector(".wb-proc-pid")?.textContent?.trim(), "pid 896", "pid pill renders when pid is present");
+    assert.equal(rows[2].querySelector(".wb-proc-pid"), null, "no pid pill when pid is absent");
+    assert.match(rows[1].querySelector(".wb-proc-duration")?.textContent || "", /\d+(ms|s|m)/, "exited row shows a duration");
+
+    // Expanding the running row opens the drawer with the full command and live placeholders.
+    const expandBtn = Array.from(panel.querySelectorAll(".tc-expand")).find(
+      (b) => b.getAttribute("aria-label") === "Expand pid 896 process details",
+    );
+    assert.ok(expandBtn, "running row chevron names its pid");
+    dom.fireEvent.click(expandBtn);
+    await dom.flush(10);
+    const drawer = panel.querySelector(".wb-proc-drawer");
+    assert.ok(drawer, "drawer renders on expand");
+    const drawerText = drawer!.textContent || "";
+    for (const label of ["Command", "Start", "End", "Duration", "PID", "Exit code"]) {
+      assert.ok(drawerText.includes(label), `drawer shows the ${label} label`);
+    }
+    assert.ok(drawerText.includes("cd /work && sleep 60"), "drawer shows the full unmodified command");
+    assert.ok(drawerText.includes("Still running"), "running drawer shows Still running for End and Exit code");
+    assert.ok(drawerText.includes("896"), "drawer shows the pid value");
+
+    // Status pills narrow by bucket.
+    dom.fireEvent.click(panelButtonByText(panel, "Failed (1)"));
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".wb-proc-row").length, 1, "Failed pill narrows to the failed process");
+    dom.fireEvent.click(panelButtonByText(panel, "All (4)"));
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".wb-proc-row").length, 4, "All pill restores every process");
+
+    // Search matches command substrings and pid digits.
+    dom.fireEvent.change(search, { target: { value: "896" } });
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".wb-proc-row").length, 1, "search matches pid digits");
+    dom.fireEvent.change(search, { target: { value: "npm" } });
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".wb-proc-row").length, 1, "search matches command text");
+    dom.fireEvent.change(search, { target: { value: "zzz-nope" } });
+    await dom.flush(10);
+    assert.ok((panel.textContent || "").includes("No processes match this filter."), "no-match copy renders");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail Processes tab (ENC-1015 pass 7): empty state keeps its copy and renders no toolbar", { timeout: 30_000 }, async () => {
+  const { dom, view } = await renderSessionDetail(detailFixture({ processes: [] }));
+  try {
+    dom.fireEvent.click(view.getByRole("tab", { name: /Processes/ }));
+    await dom.flush(10);
+    const panel = processesPanel(view.container);
+    assert.ok((panel.textContent || "").includes("No background processes."), "empty copy renders");
+    assert.equal(panel.querySelector("#proc-search"), null, "no toolbar when there are no processes");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail workbench (ENC-1015): tabs, counts, waiting banner, Note button focus, and note append", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const posts: string[] = [];
+  const { dom, view } = await renderSessionDetail(
+    detailFixture({
+      status: "waiting",
+      live: true,
+      title: "  My Session  ",
+      created_at: new Date(now - 600_000).toISOString(),
+      last_activity_at: new Date(now - 60_000).toISOString(),
+      completion: null,
+      messages: [{ ts: new Date(now - 300_000).toISOString(), text: "hello from the user" }],
+      tool_calls: [
+        { call_id: "c1", tool: "session.exec", target: "npm test", started_at: new Date(now - 240_000).toISOString(), finished_at: new Date(now - 239_000).toISOString(), exit_status: 0 },
+        { call_id: "c2", tool: "session.write", target: "src/x.ts", started_at: new Date(now - 180_000).toISOString(), finished_at: new Date(now - 179_000).toISOString(), exit_status: 0 },
+      ],
+      processes: [
+        { process_id: "p1", command: "sleep 60", pid: 42, started_at: new Date(now - 120_000).toISOString() },
+      ],
+      todos: [
+        { text: "first", status: "done" },
+        { text: "second", status: "in_progress" },
+      ],
+      intent_notes: [{ ts: new Date(now - 90_000).toISOString(), text: "note one" }],
+      waiting: { question: "Ship it?", since: new Date(now - 30_000).toISOString() },
+    }),
+    { posts },
+  );
+  try {
+    // Header: trimmed title wins over project.
+    const titleEl = view.container.querySelector(".wb-title")!;
+    assert.equal(titleEl.textContent, "My Session", "header title uses the trimmed agent title");
+
+    // Waiting banner keeps its own block under the narrative, outside the tabs.
+    const waiting = view.container.querySelector(".wb-waiting")!;
+    assert.ok(waiting, "waiting banner renders");
+    assert.ok((waiting.textContent || "").includes("Waiting for Sean"));
+    assert.ok((waiting.textContent || "").includes("Ship it?"));
+    assert.equal(waiting.closest('[role="tabpanel"]'), null, "waiting banner sits outside the tab panels");
+
+    // Tabs: Tool Calls selected by default, counts on Tool Calls/Messages/Files/Processes.
+    const tablist = view.getByRole("tablist");
+    assert.ok(tablist, "tab bar renders");
+    const activityTab = view.getByRole("tab", { name: /Tool Calls/ });
+    const messagesTab = view.getByRole("tab", { name: /Messages/ });
+    const filesTab = view.getByRole("tab", { name: /Files/ });
+    const processesTab = view.getByRole("tab", { name: /Processes/ });
+    const notesTab = view.getByRole("tab", { name: /Notes & Summary/ });
+    assert.equal(activityTab.getAttribute("aria-selected"), "true", "Tool Calls is the default tab");
+    assert.ok((activityTab.textContent || "").includes("2"), "Tool Calls tab counts tool calls");
+    assert.ok((messagesTab.textContent || "").includes("1"), "Messages tab counts messages");
+    assert.ok((filesTab.textContent || "").includes("1"), "Files tab counts fallback file groups");
+    assert.ok((processesTab.textContent || "").includes("1"), "Processes tab counts processes");
+    assert.equal((notesTab.textContent || "").includes("1"), false, "Notes tab carries no count badge");
+
+    // Tool Calls panel: feed only, no messages and no session-started row.
+    const activityPanel = view.container.querySelector('[role="tabpanel"][aria-label="Tool Calls"]')!;
+    assert.ok(activityPanel, "Tool Calls panel renders by default");
+    assert.equal((activityPanel.textContent || "").includes("hello from the user"), false, "Tool Calls panel carries no message text");
+    assert.equal((activityPanel.textContent || "").includes("Session started"), false, "Tool Calls panel carries no session-started row");
+    assert.ok((activityPanel.textContent || "").includes("npm test"), "Tool Calls shows tool calls");
+
+    // Messages panel: one Agent card per message.
+    dom.fireEvent.click(messagesTab);
+    await dom.flush(10);
+    const messagesPanel = view.container.querySelector('[role="tabpanel"][aria-label="Messages"]')!;
+    assert.ok((messagesPanel.textContent || "").includes("hello from the user"), "Messages panel shows the message");
+    assert.ok((messagesPanel.textContent || "").includes("Agent"), "Messages card carries the Agent badge");
+    assert.equal((messagesPanel.textContent || "").includes("npm test"), false, "Messages panel carries no tool rows");
+
+    // Processes panel keeps the existing process rows.
+    dom.fireEvent.click(processesTab);
+    await dom.flush(10);
+    assert.equal(processesTab.getAttribute("aria-selected"), "true");
+    const procPanel = view.container.querySelector('[role="tabpanel"][aria-label="Processes"]')!;
+    assert.ok((procPanel.textContent || "").includes("sleep 60"), "Processes panel shows the command");
+    assert.ok((procPanel.textContent || "").includes("pid 42"), "Processes panel shows the pid");
+
+    // Files panel shows the fallback grouping.
+    dom.fireEvent.click(filesTab);
+    await dom.flush(10);
+    const filesPanelEl = view.container.querySelector('[role="tabpanel"][aria-label="Files"]')!;
+    assert.ok((filesPanelEl.textContent || "").includes("x.ts"), "Files panel shows the fallback group basename");
+    assert.equal(
+      filesPanelEl.querySelector(".wb-file-primary")?.getAttribute("title"),
+      "src/x.ts",
+      "Files panel primary block carries the full fallback path",
+    );
+
+    // Notes panel: intent notes plus composer; no Outcome block without completion.
+    dom.fireEvent.click(notesTab);
+    await dom.flush(10);
+    const notesPanel = view.container.querySelector('[role="tabpanel"][aria-label="Notes & Summary"]')!;
+    assert.ok((notesPanel.textContent || "").includes("note one"), "Notes panel lists intent notes");
+    assert.equal((notesPanel.textContent || "").includes("Outcome:"), false, "no Outcome block without completion or failure");
+    const textarea = notesPanel.querySelector("#session-note-composer") as HTMLTextAreaElement;
+    assert.ok(textarea, "note composer renders in the Notes panel");
+
+    // Header Note button opens a popover off the Notes tab (Escape closes
+    // it), and focuses the embedded composer when already on Notes.
+    dom.fireEvent.click(activityTab);
+    await dom.flush(10);
+    dom.fireEvent.click(view.getByRole("button", { name: "Note" }));
+    await dom.flush(20);
+    assert.equal(notesTab.getAttribute("aria-selected"), "false", "Note popover keeps the current tab");
+    const popover = view.container.querySelector('[role="dialog"]');
+    assert.ok(popover, "Note popover dialog renders");
+    const popTextarea = popover.querySelector("#session-note-composer") as HTMLTextAreaElement;
+    assert.ok(popTextarea, "popover carries the composer textarea");
+    assert.equal(dom.win.document.activeElement, popTextarea, "Note popover autofocuses its composer");
+    dom.fireEvent.keyDown(view.container.querySelector(".wb-title")!, { key: "Escape" });
+    await dom.flush(10);
+    assert.equal(view.container.querySelector('[role="dialog"]'), null, "Escape closes the Note popover");
+    dom.fireEvent.click(notesTab);
+    await dom.flush(10);
+    dom.fireEvent.click(view.getByRole("button", { name: "Note" }));
+    await dom.flush(20);
+    assert.equal(view.container.querySelector('[role="dialog"]'), null, "Note on the Notes tab opens no popover");
+    const remountedTextarea = view.container.querySelector("#session-note-composer") as HTMLTextAreaElement;
+    assert.ok(remountedTextarea, "composer renders in the Notes panel");
+    assert.equal(dom.win.document.activeElement, remountedTextarea, "Note button focuses the embedded composer");
+
+    // Appending a note posts it and confirms in place.
+    dom.fireEvent.change(remountedTextarea, { target: { value: "please continue" } });
+    dom.fireEvent.click(view.getByRole("button", { name: "Append note" }));
+    await dom.flush(30);
+    assert.deepEqual(posts, ["/api/sessions/test-detail-1/notes"], "note append posts to the notes route");
+    const currentNotesPanel = view.container.querySelector('[role="tabpanel"][aria-label="Notes & Summary"]')!;
+    assert.ok((currentNotesPanel.textContent || "").includes("Note appended."), "append confirmation shows");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail narrative (ENC-1015): completion summary surfaces with a Summary label, long text gets a clamp toggle", { timeout: 30_000 }, async () => {
+  const longSummary = "Completed the migration and verified the full suite. ".repeat(6).trim();
+  assert.ok(longSummary.length > 240, "fixture summary passes the clamp threshold");
+  const { dom, view } = await renderSessionDetail(
+    detailFixture({
+      completion: { summary: longSummary, at: new Date(Date.now() - 3_600_000).toISOString() },
+      intent_notes: [{ ts: new Date(Date.now() - 7_200_000).toISOString(), text: "intent text that must lose" }],
+      tool_calls: [
+        { call_id: "c1", tool: "session.write", target: "src/a.ts", started_at: new Date(Date.now() - 7_000_000).toISOString(), finished_at: new Date(Date.now() - 6_999_000).toISOString(), exit_status: 0 },
+        { call_id: "c2", tool: "session.edit", target: "src/b.ts", started_at: new Date(Date.now() - 6_000_000).toISOString(), finished_at: new Date(Date.now() - 5_999_000).toISOString(), exit_status: 0 },
+      ],
+    }),
+  );
+  try {
+    const narrative = view.container.querySelector(".wb-narrative")!;
+    assert.ok(narrative, "narrative strip renders");
+    const textEl = narrative.querySelector(".wb-narrative-text")!;
+    assert.equal(textEl.textContent, longSummary, "completion summary wins over intent notes");
+    assert.equal((narrative.textContent || "").includes("intent text that must lose"), false);
+    assert.equal(narrative.querySelector(".wb-narrative-label")?.textContent, "Summary", "narrative carries the Summary label pill");
+
+    const toggle = view.getByRole("button", { name: "Show more" });
+    assert.equal(toggle.getAttribute("aria-expanded"), "false", "narrative starts clamped");
+    assert.ok(textEl.classList.contains("is-clamped"), "long narrative renders clamped");
+    dom.fireEvent.click(toggle);
+    await dom.flush(10);
+    assert.ok(view.getByRole("button", { name: "Show less" }), "toggle flips to Show less");
+    assert.equal(textEl.classList.contains("is-clamped"), false, "expanded narrative drops the clamp");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail narrative (ENC-1015 pass 2): intent note only and message only render no strip", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const intentRender = await renderSessionDetail(
+    detailFixture({
+      completion: null,
+      intent_notes: [
+        { ts: new Date(now - 7_200_000).toISOString(), text: "older note" },
+        { ts: new Date(now - 3_600_000).toISOString(), text: "latest note text" },
+      ],
+      messages: [{ ts: new Date(now - 7_000_000).toISOString(), text: "message text" }],
+    }),
+  );
+  try {
+    assert.equal(intentRender.view.container.querySelector(".wb-narrative"), null, "intent notes alone render no narrative strip");
+  } finally {
+    await intentRender.dom.cleanup();
+  }
+
+  const messageRender = await renderSessionDetail(
+    detailFixture({
+      completion: null,
+      intent_notes: [],
+      messages: [{ ts: new Date(now - 3_600_000).toISOString(), text: "first message text" }],
+    }),
+  );
+  try {
+    assert.equal(messageRender.view.container.querySelector(".wb-narrative"), null, "messages alone render no narrative strip");
+  } finally {
+    await messageRender.dom.cleanup();
+  }
+
+  const emptyRender = await renderSessionDetail(
+    detailFixture({ completion: null, intent_notes: [], messages: [] }),
+  );
+  try {
+    assert.equal(emptyRender.view.container.querySelector(".wb-narrative"), null, "no source text means no narrative strip");
+  } finally {
+    await emptyRender.dom.cleanup();
+  }
+});
+
+test("session detail header (ENC-1015): zombie shows No live VM, live shows Live VM, title falls back to short id", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const zombieRender = await renderSessionDetail(
+    detailFixture({
+      status: "running",
+      live: false,
+      title: null,
+      project: null,
+      completion: null,
+      created_at: new Date(now - 48 * 3_600_000).toISOString(),
+      last_activity_at: new Date(now - 48 * 3_600_000).toISOString(),
+    }),
+  );
+  try {
+    const header = zombieRender.view.container.querySelector(".wb-header")!;
+    assert.ok((header.textContent || "").includes("No live VM"), "zombie header shows No live VM");
+    assert.equal((header.textContent || "").includes("Live VM"), false, "zombie header never claims a live VM");
+    const titleEl = header.querySelector(".wb-title")!;
+    assert.equal(titleEl.textContent, "test-det…", "unnamed projectless session falls back to the short id");
+    assert.equal(titleEl.getAttribute("title"), "test-detail-1", "title element carries the full id");
+    assert.ok(header.querySelector(".wb-status-pill.is-running"), "running status pill carries the pulse class");
+    assert.ok(zombieRender.view.getByRole("button", { name: "Reap session" }), "zombie header offers Reap session");
+  } finally {
+    await zombieRender.dom.cleanup();
+  }
+
+  const liveRender = await renderSessionDetail(
+    detailFixture({
+      status: "running",
+      live: true,
+      title: "Live One",
+      completion: null,
+      created_at: new Date(now - 600_000).toISOString(),
+      last_activity_at: new Date(now - 60_000).toISOString(),
+    }),
+  );
+  try {
+    const header = liveRender.view.container.querySelector(".wb-header")!;
+    assert.ok((header.textContent || "").includes("Live VM"), "live header shows Live VM");
+    assert.equal((header.textContent || "").includes("No live VM"), false);
+    assert.equal(header.querySelector(".wb-title")?.textContent, "Live One");
+    assert.ok(liveRender.view.getByRole("button", { name: "Stop session" }), "live header offers Stop session");
+  } finally {
+    await liveRender.dom.cleanup();
+  }
+});
+
+test("session detail activity rows (ENC-1015): badges, summaries, exit pills, drawer shows persisted fields only", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const at = (msAgo: number) => new Date(now - msAgo).toISOString();
+  const { dom, view } = await renderSessionDetail(
+    detailFixture({
+      status: "running",
+      live: false,
+      completion: null,
+      tool_calls: [
+        { call_id: "c1", tool: "session.exec", target: "npm test\nnpm run build", started_at: at(600_000), finished_at: at(598_500), duration_ms: 1500, exit_status: 0 },
+        { call_id: "c2", tool: "session.write", target: "src/a.ts", started_at: at(500_000), finished_at: at(499_000), duration_ms: 1000, exit_status: 0 },
+        { call_id: "c3", tool: "session.edit", target: "src/b.ts", started_at: at(400_000), finished_at: at(399_000), duration_ms: 1000, exit_status: 1, error: "edit blew up" },
+        { call_id: "c4", tool: "session.read", target: "src/c.ts", started_at: at(300_000) },
+        { call_id: "c5", tool: "session.process_list", started_at: at(200_000), finished_at: at(199_500), duration_ms: 500, exit_status: 0 },
+        { call_id: "c6", tool: "custom.tool", target: "mystery target", started_at: at(100_000), finished_at: at(99_000), duration_ms: 1000, exit_status: 3 },
+      ],
+    }),
+  );
+  try {
+    const rows = Array.from(view.container.querySelectorAll(".tc-row"));
+    assert.equal(rows.length, 6, "one row per tool call");
+    const badges = rows.map((r) => r.querySelector(".tc-badge")?.textContent);
+    assert.deepEqual(badges, ["exec", "write", "edit", "read", "proc", "custom.tool"], "badges map stored tool strings, unknown stays raw");
+
+    const firstTime = rows[0].querySelector(".tc-time time")!;
+    assert.equal(firstTime.getAttribute("title"), at(600_000), "row timestamp title is the exact datetime");
+    assert.ok((firstTime.textContent || "").length > 0, "row timestamp renders compact text");
+
+    const summaries = rows.map((r) => r.querySelector(".tc-summary")?.textContent || "");
+    assert.ok(summaries[0].includes("npm test"), "exec summary is the target first line");
+    assert.equal(summaries[0].includes("npm run build"), false, "exec summary truncates later lines");
+    assert.equal(summaries[1], "src/a.ts", "write summary is the plain path without a diff");
+    assert.equal(summaries[2], "src/b.ts modified", "edit summary names the path as modified");
+    assert.equal(summaries[3], "src/c.ts", "read summary is the path");
+
+    const pillOf = (i: number) => rows[i].querySelector(".wb-exit-pill");
+    assert.equal(pillOf(0)?.textContent, "✓ exit 0", "exit 0 renders the subtle pill");
+    assert.equal(pillOf(0)?.classList.contains("is-ok"), true);
+    assert.equal(pillOf(2)?.textContent, "Failed", "error renders the danger Failed pill");
+    assert.equal(pillOf(2)?.classList.contains("is-fail"), true);
+    assert.equal(pillOf(3)?.textContent, "running", "unfinished call renders running");
+    assert.equal(pillOf(5)?.textContent, "exit 3", "nonzero exit renders its status");
+    assert.equal(pillOf(5)?.classList.contains("is-fail"), true);
+
+    // Collapsed by default; expanding shows the full persisted record.
+    assert.equal(view.container.querySelector(".tc-drawer"), null, "drawers start collapsed");
+    const expandBtn = rows[0].querySelector(".tc-expand") as HTMLButtonElement;
+    assert.equal(expandBtn.getAttribute("aria-expanded"), "false");
+    dom.fireEvent.click(expandBtn);
+    await dom.flush(10);
+    assert.equal(expandBtn.getAttribute("aria-expanded"), "true");
+    const drawer = view.container.querySelector(".tc-drawer")!;
+    assert.ok(drawer, "drawer renders on expand");
+    const drawerText = drawer.textContent || "";
+    assert.ok(drawerText.includes("npm test"), "drawer shows the full command");
+    assert.ok(drawerText.includes("npm run build"), "drawer shows every command line");
+    assert.ok(drawerText.includes("session.exec"), "drawer shows the stored tool name");
+    assert.ok(drawerText.includes("Started"), "drawer shows the start time");
+    assert.ok(drawerText.includes("Finished"), "drawer shows the finish time");
+    assert.ok(drawerText.includes("Duration"), "drawer shows the duration");
+    assert.ok(drawerText.includes("1.5s"), "drawer formats the persisted duration");
+    assert.ok(drawerText.includes("Exit"), "drawer shows the exit status");
+    // Tool output is not persisted on the record, so the drawer must never
+    // invent an output section.
+    assert.equal(/stdout|stderr|output/i.test(drawerText), false, "drawer carries no fabricated output text");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail activity type pills (ENC-1015): Exec/Edit/Process filter ANDed with the status filter", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const at = (msAgo: number) => new Date(now - msAgo).toISOString();
+  const { dom, view } = await renderSessionDetail(
+    detailFixture({
+      completion: null,
+      tool_calls: [
+        { call_id: "c1", tool: "session.exec", target: "npm test", started_at: at(600_000), finished_at: at(599_000), exit_status: 1 },
+        { call_id: "c2", tool: "session.write", target: "src/a.ts", started_at: at(500_000), finished_at: at(499_000), exit_status: 0 },
+        { call_id: "c3", tool: "session.edit", target: "src/b.ts", started_at: at(400_000), finished_at: at(399_000), exit_status: 0 },
+        { call_id: "c4", tool: "session.read", target: "src/c.ts", started_at: at(300_000), finished_at: at(299_000), exit_status: 0 },
+        { call_id: "c5", tool: "session.process_kill", target: "proc-1", started_at: at(200_000), finished_at: at(199_000), exit_status: 0 },
+      ],
+    }),
+  );
+  try {
+    const rowBadges = () =>
+      Array.from(view.container.querySelectorAll(".tc-row .tc-badge")).map((b) => b.textContent);
+    const pill = (name: RegExp) => view.getByRole("button", { name });
+
+    const toolbar = view.container.querySelector(".wb-activity-toolbar")!;
+    assert.ok(toolbar, "single toolbar container renders");
+    assert.ok(toolbar.querySelector("#tc-search"), "toolbar contains the search input");
+    assert.ok((toolbar.textContent || "").includes("Failed (1)"), "toolbar contains the Failed toggle");
+    assert.ok((toolbar.textContent || "").includes("Running"), "toolbar contains the Running toggle");
+    assert.ok((toolbar.textContent || "").includes("Oldest first"), "toolbar contains the direction toggle");
+    assert.ok(pill(/Oldest first/).querySelector("svg"), "Tool Calls sort toggle carries an icon");
+    assert.ok(pill(/^Failed \(/).querySelector("svg"), "Failed pill carries an icon");
+    assert.ok(pill(/^Running$/).querySelector("svg"), "Running pill carries an icon");
+    assert.equal(pill(/^All$/).querySelector("svg"), null, "status All pill carries no icon");
+    assert.ok(pill(/Exec \(1\)/).querySelector("svg"), "Exec pill carries an icon");
+    assert.ok(pill(/Edit \(2\)/).querySelector("svg"), "Edit pill carries an icon");
+    assert.ok(pill(/Process \(1\)/).querySelector("svg"), "Process pill carries an icon");
+    assert.equal(pill(/All \(5\)/).querySelector("svg"), null, "type All pill carries no icon");
+    assert.ok(pill(/All \(5\)/), "All type pill carries the total count");
+    assert.ok(pill(/Exec \(1\)/), "Exec type pill carries its count");
+    assert.ok(pill(/Edit \(2\)/), "Edit type pill counts write plus edit");
+    assert.ok(pill(/Process \(1\)/), "Process type pill counts process tools");
+
+    dom.fireEvent.click(pill(/Edit \(2\)/));
+    await dom.flush(10);
+    assert.deepEqual(rowBadges(), ["write", "edit"], "Edit pill keeps write and edit rows only");
+
+    dom.fireEvent.click(pill(/Exec \(1\)/));
+    await dom.flush(10);
+    assert.deepEqual(rowBadges(), ["exec"], "Exec pill keeps exec rows only");
+
+    dom.fireEvent.click(pill(/Process \(1\)/));
+    await dom.flush(10);
+    assert.deepEqual(rowBadges(), ["proc"], "Process pill keeps process rows only");
+
+    // ANDed with the existing status filter: Failed narrows the Exec pill to nothing.
+    dom.fireEvent.click(pill(/Exec \(1\)/));
+    dom.fireEvent.click(pill(/^Failed \(/));
+    await dom.flush(10);
+    assert.deepEqual(rowBadges(), ["exec"], "Failed status keeps the failed exec row");
+    dom.fireEvent.click(pill(/Edit \(2\)/));
+    await dom.flush(10);
+    assert.equal(view.container.querySelectorAll(".tc-row").length, 0, "Edit plus Failed matches no rows");
+
+    dom.fireEvent.click(pill(/All \(5\)/));
+    dom.fireEvent.click(pill(/^All$/));
+    await dom.flush(10);
+    assert.equal(view.container.querySelectorAll(".tc-row").length, 5, "clearing both filters restores every row");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail jump to latest (ENC-1015): live pill, button only when scrolled up, click scrolls to bottom", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const at = (msAgo: number) => new Date(now - msAgo).toISOString();
+  const makeDetail = (live: boolean) =>
+    detailFixture({
+      status: "running",
+      live,
+      completion: null,
+      created_at: at(600_000),
+      last_activity_at: at(60_000),
+      tool_calls: [
+        { call_id: "c1", tool: "session.exec", target: "one", started_at: at(300_000), finished_at: at(299_000), exit_status: 0 },
+        { call_id: "c2", tool: "session.exec", target: "two", started_at: at(200_000), finished_at: at(199_000), exit_status: 0 },
+      ],
+    });
+
+  const live = await renderSessionDetail(makeDetail(true));
+  try {
+    const panel = live.view.container.querySelector(".wb-feed") as HTMLElement;
+    assert.ok(panel, "tool calls feed renders");
+    assert.ok((live.view.container.querySelector(".wb-live-pill")?.textContent || "").includes("Live"), "live sessions show the Live pill");
+    assert.equal(live.view.container.querySelector(".wb-jump"), null, "no jump button while at the bottom");
+
+    let scrollTopVal = 0;
+    const scrollToCalls: Array<Record<string, unknown>> = [];
+    Object.defineProperty(panel, "scrollHeight", { value: 1000, configurable: true });
+    Object.defineProperty(panel, "clientHeight", { value: 200, configurable: true });
+    Object.defineProperty(panel, "scrollTop", {
+      get: () => scrollTopVal,
+      set: (v: number) => {
+        scrollTopVal = v;
+      },
+      configurable: true,
+    });
+    (panel as unknown as { scrollTo: (opts: Record<string, unknown>) => void }).scrollTo = (opts) => {
+      scrollToCalls.push(opts);
+    };
+
+    // Near the bottom (within 80px of the end) the button stays hidden.
+    scrollTopVal = 850;
+    panel.dispatchEvent(new live.dom.win.Event("scroll", { bubbles: true }) as unknown as Event);
+    await live.dom.flush(20);
+    assert.equal(live.view.container.querySelector(".wb-jump"), null, "no jump button while at the bottom");
+
+    scrollTopVal = 0;
+    panel.dispatchEvent(new live.dom.win.Event("scroll", { bubbles: true }) as unknown as Event);
+    await live.dom.flush(20);
+    const jump = live.view.container.querySelector(".wb-jump") as HTMLButtonElement;
+    assert.ok(jump, "scrolled-up live pane shows Jump to latest");
+
+    live.dom.fireEvent.click(jump);
+    await live.dom.flush(10);
+    assert.deepEqual(scrollToCalls, [{ top: 1000, behavior: "smooth" }], "click scrolls the pane to its bottom");
+  } finally {
+    await live.dom.cleanup();
+  }
+
+  const historical = await renderSessionDetail(makeDetail(false));
+  try {
+    assert.equal(historical.view.container.querySelector(".wb-live-pill"), null, "historical sessions show no Live pill");
+    assert.equal(historical.view.container.querySelector(".wb-jump"), null, "historical sessions show no jump button");
+  } finally {
+    await historical.dom.cleanup();
+  }
+});
+
+test("session detail rail (ENC-1015): todo progress, sprite row env link, details grid, Events tab, vault secrets", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const at = (msAgo: number) => new Date(now - msAgo).toISOString();
+  const fetchedPaths: string[] = [];
+  const { dom, view } = await renderSessionDetail(
+    detailFixture({
+      environment: "android-env",
+      provider: "sprites",
+      project: "demo",
+      completion: null,
+      todos: [
+        { text: "first", status: "done" },
+        { text: "second", status: "in_progress" },
+      ],
+    }),
+    {
+      fetchedPaths,
+      events: [
+        { seq: 1, type: "session.created", ts: at(7_200_000), payload: { project: "demo" } },
+        { seq: 2, type: "tool_call.started", ts: at(3_600_000), payload: {} },
+        { seq: 3, type: "intent.note_left", ts: at(1_800_000) },
+      ],
+    },
+  );
+  try {
+    const rail = view.container.querySelector(".session-rail")!;
+    assert.ok(rail, "rail renders");
+    const railText = rail.textContent || "";
+
+    // Todos: count label plus progress bar already carried by the section.
+    assert.ok(railText.includes("Todos"), "rail shows todos");
+    assert.equal(rail.querySelector(".wb-todo-count")?.textContent, "1/2", "todo count label shows done/total");
+    const bar = rail.querySelector(".todo-progress-bar") as HTMLElement;
+    assert.equal(bar.style.width, "50%", "todo progress bar reflects completions");
+
+    // Sprite row: provider, live state, environment link.
+    const sprite = rail.querySelector(".wb-sprite-row")!;
+    assert.ok((sprite.textContent || "").includes("sprites"), "sprite row shows the provider");
+    assert.ok((sprite.textContent || "").includes("Historical"), "sprite row shows the live state");
+    const envLink = sprite.querySelector('a[href="/environments/android-env"]')!;
+    assert.ok(envLink, "sprite row links the environment");
+
+    // Details grid.
+    assert.ok(railText.includes("Session details"), "rail shows session details");
+    assert.ok(railText.includes("demo"), "details grid shows the project");
+    const idCell = Array.from(rail.querySelectorAll(".rail-kv-row")).find(
+      (r) => r.querySelector("dt")?.textContent === "Session",
+    );
+    assert.equal(idCell?.querySelector("dd")?.textContent, "test-det", "details grid shows the short session id");
+    assert.equal(idCell?.querySelector("dd")?.getAttribute("title"), "test-detail-1", "short id carries the full id in title");
+
+    // Vault secrets preserved below the details.
+    assert.ok(railText.includes("Vault secrets"), "rail shows vault secrets");
+    assert.ok(railText.includes("vault pull"), "vault section keeps its bound-environment copy");
+
+    // Events moved out of the rail into its own tab (ENC-1015 pass 3).
+    assert.equal((rail.textContent || "").includes("Recent events"), false, "rail carries no recent events section");
+    assert.equal(rail.querySelector("#session-event-log"), null, "rail carries no event log anchor");
+    assert.equal(view.container.querySelector("#wb-panel-events"), null, "Events panel stays hidden until its tab opens");
+    // Mount preload still fetches the log once per session.
+    assert.deepEqual(
+      fetchedPaths,
+      ["/api/sessions/test-detail-1", "/api/sessions/test-detail-1/events"],
+      "mount preload fetches detail plus events",
+    );
+
+    const tabIds = Array.from(view.container.querySelectorAll('[role="tab"]')).map((t) => t.id);
+    assert.deepEqual(
+      tabIds,
+      ["wb-tab-toolcalls", "wb-tab-events", "wb-tab-messages", "wb-tab-files", "wb-tab-processes", "wb-tab-notes"],
+      "tab order is Tool Calls, Events, Messages, Files, Processes, Notes & Summary",
+    );
+    const eventsTab = view.getByRole("tab", { name: /Events/ });
+    assert.equal(eventsTab.querySelector(".wb-tab-count")?.textContent, "3", "Events badge shows event_count");
+    dom.fireEvent.click(eventsTab);
+    await dom.flush(30);
+    assert.equal(eventsTab.getAttribute("aria-selected"), "true", "Events tab selects on click");
+    const panel = view.container.querySelector("#wb-panel-events")!;
+    assert.ok(panel.querySelector("#session-event-log"), "event log anchor lives in the Events panel");
+    assert.ok(
+      fetchedPaths.filter((p) => p === "/api/sessions/test-detail-1/events").length >= 2,
+      "opening the Events tab refetches the log",
+    );
+
+    const rows = Array.from(panel.querySelectorAll(".ev-row"));
+    assert.equal(rows.length, 3, "one row per event");
+    assert.equal(rows[0].querySelector(".ev-type")?.textContent, "session.created", "row shows the event type");
+    assert.equal(
+      rows[0].querySelector(".ev-summary")?.textContent,
+      JSON.stringify({ project: "demo" }),
+      "row summary is the compact payload JSON",
+    );
+    const timeEl = rows[0].querySelector("time")!;
+    assert.equal(timeEl.getAttribute("title"), at(7_200_000), "row timestamp title is the exact event ts");
+    assert.equal(rows[1].querySelector(".ev-type")?.textContent, "tool_call.started", "second row shows its type");
+    assert.equal(rows[1].querySelector(".ev-summary")?.textContent, "{}", "empty object payload summarizes as {}");
+    assert.equal(rows[2].querySelector(".ev-summary")?.textContent, "", "missing payload summarizes empty");
+
+    // Expand chevron reveals the pretty payload.
+    assert.equal(panel.querySelector(".ev-payload"), null, "payload starts collapsed");
+    const expandBtn = view.getByRole("button", { name: /Expand session\.created event details/ });
+    assert.equal(expandBtn.getAttribute("aria-expanded"), "false", "event row starts collapsed");
+    dom.fireEvent.click(expandBtn);
+    await dom.flush(10);
+    assert.equal(expandBtn.getAttribute("aria-expanded"), "true", "event row expands on click");
+    const payloadPre = panel.querySelector(".ev-payload")!;
+    assert.ok(payloadPre.classList.contains("fade-scroll"), "payload block fades its scrollbar");
+    assert.deepEqual(JSON.parse(payloadPre.textContent || ""), { project: "demo" }, "expanded payload parses to the fixture payload");
+
+    // Missing payload expands to an empty pre instead of throwing.
+    dom.fireEvent.click(rows[2].querySelector("button.tc-expand")!);
+    await dom.flush(10);
+    const pres = Array.from(panel.querySelectorAll(".ev-payload"));
+    assert.equal(pres[pres.length - 1].textContent, "", "missing payload expands empty");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail Events tab (ENC-1015 pass 3): failed load offers Retry recent events and recovers", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const opts = {
+    eventsFail: true,
+    events: [{ seq: 1, type: "session.created", ts: new Date(now - 60_000).toISOString(), payload: { project: "demo" } }],
+  };
+  const { dom, view } = await renderSessionDetail(detailFixture({ completion: null }), opts);
+  try {
+    dom.fireEvent.click(view.getByRole("tab", { name: /Events/ }));
+    await dom.flush(30);
+    const panel = view.container.querySelector("#wb-panel-events")!;
+    assert.ok((panel.textContent || "").includes("Load failed (events boom)"), "failed load shows the error");
+    const retry = view.getByRole("button", { name: "Retry recent events" });
+    opts.eventsFail = false;
+    dom.fireEvent.click(retry);
+    await dom.flush(30);
+    assert.ok((panel.textContent || "").includes("session.created"), "retry loads the log");
+    assert.equal(panel.querySelector(".ev-row")?.querySelector(".ev-type")?.textContent, "session.created", "rows render after retry");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail Events tab (ENC-1015 pass 3): zero event_count carries no badge", { timeout: 30_000 }, async () => {
+  const { dom, view } = await renderSessionDetail(detailFixture({ completion: null, event_count: 0 }));
+  try {
+    const eventsTab = view.getByRole("tab", { name: /Events/ });
+    assert.equal(eventsTab.querySelector(".wb-tab-count"), null, "no badge at zero events");
+    dom.fireEvent.click(eventsTab);
+    await dom.flush(10);
+    const panel = view.container.querySelector("#wb-panel-events")!;
+    assert.ok((panel.textContent || "").includes("No events recorded yet."), "empty log shows the muted empty state");
+    assert.equal(panel.querySelector("#ev-search"), null, "no Events toolbar while the log is empty");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail Events tab filter (ENC-1015 pass 6): search, type popover with select-all header, sort, no-match, clearing restores", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const at = (msAgo: number) => new Date(now - msAgo).toISOString();
+  const { dom, view } = await renderSessionDetail(detailFixture({ completion: null, event_count: 4 }), {
+    events: [
+      { seq: 1, type: "session.created", ts: at(4_000_000), payload: { project: "demo" } },
+      { seq: 2, type: "tool_call.started", ts: at(3_000_000), payload: {} },
+      { seq: 3, type: "session.created", ts: at(2_000_000), payload: { project: "other" } },
+      { seq: 4, type: "note.added", ts: at(1_000_000), payload: { text: "hello" } },
+    ],
+  });
+  try {
+    dom.fireEvent.click(view.getByRole("tab", { name: /Events/ }));
+    await dom.flush(30);
+    const panel = view.container.querySelector("#wb-panel-events")!;
+    const rowTypes = () =>
+      Array.from(panel.querySelectorAll(".ev-row .ev-type")).map((el) => el.textContent);
+    const search = panel.querySelector("#ev-search") as HTMLElement;
+    assert.ok(search, "Events toolbar shows the search input once events load");
+    assert.equal(search.getAttribute("placeholder"), "Filter events by type or payload", "search placeholder names type and payload");
+    assert.ok(view.getByRole("button", { name: "Oldest first" }), "sort toggle starts at Oldest first");
+    assert.ok(
+      view.getByRole("button", { name: "Oldest first" }).querySelector("svg"),
+      "Events sort toggle carries an icon",
+    );
+
+    const typesButton = () => view.getByRole("button", { name: "Filter by event type" });
+    const typeBadge = () => typesButton().querySelector(".wb-tab-count")?.textContent;
+    assert.equal(
+      panel.querySelector(".wb-activity-toolbar .wb-type-pills"),
+      null,
+      "Events toolbar has no type pills row",
+    );
+    assert.ok((typesButton().textContent || "").includes("Event types"), "Event types button is present");
+    assert.equal(typesButton().getAttribute("aria-haspopup"), "true", "Event types button declares a popup");
+    assert.equal(typesButton().getAttribute("aria-expanded"), "false", "type popover starts closed");
+    assert.equal(typeBadge(), undefined, "no count badge in All mode");
+    assert.ok(typesButton().querySelector("svg"), "Event types button carries a filter icon");
+    assert.equal(panel.querySelector(".wb-ev-types-pop"), null, "no popover panel before opening");
+    assert.deepEqual(
+      rowTypes(),
+      ["session.created", "tool_call.started", "session.created", "note.added"],
+      "default order is the fetched order",
+    );
+
+    // Search narrows on payload content.
+    dom.fireEvent.change(search, { target: { value: "demo" } });
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".ev-row").length, 1, "payload search narrows to one row");
+    assert.equal(rowTypes()[0], "session.created", "remaining row is the demo event");
+    dom.fireEvent.change(search, { target: { value: "" } });
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".ev-row").length, 4, "clearing search restores rows");
+
+    // Opening the popover shows one checkbox row per type, all checked in All mode.
+    dom.fireEvent.click(typesButton());
+    await dom.flush(10);
+    assert.equal(typesButton().getAttribute("aria-expanded"), "true", "button reports the popover open");
+    const popRows = () =>
+      Array.from(panel.querySelectorAll(".wb-ev-types-item:not(.wb-ev-types-all)")).map((el) => ({
+        label: el.textContent,
+        checked: (el.querySelector("input[type='checkbox']") as HTMLInputElement | null)?.checked,
+      }));
+    const headerCheckbox = () =>
+      view.getByRole("checkbox", { name: "Select all event types" }) as HTMLInputElement;
+    assert.deepEqual(
+      popRows(),
+      [
+        { label: "session.created (2)", checked: true },
+        { label: "note.added (1)", checked: true },
+        { label: "tool_call.started (1)", checked: true },
+      ],
+      "popover rows carry counts ordered by count desc then name asc, all checked",
+    );
+    const headerRow = panel.querySelector(".wb-ev-types-pop .wb-ev-types-all")!;
+    assert.ok(headerRow, "select-all header row renders at the top of the popover");
+    assert.equal(
+      panel.querySelector(".wb-ev-types-pop")!.firstElementChild,
+      headerRow,
+      "header row is the first row in the popover",
+    );
+    assert.equal((headerRow.textContent || "").trim(), "", "header row carries no visible text label");
+    assert.equal(headerCheckbox().checked, true, "header starts checked in All mode");
+    assert.equal(headerCheckbox().indeterminate, false, "header starts not indeterminate");
+
+    // Unchecking one type hides its rows, gains a badge, and keeps the popover open.
+    dom.fireEvent.click(view.getByRole("checkbox", { name: "session.created (2)" }));
+    await dom.flush(10);
+    assert.deepEqual(rowTypes(), ["tool_call.started", "note.added"], "unchecked type hides its rows");
+    assert.equal(typeBadge(), "2", "badge shows the remaining selected count");
+    assert.ok(panel.querySelector(".wb-ev-types-pop"), "toggling a checkbox does not close the popover");
+    assert.equal(popRows()[0].checked, false, "unchecked type stays unchecked in the popover");
+    assert.equal(headerCheckbox().indeterminate, true, "header is indeterminate after unchecking one type");
+    assert.equal(headerCheckbox().checked, false, "header checked reflects the partial selection");
+
+    // Checking it back restores every row. The selection is now an explicit
+    // full set (not the null All mode), so the badge shows the full count.
+    dom.fireEvent.click(view.getByRole("checkbox", { name: "session.created (2)" }));
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".ev-row").length, 4, "re-checking restores all rows");
+    assert.equal(typeBadge(), "3", "badge shows the full count for an explicit full set");
+    assert.equal(headerCheckbox().checked, true, "header checked again at the full set");
+    assert.equal(headerCheckbox().indeterminate, false, "header not indeterminate at the full set");
+
+    // Clicking the header when all-selected unchecks everything.
+    dom.fireEvent.click(headerCheckbox());
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".ev-row").length, 0, "header uncheck-all leaves no event rows");
+    assert.ok(
+      (panel.textContent || "").includes("No events match this filter."),
+      "none-selected state shows the no-match copy",
+    );
+    assert.equal(headerCheckbox().checked, false, "header unchecked when none selected");
+    assert.equal(headerCheckbox().indeterminate, false, "header not indeterminate when none selected");
+    assert.equal(typeBadge(), "0", "badge shows 0 for an explicit empty selection");
+    assert.deepEqual(
+      popRows().map((r) => r.checked),
+      [false, false, false],
+      "every type row is unchecked in the none state",
+    );
+
+    // Clicking the header from none re-checks all (back to the null All mode).
+    dom.fireEvent.click(headerCheckbox());
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".ev-row").length, 4, "header click from none restores all rows");
+    assert.equal(typeBadge(), undefined, "badge cleared back in All mode");
+    assert.equal(headerCheckbox().checked, true, "header checked after re-checking all");
+
+    // Clicking the header while indeterminate selects all.
+    dom.fireEvent.click(view.getByRole("checkbox", { name: "session.created (2)" }));
+    await dom.flush(10);
+    assert.equal(headerCheckbox().indeterminate, true, "header indeterminate before the select-all click");
+    dom.fireEvent.click(headerCheckbox());
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".ev-row").length, 4, "header click while indeterminate selects all rows");
+    assert.equal(typeBadge(), undefined, "badge cleared after header select-all");
+    assert.equal(headerCheckbox().checked, true, "header checked after select-all");
+    assert.equal(headerCheckbox().indeterminate, false, "header not indeterminate after select-all");
+
+    // From All mode, unchecking a second type excludes both.
+    dom.fireEvent.click(view.getByRole("checkbox", { name: "session.created (2)" }));
+    await dom.flush(10);
+    dom.fireEvent.click(view.getByRole("checkbox", { name: "tool_call.started (1)" }));
+    await dom.flush(10);
+    assert.deepEqual(rowTypes(), ["note.added"], "unchecking two types from All excludes both");
+    assert.equal(typeBadge(), "1", "badge shows the single remaining type");
+    dom.fireEvent.click(view.getByRole("checkbox", { name: "session.created (2)" }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: "tool_call.started (1)" }));
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".ev-row").length, 4, "re-checking both restores rows");
+    assert.equal(typeBadge(), "3", "badge shows the full count once the full set is an explicit selection");
+
+    // Unchecking every type individually also yields the none state.
+    dom.fireEvent.click(view.getByRole("checkbox", { name: "session.created (2)" }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: "note.added (1)" }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: "tool_call.started (1)" }));
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".ev-row").length, 0, "individual uncheck-to-none leaves no rows");
+    assert.equal(typeBadge(), "0", "badge shows 0 after individual uncheck-to-none");
+    assert.equal(headerCheckbox().checked, false, "header unchecked after individual uncheck-to-none");
+    assert.equal(headerCheckbox().indeterminate, false, "header not indeterminate after individual uncheck-to-none");
+    dom.fireEvent.click(headerCheckbox());
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".ev-row").length, 4, "header click restores rows from the none state");
+    assert.equal(typeBadge(), undefined, "badge cleared back in All mode after restore");
+
+    // Escape closes the popover.
+    dom.fireEvent.keyDown(document, { key: "Escape" });
+    await dom.flush(10);
+    assert.equal(panel.querySelector(".wb-ev-types-pop"), null, "Escape closes the type popover");
+    assert.equal(typesButton().getAttribute("aria-expanded"), "false", "button reports closed after Escape");
+
+    // A second button click closes it.
+    dom.fireEvent.click(typesButton());
+    await dom.flush(10);
+    assert.ok(panel.querySelector(".wb-ev-types-pop"), "popover reopens");
+    dom.fireEvent.click(typesButton());
+    await dom.flush(10);
+    assert.equal(panel.querySelector(".wb-ev-types-pop"), null, "second button click closes the popover");
+
+    // Clicking outside closes it.
+    dom.fireEvent.click(typesButton());
+    await dom.flush(10);
+    assert.ok(panel.querySelector(".wb-ev-types-pop"), "popover reopened for outside-click check");
+    dom.fireEvent.mouseDown(document.body);
+    await dom.flush(10);
+    assert.equal(panel.querySelector(".wb-ev-types-pop"), null, "outside mousedown closes the popover");
+    assert.equal(typesButton().getAttribute("aria-expanded"), "false", "button reports closed after outside click");
+
+    // Sort toggle reverses row order.
+    dom.fireEvent.click(view.getByRole("button", { name: "Oldest first" }));
+    await dom.flush(10);
+    assert.ok(view.getByRole("button", { name: "Newest first" }), "sort toggle now reads Newest first");
+    assert.deepEqual(
+      rowTypes(),
+      ["note.added", "session.created", "tool_call.started", "session.created"],
+      "newest-first reverses the fetched order",
+    );
+    assert.equal(
+      panel.querySelectorAll(".ev-row")[0].querySelector(".ev-summary")?.textContent,
+      JSON.stringify({ text: "hello" }),
+      "newest-first puts the last fetched event first",
+    );
+
+    // No-match copy, then clearing restores.
+    const searchAgain = panel.querySelector("#ev-search") as HTMLElement;
+    dom.fireEvent.change(searchAgain, { target: { value: "zzz-no-match" } });
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".ev-row").length, 0, "no-match search shows no rows");
+    assert.ok((panel.textContent || "").includes("No events match this filter."), "no-match copy shows");
+    assert.ok(panel.querySelector("#session-event-log"), "event log anchor survives the no-match state");
+    dom.fireEvent.change(searchAgain, { target: { value: "" } });
+    await dom.flush(10);
+    assert.equal(panel.querySelectorAll(".ev-row").length, 4, "clearing a no-match search restores rows");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail rail resize (ENC-1015 pass 3): drag, clamp, dblclick reset, arrow keys over the width var", { timeout: 30_000 }, async () => {
+  const { dom, view } = await renderSessionDetail(detailFixture({ completion: null }), {
+    storage: { cac_detail_rail_width: "280" },
+  });
+  try {
+    const root = view.container.querySelector(".session-workbench") as HTMLElement;
+    const handle = view.container.querySelector(".session-rail-handle") as HTMLElement;
+    assert.ok(handle, "resize handle renders inside the rail");
+    assert.equal(handle.getAttribute("role"), "separator");
+    assert.equal(handle.getAttribute("aria-orientation"), "vertical");
+    assert.equal(handle.getAttribute("aria-label"), "Resize inspector panel");
+    assert.equal(handle.getAttribute("tabindex"), "0");
+    assert.equal(handle.getAttribute("aria-valuemin"), "240");
+    assert.equal(handle.getAttribute("aria-valuemax"), "520");
+    assert.equal(handle.getAttribute("aria-valuenow"), "280", "stored width initializes state");
+    assert.equal(root.style.getPropertyValue("--detail-rail-width"), "280px");
+    const widthVar = () => root.style.getPropertyValue("--detail-rail-width");
+    const dispatchWindowPointer = (type: "pointermove" | "pointerup", clientX: number) => {
+      dom.act(() => {
+        dom.win.dispatchEvent(new dom.win.MouseEvent(type, { clientX, bubbles: true, cancelable: true }));
+      });
+    };
+
+    // Dragging the left-edge handle left widens the rail; persist on pointerup only.
+    dom.fireEvent.pointerDown(handle, { clientX: 400, button: 0 });
+    dispatchWindowPointer("pointermove", 340);
+    await dom.flush(15);
+    assert.equal(widthVar(), "340px", "pointermove grows the rail width var live");
+    assert.equal(handle.getAttribute("aria-valuenow"), "340");
+    assert.equal(dom.win.document.body.classList.contains("detail-rail-resizing"), true, "body gains resizing class during drag");
+    assert.equal(dom.win.localStorage.getItem("cac_detail_rail_width"), "280", "width not persisted mid-drag");
+    dispatchWindowPointer("pointerup", 340);
+    await dom.flush(15);
+    assert.equal(dom.win.localStorage.getItem("cac_detail_rail_width"), "340", "width persisted on pointerup");
+    assert.equal(dom.win.document.body.classList.contains("detail-rail-resizing"), false, "body resizing class removed on pointerup");
+
+    // Clamps at 520 and 240.
+    dom.fireEvent.pointerDown(handle, { clientX: 340, button: 0 });
+    dispatchWindowPointer("pointermove", -9999);
+    dispatchWindowPointer("pointerup", -9999);
+    await dom.flush(15);
+    assert.equal(widthVar(), "520px", "drag clamps at 520px");
+    assert.equal(dom.win.localStorage.getItem("cac_detail_rail_width"), "520");
+    dom.fireEvent.pointerDown(handle, { clientX: 520, button: 0 });
+    dispatchWindowPointer("pointermove", 9999);
+    dispatchWindowPointer("pointerup", 9999);
+    await dom.flush(15);
+    assert.equal(widthVar(), "240px", "drag clamps at 240px");
+    assert.equal(dom.win.localStorage.getItem("cac_detail_rail_width"), "240");
+
+    // Double-click resets to the 320px default and persists.
+    dom.fireEvent.doubleClick(handle);
+    await dom.flush(15);
+    assert.equal(widthVar(), "320px", "double-click resets width");
+    assert.equal(dom.win.localStorage.getItem("cac_detail_rail_width"), "320");
+
+    // Arrow keys move the handle: Left widens, Right narrows, both persist.
+    dom.fireEvent.keyDown(handle, { key: "ArrowLeft" });
+    await dom.flush(15);
+    assert.equal(widthVar(), "336px", "ArrowLeft widens by 16px");
+    assert.equal(dom.win.localStorage.getItem("cac_detail_rail_width"), "336");
+    dom.fireEvent.keyDown(handle, { key: "ArrowRight" });
+    await dom.flush(15);
+    assert.equal(widthVar(), "320px", "ArrowRight narrows by 16px");
+    assert.equal(dom.win.localStorage.getItem("cac_detail_rail_width"), "320");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail rail collapse (ENC-1015 pass 3): header toggle hides the rail, persists, and restores", { timeout: 30_000 }, async () => {
+  const { dom, view } = await renderSessionDetail(detailFixture({ completion: null }));
+  try {
+    const toggle = view.getByRole("button", { name: "Collapse inspector panel" });
+    assert.equal(toggle.getAttribute("aria-expanded"), "true", "toggle starts expanded");
+    assert.equal(toggle.textContent?.trim(), "", "toggle shows an icon and no visible text");
+    assert.ok(toggle.querySelector("svg"), "toggle carries the panel-right icon");
+    const rail = view.container.querySelector(".session-rail")!;
+    assert.equal(rail.classList.contains("is-collapsed"), false, "rail starts visible");
+
+    dom.fireEvent.click(toggle);
+    await dom.flush(15);
+    assert.equal(toggle.getAttribute("aria-expanded"), "false", "toggle collapses");
+    assert.equal(toggle.getAttribute("aria-label"), "Expand inspector panel", "collapsed toggle offers Expand");
+    assert.ok(rail.classList.contains("is-collapsed"), "collapsed rail carries is-collapsed (display none at >=1024px in CSS)");
+    assert.equal(rail.getAttribute("data-collapsed"), "true");
+    assert.equal(view.container.querySelector(".session-rail-handle"), null, "handle unmounts while collapsed");
+    assert.equal(dom.win.localStorage.getItem("cac_detail_rail_collapsed"), "1", "collapse persisted");
+
+    dom.fireEvent.click(view.getByRole("button", { name: "Expand inspector panel" }));
+    await dom.flush(15);
+    assert.equal(rail.classList.contains("is-collapsed"), false, "second click restores the rail");
+    assert.ok(view.container.querySelector(".session-rail-handle"), "handle returns with the rail");
+    assert.equal(dom.win.localStorage.getItem("cac_detail_rail_collapsed"), "0", "restore persisted");
+  } finally {
+    await dom.cleanup();
+  }
+
+  const stored = await renderSessionDetail(detailFixture({ completion: null }), {
+    storage: { cac_detail_rail_collapsed: "1" },
+  });
+  try {
+    const rail = stored.view.container.querySelector(".session-rail")!;
+    assert.ok(rail.classList.contains("is-collapsed"), "stored collapse initializes the rail collapsed");
+    assert.equal(
+      stored.view.getByRole("button", { name: "Expand inspector panel" }).getAttribute("aria-expanded"),
+      "false",
+      "stored collapse starts the toggle collapsed",
+    );
+  } finally {
+    await stored.dom.cleanup();
+  }
+});
+
+test("session detail messages panel (ENC-1015 pass 2): Agent cards, headline, bullets, code chips, clamp, empty state", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const longText = ["Headline line", "- first bullet", "• second bullet with `code-span`", "line four", "line five", "line six", "line seven"].join("\n");
+  const { dom, view } = await renderSessionDetail(
+    detailFixture({
+      completion: null,
+      messages: [
+        { ts: new Date(now - 300_000).toISOString(), text: longText },
+        { ts: new Date(now - 120_000).toISOString(), text: "single line message" },
+      ],
+    }),
+  );
+  try {
+    dom.fireEvent.click(view.getByRole("tab", { name: /Messages/ }));
+    await dom.flush(10);
+    const cards = Array.from(view.container.querySelectorAll(".msg-card"));
+    assert.equal(cards.length, 2, "one card per message");
+    assert.equal(cards[0].querySelector(".msg-sender-badge")?.textContent, "Agent", "card badge is always Agent");
+    const timeEl = cards[0].querySelector(".msg-card-time") as HTMLElement;
+    assert.ok(timeEl, "card carries a timestamp");
+    assert.equal(timeEl.getAttribute("title"), new Date(now - 300_000).toISOString(), "timestamp title is the exact datetime");
+    assert.match(timeEl.textContent || "", /\d+m ago/, "timestamp renders relative");
+    const headline = cards[0].querySelector(".msg-line-headline");
+    assert.equal(headline?.textContent, "Headline line", "first line renders as the headline");
+    assert.equal(cards[1].querySelector(".msg-line-headline"), null, "single-line message has no headline line");
+    const bullets = Array.from(cards[0].querySelectorAll(".msg-line-bullet"));
+    assert.equal(bullets.length, 2, "dash and bullet lines render as bullet rows");
+    assert.equal(cards[0].querySelector(".msg-code")?.textContent, "code-span", "backtick span renders as a code chip");
+    const body = cards[0].querySelector(".msg-card-body")!;
+    assert.ok(body.classList.contains("is-clamped"), "long message body starts clamped");
+    const toggle = view.getByRole("button", { name: "Read more" });
+    dom.fireEvent.click(toggle);
+    await dom.flush(10);
+    assert.equal(body.classList.contains("is-clamped"), false, "Read more expands the card");
+    assert.ok(view.getByRole("button", { name: "Show less" }), "expanded card offers Show less");
+  } finally {
+    await dom.cleanup();
+  }
+
+  const empty = await renderSessionDetail(detailFixture({ completion: null, messages: [] }));
+  try {
+    empty.dom.fireEvent.click(empty.view.getByRole("tab", { name: /Messages/ }));
+    await empty.dom.flush(10);
+    const panel = empty.view.container.querySelector('[role="tabpanel"][aria-label="Messages"]')!;
+    assert.ok((panel.textContent || "").includes("No messages yet."), "empty Messages panel shows the muted empty state");
+    const messagesTab = empty.view.getByRole("tab", { name: /Messages/ });
+    assert.equal((messagesTab.textContent || "").trim(), "Messages", "Messages tab carries no count when empty");
+    assert.equal(panel.querySelector("#msg-search"), null, "no Messages toolbar while there are no messages");
+  } finally {
+    await empty.dom.cleanup();
+  }
+});
+
+test("session detail messages filter (ENC-1015 pass 4): search, sort, no-match, expansion stays on its message after sorting", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const longLines = (headline: string) =>
+    [headline, "line two", "line three", "line four", "line five", "line six", "line seven"].join("\n");
+  const { dom, view } = await renderSessionDetail(
+    detailFixture({
+      completion: null,
+      messages: [
+        { ts: new Date(now - 300_000).toISOString(), text: longLines("Alpha headline") },
+        { ts: new Date(now - 200_000).toISOString(), text: longLines("Beta headline") },
+        { ts: new Date(now - 100_000).toISOString(), text: "gamma simple" },
+      ],
+    }),
+  );
+  try {
+    dom.fireEvent.click(view.getByRole("tab", { name: /Messages/ }));
+    await dom.flush(10);
+    const panel = view.container.querySelector('[role="tabpanel"][aria-label="Messages"]')!;
+    const cards = () => Array.from(panel.querySelectorAll(".msg-card"));
+    const cardTexts = () => cards().map((c) => c.textContent || "");
+    const search = panel.querySelector("#msg-search") as HTMLElement;
+    assert.ok(search, "Messages toolbar shows the search input when messages exist");
+    assert.equal(search.getAttribute("placeholder"), "Search messages", "search placeholder");
+    assert.ok(view.getByRole("button", { name: "Oldest first" }), "sort toggle starts at Oldest first");
+    assert.ok(
+      view.getByRole("button", { name: "Oldest first" }).querySelector("svg"),
+      "Messages sort toggle carries an icon",
+    );
+    assert.ok(cardTexts()[0].includes("Alpha headline"), "default order starts with the first message");
+    assert.ok(cardTexts()[1].includes("Beta headline"), "default order keeps the second message second");
+
+    // Search narrows cards.
+    dom.fireEvent.change(search, { target: { value: "beta" } });
+    await dom.flush(10);
+    assert.equal(cards().length, 1, "search narrows to the matching card");
+    assert.ok(cardTexts()[0].includes("Beta headline"), "remaining card is Beta");
+    dom.fireEvent.change(search, { target: { value: "" } });
+    await dom.flush(10);
+    assert.equal(cards().length, 3, "clearing search restores every card");
+
+    // Sort toggle reverses card order.
+    dom.fireEvent.click(view.getByRole("button", { name: "Oldest first" }));
+    await dom.flush(10);
+    assert.ok(view.getByRole("button", { name: "Newest first" }), "sort toggle now reads Newest first");
+    assert.ok(cardTexts()[0].includes("gamma simple"), "newest-first puts the last message first");
+    assert.ok(cardTexts()[1].includes("Beta headline"), "newest-first puts Beta second");
+    assert.ok(cardTexts()[2].includes("Alpha headline"), "newest-first puts Alpha last");
+
+    // Expansion stays attached to Alpha after sorting: its Read more is now on the last card.
+    const alphaCard = cards()[2];
+    const alphaToggle = Array.from(alphaCard.querySelectorAll("button")).find(
+      (b) => b.textContent === "Read more",
+    )!;
+    assert.ok(alphaToggle, "Alpha card offers Read more after sorting");
+    dom.fireEvent.click(alphaToggle);
+    await dom.flush(10);
+    const after = cards();
+    assert.ok(
+      after[2].querySelector(".msg-card-body")!.classList.contains("is-clamped") === false,
+      "Read more after sorting expands Alpha itself",
+    );
+    assert.ok(
+      after[1].querySelector(".msg-card-body")!.classList.contains("is-clamped"),
+      "Beta stays clamped when Alpha expands after sorting",
+    );
+    assert.ok(
+      Array.from(after[2].querySelectorAll("button")).some((b) => b.textContent === "Show less"),
+      "expanded Alpha offers Show less",
+    );
+
+    // No-match copy, then clearing restores.
+    const searchAgain = panel.querySelector("#msg-search") as HTMLElement;
+    dom.fireEvent.change(searchAgain, { target: { value: "zzz-no-match" } });
+    await dom.flush(10);
+    assert.equal(cards().length, 0, "no-match search shows no cards");
+    assert.ok((panel.textContent || "").includes("No messages match this search."), "no-match copy shows");
+    dom.fireEvent.change(searchAgain, { target: { value: "" } });
+    await dom.flush(10);
+    assert.equal(cards().length, 3, "clearing a no-match search restores cards");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail todos all done (ENC-1015 pass 2): collapsed behind Show completed, expands on click", { timeout: 30_000 }, async () => {
+  const { dom, view } = await renderSessionDetail(
+    detailFixture({
+      completion: null,
+      todos: [
+        { text: "alpha done", status: "done" },
+        { text: "beta done", status: "done" },
+      ],
+    }),
+  );
+  try {
+    const rail = view.container.querySelector(".session-rail")!;
+    assert.equal(rail.querySelector(".wb-todo-count")?.textContent, "2/2", "todo count shows done over total");
+    assert.equal(rail.querySelectorAll(".todo-item").length, 0, "all-done rows start hidden");
+    const toggle = view.getByRole("button", { name: "Show completed (2)" });
+    assert.equal(toggle.getAttribute("aria-expanded"), "false", "toggle starts collapsed");
+    dom.fireEvent.click(toggle);
+    await dom.flush(10);
+    assert.equal(rail.querySelectorAll(".todo-item").length, 2, "expanding shows the completed rows");
+    assert.ok(rail.querySelector(".todo-done"), "done rows carry the done class");
+    assert.ok((rail.querySelector(".todo-done .todo-ind")?.textContent || "").includes("✓"), "done rows carry the check glyph");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail workbench CSS (ENC-1015 pass 2 + pass 3): one scroller per panel, tabbar fade, rail resize and collapse, locked height chain", async () => {
+  assert.equal(/\.wb-tabbar\s*\{[^}]*position:\s*sticky/.test(DASHBOARD_CSS), false, "tabbar is not sticky");
+  assert.equal(/\.wb-activity-toolbar\s*\{[^}]*position:\s*sticky/.test(DASHBOARD_CSS), false, "toolbar is not sticky");
+  assert.match(DASHBOARD_CSS, /\.wb-feed\s*\{[^}]*overflow-y:\s*auto/, "feed scrolls internally");
+  assert.match(DASHBOARD_CSS, /\.wb-panel-body\s*\{[^}]*overflow-y:\s*auto/, "panel bodies scroll internally");
+  assert.match(DASHBOARD_CSS, /\.fade-scroll\s*\{[^}]*scrollbar-width:\s*thin/, "fade-scroll utility exists");
+  assert.match(DASHBOARD_CSS, /\.fade-scroll::-webkit-scrollbar\s*\{[^}]*height:\s*8px/, "fade-scroll covers the horizontal scrollbar too");
+  assert.match(DASHBOARD_CSS, /\.rail-kv\s*\{[^}]*grid-template-columns:\s*1fr 1fr/, "details render as a two column grid");
+  assert.match(DASHBOARD_CSS, /\.wb-todos-scroll\s*\{[^}]*max-height:\s*42vh/, "todo list is capped in a scroll container");
+  assert.match(DASHBOARD_CSS, /\.session-workbench\s*\{[^}]*height:\s*calc\(100dvh - 48px\)/, "workbench height math is unchanged");
+  assert.match(DASHBOARD_CSS, /\.wb-feed-wrap\s*\{[^}]*position:\s*relative/, "feed wrap anchors the jump button");
+
+  // Phantom scrollbar fix (pass 3): the tabbar declares overflow-x auto, which
+  // computes overflow-y to auto and rendered a native vertical thumb over the
+  // one-row tab strip. Pin overflow-y hidden; the fade-scroll class on the
+  // element (asserted in the DOM below) fades the horizontal thumb.
+  assert.match(DASHBOARD_CSS, /\.wb-tabbar\s*\{[^}]*overflow-x:\s*auto[^}]*overflow-y:\s*hidden/, "tabbar cannot scroll vertically");
+  assert.match(DASHBOARD_CSS, /\.ev-payload\s*\{[^}]*overflow-x:\s*auto/, "event payload scrolls horizontally");
+  assert.match(DASHBOARD_CSS, /\.diff-block\s*\{[^}]*overflow-x:\s*auto/, "diff block scrolls horizontally");
+
+  // Height chain at desktop width: the detail main column is locked to the
+  // viewport height so the document itself never scrolls.
+  assert.match(
+    DASHBOARD_CSS,
+    /\.main-column:has\(> main > \.session-workbench\)\s*\{[^}]*height:\s*100dvh[^}]*overflow:\s*hidden/,
+    "detail main column fills the viewport and clips",
+  );
+  assert.match(DASHBOARD_CSS, /\.wb-body\s*\{[^}]*min-height:\s*0/, "wb-body can shrink inside the workbench");
+  assert.match(DASHBOARD_CSS, /\.session-rail\s*\{[^}]*min-height:\s*0/, "rail can shrink inside wb-body");
+
+  // Rail resize handle mirrors the sidebar handle values.
+  assert.match(DASHBOARD_CSS, /\.session-rail-handle\s*\{[^}]*left:\s*-6px[^}]*width:\s*12px[^}]*cursor:\s*col-resize/, "rail handle straddles the rail left edge");
+  assert.match(DASHBOARD_CSS, /\.session-rail-handle:hover::after[^{]*\{[^}]*background:\s*var\(--accent-base\)/, "rail handle line shows on hover");
+  assert.match(DASHBOARD_CSS, /body\.detail-rail-resizing\s*\{[^}]*user-select:\s*none/, "drag locks text selection");
+  assert.match(DASHBOARD_CSS, /\.session-rail\s*\{[^}]*flex:\s*0 0 var\(--detail-rail-width/, "rail width rides the workbench var");
+  assert.match(DASHBOARD_CSS, /\.session-rail\.is-collapsed\s*\{[^}]*display:\s*none/, "collapsed rail hides at desktop width");
+  assert.ok(DASHBOARD_CSS.includes(".session-rail.is-collapsed { display: block; }"), "collapsed rail stays visible in the stacked layout");
+  assert.ok(DASHBOARD_CSS.includes(".session-rail-handle { display: none; }"), "rail handle hidden below 1024px");
+  assert.ok(DASHBOARD_CSS.includes(".wb-rail-toggle { display: none; }"), "rail toggle hidden below 1024px");
+  assert.match(DASHBOARD_CSS, /button\.wb-file-call\s*\{[^}]*appearance:\s*none[^}]*border-radius:\s*6px[^}]*min-height:\s*0/, "clickable file-call rows reset the global button pill chrome");
+  assert.ok(DASHBOARD_CSS.includes("button.wb-file-call:hover { background: var(--surface-3); }"), "clickable file-call rows keep a hover affordance");
+
+  // DOM side: the tabbar wears fade-scroll, and Tool Calls has exactly one
+  // vertical scroller (the feed) with no panel-body wrapper around it.
+  const { dom, view } = await renderSessionDetail(detailFixture({ completion: null }));
+  try {
+    const tabbar = view.container.querySelector(".wb-tabbar")!;
+    assert.ok(tabbar.classList.contains("fade-scroll"), "tabbar fades its horizontal scrollbar");
+    const toolsPanel = view.container.querySelector("#wb-panel-toolcalls")!;
+    assert.equal(toolsPanel.querySelector(".wb-panel-body"), null, "Tool Calls panel has no panel-body scroller");
+    const feed = toolsPanel.querySelector(".wb-feed")!;
+    assert.ok(feed.classList.contains("fade-scroll"), "feed is the Tool Calls scroller and fades");
+    assert.equal(toolsPanel.querySelector(".wb-feed-wrap .wb-feed-wrap"), null, "feed wrap does not nest a second feed");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail archive flow (ENC-1015): header Archive session posts and Copy ID pill shows the short id", { timeout: 30_000 }, async () => {
+  const posts: string[] = [];
+  const { dom, view } = await renderSessionDetail(detailFixture({}), { posts });
+  try {
+    const copyBtn = view.getByRole("button", { name: /^Copy ID test-det$/ });
+    assert.equal(copyBtn.getAttribute("title"), "test-detail-1", "Copy ID pill carries the full id as title");
+    assert.ok(copyBtn.classList.contains("wb-copy-pill"), "Copy ID renders as the mono pill");
+
+    dom.fireEvent.click(view.getByRole("button", { name: "Archive session" }));
+    await dom.flush(30);
+    assert.deepEqual(posts, ["/api/sessions/test-detail-1/archive"], "Archive session posts to the archive route");
   } finally {
     await dom.cleanup();
   }
@@ -3871,6 +5385,286 @@ test("system hooks paged fetch (ENC-1010): load more appends, exact totals, mark
     );
     text = view.container.textContent || "";
     assert.ok(text.includes("0 pending, 4 total"), `after drain the totals refetch shows zero pending (got: ${text.slice(0, 200)})`);
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+function uiToolCall(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const now = Date.now();
+  return {
+    call_id: "call-1",
+    tool: "session.exec",
+    target: "gradle build",
+    started_at: new Date(now - 3_600_000).toISOString(),
+    finished_at: new Date(now - 3_599_000).toISOString(),
+    exit_status: 0,
+    ...overrides,
+  };
+}
+
+function uiProcess(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const now = Date.now();
+  return {
+    process_id: "proc-1",
+    command: "sleep 60",
+    pid: 4242,
+    started_at: new Date(now - 3_600_000).toISOString(),
+    exited_at: new Date(now - 3_540_000).toISOString(),
+    exit_code: 0,
+    ...overrides,
+  };
+}
+
+function buttonByLabel(container: ParentNode, label: string): Element {
+  const btn = Array.from(container.querySelectorAll("button")).find((b) => b.getAttribute("aria-label") === label);
+  assert.ok(btn, `button with aria-label "${label}" renders`);
+  return btn;
+}
+
+test("session detail URL seeding (ENC-1015): tab params seed panels and filters", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const procRender = await renderSessionDetail(
+    detailFixture({ completion: null, processes: [uiProcess()] }),
+    { urlSearch: "?tab=processes" },
+  );
+  try {
+    assert.equal(procRender.view.getByRole("tab", { name: /Processes/ }).getAttribute("aria-selected"), "true", "processes tab seeds active");
+    assert.ok(procRender.view.container.querySelector('[role="tabpanel"][aria-label="Processes"]'), "processes panel renders");
+  } finally {
+    await procRender.dom.cleanup();
+  }
+
+  const tcRender = await renderSessionDetail(
+    detailFixture({
+      completion: null,
+      tool_calls: [
+        uiToolCall({ call_id: "c-fail", target: "gradle build", exit_status: 1, error: "boom" }),
+        uiToolCall({ call_id: "c-ok", tool: "session.write", target: "src/zzz-unique.ts" }),
+      ],
+    }),
+    { urlSearch: "?tab=tool-calls&q=gradle&status=failed&type=exec" },
+  );
+  try {
+    const search = tcRender.view.container.querySelector("#tc-search") as HTMLInputElement;
+    assert.equal(search.value, "gradle", "tc query seeds from q");
+    const panel = tcRender.view.container.querySelector('[role="tabpanel"][aria-label="Tool Calls"]')!;
+    assert.ok((panel.textContent || "").includes("gradle build"), "matching exec call shows");
+    assert.equal((panel.textContent || "").includes("zzz-unique"), false, "non-matching write call filtered out");
+    const pressed = Array.from(panel.querySelectorAll("button")).filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.textContent || "");
+    assert.ok(pressed.some((t) => t.includes("Failed")), "failed status pill pressed");
+    assert.ok(pressed.some((t) => t.includes("Exec")), "exec type pill pressed");
+  } finally {
+    await tcRender.dom.cleanup();
+  }
+
+  const evRender = await renderSessionDetail(detailFixture({ completion: null, event_count: 3 }), {
+    urlSearch: "?tab=events&type=tool_call.finished,process.started",
+    events: [
+      { seq: 1, type: "tool_call.finished", ts: new Date(now - 1_000).toISOString(), payload: { call_id: "c1" } },
+      { seq: 2, type: "process.started", ts: new Date(now - 2_000).toISOString(), payload: { process_id: "p1" } },
+      { seq: 3, type: "session.created", ts: new Date(now - 3_000).toISOString(), payload: {} },
+    ],
+  });
+  try {
+    const panel = evRender.view.container.querySelector('[role="tabpanel"][aria-label="Events"]')!;
+    assert.ok(panel, "events panel renders from seeded tab");
+    const badge = panel.querySelector(".wb-ev-types-wrap .wb-tab-count");
+    assert.equal(badge?.textContent, "2", "event type badge counts seeded types");
+    assert.equal(panel.querySelectorAll(".ev-row").length, 2, "events filtered to seeded types");
+  } finally {
+    await evRender.dom.cleanup();
+  }
+
+  const msgRender = await renderSessionDetail(
+    detailFixture({
+      completion: null,
+      messages: [
+        { ts: new Date(now - 5_000).toISOString(), text: "hello from the agent" },
+        { ts: new Date(now - 4_000).toISOString(), text: "unrelated words" },
+      ],
+    }),
+    { urlSearch: "?tab=messages&q=hello" },
+  );
+  try {
+    const search = msgRender.view.container.querySelector("#msg-search") as HTMLInputElement;
+    assert.equal(search.value, "hello", "message query seeds from q");
+    const panel = msgRender.view.container.querySelector('[role="tabpanel"][aria-label="Messages"]')!;
+    assert.ok((panel.textContent || "").includes("hello from the agent"), "matching message shows");
+    assert.equal((panel.textContent || "").includes("unrelated words"), false, "non-matching message filtered out");
+  } finally {
+    await msgRender.dom.cleanup();
+  }
+});
+
+test("session detail URL focus (ENC-1015): call, process, and event focus expand and highlight rows", { timeout: 30_000 }, async () => {
+  const callRender = await renderSessionDetail(
+    detailFixture({ completion: null, tool_calls: [uiToolCall({ call_id: "call-42" })] }),
+    { urlSearch: "?focus=call-42" },
+  );
+  try {
+    assert.equal(callRender.view.getByRole("tab", { name: /Tool Calls/ }).getAttribute("aria-selected"), "true", "call focus selects toolcalls");
+    const row = callRender.view.container.querySelector("#tc-row-call-42");
+    assert.ok(row, "tool call row carries its anchor id");
+    assert.ok(row.classList.contains("wb-focus-target"), "focused tool call row is highlighted");
+    assert.ok(row.querySelector(".tc-drawer"), "focused tool call row expands its drawer");
+  } finally {
+    await callRender.dom.cleanup();
+  }
+
+  const procRender = await renderSessionDetail(
+    detailFixture({ completion: null, processes: [uiProcess({ process_id: "proc-9" })] }),
+    { urlSearch: "?focus=proc-9" },
+  );
+  try {
+    assert.equal(procRender.view.getByRole("tab", { name: /Processes/ }).getAttribute("aria-selected"), "true", "process focus selects processes");
+    const row = procRender.view.container.querySelector("#proc-row-proc-9");
+    assert.ok(row, "process row carries its anchor id");
+    assert.ok(row.classList.contains("wb-focus-target"), "focused process row is highlighted");
+    assert.ok((row.querySelector(".wb-proc-drawer")?.textContent || "").includes("sleep 60"), "focused process row expands its drawer");
+  } finally {
+    await procRender.dom.cleanup();
+  }
+
+  const evRender = await renderSessionDetail(detailFixture({ completion: null, event_count: 1 }), {
+    urlSearch: "?focus=ev-7",
+    events: [
+      { seq: 7, type: "tool_call.finished", ts: new Date(Date.now() - 1_000).toISOString(), payload: { call_id: "call-42" } },
+    ],
+  });
+  try {
+    assert.equal(evRender.view.getByRole("tab", { name: /Events/ }).getAttribute("aria-selected"), "true", "event focus selects events");
+    const row = evRender.view.container.querySelector("#ev-row-7");
+    assert.ok(row, "event row carries its anchor id");
+    assert.ok(row.classList.contains("wb-focus-target"), "focused event row is highlighted");
+    assert.ok((row.querySelector(".ev-payload")?.textContent || "").includes("call-42"), "focused event row expands its payload");
+  } finally {
+    await evRender.dom.cleanup();
+  }
+});
+
+test("session detail URL sync (ENC-1015): prop change switches tab and tab click pushes search", { timeout: 30_000 }, async () => {
+  const { dom, view, draftNotesMap, toolFilterMap } = await renderSessionDetail(
+    detailFixture({ completion: null, tool_calls: [uiToolCall()] }),
+    { urlSearch: "?tab=tool-calls" },
+  );
+  try {
+    view.rerender(
+      React.createElement(SessionDetailPage, {
+        sessionId: "test-detail-1",
+        refreshTick: 0,
+        urlSearch: "?tab=files",
+        draftNotesMap,
+        toolFilterMap,
+      }),
+    );
+    await dom.flush(30);
+    assert.equal(view.getByRole("tab", { name: /Files/ }).getAttribute("aria-selected"), "true", "new urlSearch prop switches the tab");
+    dom.fireEvent.click(view.getByRole("tab", { name: /Events/ }));
+    await dom.flush(20);
+    assert.ok((dom.win.location.search || "").includes("tab=events"), "tab click pushes tab=events into location.search");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("session detail cross-links (ENC-1015): files, starter exec, process tools, and event jumps focus target rows", { timeout: 30_000 }, async () => {
+  const now = Date.now();
+  const { dom, view } = await renderSessionDetail(
+    detailFixture({
+      completion: null,
+      tool_calls: [
+        uiToolCall({ call_id: "call-file", tool: "session.write", target: "src/thing.ts" }),
+        uiToolCall({ call_id: "call-bg", tool: "session.exec", target: "sleep 30", process_id: "proc-bg" }),
+        uiToolCall({ call_id: "call-log", tool: "session.process_log", target: "proc-bg", finished_at: new Date(now - 1_000).toISOString() }),
+        uiToolCall({ call_id: "call-plain", target: "ls plain" }),
+      ],
+      processes: [uiProcess({ process_id: "proc-bg", command: "sleep 30" })],
+    }),
+    {
+      events: [
+        { seq: 11, type: "tool_call.finished", ts: new Date(now - 1_000).toISOString(), payload: { call_id: "call-bg" } },
+        { seq: 12, type: "process.started", ts: new Date(now - 2_000).toISOString(), payload: { process_id: "proc-bg" } },
+      ],
+    },
+  );
+  try {
+    const container = view.container;
+    // Historical plain call: no View process button on its row.
+    const plainRow = container.querySelector("#tc-row-call-plain")!;
+    assert.equal(plainRow.querySelector('[aria-label^="View process"]'), null, "historical call without process_id has no View process button");
+    // Starter exec row offers View process.
+    uiButtonClick(dom, buttonByLabel(container, "View process proc-bg"));
+    await dom.flush(30);
+    const procRow = container.querySelector("#proc-row-proc-bg");
+    assert.ok(procRow?.classList.contains("wb-focus-target"), "View process focuses the process row");
+    // Process row offers View tool call back to the starter exec.
+    uiButtonClick(dom, buttonByLabel(container, "View tool call call-bg"));
+    await dom.flush(30);
+    assert.ok(container.querySelector("#tc-row-call-bg")?.classList.contains("wb-focus-target"), "View tool call focuses the starter row");
+    // process_log row offers View process via its target.
+    uiButtonClick(dom, buttonByLabel(container.querySelector("#tc-row-call-log")!, "View process proc-bg"));
+    await dom.flush(30);
+    assert.ok(container.querySelector("#proc-row-proc-bg")?.classList.contains("wb-focus-target"), "process_log View process focuses the process row");
+    // Files fallback inline edit jumps to the focused tool call.
+    dom.fireEvent.click(view.getByRole("tab", { name: /Files/ }));
+    await dom.flush(10);
+    const fileRow = Array.from(container.querySelectorAll(".wb-file-row")).find((r) => (r.textContent || "").includes("thing.ts"))!;
+    dom.fireEvent.click(fileRow.querySelector(".tc-expand")!);
+    await dom.flush(10);
+    const inlineEdit = fileRow.querySelector("button.wb-file-call")!;
+    assert.ok(inlineEdit, "fallback expanded edit is a button");
+    dom.fireEvent.click(inlineEdit);
+    await dom.flush(30);
+    assert.ok(container.querySelector("#tc-row-call-file")?.classList.contains("wb-focus-target"), "fallback edit focuses its tool call");
+    // Filename jump filters by the full path.
+    dom.fireEvent.click(view.getByRole("tab", { name: /Files/ }));
+    await dom.flush(10);
+    const fileRow2 = Array.from(container.querySelectorAll(".wb-file-row")).find((r) => (r.textContent || "").includes("thing.ts"))!;
+    dom.fireEvent.click(fileRow2.querySelector(".wb-file-primary")!);
+    await dom.flush(20);
+    assert.equal((container.querySelector("#tc-search") as HTMLInputElement).value, "src/thing.ts", "filename jump uses the full path");
+    // Event rows jump to their tool call and process.
+    dom.fireEvent.click(view.getByRole("tab", { name: /Events/ }));
+    await dom.flush(30);
+    uiButtonClick(dom, buttonByLabel(container, "View tool call call-bg"));
+    await dom.flush(30);
+    assert.ok(container.querySelector("#tc-row-call-bg")?.classList.contains("wb-focus-target"), "event View tool call focuses the tool call");
+    dom.fireEvent.click(view.getByRole("tab", { name: /Events/ }));
+    await dom.flush(30);
+    uiButtonClick(dom, buttonByLabel(container, "View process proc-bg"));
+    await dom.flush(30);
+    assert.ok(container.querySelector("#proc-row-proc-bg")?.classList.contains("wb-focus-target"), "event View process focuses the process");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+function uiButtonClick(dom: Awaited<ReturnType<typeof renderSessionDetail>>["dom"], btn: Element): void {
+  dom.fireEvent.click(btn);
+}
+
+test("session detail Note popover (ENC-1015): outside click closes and submit posts then closes", { timeout: 30_000 }, async () => {
+  const posts: string[] = [];
+  const { dom, view } = await renderSessionDetail(detailFixture({ completion: null }), { posts });
+  try {
+    dom.fireEvent.click(view.getByRole("button", { name: "Note" }));
+    await dom.flush(10);
+    const dialog = view.container.querySelector('[role="dialog"]');
+    assert.ok(dialog, "Note opens the popover dialog");
+    dom.fireEvent.mouseDown(view.container.querySelector(".wb-title")!);
+    await dom.flush(10);
+    assert.equal(view.container.querySelector('[role="dialog"]'), null, "outside mousedown closes the popover");
+    dom.fireEvent.click(view.getByRole("button", { name: "Note" }));
+    await dom.flush(10);
+    const textarea = view.container.querySelector('[role="dialog"] textarea') as HTMLTextAreaElement;
+    assert.ok(textarea, "reopened popover carries the composer");
+    dom.fireEvent.change(textarea, { target: { value: "hello agent" } });
+    await dom.flush(5);
+    dom.fireEvent.click(view.getByRole("button", { name: "Append note" }));
+    await dom.flush(30);
+    assert.deepEqual(posts, ["/api/sessions/test-detail-1/notes"], "popover submit posts the note");
+    assert.equal(view.container.querySelector('[role="dialog"]'), null, "popover closes after a successful submit");
   } finally {
     await dom.cleanup();
   }

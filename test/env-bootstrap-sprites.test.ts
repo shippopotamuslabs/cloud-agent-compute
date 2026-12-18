@@ -388,3 +388,38 @@ test("background process keepalive holds one exec while processes run, emits exi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("background exec tool_call.finished carries process_id and foreground exec omits it (ENC-1015)", { timeout: 30_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cac-exec-procid-"));
+  const broker = new LocalBroker(join(dir, "broker.db"));
+  const outbox = new Outbox(broker, "t1", "s-procid");
+  const channel: ExecChannel = {
+    workdir: "/tmp/mock",
+    async run(command: string): Promise<ExecResult> {
+      if (command.includes("setsid bash -c")) return { stdout: "4242\n", stderr: "", exit_code: 0 };
+      return { stdout: "ok\n", stderr: "", exit_code: 0 };
+    },
+  };
+  try {
+    const agent = new SessionAgent(channel, outbox, "s-procid");
+    const fg = await agent.exec("ls", {});
+    const bg = await agent.exec("sleep 30", { background: true });
+    assert.ok(bg.process_id, "background exec returns a process_id");
+    assert.equal(fg.process_id, undefined, "foreground exec returns no process_id");
+    await outbox.flush();
+    const deliveries = await broker.receive(50);
+    for (const d of deliveries) await broker.ack(d.delivery_id);
+    const finished = deliveries.map((d) => d.message).filter((m) => m.type === "tool_call.finished");
+    const bgFinished = finished.find((m) => m.payload.process_id === bg.process_id);
+    assert.ok(bgFinished, "background tool_call.finished payload carries process_id");
+    assert.equal(bgFinished!.payload.tool, "session.exec");
+    const fgFinished = finished.find((m) => m.payload.process_id === undefined && m.payload.duration_ms !== undefined);
+    const fgPayloads = finished.filter((m) => !("process_id" in m.payload));
+    assert.ok(fgPayloads.length >= 1, "foreground tool_call.finished payload omits process_id");
+    assert.ok(fgFinished, "a finished payload without process_id exists");
+    await agent.close();
+  } finally {
+    broker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

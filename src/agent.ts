@@ -143,7 +143,7 @@ export class SessionAgent {
   private async invoke<T>(
     tool: string,
     target: string | undefined,
-    fn: () => Promise<{ result: T; exit_status?: number | string }>,
+    fn: () => Promise<{ result: T; exit_status?: number | string; process_id?: string }>,
   ): Promise<T> {
     const call_id = randomUUID();
     const started = Date.now();
@@ -153,12 +153,13 @@ export class SessionAgent {
     const storedTarget = target !== undefined ? redactSecrets(target) : undefined;
     this.outbox.emit("tool_call.started", { call_id, tool, ...(storedTarget !== undefined ? { target: storedTarget } : {}) });
     try {
-      const { result, exit_status } = await fn();
+      const { result, exit_status, process_id } = await fn();
       this.outbox.emit("tool_call.finished", {
         call_id,
         tool,
         duration_ms: Date.now() - started,
         ...(exit_status !== undefined ? { exit_status } : {}),
+        ...(process_id !== undefined ? { process_id } : {}),
       });
       return result;
     } catch (err) {
@@ -210,7 +211,7 @@ export class SessionAgent {
         if (this.keepaliveForBackground && !this.closed) {
           this.ensureBackgroundKeepalive();
         }
-        return { result: { stdout: "", stderr: "", exit_code: 0, process_id, pid }, exit_status: 0 };
+        return { result: { stdout: "", stderr: "", exit_code: 0, process_id, pid }, exit_status: 0, process_id };
       });
     }
     return this.invoke("session.exec", command, async () => {

@@ -17,13 +17,23 @@ import {
   envPublishStep,
   environmentDisplayName,
   filterEnvironments,
+  filterEvents,
+  filterMessages,
   filterSessions,
   filterToolCalls,
   fallbackFileGroups,
+  commonStripPrefix,
+  displayDirFor,
+  displayProcessCommand,
+  fileCategory,
+  fileGroupKey,
+  filterFiles,
+  filterProcesses,
   formatBytes,
   formatMinutes,
   formatCostMicros,
   formatDuration,
+  formatListTimestamp,
   formatLocalTime,
   formatRelativeTime,
   formatTimestamp,
@@ -35,7 +45,12 @@ import {
   isFinishedStatus,
   isZombieSession,
   parsePagingParams,
+  buildSessionViewSearch,
+  parseSessionViewFromSearch,
   partitionEnvironmentsByCurated,
+  processDurationMs,
+  processStatusKind,
+  splitFilePath,
   publishErrorMessage,
   shortId,
   resolveDashboardRoute,
@@ -84,6 +99,20 @@ test("formatRelativeTime returns compact relative hints for recent timestamps an
   assert.equal(formatRelativeTime("2026-12-06T12:05:00.000Z", now), null);
   assert.equal(formatRelativeTime("", now), null);
   assert.equal(formatRelativeTime("bad-date", now), null);
+});
+
+test("formatListTimestamp: today shows the clock, recent days show relative, older shows a short date", () => {
+  const now = Date.parse("2026-12-06T17:58:00.000Z");
+  const utc = { locale: "en-US", timeZone: "UTC" };
+
+  assert.equal(formatListTimestamp("2026-12-06T17:53:00.000Z", now, utc), "5:53 PM", "same calendar day shows clock time");
+  assert.equal(formatListTimestamp("2026-12-06T00:05:00.000Z", now, utc), "12:05 AM", "early today still shows the clock");
+  assert.equal(formatListTimestamp("2026-12-06T17:55:00.000Z", now, utc), "5:55 PM", "today wins over the relative hint");
+  assert.equal(formatListTimestamp("2026-12-05T17:00:00.000Z", now, utc), "1d ago", "yesterday shows relative");
+  assert.equal(formatListTimestamp("2026-12-03T12:00:00.000Z", now, utc), "3d ago", "days ago shows relative");
+  assert.equal(formatListTimestamp("2026-10-01T12:00:00.000Z", now, utc), "Oct 1, 2026", "past 30 days shows a short absolute date");
+  assert.equal(formatListTimestamp("", now, utc), "", "empty input renders empty");
+  assert.equal(formatListTimestamp("not-a-timestamp", now, utc), "not-a-timestamp", "invalid input renders raw");
 });
 
 test("formatTimestamp keeps absolute time visible, preserves exact ISO in title, and toggles relative hint", () => {
@@ -385,6 +414,205 @@ test("filterSessions, sortSessions, computeSessionCounts, and filterToolCalls wo
     filterToolCalls(calls, { newestFirst: true }).map((c) => c.target),
     ["sleep 10", "npm test", "README.md"],
   );
+});
+
+test("filterEvents filters by query, type, and order without mutating", () => {
+  const rows = [
+    { seq: 1, type: "session.created", payload: { project: "demo" } },
+    { seq: 2, type: "tool_call.started", payload: { tool: "session.exec", target: "npm test" } },
+    { seq: 3, type: "tool_call.finished", payload: { exit: 0 } },
+    { seq: 4, type: "session.created", payload: { project: "other" } },
+  ];
+  const seqs = (r: ReadonlyArray<{ seq: number }>) => r.map((e) => e.seq);
+
+  assert.deepEqual(seqs(filterEvents(rows, { query: "tool_call" })), [2, 3], "query matches type");
+  assert.deepEqual(seqs(filterEvents(rows, { query: "npm" })), [2], "query matches payload content");
+  assert.deepEqual(seqs(filterEvents(rows, { query: "  DEMO " })), [1], "query is case and whitespace insensitive");
+  assert.deepEqual(seqs(filterEvents(rows, { type: "session.created" })), [1, 4], "type pill filters");
+  assert.deepEqual(seqs(filterEvents(rows, { type: "all" })), [1, 2, 3, 4], "all means unfiltered");
+  assert.deepEqual(seqs(filterEvents(rows)), [1, 2, 3, 4], "defaults preserve order");
+  assert.deepEqual(seqs(filterEvents(rows, { newestFirst: true })), [4, 3, 2, 1], "newestFirst reverses");
+  assert.deepEqual(seqs(rows), [1, 2, 3, 4], "input is not mutated by reversal");
+  assert.deepEqual(
+    seqs(filterEvents(rows, { query: "created", type: "session.created" })),
+    [1, 4],
+    "query and type combine",
+  );
+  assert.deepEqual(
+    seqs(filterEvents(rows, { query: "npm", type: "session.created" })),
+    [],
+    "combined mismatch yields nothing",
+  );
+  assert.deepEqual(
+    seqs(filterEvents(rows, { type: ["session.created", "tool_call.finished"] })),
+    [1, 3, 4],
+    "array type restricts to listed types",
+  );
+  assert.deepEqual(seqs(filterEvents(rows, { type: ["tool_call.started"] })), [2], "single-element array type filters");
+  assert.deepEqual(seqs(filterEvents(rows, { type: [] })), [], "empty array type means none");
+  assert.deepEqual(
+    seqs(filterEvents(rows, { query: "created", type: [], newestFirst: true })),
+    [],
+    "empty array type with query and newestFirst still returns []",
+  );
+  assert.deepEqual(
+    seqs(filterEvents(rows, { query: "created", type: ["session.created", "tool_call.started"], newestFirst: true })),
+    [4, 1],
+    "array type combines with query and newestFirst",
+  );
+  assert.deepEqual(
+    seqs(filterEvents(rows, { type: ["session.created", "tool_call.finished"], newestFirst: true })),
+    [4, 3, 1],
+    "array type reverses on a copy for newestFirst",
+  );
+  assert.deepEqual(filterEvents(null as never, { query: "x" }), [], "non-array guard returns []");
+  assert.deepEqual(filterEvents([], { query: "x" }), [], "empty guard returns []");
+  assert.deepEqual(filterEvents(undefined as never), [], "undefined guard returns []");
+});
+
+test("filterMessages filters by query and order without mutating", () => {
+  const messages = [
+    { ts: "2026-12-06T01:00:00Z", text: "Hello from the agent" },
+    { ts: "2026-12-06T01:01:00Z", text: "npm test passed" },
+    { ts: "2026-12-06T01:02:00Z", text: "Another HELLO note" },
+  ];
+  const texts = (r: ReadonlyArray<{ text: string }>) => r.map((m) => m.text);
+
+  assert.deepEqual(
+    texts(filterMessages(messages, { query: "hello" })),
+    ["Hello from the agent", "Another HELLO note"],
+    "query matches text case-insensitively",
+  );
+  assert.deepEqual(texts(filterMessages(messages, { query: "  NPM " })), ["npm test passed"], "query trims");
+  assert.deepEqual(
+    texts(filterMessages(messages, { newestFirst: true })),
+    ["Another HELLO note", "npm test passed", "Hello from the agent"],
+    "newestFirst reverses",
+  );
+  assert.deepEqual(
+    texts(messages),
+    ["Hello from the agent", "npm test passed", "Another HELLO note"],
+    "input is not mutated by reversal",
+  );
+  assert.deepEqual(filterMessages(messages, { query: "zzz-no-match" }), [], "no-match returns []");
+  assert.deepEqual(filterMessages(null as never, { query: "x" }), [], "non-array guard returns []");
+  assert.deepEqual(filterMessages([], { query: "x" }), [], "empty guard returns []");
+  assert.deepEqual(filterMessages(undefined as never), [], "undefined guard returns []");
+});
+
+test("splitFilePath splits dir and basename, trimming a trailing slash", () => {
+  assert.deepEqual(splitFilePath("app/src/main/DatabaseKeyStore.kt"), {
+    dir: "app/src/main",
+    name: "DatabaseKeyStore.kt",
+  });
+  assert.deepEqual(splitFilePath("file.kt"), { dir: "", name: "file.kt" });
+  assert.deepEqual(splitFilePath("a/b/"), { dir: "a", name: "b" });
+  assert.deepEqual(splitFilePath(""), { dir: "", name: "" });
+  assert.deepEqual(splitFilePath(null), { dir: "", name: "" });
+});
+
+test("fileCategory applies the ordered test, config, resource, source rules", () => {
+  assert.equal(fileCategory("app/src/main/DatabaseKeyStore.kt"), "source");
+  assert.equal(fileCategory("app/src/test/Foo.kt"), "test");
+  assert.equal(fileCategory("app/src/main/FooTest.kt"), "test");
+  assert.equal(fileCategory("app/src/main/FooTests.java"), "test");
+  assert.equal(fileCategory("src/__tests__/widget.ts"), "test");
+  assert.equal(fileCategory("build.gradle.kts"), "config");
+  assert.equal(fileCategory("settings.gradle"), "config");
+  assert.equal(fileCategory("gradle.properties"), "config");
+  assert.equal(fileCategory("config/app.json"), "config");
+  assert.equal(fileCategory("res/values/strings.xml"), "resource");
+  assert.equal(fileCategory("notes.txt"), "other");
+  assert.equal(fileCategory("src/widget.tsx"), "source");
+  assert.equal(fileCategory(""), "other");
+});
+
+test("commonStripPrefix, displayDirFor, and fileGroupKey strip shared leading segments", () => {
+  const paths = ["app/src/main/DatabaseKeyStore.kt", "app/src/main/db/Schema.kt"];
+  const prefix = commonStripPrefix(paths);
+  assert.deepEqual(prefix, ["app", "src", "main"]);
+  assert.equal(displayDirFor("app/src/main/db/Schema.kt", prefix), "db");
+  assert.equal(displayDirFor("app/src/main/DatabaseKeyStore.kt", prefix), "");
+  assert.equal(fileGroupKey("app/src/main/db/Schema.kt", prefix), "db");
+  assert.equal(fileGroupKey("app/src/main/DatabaseKeyStore.kt", prefix), "(root)");
+  assert.deepEqual(commonStripPrefix(["src/a.ts", "src/b.ts"]), ["src"]);
+  assert.deepEqual(commonStripPrefix(["a.ts", "b.ts"]), []);
+  assert.deepEqual(commonStripPrefix(["app/src/A.kt"]), ["app", "src"]);
+  assert.deepEqual(commonStripPrefix([]), []);
+  assert.deepEqual(commonStripPrefix(null as never), []);
+  assert.equal(displayDirFor("other/place/Foo.kt", prefix), "other/place", "non-matching prefix keeps the full dir");
+  assert.equal(fileGroupKey("a/b/c.kt", []), "a");
+});
+
+test("filterFiles matches the full path case-insensitively without mutating", () => {
+  const rows = [{ path: "app/src/Main.kt" }, { path: "src/util.ts" }, { path: "README.md" }];
+  assert.deepEqual(
+    filterFiles(rows, { query: "SRC" }).map((r) => r.path),
+    ["app/src/Main.kt", "src/util.ts"],
+  );
+  assert.deepEqual(
+    filterFiles(rows, { query: " main.kt " }).map((r) => r.path),
+    ["app/src/Main.kt"],
+    "query trims",
+  );
+  assert.deepEqual(filterFiles(rows), rows);
+  assert.notEqual(filterFiles(rows), rows, "returns a new array");
+  assert.deepEqual(filterFiles(rows, { query: "zzz-no-match" }), []);
+  assert.deepEqual(filterFiles(null as never, { query: "x" }), [], "non-array guard returns []");
+  assert.deepEqual(filterFiles(undefined as never), [], "undefined guard returns []");
+});
+
+test("processStatusKind and processDurationMs derive bucket and runtime from the record", () => {
+  const started = "2026-12-06T01:00:00.000Z";
+  const exited = "2026-12-06T01:01:30.000Z";
+  assert.equal(processStatusKind({ started_at: started }), "running");
+  assert.equal(processStatusKind({ started_at: started, exited_at: exited, exit_code: 0 }), "ok");
+  assert.equal(processStatusKind({ started_at: started, exited_at: exited, exit_code: 2 }), "failed");
+  assert.equal(processStatusKind({ started_at: started, exited_at: exited, exit_code: null }), "exited");
+  assert.equal(processStatusKind({ started_at: started, exited_at: exited }), "exited");
+  assert.equal(processDurationMs({ started_at: started, exited_at: exited }), 90_000);
+  assert.equal(processDurationMs({ started_at: started }, Date.parse(exited)), 90_000, "running uses nowMs");
+  assert.equal(processDurationMs({ started_at: exited, exited_at: started }), null, "negative returns null");
+  assert.equal(processDurationMs({ started_at: "nope", exited_at: exited }), null, "unparseable returns null");
+  assert.equal(processDurationMs({ exited_at: exited }), null, "missing start returns null");
+});
+
+test("displayProcessCommand strips only leading cd-and segments", () => {
+  assert.equal(displayProcessCommand("cd /work && npm test"), "npm test");
+  assert.equal(displayProcessCommand("cd /a && cd /b && make"), "make", "consecutive cd segments strip in a loop");
+  assert.equal(displayProcessCommand("npm test"), "npm test", "no cd stays untouched");
+  assert.equal(displayProcessCommand("echo cd /x && make"), "echo cd /x && make", "cd later in the command is untouched");
+  assert.equal(displayProcessCommand("cdrom /x && make"), "cdrom /x && make", "word-boundary cd only");
+  assert.equal(displayProcessCommand("cd /only &&"), "cd /only &&", "empty result falls back to the original");
+  assert.equal(displayProcessCommand("cd 'my-dir' && ls -la"), "ls -la", "quoted-ish dir without spaces strips");
+  assert.equal(displayProcessCommand("  cd /work &&  npm run build "), "npm run build");
+  assert.equal(displayProcessCommand(""), "");
+  assert.equal(displayProcessCommand(null), "");
+});
+
+test("filterProcesses buckets by kind and matches command or pid without reversing", () => {
+  const started = "2026-12-06T01:00:00.000Z";
+  const exited = "2026-12-06T01:01:00.000Z";
+  const procs = [
+    { process_id: "p1", command: "sleep 60", pid: 896, started_at: started },
+    { process_id: "p2", command: "npm test", pid: 42, started_at: started, exited_at: exited, exit_code: 0 },
+    { process_id: "p3", command: "make build", started_at: started, exited_at: exited, exit_code: 2 },
+    { process_id: "p4", command: "mystery", pid: 7, started_at: started, exited_at: exited, exit_code: null },
+  ];
+  const ids = (r: ReadonlyArray<{ process_id: string }>) => r.map((p) => p.process_id);
+  assert.deepEqual(ids(filterProcesses(procs)), ["p1", "p2", "p3", "p4"], "default all preserves order");
+  assert.deepEqual(ids(filterProcesses(procs, { status: "running" })), ["p1"]);
+  assert.deepEqual(ids(filterProcesses(procs, { status: "failed" })), ["p3"]);
+  assert.deepEqual(ids(filterProcesses(procs, { status: "exited" })), ["p2", "p4"], "exited bucket covers ok and unknown");
+  assert.deepEqual(ids(filterProcesses(procs, { status: "all" })), ["p1", "p2", "p3", "p4"]);
+  assert.deepEqual(ids(filterProcesses(procs, { query: "NPM" })), ["p2"], "query matches command case-insensitively");
+  assert.deepEqual(ids(filterProcesses(procs, { query: "896" })), ["p1"], "query matches pid digits");
+  assert.deepEqual(ids(filterProcesses(procs, { query: " sleep " })), ["p1"], "query trims");
+  assert.deepEqual(filterProcesses(procs, { query: "zzz-no-match" }), []);
+  assert.notEqual(filterProcesses(procs), procs, "returns a new array");
+  assert.deepEqual(ids(procs), ["p1", "p2", "p3", "p4"], "input order is not mutated");
+  assert.deepEqual(filterProcesses(null as never, { query: "x" }), [], "non-array guard returns []");
+  assert.deepEqual(filterProcesses(undefined as never), [], "undefined guard returns []");
 });
 
 test("sessionStatusCategory and sessionFilterCategory map every SessionStatus value", () => {
@@ -1034,4 +1262,32 @@ test("parsePagingParams defaults and validates limit/offset for both paged route
   assert.deepEqual(parsePagingParams(new URL("http://x/?limit=1.5")), {
     error: "limit must be an integer between 1 and 200",
   });
+});
+
+test("parseSessionViewFromSearch and buildSessionViewSearch round-trip tab, filters, and focus (ENC-1015)", () => {
+  assert.deepEqual(parseSessionViewFromSearch("?tab=tool-calls&q=gradle&status=failed&type=exec&focus=call-1"), {
+    tab: "toolcalls",
+    q: "gradle",
+    status: "failed",
+    type: "exec",
+    focus: "call-1",
+  });
+  assert.equal(
+    buildSessionViewSearch({ tab: "toolcalls", q: "gradle", status: "failed", type: "exec", focus: "call-1" }),
+    "?tab=tool-calls&q=gradle&status=failed&type=exec&focus=call-1",
+  );
+  assert.deepEqual(parseSessionViewFromSearch(buildSessionViewSearch({ tab: "processes", q: "sleep", status: "running" })), {
+    tab: "processes",
+    q: "sleep",
+    status: "running",
+  });
+  assert.deepEqual(parseSessionViewFromSearch("?tab=events&type="), { tab: "events", type: "" });
+  assert.equal(buildSessionViewSearch({ tab: "events", type: "" }), "?tab=events&type=");
+  assert.deepEqual(parseSessionViewFromSearch("?tab=bogus&q=x"), { q: "x" });
+  assert.deepEqual(parseSessionViewFromSearch(""), {});
+  const focusId = "call/with spaces+special";
+  const built = buildSessionViewSearch({ tab: "toolcalls", focus: focusId });
+  assert.equal(parseSessionViewFromSearch(built).focus, focusId);
+  assert.ok(!built.includes("call/with"), "focus is percent-encoded in the search string");
+  assert.equal(buildSessionViewSearch({ tab: "notes" }), "?tab=notes");
 });
