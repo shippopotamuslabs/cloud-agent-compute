@@ -75,7 +75,14 @@ import {
 import { isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
 import { handleDashboardMcpTokens } from "./dashboard-mcp-tokens.js";
 import { handleDashboardGitHub } from "./dashboard-github.js";
-import { resolveDashboardRoute } from "./dashboard-format.js";
+import {
+  SESSION_STATUS_CATEGORIES,
+  filterSessions,
+  resolveDashboardRoute,
+  sessionStatusCategory,
+  sortSessions,
+  type FilterableSession,
+} from "./dashboard-format.js";
 import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
 import { curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
 import { RepoBindingValidationError } from "./repo-binding.js";
@@ -186,6 +193,30 @@ function sessionSummary(s: SessionState, daemon: Daemon, principal: Principal): 
     last_error: s.failure ? s.failure.error : null,
     completion_summary: s.completion ? s.completion.summary : null,
   };
+}
+
+/** Finished status categories eligible for the Archive finished action. */
+function isFinishedStatus(status: unknown): boolean {
+  return status === "done" || status === "failed" || status === "stopped";
+}
+
+/**
+ * Strict integer query value for opt-in paging (ENC-1010): digits only
+ * (an optional leading minus parses, then fails the range check), so
+ * floats, blanks, and trailing junk answer the one plain 400 message.
+ */
+function parsePagingInt(raw: string, min: number, max: number): number | null {
+  if (!/^-?\d+$/.test(raw)) return null;
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isInteger(value) || value < min || value > max) return null;
+  return value;
+}
+
+function splitCsvParam(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
 }
 
 function enrichEnvironment(
@@ -791,7 +822,122 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
         if (req.method === "GET" && path === "/api/sessions") {
-          sendJson(res, 200, daemon.listSessionStates(principal).map((s) => sessionSummary(s, daemon, principal)));
+          // ENC-1010 opt-in paging: no recognized paging/filter param
+          // answers the legacy bare array in creation order, unchanged
+          // for the hook, sidebar tree, QuickJump, and external clients.
+          // Any recognized param (limit, offset, status, environment,
+          // kind, archived, q, sort) switches to the paged envelope.
+          const pagedParams = ["limit", "offset", "status", "environment", "kind", "archived", "q", "sort"];
+          const paged = pagedParams.some((name) => url.searchParams.has(name));
+          const summaries = daemon
+            .listSessionStates(principal)
+            .map((s) => sessionSummary(s, daemon, principal)) as unknown as FilterableSession[];
+          if (!paged) {
+            sendJson(res, 200, summaries);
+            return;
+          }
+          const limitRaw = url.searchParams.get("limit");
+          const limit = limitRaw === null ? 50 : parsePagingInt(limitRaw, 1, 200);
+          if (limit === null) {
+            sendJson(res, 400, { error: "limit must be an integer between 1 and 200" });
+            return;
+          }
+          const offsetRaw = url.searchParams.get("offset");
+          const offset = offsetRaw === null ? 0 : parsePagingInt(offsetRaw, 0, Number.MAX_SAFE_INTEGER);
+          if (offset === null) {
+            sendJson(res, 400, { error: "offset must be a non-negative integer" });
+            return;
+          }
+          const statusRaw = url.searchParams.get("status");
+          const categoryIds = new Set<string>(SESSION_STATUS_CATEGORIES.map((c) => c.id));
+          let categories: string[];
+          if (statusRaw === null) {
+            categories = [...categoryIds];
+          } else if (statusRaw === "") {
+            categories = [];
+          } else {
+            categories = splitCsvParam(statusRaw);
+            const unknown = categories.find((id) => !categoryIds.has(id));
+            if (unknown !== undefined) {
+              sendJson(res, 400, { error: `unknown status category ${unknown}` });
+              return;
+            }
+          }
+          const kindRaw = url.searchParams.get("kind");
+          const kind = kindRaw === null ? "all" : kindRaw;
+          if (kind !== "run" && kind !== "setup" && kind !== "all") {
+            sendJson(res, 400, { error: "kind must be run, setup, or all" });
+            return;
+          }
+          const archivedRaw = url.searchParams.get("archived");
+          const archived = archivedRaw === null ? "exclude" : archivedRaw;
+          if (archived !== "include" && archived !== "exclude") {
+            sendJson(res, 400, { error: "archived must be include or exclude" });
+            return;
+          }
+          const sortRaw = url.searchParams.get("sort");
+          const sort = sortRaw === null ? "activity-desc" : sortRaw;
+          if (sort !== "activity-desc" && sort !== "activity-asc" && sort !== "project-asc" && sort !== "project-desc") {
+            sendJson(res, 400, { error: "sort must be activity-desc, activity-asc, project-asc, or project-desc" });
+            return;
+          }
+          const environmentRaw = url.searchParams.get("environment");
+          const environments = environmentRaw === null ? undefined : splitCsvParam(environmentRaw);
+          // Unfiltered totals and facets ride every page (ENC-1010):
+          // session_total counts all sessions, running_total counts the
+          // raw running status, and archivable_total counts sessions
+          // the Archive finished action may archive (not archived, no
+          // live handle, finished status). Status facets exclude
+          // archived sessions (their count rides in facets.archived),
+          // matching the dashboard funnel menu; environment facets
+          // count every session, archived included, as the funnel
+          // counts did over the full loaded list.
+          const statusFacets: Record<string, number> = {};
+          for (const c of SESSION_STATUS_CATEGORIES) statusFacets[c.id] = 0;
+          const environmentFacets: Record<string, number> = {};
+          let archivedFacet = 0;
+          let runningTotal = 0;
+          let archivableTotal = 0;
+          for (const summary of summaries) {
+            if (summary.status === "running") runningTotal += 1;
+            if (summary.archived) {
+              archivedFacet += 1;
+            } else {
+              const category = sessionStatusCategory(summary.status);
+              statusFacets[category] = (statusFacets[category] || 0) + 1;
+            }
+            if (typeof summary.environment === "string" && summary.environment) {
+              environmentFacets[summary.environment] = (environmentFacets[summary.environment] || 0) + 1;
+            }
+            if (!summary.archived && !summary.live && isFinishedStatus(summary.status)) {
+              archivableTotal += 1;
+            }
+          }
+          const filtered = filterSessions(summaries, {
+            query: url.searchParams.get("q") ?? undefined,
+            categories,
+            includeArchived: archived === "include",
+            environments,
+            kind,
+          });
+          const dashIdx = sort.lastIndexOf("-");
+          const sorted = sortSessions(filtered, sort.slice(0, dashIdx), {
+            direction: sort.endsWith("-asc") ? "asc" : "desc",
+          });
+          sendJson(res, 200, {
+            sessions: sorted.slice(offset, offset + limit),
+            total: sorted.length,
+            limit,
+            offset,
+            session_total: summaries.length,
+            running_total: runningTotal,
+            archivable_total: archivableTotal,
+            facets: {
+              status: statusFacets,
+              environments: environmentFacets,
+              archived: archivedFacet,
+            },
+          });
           return;
         }
         if (req.method === "GET" && path === "/api/environments") {
@@ -953,7 +1099,34 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
 
         // ---- Phase 4: hook feed (machine endpoints, not UI controls) ----
         if (req.method === "GET" && path === "/api/wake") {
-          sendJson(res, 200, daemon.listPendingWakes(principal));
+          // ENC-1010 opt-in paging: no paging param answers the legacy
+          // pending bare array (oldest first) the hook CLI consumes.
+          // scope, limit, or offset switches to the paged envelope;
+          // limit without scope defaults to the pending scope.
+          const paged = ["scope", "limit", "offset"].some((name) => url.searchParams.has(name));
+          if (!paged) {
+            sendJson(res, 200, daemon.listPendingWakes(principal));
+            return;
+          }
+          const scopeRaw = url.searchParams.get("scope");
+          const scope = scopeRaw === null ? "pending" : scopeRaw;
+          if (scope !== "pending" && scope !== "delivered" && scope !== "all") {
+            sendJson(res, 400, { error: "scope must be pending, delivered, or all" });
+            return;
+          }
+          const limitRaw = url.searchParams.get("limit");
+          const limit = limitRaw === null ? 50 : parsePagingInt(limitRaw, 1, 200);
+          if (limit === null) {
+            sendJson(res, 400, { error: "limit must be an integer between 1 and 200" });
+            return;
+          }
+          const offsetRaw = url.searchParams.get("offset");
+          const offset = offsetRaw === null ? 0 : parsePagingInt(offsetRaw, 0, Number.MAX_SAFE_INTEGER);
+          if (offset === null) {
+            sendJson(res, 400, { error: "offset must be a non-negative integer" });
+            return;
+          }
+          sendJson(res, 200, daemon.listWakeRecordsPaged(principal, { scope, limit, offset }));
           return;
         }
         const wakeDelivered = path.match(/^\/api\/wake\/(\d+)\/delivered$/);
@@ -1031,6 +1204,18 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         }
 
         // ---- session management: stop, reap, archive, unarchive ----
+        // ENC-1010 bulk archive: exact literal checked before the
+        // :id-shaped patterns below so "archive-finished" can never be
+        // read as a session id.
+        if (req.method === "POST" && path === "/api/sessions/archive-finished") {
+          try {
+            const archived = await daemon.archiveFinishedSessions(principal);
+            sendJson(res, 201, { ok: true, archived });
+          } catch (err) {
+            sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+          }
+          return;
+        }
         const sessionReap = path.match(/^\/api\/sessions\/([^/]+)\/reap$/);
         if (req.method === "POST" && sessionReap) {
           const sessionId = decodeURIComponent(sessionReap[1]);

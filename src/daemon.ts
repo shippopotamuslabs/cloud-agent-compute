@@ -3204,6 +3204,33 @@ export class Daemon {
     return ev;
   }
 
+  /**
+   * Archive every finished, unarchived session for the principal
+   * (ENC-1010 bulk archive). Eligibility matches the dashboard Archive
+   * finished action: not archived, no live handle, and a finished
+   * status (done, failed, or stopped). Each session archives through
+   * the single-archive path, so events and conflicts behave exactly
+   * as one-at-a-time archiving; a session that stops being eligible
+   * mid-sweep is skipped. Returns how many were archived.
+   */
+  async archiveFinishedSessions(principal: Principal): Promise<number> {
+    const states = this.listSessionStates(principal);
+    let archived = 0;
+    for (const state of states) {
+      if (state.archived) continue;
+      if (this.isSessionLive(state.session_id, principal)) continue;
+      if (state.status !== "done" && state.status !== "failed" && state.status !== "stopped") continue;
+      try {
+        await this.setSessionArchived(state.session_id, true, principal);
+        archived += 1;
+      } catch (err) {
+        if (err instanceof SessionManagementConflictError) continue;
+        throw err;
+      }
+    }
+    return archived;
+  }
+
   async stopSession(sessionId: string, principal: Principal): Promise<void> {
     const tenantId = principal.tenantId;
     const live = this.live.get(tenantId, sessionId);
@@ -3376,6 +3403,85 @@ export class Daemon {
   /** All wake records for the tenant, oldest first (dashboard system feed). */
   listAllWakeRecords(principal: Principal): WakeRecord[] {
     return this.store.listWakeRecords(principal.tenantId);
+  }
+
+  /**
+   * Paged wake records (ENC-1010). Scope pending keeps the legacy hook
+   * order (id ASC); delivered is newest first (id DESC); all reads as
+   * the pending group first (id DESC inside the group), then the
+   * delivered group (id DESC), so a page that crosses the group
+   * boundary fills from the head of the delivered group.
+   */
+  listWakeRecordsPaged(
+    principal: Principal,
+    opts: { scope: "pending" | "delivered" | "all"; limit: number; offset: number },
+  ): {
+    records: WakeRecord[];
+    total: number;
+    pending_total: number;
+    delivered_total: number;
+    limit: number;
+    offset: number;
+    scope: "pending" | "delivered" | "all";
+  } {
+    const tenantId = principal.tenantId;
+    const pendingTotal = this.store.countWakeRecords(tenantId, { undeliveredOnly: true });
+    const deliveredTotal = this.store.countWakeRecords(tenantId, { deliveredOnly: true });
+    let records: WakeRecord[];
+    let total: number;
+    if (opts.scope === "pending") {
+      records = this.store.listWakeRecords(tenantId, {
+        undeliveredOnly: true,
+        limit: opts.limit,
+        offset: opts.offset,
+        order: "asc",
+      });
+      total = pendingTotal;
+    } else if (opts.scope === "delivered") {
+      records = this.store.listWakeRecords(tenantId, {
+        deliveredOnly: true,
+        limit: opts.limit,
+        offset: opts.offset,
+        order: "desc",
+      });
+      total = deliveredTotal;
+    } else if (opts.offset < pendingTotal) {
+      const pendingTake = Math.min(opts.limit, pendingTotal - opts.offset);
+      records = this.store.listWakeRecords(tenantId, {
+        undeliveredOnly: true,
+        limit: pendingTake,
+        offset: opts.offset,
+        order: "desc",
+      });
+      if (records.length < opts.limit) {
+        records = records.concat(
+          this.store.listWakeRecords(tenantId, {
+            deliveredOnly: true,
+            limit: opts.limit - records.length,
+            offset: 0,
+            order: "desc",
+          }),
+        );
+      }
+      total = pendingTotal + deliveredTotal;
+    } else {
+      records = this.store.listWakeRecords(tenantId, {
+        deliveredOnly: true,
+        limit: opts.limit,
+        offset: opts.offset - pendingTotal,
+        order: "desc",
+      });
+      total = pendingTotal + deliveredTotal;
+    }
+    return {
+      records,
+      total,
+      pending_total: pendingTotal,
+      delivered_total: deliveredTotal,
+      limit: opts.limit,
+      offset: opts.offset,
+      scope: opts.scope,
+    };
   }
 
   /** Mark one wake record delivered (hook CLI, after surfacing it). */

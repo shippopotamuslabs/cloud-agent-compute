@@ -130,6 +130,52 @@
       "title": null
     }
   ],
+  "GET /api/sessions (paged)": {
+    "sessions": [
+      {
+        "session_id": "example-session-id",
+        "kind": "run",
+        "status": "running",
+        "live": false,
+        "archived": false,
+        "archived_at": null,
+        "environment": "example-env",
+        "project": "alpha",
+        "provider": "local",
+        "created_at": "2026-01-01T00:00:01.000Z",
+        "last_activity_at": "2026-01-01T00:00:08.000Z",
+        "event_count": 8,
+        "waiting_question": null,
+        "todo_progress": {
+          "done": 1,
+          "total": 2
+        },
+        "last_error": null,
+        "completion_summary": null,
+        "title": null
+      }
+    ],
+    "total": 3,
+    "limit": 50,
+    "offset": 0,
+    "session_total": 3,
+    "running_total": 3,
+    "archivable_total": 0,
+    "facets": {
+      "status": {
+        "active": 3,
+        "waiting": 0,
+        "done": 0,
+        "failed": 0,
+        "stopped": 0
+      },
+      "environments": {
+        "contract-env": 2,
+        "reject-env": 1
+      },
+      "archived": 0
+    }
+  },
   "GET /api/sessions/:id": {
     "tenant_id": "example-tenant-id",
     "session_id": "example-session-id",
@@ -294,6 +340,10 @@
     "archived": false,
     "seq": 11,
     "type": "session.unarchived"
+  },
+  "POST /api/sessions/archive-finished": {
+    "ok": true,
+    "archived": 2
   },
   "POST /api/sessions/:id/notes": {
     "ok": true,
@@ -487,5 +537,26 @@
     "seq": 9,
     "type": "intent.note_left",
     "ts": "2026-01-01T00:00:09.000Z"
+  },
+  "GET /api/wake (paged)": {
+    "records": [
+      {
+        "id": 1,
+        "tenant_id": "example-tenant-id",
+        "session_id": "example-session-id",
+        "condition": "session.completed",
+        "event_seq": 8,
+        "detail": {},
+        "created_at": "2026-01-01T00:00:08.000Z",
+        "delivered": false,
+        "delivered_at": null
+      }
+    ],
+    "total": 1,
+    "pending_total": 1,
+    "delivered_total": 0,
+    "limit": 50,
+    "offset": 0,
+    "scope": "pending"
   }
 }

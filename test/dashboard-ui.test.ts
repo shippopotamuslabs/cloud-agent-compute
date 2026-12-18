@@ -30,6 +30,38 @@ function collectWebSources(dir: string): string[] {
   return files;
 }
 
+/** ENC-1010 fake paged wake envelope: mirrors the server scope ordering. */
+function fakeWakePaged<T extends { id: number; delivered: boolean }>(all: readonly T[], urlStr: string) {
+  const u = new URL(urlStr, "http://localhost");
+  const scope = u.searchParams.get("scope") ?? "pending";
+  const limit = Number(u.searchParams.get("limit") ?? "50");
+  const offset = Number(u.searchParams.get("offset") ?? "0");
+  const pendingAsc = all.filter((r) => !r.delivered).sort((a, b) => a.id - b.id);
+  const pendingDesc = [...pendingAsc].reverse();
+  const deliveredDesc = all.filter((r) => r.delivered).sort((a, b) => b.id - a.id);
+  let ordered: T[];
+  let total: number;
+  if (scope === "pending") {
+    ordered = pendingAsc;
+    total = pendingAsc.length;
+  } else if (scope === "delivered") {
+    ordered = deliveredDesc;
+    total = deliveredDesc.length;
+  } else {
+    ordered = [...pendingDesc, ...deliveredDesc];
+    total = all.length;
+  }
+  return {
+    records: ordered.slice(offset, offset + limit),
+    total,
+    pending_total: pendingAsc.length,
+    delivered_total: deliveredDesc.length,
+    limit,
+    offset,
+    scope,
+  };
+}
+
 test("dashboard and login page apply dark/light gospel palette, glass sidebar, pill-morph buttons, wide layout, and gated bundle", { timeout: 30_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-ui-"));
   const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
@@ -234,7 +266,7 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
   let pendingResponses: Array<{ path: string; resolve: (val: unknown) => void }> = [];
 
   const dataForPath = (path: string) => {
-    if (path === "/api/sessions") {
+    if (path === "/api/sessions" || path.startsWith("/api/sessions?")) {
       return [
         {
           session_id: "sess-11112222",
@@ -368,7 +400,7 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
 
     // 1. Initial route "/" renders ONLY Sessions (account fetched once at app level, ENC-804)
     // The second /api/sessions call is the sidebar session tree fetch (ENC-1007).
-    assert.deepEqual(fetchedPaths, ["/api/sessions", "/api/sessions", "/api/account"]);
+    assert.deepEqual(fetchedPaths, ["/api/sessions", "/api/sessions?limit=50&offset=0&archived=exclude&sort=activity-desc", "/api/account"]);
     assert.deepEqual(sectionTitles(), ["Sessions"]);
     assert.equal(navSessions.classList.contains("active"), true);
     assert.equal(navSessions.getAttribute("aria-current"), "page");
@@ -533,7 +565,7 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
         posts.push(url);
         return { ok: true, json: async () => ({ ok: true }) };
       }
-      if (url === "/api/sessions") {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) {
         return {
           ok: true,
           json: async () => [
@@ -717,7 +749,7 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     assert.equal(view.container.querySelector("#sess-prov-filter"), null, "provider select is gone");
     dom.fireEvent.click(view.getByRole("button", { name: "Filter by status" }));
     assert.ok(view.getByRole("checkbox", { name: "Waiting (0)" }), "status menu counts stay consistent with live SSE");
-    assert.ok(view.getByRole("checkbox", { name: "Done (1)" }), "done count increments in the status menu (search-respecting counts)");
+    assert.ok(view.getByRole("checkbox", { name: "Done (2)" }), "done count increments in the status menu (ENC-1010 facets cover the full unfiltered set, not the search subset)");
     dom.fireEvent.click(view.getByRole("button", { name: "Filter by status" }));
     assert.equal(view.container.querySelector('[aria-label="Filter by status"]')?.getAttribute("aria-expanded"), "false");
     assert.equal((mainEl.textContent || "").includes("Ship release?"), false, "waiting banner clears");
@@ -747,6 +779,7 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     dom.fireEvent.click(view.getByRole("checkbox", { name: "Archived (1)" }));
     dom.fireEvent.click(view.getByRole("checkbox", { name: "All" }));
     dom.fireEvent.click(view.getByRole("button", { name: "Filter by status" }));
+    await dom.flush(30);
     const archRowsText = Array.from(view.container.querySelectorAll(".session-row"))
       .map((el) => el.textContent || "")
       .join("\n");
@@ -758,6 +791,7 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     dom.fireEvent.click(view.getByRole("checkbox", { name: "All" }));
     dom.fireEvent.click(view.getByRole("checkbox", { name: "Archived (1)" }));
     dom.fireEvent.click(view.getByRole("button", { name: "Filter by status" }));
+    await dom.flush(30);
     assert.ok(
       Array.from(view.container.querySelectorAll(".session-row")).some((el) =>
         (el.textContent || "").includes("stratum"),
@@ -920,7 +954,7 @@ test("dashboard environments management, detail page history, and system overvie
           }),
         };
       }
-      if (url === "/api/sessions") {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) {
         return {
           ok: true,
           json: async () => [{ session_id: "run-9999", status: "done", environment: "approved-env", project: "demo", provider: "sprites", last_activity_at: "2026-12-06T02:00:00Z", event_count: 5 }],
@@ -1110,7 +1144,7 @@ test("environments list partitions curated defaults, hides script bodies, shows 
       if (url === "/api/environments/python-documents-data") {
         return { ok: true, json: async () => curatedEnv };
       }
-      if (url === "/api/sessions") {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) {
         return { ok: true, json: async () => [] };
       }
       throw new Error(`unexpected fetch: ${url}`);
@@ -1198,7 +1232,7 @@ test("sessions table shows 5 default columns, expandable details, more-vert menu
         posts.push(url);
         return { ok: true, json: async () => ({ ok: true }) };
       }
-      if (url === "/api/sessions") {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) {
         return {
           ok: true,
           json: async () => [
@@ -1396,7 +1430,7 @@ test("tenant account view: /system shows Account, System nav entries stay absent
           json: async () => ({ tenantId: "tenant-a", kind: "tenant", entitlement: "entitled" }),
         };
       }
-      if (url === "/api/sessions") {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) {
         return { ok: true, json: async () => [] };
       }
       throw new Error(`unexpected fetch: ${url}`);
@@ -1447,7 +1481,7 @@ test("account view: failed /api/account fetch renders the unavailable state, nev
       if (url === "/api/account") {
         throw new Error("account fetch failed");
       }
-      if (url === "/api/sessions") {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) {
         return { ok: true, json: async () => [] };
       }
       throw new Error(`unexpected fetch: ${url}`);
@@ -1613,7 +1647,7 @@ test("tenant account view: /system/storage lands on Account and never polls /api
           json: async () => ({ tenantId: "tenant-a", kind: "tenant", entitlement: "entitled" }),
         };
       }
-      if (url === "/api/sessions") {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) {
         return { ok: true, json: async () => [] };
       }
       throw new Error(`unexpected fetch: ${url}`);
@@ -1652,9 +1686,9 @@ test("system hooks: wake feed labels, session links, per-record mark delivered, 
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/system/hooks",
     fetchImpl: async (url: string, init?: RequestInit) => {
-      if (url === "/api/wake") {
+      if (url.startsWith("/api/wake?")) {
         wakeGets += 1;
-        return { ok: true, json: async () => all.filter((r) => !deliveredIds.has(r.id)).map(withDelivered) };
+        return { ok: true, json: async () => fakeWakePaged(all.map(withDelivered), url) };
       }
       if (url === "/api/system") {
         return {
@@ -1741,17 +1775,24 @@ test("system hooks: mark all delivered posts each pending record and reports par
     { id: 13, condition: "session.failed", session_id: "cccccccc-3333-4333-8333-333333333333", event_seq: 3, created_at: "2026-12-06T12:00:00Z", delivered: false },
   ];
   const posts: string[] = [];
+  const deliveredIds = new Set<number>();
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/system/hooks",
     fetchImpl: async (url: string, init?: RequestInit) => {
-      if (url === "/api/wake") return { ok: true, json: async () => pending };
+      if (url.startsWith("/api/wake?")) {
+        return {
+          ok: true,
+          json: async () => fakeWakePaged(pending.map((r) => ({ ...r, delivered: deliveredIds.has(r.id) })), url),
+        };
+      }
       if (url === "/api/system") {
-        return { ok: true, json: async () => ({ dlq_count: 0, dlq: [], webhook: { configured: false }, wakes: { pending: 3, total: 3, recent: pending } }) };
+        return { ok: true, json: async () => ({ dlq_count: 0, dlq: [], webhook: { configured: false }, wakes: { pending: 3 - deliveredIds.size, total: 3, recent: pending } }) };
       }
       const deliveredMatch = url.match(/^\/api\/wake\/(\d+)\/delivered$/);
       if (deliveredMatch && init?.method === "POST") {
         posts.push(url);
         if (deliveredMatch[1] === "12") return { ok: false, status: 404, json: async () => ({ error: "no undelivered wake record 12" }) };
+        deliveredIds.add(Number.parseInt(deliveredMatch[1], 10));
         return { ok: true, json: async () => ({ ok: true }) };
       }
       throw new Error(`unexpected fetch: ${url}`);
@@ -1787,8 +1828,8 @@ test("system hooks: mark all delivered posts each pending record and reports par
     await dom.flush(30);
     assert.deepEqual(
       posts,
-      ["/api/wake/13/delivered", "/api/wake/12/delivered", "/api/wake/11/delivered"],
-      "mark all posts every pending record newest first",
+      ["/api/wake/11/delivered", "/api/wake/12/delivered", "/api/wake/13/delivered"],
+      "mark all posts every pending record in pending scope order (oldest first)",
     );
     assert.ok(
       toasts.some((t) => t.message === "Marked 2 delivered. 1 could not be marked delivered." && t.tone === "err"),
@@ -1803,7 +1844,7 @@ test("system hooks: empty feed copy (ENC-1004)", { timeout: 30_000 }, async () =
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/system/hooks",
     fetchImpl: async (url: string) => {
-      if (url === "/api/wake") return { ok: true, json: async () => [] };
+      if (url.startsWith("/api/wake?")) return { ok: true, json: async () => fakeWakePaged([], url) };
       if (url === "/api/system") {
         return { ok: true, json: async () => ({ dlq_count: 0, dlq: [], webhook: { configured: false }, wakes: { pending: 0, total: 0, recent: [] } }) };
       }
@@ -1965,7 +2006,7 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
           }),
         };
       }
-      if (url === "/api/sessions") return { ok: true, json: async () => [] };
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) return { ok: true, json: async () => [] };
       throw new Error(`unexpected fetch: ${url}`);
     },
   });
@@ -2083,7 +2124,7 @@ test("tenant account view: /admin shows Not found, Admin nav stays absent, admin
       if (url === "/api/account") {
         return { ok: true, json: async () => ({ tenantId: "tenant-a", kind: "tenant", entitlement: "entitled" }) };
       }
-      if (url === "/api/sessions") return { ok: true, json: async () => [] };
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) return { ok: true, json: async () => [] };
       throw new Error(`unexpected fetch: ${url}`);
     },
   });
@@ -2114,7 +2155,7 @@ test("sidebar session tree groups, re-groups, toggles archived, collapses folder
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/sessions/aaaa11112222",
     fetchImpl: async (url: string) => {
-      if (url === "/api/sessions") return { ok: true, json: async () => sessionData };
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) return { ok: true, json: async () => sessionData };
       throw new Error(`unexpected fetch: ${url}`);
     },
   });
@@ -2235,7 +2276,7 @@ test("sidebar session tree renders nothing on fetch failure while nav stays inta
     initialUrl: "http://localhost/",
     fetchImpl: async (url: string) => {
       if (url === "/api/account") return { ok: true, json: async () => ({ tenantId: "tenant-a", kind: "tenant", entitlement: "entitled" }) };
-      if (url === "/api/sessions") return { ok: false, status: 500, json: async () => ({ error: "boom" }) };
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) return { ok: false, status: 500, json: async () => ({ error: "boom" }) };
       throw new Error(`unexpected fetch: ${url}`);
     },
   });
@@ -2271,7 +2312,7 @@ test("sidebar is the only tree scroller and resizes by drag, keyboard, and doubl
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/",
     fetchImpl: async (url: string) => {
-      if (url === "/api/sessions") return { ok: true, json: async () => [] };
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) return { ok: true, json: async () => [] };
       throw new Error(`unexpected fetch: ${url}`);
     },
   });
@@ -2400,7 +2441,7 @@ test("sidebar sessions caption is one whole-row button, Dashboard links home, ma
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/",
     fetchImpl: async (url: string) => {
-      if (url === "/api/sessions") {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) {
         return {
           ok: true,
           json: async () => [
@@ -2528,7 +2569,7 @@ test("sidebar session tree shows shimmer skeleton while sessions load, then swap
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/",
     fetchImpl: (url: string) => {
-      if (url === "/api/sessions") {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) {
         return new Promise<{ ok: boolean; json: () => Promise<unknown> }>((resolve) => {
           resolveFetch = resolve;
         });
@@ -2568,7 +2609,7 @@ test("sidebar settings popup holds system rows, theme, and sign out; closes on e
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/",
     fetchImpl: async (url: string) => {
-      if (url === "/api/sessions") return { ok: true, json: async () => [] };
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) return { ok: true, json: async () => [] };
       throw new Error(`unexpected fetch: ${url}`);
     },
   });
@@ -2712,7 +2753,7 @@ test("sidebar tree rows trail relative time; zombie rows keep No live VM before 
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/",
     fetchImpl: async (url: string) => {
-      if (url === "/api/sessions") {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) {
         return {
           ok: true,
           json: async () => [
@@ -2754,7 +2795,7 @@ test("sidebar tree row shows the session title instead of the short id, with the
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/",
     fetchImpl: async (url: string) => {
-      if (url === "/api/sessions") {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) {
         return {
           ok: true,
           json: async () => [
@@ -2795,7 +2836,7 @@ test("sessions row title shows the title, then project, then short id, keeping h
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/",
     fetchImpl: async (url: string) => {
-      if (url === "/api/sessions") {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) {
         return {
           ok: true,
           json: async () => [
@@ -2845,7 +2886,7 @@ test("sessions page groups rows by the sidebar choice with collapsible subheader
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/",
     fetchImpl: async (url: string) => {
-      if (url === "/api/sessions") return { ok: true, json: async () => sessionData };
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) return { ok: true, json: async () => sessionData };
       throw new Error(`unexpected fetch: ${url}`);
     },
   });
@@ -3015,7 +3056,7 @@ test("sessions cards: heading counts, status pills, status dots, chips, copy pil
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/",
     fetchImpl: async (url: string) => {
-      if (url === "/api/sessions") return { ok: true, json: async () => sessionData };
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) return { ok: true, json: async () => sessionData };
       throw new Error(`unexpected fetch: ${url}`);
     },
   });
@@ -3299,6 +3340,325 @@ test("session detail Files changed: no diff and no structured file tools renders
   try {
     assert.equal(filesChangedSection(view.container), null, "no Files changed heading when there is nothing to show");
     assert.equal((view.container.textContent || "").includes("Files changed"), false, "page text carries no Files changed heading");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("sessions page paged fetch (ENC-1010): envelope totals and facets, load-more dedupe, filter reset, bulk archive", { timeout: 30_000 }, async () => {
+  interface PagedRow {
+    session_id: string;
+    title: string | null;
+    kind: string;
+    project: string;
+    environment: string;
+    provider: string;
+    status: string;
+    live: boolean;
+    archived?: boolean;
+    created_at: string;
+    last_activity_at: string;
+    event_count: number;
+  }
+  const all: PagedRow[] = [
+    { session_id: "aaaa11112222", title: null, kind: "run", project: "alpha", environment: "env-one", provider: "local", status: "running", live: true, created_at: "2026-12-06T11:00:00Z", last_activity_at: "2026-12-06T12:00:00Z", event_count: 3 },
+    { session_id: "bbbb22223333", title: null, kind: "run", project: "alpha", environment: "env-two", provider: "local", status: "done", live: false, created_at: "2026-12-06T10:00:00Z", last_activity_at: "2026-12-06T11:00:00Z", event_count: 3 },
+    { session_id: "cccc33334444", title: null, kind: "run", project: "beta", environment: "env-two", provider: "local", status: "done", live: false, created_at: "2026-12-06T09:00:00Z", last_activity_at: "2026-12-06T10:00:00Z", event_count: 3 },
+    { session_id: "dddd44445555", title: null, kind: "run", project: "beta", environment: "env-two", provider: "local", status: "done", live: false, archived: true, created_at: "2026-12-06T08:00:00Z", last_activity_at: "2026-12-06T09:00:00Z", event_count: 3 },
+  ];
+  const categoryOf = (s: PagedRow): string =>
+    s.status === "waiting" ? "waiting" : s.status === "done" ? "done" : s.status === "failed" ? "failed" : s.status === "stopped" ? "stopped" : "active";
+  const facets = {
+    status: { active: 3, waiting: 0, done: 7, failed: 0, stopped: 0 },
+    environments: { "env-one": 3, "env-two": 9 },
+    archived: 4,
+  };
+  const gets: string[] = [];
+  const posts: string[] = [];
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      if (url.startsWith("/api/sessions?")) {
+        gets.push(url);
+        const u = new URL(url, "http://localhost");
+        const offset = Number(u.searchParams.get("offset") ?? "0");
+        const includeArchived = u.searchParams.get("archived") === "include";
+        const statusParam = u.searchParams.get("status");
+        let filtered = all.filter((s) => includeArchived || !s.archived);
+        if (statusParam !== null) {
+          const cats = statusParam === "" ? [] : statusParam.split(",");
+          filtered = filtered.filter((s) => cats.includes(categoryOf(s)));
+        }
+        // Pretend server page size is 2; the offset=2 page without a
+        // status filter repeats bbbb to simulate an activity shift
+        // between the two fetches (dedupe keeps the first occurrence).
+        const page =
+          offset === 2 && statusParam === null
+            ? [all[1], all[2]]
+            : filtered.slice(offset, offset + 2);
+        return {
+          ok: true,
+          json: async () => ({
+            sessions: page,
+            total: filtered.length,
+            limit: Number(u.searchParams.get("limit") ?? "50"),
+            offset,
+            session_total: 4,
+            running_total: 1,
+            archivable_total: 2,
+            facets,
+          }),
+        };
+      }
+      if (url === "/api/sessions/archive-finished" && init?.method === "POST") {
+        posts.push(url);
+        return { ok: true, json: async () => ({ ok: true, archived: 2 }) };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const toasts: Array<{ message: string; tone?: string }> = [];
+    let refreshes = 0;
+    const view = dom.render(
+      React.createElement(
+        DashboardActionsContext.Provider,
+        {
+          value: {
+            navigate: () => {},
+            showToast: (message: string, tone?: string) => toasts.push({ message, tone }),
+            triggerRefresh: () => {
+              refreshes += 1;
+            },
+          },
+        },
+        React.createElement(SessionsPage, { urlSearch: "", refreshTick: 0, onWaitingCountChange: () => {} }),
+      ),
+    );
+    await dom.flush(30);
+
+    assert.equal(
+      gets[0],
+      "/api/sessions?limit=50&offset=0&archived=exclude&sort=activity-desc",
+      "initial fetch is offset 0 at page size with default filter params",
+    );
+    const heading = view.container.querySelector(".sessions-heading-summary")?.textContent || "";
+    assert.ok(heading.includes("4 sessions"), `heading uses envelope session_total (got: ${heading})`);
+    assert.ok(heading.includes("1 running"), `heading uses envelope running_total (got: ${heading})`);
+    const rowHrefs = () =>
+      Array.from(view.container.querySelectorAll(".session-row-title")).map((el) => el.getAttribute("href"));
+    assert.deepEqual(rowHrefs(), ["/sessions/aaaa11112222", "/sessions/bbbb22223333"]);
+    assert.ok(
+      Array.from(view.container.querySelectorAll(".sessions-group-label")).some((el) => el.textContent === "alpha"),
+      "grouping over the loaded page is preserved",
+    );
+
+    // Funnel counts come from the envelope facets, not the loaded page.
+    const statusBtn = Array.from(view.container.querySelectorAll("button")).find(
+      (b) => b.getAttribute("aria-label") === "Filter by status",
+    )!;
+    dom.fireEvent.click(statusBtn);
+    await dom.flush(10);
+    const statusMenuText = view.container.querySelector('[aria-label="Filter by status"]')?.textContent || "";
+    // The popover is a sibling menu; read the whole toolbar text instead.
+    const toolbarText = view.container.querySelector(".sessions-toolbar")?.textContent || "";
+    assert.ok(toolbarText.includes("Done (7)"), `status funnel count from facets (toolbar: ${toolbarText})`);
+    assert.ok(toolbarText.includes("Archived (4)"), `archived funnel count from facets (toolbar: ${toolbarText})`);
+    assert.ok(statusMenuText.length >= 0);
+    dom.fireEvent.click(statusBtn);
+    await dom.flush(10);
+    const envBtn = Array.from(view.container.querySelectorAll("button")).find(
+      (b) => b.getAttribute("aria-label") === "Filter by environment",
+    )!;
+    dom.fireEvent.click(envBtn);
+    await dom.flush(10);
+    assert.ok((view.container.querySelector(".sessions-toolbar")?.textContent || "").includes("env-two (9)"), "environment funnel count from facets");
+    dom.fireEvent.click(envBtn);
+    await dom.flush(10);
+
+    // Load more appends the next offset, deduped by session_id.
+    const loadMore = Array.from(view.container.querySelectorAll("button")).find((b) => b.textContent === "Load more");
+    assert.ok(loadMore, "load more button shows while loaded < total");
+    dom.fireEvent.click(loadMore!);
+    await dom.flush(30);
+    assert.ok(gets.some((g) => g.includes("offset=2")), "load more fetches offset=loaded count");
+    assert.deepEqual(rowHrefs(), ["/sessions/aaaa11112222", "/sessions/bbbb22223333", "/sessions/cccc33334444"], "append dedupes the shifted duplicate");
+
+    // A filter change resets to offset 0 with the new params.
+    const donePill = Array.from(view.container.querySelectorAll(".sessions-status-pill")).find(
+      (b) => b.textContent === "Done",
+    )!;
+    dom.fireEvent.click(donePill);
+    await dom.flush(30);
+    const lastGet = gets[gets.length - 1];
+    assert.ok(lastGet.includes("offset=0") && lastGet.includes("status=done"), `filter change resets paging (got: ${lastGet})`);
+    assert.deepEqual(rowHrefs(), ["/sessions/bbbb22223333", "/sessions/cccc33334444"]);
+
+    // Archive finished: envelope count on the button, one bulk POST,
+    // toast carries the returned count.
+    const archiveBtn = Array.from(view.container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Archive finished (2)",
+    );
+    assert.ok(archiveBtn, "archive finished button carries the envelope archivable_total");
+    dom.fireEvent.click(archiveBtn!);
+    await dom.flush(10);
+    assert.ok((view.container.textContent || "").includes("Archive 2 finished sessions?"), "confirm prompt carries the count");
+    const confirmBtn = Array.from(view.container.querySelectorAll("button")).find((b) => b.textContent === "Archive all");
+    assert.ok(confirmBtn, "archive all confirm button renders");
+    dom.fireEvent.click(confirmBtn!);
+    await dom.flush(30);
+    assert.deepEqual(posts, ["/api/sessions/archive-finished"], "bulk archive posts the archive-finished endpoint once");
+    assert.ok(
+      toasts.some((t) => t.message === "Archived 2 sessions." && t.tone === "ok"),
+      `toast uses the returned archived count (toasts: ${JSON.stringify(toasts)})`,
+    );
+    assert.ok(refreshes > 0, "bulk archive triggers a refresh");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("sessions page legacy bare-array fallback (ENC-1010): pre-deploy daemon response renders as one loaded page", { timeout: 30_000 }, async () => {
+  const rows = [
+    { session_id: "aaaa11112222", title: null, kind: "run", project: "alpha", environment: "env-one", provider: "local", status: "running", live: true, created_at: "2026-12-06T11:00:00Z", last_activity_at: "2026-12-06T12:00:00Z", event_count: 3 },
+    { session_id: "bbbb22223333", title: null, kind: "run", project: "alpha", environment: "env-one", provider: "local", status: "done", live: false, created_at: "2026-12-06T10:00:00Z", last_activity_at: "2026-12-06T11:00:00Z", event_count: 3 },
+    { session_id: "cccc33334444", title: null, kind: "run", project: "beta", environment: "env-one", provider: "local", status: "done", live: false, archived: true, created_at: "2026-12-06T09:00:00Z", last_activity_at: "2026-12-06T10:00:00Z", event_count: 3 },
+  ];
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: async (url: string) => {
+      // A pre-deploy daemon ignores the paging params and answers the
+      // legacy bare array every time.
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) {
+        return { ok: true, json: async () => rows };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const view = dom.render(
+      React.createElement(SessionsPage, { urlSearch: "", refreshTick: 0, onWaitingCountChange: () => {} }),
+    );
+    await dom.flush(30);
+    const heading = view.container.querySelector(".sessions-heading-summary")?.textContent || "";
+    assert.ok(heading.includes("3 sessions"), `legacy fallback heading derives session_total from the array (got: ${heading})`);
+    assert.ok(heading.includes("1 running"), `legacy fallback heading derives running count (got: ${heading})`);
+    const hrefs = Array.from(view.container.querySelectorAll(".session-row-title")).map((el) => el.getAttribute("href"));
+    assert.deepEqual(hrefs, ["/sessions/aaaa11112222", "/sessions/bbbb22223333"], "archived row stays hidden by the default filter on the legacy path");
+    const loadMore = Array.from(view.container.querySelectorAll("button")).find((b) => b.textContent === "Load more");
+    assert.equal(loadMore, undefined, "legacy fallback is fully loaded, no load more");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("system hooks paged fetch (ENC-1010): load more appends, exact totals, mark-all drains past the first page", { timeout: 30_000 }, async () => {
+  interface HookRow {
+    id: number;
+    condition: string;
+    session_id: string;
+    event_seq: number;
+    created_at: string;
+    delivered: boolean;
+  }
+  const all: HookRow[] = [
+    { id: 1, condition: "session.waiting", session_id: "11111111-aaaa-4bbb-8ccc-dddddddddddd", event_seq: 1, created_at: "2026-12-06T10:00:00Z", delivered: false },
+    { id: 2, condition: "session.completed", session_id: "22222222-bbbb-4ccc-8ddd-eeeeeeeeeeee", event_seq: 2, created_at: "2026-12-06T11:00:00Z", delivered: false },
+    { id: 3, condition: "env.published", session_id: "33333333-cccc-4ddd-8eee-ffffffffffff", event_seq: 3, created_at: "2026-12-06T09:00:00Z", delivered: true },
+    { id: 4, condition: "session.failed", session_id: "44444444-dddd-4eee-8fff-000000000000", event_seq: 4, created_at: "2026-12-06T12:00:00Z", delivered: false },
+  ];
+  const deliveredIds = new Set<number>([3]);
+  const posts: string[] = [];
+  const gets: string[] = [];
+  const withDelivered = (r: HookRow): HookRow => ({ ...r, delivered: deliveredIds.has(r.id) });
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/system/hooks",
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      if (url.startsWith("/api/wake?")) {
+        gets.push(url);
+        const u = new URL(url, "http://localhost");
+        const scope = u.searchParams.get("scope") ?? "pending";
+        const offset = Number(u.searchParams.get("offset") ?? "0");
+        const rows = all.map(withDelivered);
+        const pendingAsc = rows.filter((r) => !r.delivered).sort((a, b) => a.id - b.id);
+        const deliveredDesc = rows.filter((r) => r.delivered).sort((a, b) => b.id - a.id);
+        const ordered =
+          scope === "pending"
+            ? pendingAsc
+            : scope === "delivered"
+              ? deliveredDesc
+              : [...[...pendingAsc].reverse(), ...deliveredDesc];
+        const total = scope === "all" ? rows.length : ordered.length;
+        // Pretend server page size is 2 regardless of the limit asked.
+        return {
+          ok: true,
+          json: async () => ({
+            records: ordered.slice(offset, offset + 2),
+            total,
+            pending_total: pendingAsc.length,
+            delivered_total: deliveredDesc.length,
+            limit: Number(u.searchParams.get("limit") ?? "50"),
+            offset,
+            scope,
+          }),
+        };
+      }
+      if (url === "/api/system") {
+        return { ok: true, json: async () => ({ dlq_count: 0, dlq: [], webhook: { configured: false } }) };
+      }
+      const deliveredMatch = url.match(/^\/api\/wake\/(\d+)\/delivered$/);
+      if (deliveredMatch && init?.method === "POST") {
+        posts.push(url);
+        deliveredIds.add(Number.parseInt(deliveredMatch[1], 10));
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const toasts: Array<{ message: string; tone?: string }> = [];
+    const view = dom.render(
+      React.createElement(
+        DashboardActionsContext.Provider,
+        {
+          value: {
+            navigate: () => {},
+            showToast: (message: string, tone?: string) => toasts.push({ message, tone }),
+            triggerRefresh: () => {},
+          },
+        },
+        React.createElement(SystemHooksPage, { refreshTick: 0 }),
+      ),
+    );
+    await dom.flush(30);
+    assert.ok(gets[0].includes("scope=all") && gets[0].includes("offset=0"), `initial hooks fetch is paged scope=all (got: ${gets[0]})`);
+    let text = view.container.textContent || "";
+    assert.ok(text.includes("3 pending, 4 total"), `totals text uses exact envelope counts (got: ${text.slice(0, 200)})`);
+    assert.ok(text.includes("Showing 2 of 4 wake records."), "showing line uses loaded count over envelope total");
+    assert.equal(view.container.querySelectorAll(".system-table tbody tr").length, 2);
+
+    const loadMore = Array.from(view.container.querySelectorAll("button")).find((b) => b.textContent === "Load more");
+    assert.ok(loadMore, "hooks load more shows while loaded < total");
+    dom.fireEvent.click(loadMore!);
+    await dom.flush(30);
+    assert.ok(gets.some((g) => g.includes("scope=all") && g.includes("offset=2")), "hooks load more fetches the next offset");
+    assert.equal(view.container.querySelectorAll(".system-table tbody tr").length, 4, "load more appends the second page");
+
+    const markAll = Array.from(view.container.querySelectorAll("button")).find((b) => b.textContent === "Mark all delivered");
+    assert.ok(markAll, "mark all button renders");
+    dom.fireEvent.click(markAll!);
+    await dom.flush(60);
+    assert.deepEqual(
+      posts,
+      ["/api/wake/1/delivered", "/api/wake/2/delivered", "/api/wake/4/delivered"],
+      "mark all drains pending pages until none remain",
+    );
+    assert.ok(
+      toasts.some((t) => t.message === "Marked 3 delivered." && t.tone === "ok"),
+      `drain toast aggregates every page (toasts: ${JSON.stringify(toasts)})`,
+    );
+    text = view.container.textContent || "";
+    assert.ok(text.includes("0 pending, 4 total"), `after drain the totals refetch shows zero pending (got: ${text.slice(0, 200)})`);
   } finally {
     await dom.cleanup();
   }
