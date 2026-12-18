@@ -44,6 +44,7 @@ export interface SpritesOptions {
   token?: string;
   baseUrl?: string;
   timeoutMs?: number;
+  onApiResult?: (info: { outcome: "ok" | "http_error" | "network_error"; status?: number }) => void;
 }
 
 export interface SpriteInfo {
@@ -142,7 +143,11 @@ class SpritesApi {
     private token: string,
     private baseUrl: string,
     private timeoutMs: number,
+    private onApiResult?: SpritesOptions["onApiResult"],
   ) {}
+  private report(outcome: "ok" | "http_error" | "network_error", status?: number): void {
+    try { this.onApiResult?.({ outcome, ...(status !== undefined ? { status } : {}) }); } catch { /* must not break request */ }
+  }
 
   private async fetchWithTimeout(
     url: string,
@@ -152,12 +157,17 @@ class SpritesApi {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs ?? this.timeoutMs);
     try {
-      return await fetch(url, {
+      const res = await fetch(url, {
         method: init.method,
         headers: { Authorization: `Bearer ${this.token}`, ...init.headers },
         body: init.body,
         signal: ctrl.signal,
       });
+      this.report(res.status < 400 ? "ok" : "http_error", res.status);
+      return res;
+    } catch (err) {
+      this.report("network_error");
+      throw err;
     } finally {
       clearTimeout(timer);
     }
@@ -268,6 +278,7 @@ class SpritesApi {
         body: "",
         signal: ctrl.signal,
       });
+      this.report(res.status < 400 ? "ok" : "http_error", res.status);
       const raw = Buffer.from(await res.arrayBuffer());
       if (res.status < 200 || res.status >= 300) {
         return {
@@ -277,6 +288,9 @@ class SpritesApi {
         };
       }
       return parseSpritesExecFrames(raw);
+    } catch (err) {
+      this.report("network_error");
+      throw err;
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
@@ -417,7 +431,7 @@ export class SpritesProvider implements ComputeProvider {
       this.reason =
         "sprites provider unavailable: no Fly/Sprites credentials (set SPRITES_TOKEN or CAC_SPRITES_TOKEN_FILE once Sean provides an account)";
     } else {
-      this.api = new SpritesApi(token, baseUrl, opts.timeoutMs ?? 30_000);
+      this.api = new SpritesApi(token, baseUrl, opts.timeoutMs ?? 30_000, opts.onApiResult);
       this.reason = null;
     }
   }
