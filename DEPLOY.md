@@ -77,7 +77,15 @@ Look for two lines:
 Then open the dashboard (same token as before, now at its permanent
 address):
 
-https://browntown-cac-daemon.fly.dev/?token=<the dashboard token>
+https://cac.enclave-app.com/?token=<the dashboard token>
+
+The canonical production hostname is `cac.enclave-app.com` (Fly app
+`browntown-cac-daemon`). One-time account-side setup:
+`flyctl certs create cac.enclave-app.com -a browntown-cac-daemon` and a
+DNS CNAME `cac` to `browntown-cac-daemon.fly.dev`. The fly.dev hostname
+keeps working during the transition, and `fly deploy` is unchanged.
+Clients (MCP connector, Enclave app setting, cac-hook
+`CAC_DASHBOARD_URL`) repoint to the new name.
 
 ## Later updates
 
