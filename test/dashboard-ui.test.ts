@@ -2370,7 +2370,7 @@ test("sidebar sessions caption is one whole-row button, Dashboard links home, ma
     "rail settings popup anchors right of the rail",
   );
   assert.match(DASHBOARD_CSS, /\.sidebar-tree-time\s*\{[^}]*margin-left:\s*auto[^}]*font-size:\s*11px/, "tree time trails at 11px");
-  assert.ok(DASHBOARD_CSS.includes('.sidebar[data-collapsed="true"] #live-text { display: none; }'), "rail shows the live dot only");
+  assert.match(DASHBOARD_CSS, /\.sidebar\[data-collapsed="true"\] #live-text\s*\{[^}]*clip:\s*rect\(0, 0, 0, 0\)/, "rail shows the live dot only while the live text stays in the accessibility tree (ENC-1001)");
   assert.match(DASHBOARD_CSS, /\.sidebar-tree-picker\s*\{[^}]*justify-content:\s*space-between[^}]*width:\s*100%/, "picker is a full-width space-between row");
   assert.ok(DASHBOARD_CSS.includes(".sidebar-tree-picker-label"), "picker label style exists");
   assert.match(DASHBOARD_CSS, /\.sidebar-group-item-sessions\.is-section-collapsed\s*\{\s*flex:\s*0 0 auto/, "collapsed sessions section gives up flex growth");
