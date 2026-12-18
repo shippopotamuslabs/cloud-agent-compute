@@ -19,6 +19,7 @@ import {
   filterEnvironments,
   filterSessions,
   filterToolCalls,
+  fallbackFileGroups,
   formatBytes,
   formatMinutes,
   formatCostMicros,
@@ -30,7 +31,6 @@ import {
   isCuratedDefaultEnvironment,
   isSystemRoute,
   isZombieSession,
-  parseUnifiedDiff,
   partitionEnvironmentsByCurated,
   publishErrorMessage,
   shortId,
@@ -44,6 +44,7 @@ import {
   SYSTEM_PAGES,
   ZOMBIE_STALE_MS,
 } from "../src/dashboard-format.js";
+import { parseUnifiedDiff, splitParsedDiffPath } from "../src/dashboard-diff.js";
 import {
   buildSearchFromSessionsFilter,
   parseSessionsFilterFromSearch,
@@ -916,4 +917,69 @@ test("parseUnifiedDiff handles empty input, missing trailing newline, and CRLF l
       ["add", "+new"],
     ],
   );
+});
+
+test("fallbackFileGroups groups successful write/edit calls by path in first-seen order (ENC-1014)", () => {
+  const groups = fallbackFileGroups([
+    { call_id: "1", tool: "session.write", target: "src/a.ts", started_at: "2026-12-01T00:00:00Z", finished_at: "2026-12-01T00:00:01Z", exit_status: 0 },
+    { call_id: "2", tool: "session.exec", target: "npm test", started_at: "2026-12-01T00:01:00Z", finished_at: "2026-12-01T00:01:01Z", exit_status: 0 },
+    { call_id: "3", tool: "session.edit", target: "src/a.ts", started_at: "2026-12-01T00:02:00Z", finished_at: "2026-12-01T00:02:01Z", exit_status: 0 },
+    { call_id: "4", tool: "session.edit", target: "src/b.ts", started_at: "2026-12-01T00:03:00Z", finished_at: "2026-12-01T00:03:01Z" },
+    // Failed and still-running edits change nothing and stay out.
+    { call_id: "5", tool: "session.edit", target: "src/a.ts", started_at: "2026-12-01T00:04:00Z", finished_at: "2026-12-01T00:04:01Z", exit_status: 1 },
+    { call_id: "6", tool: "session.write", target: "src/c.ts", started_at: "2026-12-01T00:05:00Z" },
+    { call_id: "7", tool: "session.write", target: "src/d.ts", started_at: "2026-12-01T00:06:00Z", finished_at: "2026-12-01T00:06:01Z", exit_status: 0, error: "boom" },
+  ] as never);
+  assert.deepEqual(groups, [
+    { path: "src/a.ts", edits: 2, mostRecent: "2026-12-01T00:02:00Z" },
+    { path: "src/b.ts", edits: 1, mostRecent: "2026-12-01T00:03:00Z" },
+  ]);
+  assert.deepEqual(fallbackFileGroups([]), []);
+});
+
+test("parseUnifiedDiff decodes git octal-quoted non-ASCII paths (ENC-1014)", () => {
+  const diff = [
+    'diff --git "a/caf\\303\\251.ts" "b/caf\\303\\251.ts"',
+    '--- "a/caf\\303\\251.ts"',
+    '+++ "b/caf\\303\\251.ts"',
+    "@@ -1,1 +1,1 @@",
+    "-old",
+    "+new",
+  ].join("\n");
+  const files = parseUnifiedDiff(diff);
+  assert.equal(files.length, 1);
+  assert.equal(files[0].path, "café.ts");
+  assert.equal(files[0].additions, 1);
+});
+
+test("parseUnifiedDiff splits quoted binary paths containing ' and ' (ENC-1014)", () => {
+  assert.deepEqual(splitParsedDiffPath('"a/assets/foo and bar.png" and "b/assets/foo and bar.png"'), [
+    '"a/assets/foo and bar.png"',
+    '"b/assets/foo and bar.png"',
+  ]);
+  assert.deepEqual(splitParsedDiffPath("a/x.png and b/x.png"), ["a/x.png", "b/x.png"]);
+  const diff = [
+    'diff --git "a/assets/foo and bar.png" "b/assets/foo and bar.png"',
+    "index 5555555..6666666 100644",
+    'Binary files "a/assets/foo and bar.png" and "b/assets/foo and bar.png" differ',
+  ].join("\n");
+  const files = parseUnifiedDiff(diff);
+  assert.equal(files.length, 1);
+  assert.equal(files[0].path, "assets/foo and bar.png");
+  assert.equal(files[0].oldPath, undefined);
+  assert.equal(files[0].binary, true);
+});
+
+test("parseUnifiedDiff handles an escaped quote-space inside a quoted header path (ENC-1014)", () => {
+  const diff = [
+    'diff --git "a/weird\\" name.ts" "b/weird\\" name.ts"',
+    '--- "a/weird\\" name.ts"',
+    '+++ "b/weird\\" name.ts"',
+    "@@ -1,1 +1,1 @@",
+    "-old",
+    "+new",
+  ].join("\n");
+  const files = parseUnifiedDiff(diff);
+  assert.equal(files.length, 1);
+  assert.equal(files[0].path, 'weird" name.ts');
 });

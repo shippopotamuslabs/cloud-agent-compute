@@ -3120,6 +3120,8 @@ test("session detail Files changed: without a diff, write/edit tool calls group 
         { call_id: "c2", tool: "session.exec", target: "npm test", started_at: new Date(now - 5_400_000).toISOString(), finished_at: new Date(now - 5_399_000).toISOString(), exit_status: 0 },
         { call_id: "c3", tool: "session.edit", target: "src/a.ts", started_at: new Date(now - 1_800_000).toISOString(), finished_at: new Date(now - 1_799_000).toISOString(), exit_status: 0 },
         { call_id: "c4", tool: "session.edit", target: "src/b.ts", started_at: new Date(now - 600_000).toISOString(), finished_at: new Date(now - 599_000).toISOString(), exit_status: 0 },
+        { call_id: "c5", tool: "session.edit", target: "src/a.ts", started_at: new Date(now - 300_000).toISOString(), finished_at: new Date(now - 299_000).toISOString(), exit_status: 1 },
+        { call_id: "c6", tool: "session.write", target: "src/c.ts", started_at: new Date(now - 200_000).toISOString() },
       ],
     }),
   );
@@ -3135,6 +3137,7 @@ test("session detail Files changed: without a diff, write/edit tool calls group 
     assert.ok((rows[0].textContent || "").includes("src/a.ts"), "first-seen group order keeps src/a.ts first");
     assert.ok((rows[0].textContent || "").includes("2 edits"), "group shows the edit count");
     assert.match(rows[0].textContent || "", /\d+m ago/, "group shows the most recent edit time as a relative hint");
+    assert.equal(sectionText.includes("src/c.ts"), false, "a still-running write is not listed as changed");
     assert.ok((rows[1].textContent || "").includes("src/b.ts"), "second group is src/b.ts");
     assert.ok((rows[1].textContent || "").includes("1 edit"), "single edit uses singular wording");
   } finally {

@@ -9,6 +9,7 @@ import {
   sortSessionsByActivity,
 } from "../../dashboard-format.js";
 import { api, copyToClipboard } from "../api.js";
+import { Chevron } from "../components/Chevron.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import { StatusBadge } from "../components/StatusBadge.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
@@ -781,22 +782,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
                                   toggleExpanded(sess.session_id);
                                 }}
                               >
-                                <svg
-                                  className="row-chevron"
-                                  width="14"
-                                  height="14"
-                                  viewBox="0 0 16 16"
-                                  aria-hidden="true"
-                                >
-                                  <path
-                                    d="M6 3.5L10.5 8L6 12.5"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    strokeWidth="1.75"
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                  />
-                                </svg>
+                                <Chevron className="row-chevron" />
                               </button>
                               <div className="status-stack">
                                 <StatusBadge status={sess.status} />
