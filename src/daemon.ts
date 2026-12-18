@@ -11,7 +11,15 @@ import { Outbox } from "./outbox.js";
 import { EventPump } from "./pump.js";
 import { makeBootstrapFile, PUBLISH_STRATEGY, runBootstrapScript } from "./env-bootstrap.js";
 import { assertScriptHasNoSecrets, redactSecrets, validateSetupScriptSize } from "./script-safety.js";
-import { EventStore, sha256Hex, type StorageBudgetOptions, type StorageStats } from "./store.js";
+import {
+  EventStore,
+  isValidTenantEventBudgetBytes,
+  sha256Hex,
+  type StorageBudgetOptions,
+  type StorageStats,
+} from "./store.js";
+import { normalizeSessionTitle } from "./session-title.js";
+import { isFinishedStatus } from "./dashboard-format.js";
 import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
   DEFAULT_TENANT,
@@ -46,6 +54,14 @@ import {
   type GitHubInstallationSummary,
 } from "./github-installations.js";
 import { isLabelSafeAlias, type SecretManagerLike, type TenantCiphertext } from "./secret-manager.js";
+import type { ExecChannel } from "./channel.js";
+import {
+  RepoBindingValidationError,
+  captureBaselineHead,
+  captureSessionDiff as captureGitDiff,
+  cloneBoundRepository,
+  normalizeRepoSlug,
+} from "./repo-binding.js";
 
 /** How long an unlocked tenant vault key stays in daemon memory (ENC-807). */
 export const VAULT_DEK_TTL_MS = 15 * 60 * 1000;
@@ -79,12 +95,15 @@ import {
   projectCuratedEnvironment,
   type PublishedEnvironmentSnapshot,
 } from "./curated-envs.js";
-import type { BootstrapFile, ComputeProvider, ProviderSession } from "./providers/index.js";
+import type { BootstrapFile, ComputeProvider, ProviderSession, ProviderVmRef } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
-import { SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
+import { parseSessionSpriteName, SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
 import { FlyMachinesProvider, type FlyMachinesOptions } from "./providers/fly-machines.js";
 import {
   SpriteReconciler,
+  buildSessionRefMap,
+  type RecentReap,
+  type RecentZombieReap,
   type DeadSessionSettledObserver,
   type SpriteReconcilerProvider,
 } from "./sprite-reconciler.js";
@@ -93,6 +112,23 @@ export type { DeadSessionSettlement, DeadSessionSettledObserver } from "./sprite
 
 /** Sprites provider name; the single literal passed to the reconciler/deps (ENC-809). */
 const SPRITES_PROVIDER_NAME = "sprites";
+
+/** Fly Sprites free plan cap; move to config when plans vary. */
+export const SPRITES_FREE_PLAN_LIMIT = 3;
+
+/** Sprite-quota snapshot cache TTL; see listSpriteQuota. */
+export const SPRITE_QUOTA_CACHE_TTL_MS = 30_000;
+
+export interface SpriteQuotaHolder {
+  name: string;
+  session_id: string | null;
+}
+
+export interface SpriteQuota {
+  limit: number;
+  in_use: number;
+  holders: SpriteQuotaHolder[];
+}
 
 /** Published Management API version carried on /api/account (ENC-805). */
 export const MANAGEMENT_API_VERSION = 1;
@@ -139,6 +175,13 @@ export interface DaemonOptions {
     environmentRepos?: Record<string, string>;
     /** Fetch override for tests. */
     fetchFn?: typeof fetch;
+    /**
+     * Repository clone runner override for tests (ENC-1013): receives
+     * the session channel, bound slug, and minted token; the default
+     * runs git clone + remote scrub through the channel. Production
+     * wiring never sets this.
+     */
+    cloneFn?: (args: { channel: ExecChannel; repository: string; token: string }) => Promise<void>;
   };
   /**
    * Tenant spend gate checked at session.create. When absent, a default
@@ -181,6 +224,8 @@ export interface DaemonOptions {
     graceMs?: number;
     enabled?: boolean;
     now?: () => number;
+    /** Zombie staleness threshold (ENC-999); defaults to 24h. */
+    zombieStaleMs?: number;
   };
   /**
    * GCP Secret Manager client for per-tenant vault ciphertext (ENC-807).
@@ -189,6 +234,12 @@ export interface DaemonOptions {
    * The operator vaultEnv path never depends on this.
    */
   secretManager?: SecretManagerLike;
+  /**
+   * GCP project id for the Secret Manager client (ENC-1005 admin status).
+   * Identifier only, retained for the read-only vault status surface;
+   * the client itself never exposes it.
+   */
+  secretManagerProjectId?: string;
   /** Vault DEK memory TTL override in ms (tests). Defaults to VAULT_DEK_TTL_MS. */
   vaultDekTtlMs?: number;
   /**
@@ -245,8 +296,31 @@ export function validateEnvironmentName(name: unknown): string {
 export class EnvDecisionConflictError extends Error {}
 export class EnvDecisionValidationError extends Error {}
 export class SessionManagementConflictError extends Error {}
+
+/**
+ * ENC-999 zombie threshold default (shared definition: non-terminal
+ * status, no live handle, last activity older than this). The periodic
+ * reconciler sweep and reapSessionFromDashboard both use the resolved
+ * zombieStaleMs field, which defaults to this value; the mirror
+ * constant in dashboard-format.ts backs the UI predicate unchanged.
+ */
+const ZOMBIE_STALE_MS = 24 * 60 * 60 * 1000;
 export class EnvManagementConflictError extends Error {}
 export class EnvManagementValidationError extends Error {}
+
+/**
+ * Shared installation-token minting preamble failure (ENC-808/ENC-1013):
+ * minting is unconfigured, or no installation is registered for the
+ * tenant. Internal to the daemon: callers map `kind` to their own failure
+ * policy (vault-pull unavailable reasons vs plain validation errors).
+ */
+class GitHubMintingUnavailableError extends Error {
+  readonly kind: "unconfigured" | "no-installation";
+  constructor(kind: "unconfigured" | "no-installation", message: string) {
+    super(message);
+    this.kind = kind;
+  }
+}
 
 /**
  * Tenant-partitioned map: an entry is addressed by (tenantId, id), so no
@@ -345,7 +419,7 @@ export class Daemon {
   private publishingEnvs = new TenantScopedMap<ActivePublish>();
   private wakeByTenant = new Map<string, WakeEngine>();
   private wakeWebhookOpts?: WakeWebhookOptions;
-  private envEventChains = new TenantScopedMap<Promise<void>>();
+  private sessionEventChains = new TenantScopedMap<Promise<void>>();
   private bootSweepPromise: Promise<{ reapedVms: number; failedEnvs: string[] }> | null = null;
   private bootstrapTimeoutMs?: number;
   private bootstrapPollIntervalMs?: number;
@@ -356,11 +430,22 @@ export class Daemon {
   private readonly rateCard: RateCard;
   private readonly onDeadSessionSettled?: DeadSessionSettledObserver;
   private readonly spriteReaperIntervalMs: number;
+  private readonly zombieStaleMs: number;
   private spriteReaperTimer: NodeJS.Timeout | null = null;
+  /** Last sprite-quota snapshot and its expiry; see listSpriteQuota. */
+  private spriteQuotaCache: { value: SpriteQuota; expiresAt: number } | null = null;
+  private spriteQuotaInflight: Promise<SpriteQuota> | null = null;
+  /** In-flight zombie reaps by tenant+session key: overlapping sweep and
+   * dashboard reaps join the same promise (one capture, one destroy, one
+   * terminal event). Entries clear on settle. */
+  private readonly zombieReapInflight = new Map<string, Promise<{ destroyedRef: string | null; ageMs: number } | null>>();
+  /** In-flight settle diff captures by tenant+session key (same join rule). */
+  private readonly diffCaptureInflight = new Map<string, Promise<void>>();
   private readonly spriteReconciler: SpriteReconciler;
   /** Delivered bootstrap-file path per session (shred target at exchange). */
   private vaultDeliveredPaths = new TenantScopedMap<string>();
   private readonly secretManager?: SecretManagerLike;
+  private readonly secretManagerProjectId: string | null;
   private readonly vaultDekTtlMs: number;
   /** Unlocked tenant DEKs in memory only, zeroized on expiry or replacement (ENC-807). */
   private vaultDeks = new Map<string, { dek: Buffer; expiresAt: number }>();
@@ -378,7 +463,14 @@ export class Daemon {
     this.rateCard = opts.rateCard ?? DEFAULT_RATE_CARD;
     this.onDeadSessionSettled = opts.onDeadSessionSettled;
     this.spriteReaperIntervalMs = opts.spriteReaper?.intervalMs ?? 60_000;
+    this.zombieStaleMs =
+      typeof opts.spriteReaper?.zombieStaleMs === "number" &&
+      Number.isFinite(opts.spriteReaper.zombieStaleMs) &&
+      opts.spriteReaper.zombieStaleMs > 0
+        ? opts.spriteReaper.zombieStaleMs
+        : ZOMBIE_STALE_MS;
     this.secretManager = opts.secretManager;
+    this.secretManagerProjectId = opts.secretManagerProjectId ?? null;
     this.vaultDekTtlMs = opts.vaultDekTtlMs ?? VAULT_DEK_TTL_MS;
     this.dataDir = opts.dataDir;
     this.store = new EventStore(join(opts.dataDir, "events.db"), opts.storage ?? {});
@@ -419,6 +511,8 @@ export class Daemon {
       graceMs: opts.spriteReaper?.graceMs ?? 600_000,
       enabled: opts.spriteReaper?.enabled ?? true,
       onSettled: this.onDeadSessionSettled,
+      listZombieCandidates: (nowMs) => this.listZombieCandidates(nowMs),
+      reapZombie: (tenantId, sessionId, nowMs) => this.reapZombieSessionCore(tenantId, sessionId, nowMs),
     });
   }
 
@@ -437,7 +531,11 @@ export class Daemon {
     if (!this.bootSweepPromise) {
       this.bootSweepPromise = this.sweepOrphanedPublishes().catch(() => ({ reapedVms: 0, failedEnvs: [] }));
     }
-    if (!this.spriteReaperTimer && this.spriteReconciler.armedProvider() && this.spriteReaperIntervalMs > 0) {
+    if (
+      !this.spriteReaperTimer &&
+      (this.spriteReconciler.armedProvider() || this.spriteReconciler.zombieEnabled) &&
+      this.spriteReaperIntervalMs > 0
+    ) {
       this.spriteReaperTimer = setInterval(() => {
         void this.reconcileSpritesOnce().catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
@@ -445,17 +543,38 @@ export class Daemon {
         });
       }, this.spriteReaperIntervalMs);
       this.spriteReaperTimer.unref();
+      // ENC-999: one immediate boot tick so handle-loss zombies sweep at
+      // boot instead of waiting a full interval. Sprite grace still
+      // protects sprites (firstSeen starts empty at boot).
+      void this.reconcileSpritesOnce().catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`[cac] sprite reconciler: tick failed: ${msg}\n`);
+      });
     }
+  }
+
+  /**
+   * Narrowed Sprites listing function, or null when the provider is
+   * unavailable or cannot list. Shared by the reconciler provider
+   * below and the quota read, so both narrow the provider the same way.
+   */
+  private spritesLister(): (() => Promise<ProviderVmRef[]>) | null {
+    const sprites = this.providers.get(SPRITES_PROVIDER_NAME);
+    if (!sprites?.available()) return null;
+    const { listSessionVms } = sprites;
+    if (!listSessionVms) return null;
+    return () => listSessionVms.call(sprites);
   }
 
   /** Narrowed Sprites provider for the reconciler, or null when unavailable/uncapable. */
   private spriteReaperProvider(): SpriteReconcilerProvider | null {
-    const sprites = this.providers.get(SPRITES_PROVIDER_NAME);
-    if (!sprites?.available()) return null;
-    const { listSessionVms, destroyByRef } = sprites;
-    if (!listSessionVms || !destroyByRef) return null;
+    const listSessionVms = this.spritesLister();
+    if (!listSessionVms) return null;
+    const sprites = this.providers.get(SPRITES_PROVIDER_NAME)!;
+    const { destroyByRef } = sprites;
+    if (!destroyByRef) return null;
     return {
-      listSessionVms: () => listSessionVms.call(sprites),
+      listSessionVms,
       destroyByRef: (providerRef: string) => destroyByRef.call(sprites, providerRef),
     };
   }
@@ -533,6 +652,209 @@ export class Daemon {
       available: p.available(),
       reason: p.unavailableReason(),
     }));
+  }
+
+  /**
+   * Sprite quota snapshot for the operator system surface: session
+   * sprites currently listed by the Sprites provider against the free
+   * plan cap. A holder's session_id comes from the session registry's
+   * exact provider_ref row; names that do not parse as session sprites
+   * (or have no registry row) report session_id null and still count.
+   * Provider unavailable, uncapable, or a failed listing all report
+   * the stable empty shape so the surface never breaks on this read.
+   * Successful snapshots are cached for SPRITE_QUOTA_CACHE_TTL_MS with
+   * a single-flight guard (the dashboard polls /api/system on every
+   * refresh tick, and each poll would otherwise issue an external
+   * Sprites listing); a failed listing serves the stale snapshot when
+   * one exists.
+   */
+  async listSpriteQuota(): Promise<SpriteQuota> {
+    const empty: SpriteQuota = { limit: SPRITES_FREE_PLAN_LIMIT, in_use: 0, holders: [] };
+    const now = Date.now();
+    if (this.spriteQuotaCache && now < this.spriteQuotaCache.expiresAt) {
+      return this.spriteQuotaCache.value;
+    }
+    if (!this.spriteQuotaInflight) {
+      this.spriteQuotaInflight = (async (): Promise<SpriteQuota> => {
+        const listSessionVms = this.spritesLister();
+        if (!listSessionVms) return empty;
+        let vms: ProviderVmRef[];
+        try {
+          vms = await listSessionVms();
+        } catch {
+          // Stale-on-error: serve the last good snapshot rather than
+          // flickering the panel to empty on a transient provider fault.
+          return this.spriteQuotaCache?.value ?? empty;
+        }
+        const refs = buildSessionRefMap(
+          this.store.listSessionProviderRefs(SPRITES_PROVIDER_NAME),
+        );
+        const holders = vms.map((vm) => {
+          const name = vm.label ?? vm.provider_ref;
+          const parsed = parseSessionSpriteName(name);
+          return {
+            name,
+            session_id: parsed
+              ? (refs.get(vm.provider_ref)?.sessionId ?? refs.get(name)?.sessionId ?? null)
+              : null,
+          };
+        });
+        const value: SpriteQuota = {
+          limit: SPRITES_FREE_PLAN_LIMIT,
+          in_use: holders.length,
+          holders,
+        };
+        this.spriteQuotaCache = { value, expiresAt: Date.now() + SPRITE_QUOTA_CACHE_TTL_MS };
+        return value;
+      })().finally(() => {
+        this.spriteQuotaInflight = null;
+      });
+    }
+    return this.spriteQuotaInflight;
+  }
+
+  /** Whether a wake webhook target is configured (never the URL itself). */
+  isWakeWebhookConfigured(): boolean {
+    return Boolean(this.wakeWebhookOpts?.url);
+  }
+
+  /** Resolved per-tenant event budget in bytes, or null when unlimited. */
+  getTenantEventBudgetBytes(): number | null {
+    return this.store.getTenantEventBudgetBytes();
+  }
+
+  /**
+   * Set the per-tenant event budget at runtime (ENC-1005 admin surface).
+   * Operator-gating lives in the dashboard routes; this method assumes an
+   * operator caller. Applies immediately, in memory only until restart:
+   * cac.json / env remain the boot source. Null clears the cap. Validates
+   * positive-or-null (throws otherwise, before anything is recorded).
+   *
+   * Audit ordering (ack only after persist): validate, durably append
+   * the admin.audit event, then apply the in-memory change. If the
+   * audit append throws, the budget is never applied and the error
+   * propagates to the caller, so a successful response always means
+   * the change is both applied and on the durable record. The stderr
+   * line below is kept as well for operational visibility in the
+   * operator log; the duplication with the durable event is
+   * intentional (different audiences: log tail vs event record).
+   */
+  setTenantEventBudgetBytes(bytes: number | null): number | null {
+    if (!isValidTenantEventBudgetBytes(bytes)) {
+      throw new Error("tenant event budget bytes must be a positive integer or null");
+    }
+    this.store.appendAuditEvent(this.tenantId, {
+      action: bytes === null ? "tenant_event_budget_cleared" : "tenant_event_budget_set",
+      budget_bytes: bytes,
+      actor_tenant_id: this.tenantId,
+    });
+    const applied = this.store.setTenantEventBudgetBytes(bytes);
+    process.stderr.write(
+      `[cac] admin audit: tenant_event_budget_bytes set to ${applied === null ? "null" : String(applied)} by operator tenant ${this.tenantId} at ${new Date().toISOString()}\n`,
+    );
+    return applied;
+  }
+
+  /**
+   * Resolved rate card for the ENC-1005 admin surface: version plus each
+   * provider price converted from per-minute micros to per-hour micros.
+   * Assumes an operator caller (gated at the route layer).
+   */
+  getAdminRateCard(): {
+    version: string;
+    currency: string;
+    providers: { provider: string; micros_per_hour: number }[];
+  } {
+    return {
+      version: this.rateCard.version,
+      currency: this.rateCard.currency,
+      providers: Object.entries(this.rateCard.perMinuteMicros)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([provider, perMinute]) => ({ provider, micros_per_hour: perMinute * 60 })),
+    };
+  }
+
+  /**
+   * Read-only vault / Secret Manager status for the ENC-1005 admin surface.
+   * Assumes an operator caller (gated at the route layer). Project id comes
+   * from the secretManagerProjectId option, falling back to the declared
+   * projectId on the secret manager client. Names and identifiers only,
+   * never values. Per-tenant vault presence is omitted: the catalog cache
+   * is a short-TTL in-memory cache, so its contents would misreport presence.
+   */
+  getVaultStatus(): {
+    secret_manager_configured: boolean;
+    project_id: string | null;
+  } {
+    const configured = Boolean(this.secretManager);
+    const fromClient = this.secretManager?.projectId;
+    return {
+      secret_manager_configured: configured,
+      project_id: configured
+        ? (this.secretManagerProjectId ?? (typeof fromClient === "string" && fromClient !== "" ? fromClient : null))
+        : null,
+    };
+  }
+
+  /** Sprite reconciler status for the ENC-1005 admin surface (thin delegate). */
+  getReconcilerStatus(): {
+    last_run_at: string | null;
+    last_reaped: number;
+    inflight: boolean;
+    candidates: number;
+    recent_reaps: RecentReap[];
+    zombie_sessions_reaped: number;
+    recent_zombie_reaps: RecentZombieReap[];
+  } {
+    return this.spriteReconciler.getStatus();
+  }
+
+  /**
+   * Per-tenant admin rollups for the ENC-1005 admin surface: stored event
+   * counts and payload bytes (the store stats path) plus trailing-30-day
+   * usage totals under the same computation GET /api/usage uses. Assumes an
+   * operator caller (gated at the route layer).
+   */
+  getAdminTenantRollups(): {
+    tenants: {
+      tenant_id: string;
+      events: number;
+      payload_bytes: number;
+      usage: { sessions: number; minutes: number; cost_micros: number; currency: string };
+      rate_card_version: string;
+    }[];
+    budget_bytes: number | null;
+    rate_card: {
+      version: string;
+      currency: string;
+      providers: { provider: string; micros_per_hour: number }[];
+    };
+  } {
+    const storageByTenant = new Map(this.store.getStorageStats().tenants.map((t) => [t.tenantId, t]));
+    const tenantIds = [...new Set([this.tenantId, ...this.store.listTenants(), ...storageByTenant.keys()])].sort();
+    const to = new Date();
+    const from = new Date(to.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const period = { from: from.toISOString(), to: to.toISOString() };
+    return {
+      tenants: tenantIds.map((tenantId) => {
+        const usage = this.getUsageForTenant(tenantId, period);
+        const storage = storageByTenant.get(tenantId);
+        return {
+          tenant_id: tenantId,
+          events: storage?.events ?? 0,
+          payload_bytes: storage?.payloadBytes ?? 0,
+          usage: {
+            sessions: usage.totals.sessions,
+            minutes: usage.totals.minutes,
+            cost_micros: usage.totals.costMicros,
+            currency: usage.currency,
+          },
+          rate_card_version: this.rateCard.version,
+        };
+      }),
+      budget_bytes: this.getTenantEventBudgetBytes(),
+      rate_card: this.getAdminRateCard(),
+    };
   }
 
   /**
@@ -683,6 +1005,25 @@ export class Daemon {
     };
     byProvider: { provider: string; sessions: number; lifetimeMs: number; costMicros: number }[];
   } {
+    return this.getUsageForTenant(principal.tenantId, opts);
+  }
+
+  /** Usage computation for one tenant (ENC-1005 admin rollups reuse this). */
+  private getUsageForTenant(tenantId: string, opts?: { from?: string; to?: string }): {
+    tenantId: string;
+    period: { from: string; to: string };
+    rateCardVersion: string;
+    currency: string;
+    totals: {
+      sessions: number;
+      setupSessions: number;
+      verifyRuns: number;
+      lifetimeMs: number;
+      minutes: number;
+      costMicros: number;
+    };
+    byProvider: { provider: string; sessions: number; lifetimeMs: number; costMicros: number }[];
+  } {
     const defaults = defaultUsagePeriod();
     const from = opts?.from ?? defaults.from;
     const to = opts?.to ?? defaults.to;
@@ -697,9 +1038,9 @@ export class Daemon {
     // actually parsed here, and the echoed period states that window.
     const fromIso = new Date(fromMs).toISOString();
     const toIso = new Date(toMs).toISOString();
-    const { totals, byProvider } = this.store.queryUsage(principal.tenantId, fromIso, toIso);
+    const { totals, byProvider } = this.store.queryUsage(tenantId, fromIso, toIso);
     return {
-      tenantId: principal.tenantId,
+      tenantId,
       period: { from: fromIso, to: toIso },
       rateCardVersion: this.rateCard.version,
       currency: this.rateCard.currency,
@@ -828,6 +1169,8 @@ export class Daemon {
     environment?: string;
     project?: string;
     provider?: string;
+    /** Agent-supplied plain-language name for the work (ENC-1011); normalized, null when unnamed. */
+    title?: string | null;
     /**
      * Acting principal. Required: the tenant for every store, provider,
      * outbox, and vault call in this operation comes from it. Transports
@@ -844,6 +1187,8 @@ export class Daemon {
     status: "provisioning" | "running";
     /** Guest path of the vault bootstrap token file (path only, never the token), or null when delivery failed. */
     vault_bootstrap_file: string | null;
+    /** Normalized agent-supplied name (ENC-1011) as stored, or null when unnamed. */
+    title: string | null;
   }> {
     // Entitlement gate first, before any VM or provider work. Every
     // tenant below comes from the acting principal (ENC-801); no tenant
@@ -896,8 +1241,9 @@ export class Daemon {
     });
 
     const isAsyncBootstrap = publishedScript !== null && publishedSha !== null && bootstrapFile !== null;
+    let title: string | null = null;
     try {
-      this.store.registerSession({
+      title = this.store.registerSession({
         tenant_id: tenantId,
         session_id,
         environment,
@@ -906,6 +1252,7 @@ export class Daemon {
         provider_ref: providerSession.provider_ref,
         workdir: providerSession.channel.workdir,
         kind: "run",
+        title: args.title,
       });
     } catch (err) {
       await provider.destroySession(providerSession).catch(() => undefined);
@@ -943,6 +1290,12 @@ export class Daemon {
       abortProvisioning: abortController,
     };
     this.live.set(tenantId, session_id, liveEntry);
+    // Synchronous (non-replay) sessions on a repo-bound environment
+    // capture their settle baseline now (ENC-1013); named environments
+    // capture after their async clone+replay in runSessionBootstrap.
+    if (!isAsyncBootstrap && this.store.getEnvironment(tenantId, environment)?.repo) {
+      await this.captureRepoBaseline(tenantId, session_id, providerSession.channel);
+    }
     agent.emitCreated({
       environment,
       project,
@@ -977,6 +1330,7 @@ export class Daemon {
       workdir: providerSession.channel.workdir,
       status: isAsyncBootstrap ? "provisioning" : "running",
       vault_bootstrap_file: vaultBootstrapFile,
+      title,
     };
   }
 
@@ -1034,21 +1388,41 @@ export class Daemon {
   }): Promise<void> {
     const { sessionId, environment, live, script, expectedSha256, scriptRevision, bootstrapFile, nonce, signal } = args;
     try {
-      const result = await runBootstrapScript({
-        provider: live.provider,
-        providerSession: live.providerSession,
-        script,
-        expectedSha256,
-        bootstrapFile,
-        nonce,
-        timeoutMs: this.bootstrapTimeoutMs,
-        pollIntervalMs: this.bootstrapPollIntervalMs,
-        signal,
-      });
-      if (signal.aborted || result.aborted) return;
+      // Repository-bound environments clone before the setup script
+      // replays (ENC-1013), so the script builds on the repo checkout.
+      // A clone failure fails the bootstrap like a script failure.
+      const { repository: boundRepo, cloneError } = await this.cloneBoundEnvironmentRepo(
+        live.providerSession.channel,
+        live.tenantId,
+        environment,
+      );
+      if (boundRepo && !cloneError) {
+        await this.captureRepoBaseline(live.tenantId, sessionId, live.providerSession.channel);
+      }
+      const result = cloneError
+        ? null
+        : await runBootstrapScript({
+            provider: live.provider,
+            providerSession: live.providerSession,
+            script,
+            expectedSha256,
+            bootstrapFile,
+            nonce,
+            timeoutMs: this.bootstrapTimeoutMs,
+            pollIntervalMs: this.bootstrapPollIntervalMs,
+            signal,
+          });
+      if (signal.aborted || result?.aborted) return;
 
-      if (result.ok) {
+      if (result?.ok) {
         if (this.live.get(live.tenantId, sessionId) !== live) return;
+        // Refresh the settle baseline now that provisioning commits
+        // are in: the captured diff then covers session work only
+        // (ENC-1013). Best-effort; the pre-script baseline stands
+        // when this probe fails.
+        if (boundRepo) {
+          await this.captureRepoBaseline(live.tenantId, sessionId, live.providerSession.channel);
+        }
         // Deferred vault issuance (see createSession): the replay has
         // written and cleaned up its temp script, and the session is
         // still marked provisioning, so the token lands before any
@@ -1074,7 +1448,8 @@ export class Daemon {
         return;
       }
 
-      const reason = result.error ?? `environment ${environment} bootstrap exited ${result.exitCode ?? "unknown"}`;
+      const reason =
+        cloneError ?? result?.error ?? `environment ${environment} bootstrap exited ${result?.exitCode ?? "unknown"}`;
       live.provisioning = false;
       live.agent.emitEvent("session.failed", {
         error: reason,
@@ -1082,12 +1457,14 @@ export class Daemon {
         environment,
         script_revision: scriptRevision,
         script_sha256: expectedSha256,
-        exit_code: result.exitCode,
-        duration_ms: result.durationMs,
+        exit_code: result?.exitCode ?? null,
+        duration_ms: result?.durationMs ?? null,
       });
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
       // ENC-810: bootstrap failure bypasses stopSession; settle here.
+      // ENC-1013: capture any worktree diff while the VM is still up.
+      await this.captureSessionDiffNow(live.tenantId, sessionId, live.providerSession.channel);
       this.settleSession(live.tenantId, sessionId, new Date().toISOString(), "bootstrap-failure");
       await live.provider.destroySession(live.providerSession).catch(() => undefined);
       if (this.live.get(live.tenantId, sessionId) === live) this.live.delete(live.tenantId, sessionId);
@@ -1107,6 +1484,8 @@ export class Daemon {
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
       // ENC-810: bootstrap failure bypasses stopSession; settle here.
+      // ENC-1013: capture any worktree diff while the VM is still up.
+      await this.captureSessionDiffNow(live.tenantId, sessionId, live.providerSession.channel);
       this.settleSession(live.tenantId, sessionId, new Date().toISOString(), "bootstrap-failure");
       await live.provider.destroySession(live.providerSession).catch(() => undefined);
       if (this.live.get(live.tenantId, sessionId) === live) this.live.delete(live.tenantId, sessionId);
@@ -1168,17 +1547,19 @@ export class Daemon {
   }
 
   /**
-   * Emit one env.* lifecycle event onto a setup session, serialized per
-   * sessionId so background verification and boot sweeps never collide on seq.
+   * Emit one event onto a session, serialized per sessionId so background
+   * verification, boot sweeps, and settle capture never collide on seq.
+   * Carries env.* lifecycle events on setup sessions and session.*
+   * events (session.diff_captured) on run sessions alike.
    */
-  private emitEnvEvent(
+  private emitSerializedSessionEvent(
     tenantId: string,
     sessionId: string,
     type: EventType,
     payload: Record<string, unknown>,
     notPersistedMessage?: string,
   ): Promise<SessionEvent> {
-    const prev = this.envEventChains.get(tenantId, sessionId) ?? Promise.resolve();
+    const prev = this.sessionEventChains.get(tenantId, sessionId) ?? Promise.resolve();
     const run = prev.catch(() => undefined).then(async () => {
       let ev: SessionEvent;
       const live = this.live.get(tenantId, sessionId);
@@ -1209,9 +1590,9 @@ export class Daemon {
       () => undefined,
       () => undefined,
     );
-    this.envEventChains.set(tenantId, sessionId, tail);
+    this.sessionEventChains.set(tenantId, sessionId, tail);
     void tail.then(() => {
-      if (this.envEventChains.get(tenantId, sessionId) === tail) this.envEventChains.delete(tenantId, sessionId);
+      if (this.sessionEventChains.get(tenantId, sessionId) === tail) this.sessionEventChains.delete(tenantId, sessionId);
     });
     return run;
   }
@@ -1229,11 +1610,14 @@ export class Daemon {
   async startSetupSession(args: {
     environment: string;
     provider?: string;
+    /** Optional GitHub repo slug bound at creation (ENC-1013); validated and accessibility-checked for new environments. */
+    repo?: unknown;
     principal: Principal;
-  }): Promise<{ session_id: string; environment: string; provider: string }> {
+  }): Promise<{ session_id: string; environment: string; provider: string; repo: string | null }> {
     const tenantId = args.principal.tenantId;
     await this.entitlementGate.assertEntitled(args.principal);
     const name = validateEnvironmentName(args.environment);
+    const requestedRepo = normalizeRepoSlug(args.repo);
     // Curated slugs are operator-owned (ENC-806): a tenant principal gets
     // the same unknown-environment answer as any other cross-tenant miss,
     // before any registry upsert or VM spend, so tenants cannot shadow a
@@ -1247,6 +1631,21 @@ export class Daemon {
       throw new Error(`unknown environment ${name}`);
     }
     const existingEnv = this.store.getEnvironment(tenantId, name);
+    // Repository binding is set once, at creation (ENC-1013): a fresh
+    // environment with a slug must pass the connected-GitHub and
+    // accessibility checks before any VM spend; an existing
+    // environment keeps its stored binding and a differing slug is a
+    // plain validation error. Restating the stored slug is a no-op.
+    const boundRepo = existingEnv?.repo ?? null;
+    if (requestedRepo !== null && boundRepo !== requestedRepo) {
+      if (existingEnv) {
+        throw new RepoBindingValidationError(
+          `environment ${name} already exists; its repository binding is set when the environment is created`,
+        );
+      }
+      await this.mintRepoTokenForTenant(tenantId, requestedRepo);
+    }
+    const effectiveRepo = boundRepo ?? requestedRepo;
     if (existingEnv && args.provider && args.provider !== existingEnv.provider) {
       throw new Error(
         `environment ${name} belongs to provider ${existingEnv.provider}, not ${args.provider}`,
@@ -1284,7 +1683,7 @@ export class Daemon {
     });
     try {
       if (!existingEnv) {
-        this.store.upsertEnvironment(tenantId, name, providerName);
+        this.store.upsertEnvironment(tenantId, name, providerName, null, null, effectiveRepo);
       }
       this.store.registerSession({
         tenant_id: tenantId,
@@ -1308,8 +1707,16 @@ export class Daemon {
       agent.emitEvent("env.setup_started", { environment: name, provider: providerName });
       await agent.flushEvents();
       await this.pump.drain();
-      return { session_id, environment: name, provider: providerName };
+      // Bound repository clone (ENC-1013): into the workdir root before
+      // the setup session starts working, so setup tooling and later
+      // script replays build on the repo. A clone failure fails the
+      // setup start below (the catch destroys the VM): a bound repo
+      // that cannot clone is a broken environment build.
+      const { cloneError } = await this.cloneBoundEnvironmentRepo(providerSession.channel, tenantId, name);
+      if (cloneError) throw new Error(cloneError);
+      return { session_id, environment: name, provider: providerName, repo: effectiveRepo };
     } catch (err) {
+      this.live.delete(tenantId, session_id);
       await provider.destroySession(providerSession).catch(() => undefined);
       throw err;
     }
@@ -1466,7 +1873,7 @@ export class Daemon {
     this.publishingEnvs.set(tenantId, name, activePublish);
 
     try {
-      await this.emitEnvEvent(tenantId, sessionId, "env.publish_started", {
+      await this.emitSerializedSessionEvent(tenantId, sessionId, "env.publish_started", {
         environment: name,
         provider: envState.provider,
         target_version: targetVersion,
@@ -1585,7 +1992,7 @@ export class Daemon {
       await destroyVerifySessionOnce();
       settleVerifyAtDestroy();
       releaseLock();
-      await this.emitEnvEvent(tenantId, setupSessionId, "env.publish_failed", {
+      await this.emitSerializedSessionEvent(tenantId, setupSessionId, "env.publish_failed", {
         environment: name,
         provider: providerName,
         script_revision: scriptRevision,
@@ -1631,6 +2038,15 @@ export class Daemon {
         return;
       }
 
+      // Repository-bound environments clone into the clean-room VM
+      // before the script replays (ENC-1013), exactly as run sessions
+      // do; a clone failure fails verification with the git error.
+      const { cloneError } = await this.cloneBoundEnvironmentRepo(verifySession.channel, tenantId, name, signal);
+      if (cloneError) {
+        await emitFailureOnce({ error: cloneError, exitCode: null, durationMs: null, timedOut: false });
+        return;
+      }
+
       const result = await runBootstrapScript({
         provider,
         providerSession: verifySession,
@@ -1669,7 +2085,7 @@ export class Daemon {
       await destroyVerifySessionOnce();
       settleVerifyAtDestroy();
       releaseLock();
-      await this.emitEnvEvent(tenantId, setupSessionId, "env.published", {
+      await this.emitSerializedSessionEvent(tenantId, setupSessionId, "env.published", {
         environment: name,
         version: targetVersion,
         script,
@@ -1749,7 +2165,7 @@ export class Daemon {
         if (this.publishingEnvs.has(tenantId, envState.name)) continue;
         if (!envState.setup_session_id) continue;
         try {
-          const failedEv = await this.emitEnvEvent(tenantId, envState.setup_session_id, "env.publish_failed", {
+          const failedEv = await this.emitSerializedSessionEvent(tenantId, envState.setup_session_id, "env.publish_failed", {
             environment: envState.name,
             provider: envState.publishing?.provider ?? envState.provider,
             script_revision:
@@ -1807,8 +2223,8 @@ export class Daemon {
     return refs;
   }
 
-  /** One sprite-orphan reconciliation tick (ENC-809); thin delegate to SpriteReconciler. */
-  async reconcileSpritesOnce(): Promise<{ reaped: number; candidates: number }> {
+  /** One sprite-orphan reconciliation tick (ENC-809; zombie sweep ENC-999); thin delegate to SpriteReconciler. */
+  async reconcileSpritesOnce(): Promise<{ reaped: number; candidates: number; zombieReaped: number }> {
     return this.spriteReconciler.reconcileOnce();
   }
 
@@ -1904,7 +2320,7 @@ export class Daemon {
       ...(decisionRev !== null ? { script_revision: decisionRev } : {}),
       ...(decisionSha !== null ? { script_sha256: decisionSha } : {}),
     };
-    return this.emitEnvEvent(
+    return this.emitSerializedSessionEvent(
       tenantId,
       setupSessionId,
       type,
@@ -2194,8 +2610,8 @@ export class Daemon {
 
   /**
    * Append one env.* event through the environment's setup-session log
-   * via emitEnvEvent (serialized per setup session, verified persisted
-   * before returning).
+   * via emitSerializedSessionEvent (serialized per setup session, verified
+   * persisted before returning).
    */
   private appendEnvCarrierEvent(
     tenantId: string,
@@ -2203,7 +2619,7 @@ export class Daemon {
     type: EventType,
     payload: Record<string, unknown>,
   ): Promise<SessionEvent> {
-    return this.emitEnvEvent(
+    return this.emitSerializedSessionEvent(
       tenantId,
       setupSessionId,
       type,
@@ -2431,31 +2847,52 @@ export class Daemon {
     return this.store.getGitHubInstallation(tenantId)?.installationId;
   }
 
+  /**
+   * Shared installation-token minting preamble (ENC-808/ENC-1013): read
+   * the minting config and vault app key, then construct the minter for
+   * the tenant's installation. Throws GitHubMintingUnavailableError when
+   * minting is unconfigured or no installation is registered; callers map
+   * that to their own failure policy and keep their own mint error handling.
+   */
+  private installationMinterFor(tenantId: string): GitHubAppMinter {
+    const { appId, apiUrl, fetchFn } = this.githubOpts;
+    const key = this.vaultEnv[GITHUB_APP_KEY_SECRET];
+    if (!appId || typeof key !== "string" || key === "") {
+      throw new GitHubMintingUnavailableError(
+        "unconfigured",
+        "github app minting is not configured on the daemon",
+      );
+    }
+    const installationId = this.resolveGitHubInstallationId(tenantId);
+    if (!installationId) {
+      throw new GitHubMintingUnavailableError(
+        "no-installation",
+        tenantId === this.tenantId
+          ? "github app minting is not configured on the daemon"
+          : "no github app installation is registered for this tenant",
+      );
+    }
+    return new GitHubAppMinter({ appId, installationId, privateKeyPem: key, apiUrl, fetchFn });
+  }
+
   private async mintGitHubTokenFor(
     environment: string,
     project: string | null,
     result: VaultPullResult,
     tenantId: string,
   ): Promise<VaultPullResult["github_installation_token"]> {
-    const { appId, apiUrl, fetchFn } = this.githubOpts;
-    const key = this.vaultEnv[GITHUB_APP_KEY_SECRET];
-    if (!appId || typeof key !== "string" || key === "") {
-      result.unavailable.push({
-        name: GITHUB_APP_KEY_SECRET,
-        reason: "github app minting is not configured on the daemon",
-      });
-      return null;
-    }
-    const installationId = this.resolveGitHubInstallationId(tenantId);
-    if (!installationId) {
-      result.unavailable.push({
-        name: GITHUB_APP_KEY_SECRET,
-        reason:
-          tenantId === this.tenantId
-            ? "github app minting is not configured on the daemon"
-            : "no github app installation is registered for this tenant",
-      });
-      return null;
+    let minter: GitHubAppMinter;
+    try {
+      minter = this.installationMinterFor(tenantId);
+    } catch (err) {
+      if (err instanceof GitHubMintingUnavailableError) {
+        result.unavailable.push({
+          name: GITHUB_APP_KEY_SECRET,
+          reason: err.message,
+        });
+        return null;
+      }
+      throw err;
     }
     const repository = this.resolveVaultRepository(environment, project, tenantId === this.tenantId);
     if (!repository) {
@@ -2469,7 +2906,6 @@ export class Daemon {
     // operator and tenant paths): the pull still delivers every
     // other bound secret instead of failing whole.
     try {
-      const minter = new GitHubAppMinter({ appId, installationId, privateKeyPem: key, apiUrl, fetchFn });
       return await minter.mintRepoToken(repository);
     } catch {
       result.unavailable.push({
@@ -2477,6 +2913,128 @@ export class Daemon {
         reason: "github app installation is unavailable",
       });
       return null;
+    }
+  }
+
+  /**
+   * Mint a short-lived installation token scoped to one repository
+   * for the acting tenant (ENC-1013): the operator tenant mints under
+   * the config installation, every other tenant under its registered
+   * installation. The minter's repo lookup doubles as the creation
+   * accessibility check, so a failure here means the bound slug is
+   * not reachable with that installation. Plain errors only; the
+   * token itself never enters logs or events.
+   */
+  private async mintRepoTokenForTenant(tenantId: string, repository: string): Promise<string> {
+    let minter: GitHubAppMinter;
+    try {
+      minter = this.installationMinterFor(tenantId);
+    } catch (err) {
+      if (err instanceof GitHubMintingUnavailableError) {
+        throw new RepoBindingValidationError(
+          err.kind === "unconfigured"
+            ? "github app minting is not configured on the daemon"
+            : "Connect GitHub on the Account page before binding a repository to an environment",
+        );
+      }
+      throw err;
+    }
+    try {
+      return (await minter.mintRepoToken(repository)).token;
+    } catch (err) {
+      if (err instanceof RepoBindingValidationError || err instanceof VaultValidationError) throw err;
+      throw new RepoBindingValidationError(
+        `repository ${repository} is not accessible with the connected GitHub App installation`,
+      );
+    }
+  }
+
+  /**
+   * Read an environment's bound repository and clone it into a channel
+   * (setup, verify, and run bootstraps share this, ENC-1013). Returns the
+   * bound repository (null when unbound) and the redacted clone error, or
+   * null on success; never throws clone failures, so each caller keeps its
+   * own failure policy (bootstrap and verify surface the string, setup
+   * rethrows it). An aborted signal skips the clone (publish-verification
+   * shutdown). Baseline capture stays with the bootstrap callers.
+   */
+  private async cloneBoundEnvironmentRepo(
+    channel: ExecChannel,
+    tenantId: string,
+    environment: string,
+    signal?: AbortSignal,
+  ): Promise<{ repository: string | null; cloneError: string | null }> {
+    const repository = this.store.getEnvironment(tenantId, environment)?.repo ?? null;
+    if (!repository || signal?.aborted) return { repository, cloneError: null };
+    try {
+      await this.cloneBoundRepoInto(channel, tenantId, repository);
+      return { repository, cloneError: null };
+    } catch (err) {
+      return {
+        repository,
+        cloneError: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096),
+      };
+    }
+  }
+
+  /** Clone the bound repository into a session workdir (setup, verify, and run bootstraps share this). */
+  private async cloneBoundRepoInto(channel: ExecChannel, tenantId: string, repository: string): Promise<void> {
+    const token = await this.mintRepoTokenForTenant(tenantId, repository);
+    const cloneFn = this.githubOpts.cloneFn;
+    if (cloneFn) {
+      await cloneFn({ channel, repository, token });
+      return;
+    }
+    await cloneBoundRepository(channel, repository, token);
+  }
+
+  /** Best-effort baseline HEAD capture for settle diffing (ENC-1013); never throws. */
+  private async captureRepoBaseline(tenantId: string, sessionId: string, channel: ExecChannel): Promise<void> {
+    try {
+      const base = await captureBaselineHead(channel);
+      if (base) this.store.setSessionDiffBase(tenantId, sessionId, base);
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+      process.stderr.write(`[cac] diff baseline capture failed (session ${sessionId}): ${msg}\n`);
+    }
+  }
+
+  /**
+   * Settle-time diff capture (ENC-1013): best-effort, exactly once per
+   * session, and NEVER throws into teardown. Runs the git diff through
+   * the session channel, redacts and caps it in the helper, and
+   * appends one session.diff_captured event (which the fold exposes
+   * as state.diff). Any failure (channel, git, event budget) logs and
+   * continues so settling and VM destroy always proceed. Sessions
+   * without a baseline (non-repo environments, failed clones) skip
+   * without issuing a single git command beyond the baseline record
+   * check in the registry row.
+   */
+  private captureSessionDiffNow(tenantId: string, sessionId: string, channel: ExecChannel): Promise<void> {
+    const key = `${tenantId}\n${sessionId}`;
+    const existing = this.diffCaptureInflight.get(key);
+    if (existing) return existing;
+    const promise = this.captureSessionDiffNowInner(tenantId, sessionId, channel).finally(() => {
+      if (this.diffCaptureInflight.get(key) === promise) this.diffCaptureInflight.delete(key);
+    });
+    this.diffCaptureInflight.set(key, promise);
+    return promise;
+  }
+
+  private async captureSessionDiffNowInner(tenantId: string, sessionId: string, channel: ExecChannel): Promise<void> {
+    try {
+      const reg = this.store.getSessionRecord(tenantId, sessionId);
+      if (!reg || reg.kind !== "run" || !reg.diff_base) return;
+      if (this.store.hasEventType(tenantId, sessionId, "session.diff_captured")) return;
+      const captured = await captureGitDiff(channel, reg.diff_base);
+      await this.emitSerializedSessionEvent(tenantId, sessionId, "session.diff_captured", {
+        base: captured.base,
+        diff: captured.diff,
+        truncated: captured.truncated,
+      });
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 512);
+      process.stderr.write(`[cac] diff capture failed (session ${sessionId}): ${msg}\n`);
     }
   }
 
@@ -2593,7 +3151,7 @@ export class Daemon {
     if (!envState.setup_session_id) {
       throw new EnvManagementValidationError(`environment ${name} has no setup session to record archive state`);
     }
-    return await this.emitEnvEvent(tenantId, envState.setup_session_id, archived ? "env.archived" : "env.unarchived", {
+    return await this.emitSerializedSessionEvent(tenantId, envState.setup_session_id, archived ? "env.archived" : "env.unarchived", {
       environment: name,
       source: "dashboard",
     });
@@ -2628,10 +3186,20 @@ export class Daemon {
       return { stopped: true, was_live: true, status: after?.status ?? "stopped" };
     }
     const state = this.getState(sessionId, principal)!;
-    if (state.status === "done" || state.status === "failed" || state.status === "stopped") {
+    if (isFinishedStatus(state.status)) {
       throw new SessionManagementConflictError(`session ${sessionId} is already ${state.status}`);
     }
     await this.pump.drain();
+    // ENC-1013: a non-live session may still have a reachable VM after
+    // a restart; capture its diff through a rebuilt channel before
+    // the stopped event lands. Best-effort (captureSessionDiffNow
+    // never throws); the VM itself is left for the reconciler.
+    const rec = this.store.getSessionRecord(tenantId, sessionId);
+    if (rec?.provider_ref) {
+      const provider = this.providers.get(rec.provider);
+      const channel = provider?.channelForRef?.(rec.provider_ref, rec.workdir);
+      if (channel) await this.captureSessionDiffNow(tenantId, sessionId, channel);
+    }
     const ev: SessionEvent = {
       tenant_id: tenantId,
       session_id: sessionId,
@@ -2649,6 +3217,197 @@ export class Daemon {
     // ENC-810: the reconcile branch settles with the reconcile event ts.
     this.settleSession(tenantId, sessionId, ev.ts, "reconcile");
     return { stopped: true, was_live: false, status: "stopped" };
+  }
+
+  /** Resolved zombie stale threshold in ms (ENC-999), for the dashboard. */
+  getZombieStaleMs(): number {
+    return this.zombieStaleMs;
+  }
+
+  /** Humanized configured zombie threshold for conflict messages. */
+  private zombieStaleDurationText(): string {
+    const ms = this.zombieStaleMs;
+    const dayMs = 24 * 60 * 60 * 1000;
+    if (ms === dayMs) return "a day";
+    if (ms % dayMs === 0) return `${ms / dayMs} days`;
+    if (ms % (60 * 60 * 1000) === 0) return `${ms / (60 * 60 * 1000)} hours`;
+    if (ms % (60 * 1000) === 0) return `${ms / (60 * 1000)} minutes`;
+    return `${Math.round(ms / 1000)} seconds`;
+  }
+
+  /**
+   * Reap a zombie session (ENC-999 definition, checked on demand): a
+   * non-terminal session with no live handle whose last activity is
+   * older than the resolved zombie threshold. Delegates to
+   * reapZombieSessionCore, shared with the periodic reconciler sweep.
+   * Live or still-young sessions are conflicts, never reaped here.
+   */
+  async reapSessionFromDashboard(
+    sessionId: string,
+    principal: Principal,
+  ): Promise<{ reaped: true; destroyed_sprite: boolean; status: SessionStatus }> {
+    const tenantId = principal.tenantId;
+    if (!this.store.sessionExists(tenantId, sessionId)) {
+      throw new Error(`unknown session ${sessionId}`);
+    }
+    if (this.live.has(tenantId, sessionId)) {
+      throw new SessionManagementConflictError(`session ${sessionId} is live; stop it instead`);
+    }
+    const state = this.getState(sessionId, principal)!;
+    if (isFinishedStatus(state.status)) {
+      throw new SessionManagementConflictError(`session ${sessionId} is already ${state.status}`);
+    }
+    const lastActivity = state.last_activity_at || state.created_at;
+    const lastMs = Date.parse(lastActivity || "");
+    const ageMs = Number.isNaN(lastMs) ? 0 : Date.now() - lastMs;
+    if (Number.isNaN(lastMs) || ageMs <= this.zombieStaleMs) {
+      throw new SessionManagementConflictError(
+        `session ${sessionId} is not stale yet (reapable after ${this.zombieStaleDurationText()} of inactivity)`,
+      );
+    }
+    const core = await this.reapZombieSessionCore(tenantId, sessionId, Date.now());
+    if (!core) {
+      // Reachable when this call joined an in-flight sweep reap that
+      // started before the pre-checks above and then skipped (the
+      // session became live, terminal, or young again mid-reap), so
+      // the shared result is a skip rather than a destroy.
+      throw new SessionManagementConflictError(
+        `session ${sessionId} changed state and was not reaped; reload and try again`,
+      );
+    }
+    const ageHours = Math.round(core.ageMs / (60 * 60 * 1000));
+    process.stderr.write(
+      `[cac] dashboard reap: session ${sessionId}, idle ${ageHours}h, destroyed ${
+        core.destroyedRef ?? "no sprite"
+      }\n`,
+    );
+    return { reaped: true, destroyed_sprite: core.destroyedRef !== null, status: "stopped" };
+  }
+
+  /**
+   * Shared zombie reap core (ENC-999): the periodic reconciler sweep
+   * and reapSessionFromDashboard both land here. Re-checks at reap
+   * moment and returns null (skip, no side effects) when the session
+   * is live, missing, terminal, or not older than the threshold.
+   * Otherwise captures the settle diff (ENC-1013, best-effort),
+   * destroys the provider VM when a ref row and destroyByRef exist,
+   * appends the terminal stopped event (source reconciler), and
+   * settles metering. A destroy failure propagates (no terminal
+   * event, so the session stays reappable) except HTTP 404, which is
+   * the goal state already reached.
+   */
+  private reapZombieSessionCore(
+    tenantId: string,
+    sessionId: string,
+    nowMs: number,
+  ): Promise<{ destroyedRef: string | null; ageMs: number } | null> {
+    const key = `${tenantId}\n${sessionId}`;
+    const existing = this.zombieReapInflight.get(key);
+    if (existing) return existing;
+    const promise = this.reapZombieSessionCoreInner(tenantId, sessionId, nowMs).finally(() => {
+      if (this.zombieReapInflight.get(key) === promise) this.zombieReapInflight.delete(key);
+    });
+    this.zombieReapInflight.set(key, promise);
+    return promise;
+  }
+
+  private async reapZombieSessionCoreInner(
+    tenantId: string,
+    sessionId: string,
+    nowMs: number,
+  ): Promise<{ destroyedRef: string | null; ageMs: number } | null> {
+    if (this.live.has(tenantId, sessionId)) return null;
+    const state = this.store.foldSessionState(tenantId, sessionId);
+    if (!state) return null;
+    if (state.status === "done" || state.status === "failed" || state.status === "stopped") return null;
+    const lastMs = Date.parse(state.last_activity_at || state.created_at || "");
+    if (Number.isNaN(lastMs)) return null;
+    const ageMs = nowMs - lastMs;
+    if (ageMs <= this.zombieStaleMs) return null;
+    // Capture before destroy (ENC-1013): the diff event lands while
+    // the VM still exists, through a channel rebuilt from the stored
+    // provider ref. Destroy before appending the terminal event
+    // (boot-sweep pattern): providers without destroyByRef, or
+    // sessions with no ref row, have nothing to destroy and proceed
+    // straight to the event.
+    let destroyedRef: string | null = null;
+    const rec = this.store.getSessionRecord(tenantId, sessionId);
+    const providerName = state.provider || rec?.provider || null;
+    if (providerName) {
+      const row = this.store
+        .listSessionProviderRefs(providerName)
+        .find((r) => r.tenant_id === tenantId && r.session_id === sessionId);
+      const provider = this.providers.get(providerName);
+      const channel = row ? provider?.channelForRef?.(row.provider_ref, rec?.workdir ?? null) : undefined;
+      // Skip capture when a prior reap attempt already landed the diff
+      // event (its destroy may have failed, leaving the session
+      // reappable): exactly one diff_captured per session. A prior
+      // failed capture leaves no event, so it still retries here.
+      const alreadyCaptured = this.store
+        .getEvents(tenantId, sessionId)
+        .some((e) => e.type === "session.diff_captured");
+      if (channel && !alreadyCaptured) await this.captureSessionDiffNow(tenantId, sessionId, channel);
+      // Re-check after the capture await: a session that became live or
+      // terminal while the diff ran must not be destroyed or terminated.
+      if (this.live.has(tenantId, sessionId)) return null;
+      const latest = this.store.foldSessionState(tenantId, sessionId);
+      if (!latest || latest.status === "done" || latest.status === "failed" || latest.status === "stopped") {
+        return null;
+      }
+      if (row && provider?.destroyByRef) {
+        try {
+          await provider.destroyByRef(row.provider_ref);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes("HTTP 404")) throw err;
+          process.stderr.write(
+            `[cac] zombie reap: sprite ${row.provider_ref} already gone (HTTP 404) for session ${sessionId}\n`,
+          );
+        }
+        destroyedRef = row.provider_ref;
+      }
+    }
+    await this.pump.drain();
+    const ev: SessionEvent = {
+      tenant_id: tenantId,
+      session_id: sessionId,
+      seq: this.store.lastSeq(tenantId, sessionId) + 1,
+      type: "session.state_changed",
+      ts: new Date(nowMs).toISOString(),
+      payload: { status: "stopped", source: "reconciler", reason: "reaped zombie session" },
+    };
+    await this.broker.publish(ev);
+    await this.pump.drain();
+    const persisted = this.store
+      .getEvents(tenantId, sessionId)
+      .some((e) => e.seq === ev.seq && e.type === "session.state_changed");
+    if (!persisted) throw new Error("reap event was not persisted (broker delivery failed)");
+    this.settleSession(tenantId, sessionId, ev.ts, "reconcile");
+    return { destroyedRef, ageMs };
+  }
+
+  /**
+   * ENC-999 zombie candidates across every tenant: no live handle,
+   * folded status non-terminal, last activity older than the resolved
+   * threshold. Both run and setup kinds are in scope. Folds through
+   * the store directly (no per-session principal needed).
+   */
+  private listZombieCandidates(nowMs: number): Array<{ tenantId: string; sessionId: string; ageMs: number }> {
+    const out: Array<{ tenantId: string; sessionId: string; ageMs: number }> = [];
+    for (const tenantId of this.store.listTenants()) {
+      for (const sessionId of this.store.listSessions(tenantId)) {
+        if (this.live.has(tenantId, sessionId)) continue;
+        const state = this.store.foldSessionState(tenantId, sessionId);
+        if (!state) continue;
+        if (state.status === "done" || state.status === "failed" || state.status === "stopped") continue;
+        const lastMs = Date.parse(state.last_activity_at || state.created_at || "");
+        if (Number.isNaN(lastMs)) continue;
+        const ageMs = nowMs - lastMs;
+        if (ageMs <= this.zombieStaleMs) continue;
+        out.push({ tenantId, sessionId, ageMs });
+      }
+    }
+    return out;
   }
 
   /** Archive or unarchive a terminal session via an append-only event. */
@@ -2695,6 +3454,33 @@ export class Daemon {
     return ev;
   }
 
+  /**
+   * Archive every finished, unarchived session for the principal
+   * (ENC-1010 bulk archive). Eligibility matches the dashboard Archive
+   * finished action: not archived, no live handle, and a finished
+   * status (done, failed, or stopped). Each session archives through
+   * the single-archive path, so events and conflicts behave exactly
+   * as one-at-a-time archiving; a session that stops being eligible
+   * mid-sweep is skipped. Returns how many were archived.
+   */
+  async archiveFinishedSessions(principal: Principal): Promise<number> {
+    const states = this.listSessionStates(principal);
+    let archived = 0;
+    for (const state of states) {
+      if (state.archived) continue;
+      if (this.isSessionLive(state.session_id, principal)) continue;
+      if (!isFinishedStatus(state.status)) continue;
+      try {
+        await this.setSessionArchived(state.session_id, true, principal);
+        archived += 1;
+      } catch (err) {
+        if (err instanceof SessionManagementConflictError) continue;
+        throw err;
+      }
+    }
+    return archived;
+  }
+
   async stopSession(sessionId: string, principal: Principal): Promise<void> {
     const tenantId = principal.tenantId;
     const live = this.live.get(tenantId, sessionId);
@@ -2714,6 +3500,9 @@ export class Daemon {
     // destroy, so a destroy failure cannot lose the record. Never
     // throws (settleSession logs and continues).
     this.settleSession(tenantId, sessionId, new Date().toISOString(), "stop");
+    // ENC-1013: capture the settle diff while the VM is still up;
+    // best-effort and never blocks or fails the teardown.
+    await this.captureSessionDiffNow(tenantId, sessionId, live.providerSession.channel);
     await live.provider.destroySession(live.providerSession);
     this.live.delete(live.tenantId, sessionId);
     // A stopped session's vault credential dies with it.
@@ -2834,14 +3623,24 @@ export class Daemon {
   async completeSession(sessionId: string, principal: Principal, summary?: string): Promise<SessionEvent> {
     const s = typeof summary === "string" ? summary.trim() : "";
     if (s.length > 4000) throw new Error("summary too long (max 4000 chars)");
-    return this.emitViaLiveAgent(sessionId, principal, (agent) => agent.completeSession(s || undefined));
+    const ev = await this.emitViaLiveAgent(sessionId, principal, (agent) => agent.completeSession(s || undefined));
+    await this.captureDiffForLive(principal.tenantId, sessionId);
+    return ev;
   }
 
   /** Mark the session's work failed (session.fail): emits session.failed. */
   async failSession(sessionId: string, principal: Principal, error?: string): Promise<SessionEvent> {
     const s = typeof error === "string" ? error.trim() : "";
     if (s.length > 4000) throw new Error("error text too long (max 4000 chars)");
-    return this.emitViaLiveAgent(sessionId, principal, (agent) => agent.failSession(s || undefined));
+    const ev = await this.emitViaLiveAgent(sessionId, principal, (agent) => agent.failSession(s || undefined));
+    await this.captureDiffForLive(principal.tenantId, sessionId);
+    return ev;
+  }
+
+  /** Agent-terminal capture (ENC-1013): diff once at complete/fail while the VM is live; stop captures nothing again. */
+  private async captureDiffForLive(tenantId: string, sessionId: string): Promise<void> {
+    const live = this.live.get(tenantId, sessionId);
+    if (live) await this.captureSessionDiffNow(tenantId, sessionId, live.providerSession.channel);
   }
 
   // ---- Phase 4: wake feed + DLQ (read surfaces for dashboard / hook) ----
@@ -2854,6 +3653,85 @@ export class Daemon {
   /** All wake records for the tenant, oldest first (dashboard system feed). */
   listAllWakeRecords(principal: Principal): WakeRecord[] {
     return this.store.listWakeRecords(principal.tenantId);
+  }
+
+  /**
+   * Paged wake records (ENC-1010). Scope pending keeps the legacy hook
+   * order (id ASC); delivered is newest first (id DESC); all reads as
+   * the pending group first (id DESC inside the group), then the
+   * delivered group (id DESC), so a page that crosses the group
+   * boundary fills from the head of the delivered group.
+   */
+  listWakeRecordsPaged(
+    principal: Principal,
+    opts: { scope: "pending" | "delivered" | "all"; limit: number; offset: number },
+  ): {
+    records: WakeRecord[];
+    total: number;
+    pending_total: number;
+    delivered_total: number;
+    limit: number;
+    offset: number;
+    scope: "pending" | "delivered" | "all";
+  } {
+    const tenantId = principal.tenantId;
+    const pendingTotal = this.store.countWakeRecords(tenantId, { undeliveredOnly: true });
+    const deliveredTotal = this.store.countWakeRecords(tenantId, { deliveredOnly: true });
+    let records: WakeRecord[];
+    let total: number;
+    if (opts.scope === "pending") {
+      records = this.store.listWakeRecords(tenantId, {
+        undeliveredOnly: true,
+        limit: opts.limit,
+        offset: opts.offset,
+        order: "asc",
+      });
+      total = pendingTotal;
+    } else if (opts.scope === "delivered") {
+      records = this.store.listWakeRecords(tenantId, {
+        deliveredOnly: true,
+        limit: opts.limit,
+        offset: opts.offset,
+        order: "desc",
+      });
+      total = deliveredTotal;
+    } else if (opts.offset < pendingTotal) {
+      const pendingTake = Math.min(opts.limit, pendingTotal - opts.offset);
+      records = this.store.listWakeRecords(tenantId, {
+        undeliveredOnly: true,
+        limit: pendingTake,
+        offset: opts.offset,
+        order: "desc",
+      });
+      if (records.length < opts.limit) {
+        records = records.concat(
+          this.store.listWakeRecords(tenantId, {
+            deliveredOnly: true,
+            limit: opts.limit - records.length,
+            offset: 0,
+            order: "desc",
+          }),
+        );
+      }
+      total = pendingTotal + deliveredTotal;
+    } else {
+      records = this.store.listWakeRecords(tenantId, {
+        deliveredOnly: true,
+        limit: opts.limit,
+        offset: opts.offset - pendingTotal,
+        order: "desc",
+      });
+      total = pendingTotal + deliveredTotal;
+    }
+    return {
+      records,
+      total,
+      pending_total: pendingTotal,
+      delivered_total: deliveredTotal,
+      limit: opts.limit,
+      offset: opts.offset,
+      scope: opts.scope,
+    };
   }
 
   /** Mark one wake record delivered (hook CLI, after surfacing it). */

@@ -21,6 +21,9 @@ function staticPages(accountKind: "tenant" | "operator" | null): QuickJumpItem[]
   if (accountKind !== "tenant") {
     pages.push({ kind: "Page", title: "System", sub: "/system", href: "/system" });
   }
+  if (accountKind === "operator") {
+    pages.push({ kind: "Page", title: "Admin", sub: "/admin", href: "/admin" });
+  }
   return pages;
 }
 

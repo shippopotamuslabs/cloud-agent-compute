@@ -1,11 +1,15 @@
 // Pure formatting helpers shared between Node unit tests and the inline
 // dashboard <script> (embedded via Function.prototype.toString). Keep every
 // exported function self-contained: no external imports and no module-scope state.
+// (A type-only import such as WakeCondition below is erased at compile time
+// and does not break that runtime constraint.)
+import type { WakeCondition } from "./types.js";
 
 export interface FormatTimeOptions {
   locale?: string;
   timeZone?: string;
   now?: number;
+  nowMs?: number;
   includeRelative?: boolean;
 }
 
@@ -59,6 +63,45 @@ export function formatRelativeTime(iso: string | null | undefined, nowMs?: numbe
 }
 
 /**
+ * Compact list timestamp: clock time ("5:53 PM") on the same calendar day
+ * as now, otherwise the relative hint, otherwise a short absolute date.
+ * Returns "" for empty input and the raw string for unparseable input.
+ */
+export function formatListTimestamp(
+  iso: string | null | undefined,
+  nowMs?: number,
+  opts?: { locale?: string; timeZone?: string },
+): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return String(iso);
+  const now = typeof nowMs === "number" ? nowMs : Date.now();
+  const locale = opts && opts.locale ? opts.locale : undefined;
+  const timeZone = opts && opts.timeZone ? opts.timeZone : undefined;
+  const sameDay = (a: number, b: number): boolean => {
+    const da = new Date(a);
+    const db = new Date(b);
+    if (timeZone) {
+      const parts = (d: Date) =>
+        new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "numeric", day: "numeric" })
+          .format(d);
+      return parts(da) === parts(db);
+    }
+    return da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate();
+  };
+  if (sameDay(ms, now)) {
+    const clockOpts: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" };
+    if (timeZone) clockOpts.timeZone = timeZone;
+    return new Intl.DateTimeFormat(locale, clockOpts).format(new Date(ms)).replace(/\u202f/g, " ");
+  }
+  const relative = formatRelativeTime(iso, now);
+  if (relative) return relative;
+  const dateOpts: Intl.DateTimeFormatOptions = { month: "short", day: "numeric", year: "numeric" };
+  if (timeZone) dateOpts.timeZone = timeZone;
+  return new Intl.DateTimeFormat(locale, dateOpts).format(new Date(ms)).replace(/\u202f/g, " ");
+}
+
+/**
  * Format a timestamp for display: keeps the absolute local time visible,
  * preserves the exact ISO string in title for hover inspection, and appends
  * a relative hint when includeRelative is true.
@@ -66,7 +109,7 @@ export function formatRelativeTime(iso: string | null | undefined, nowMs?: numbe
 export function formatTimestamp(iso: string | null | undefined, opts?: FormatTimeOptions): FormattedTimestamp {
   if (!iso) return { absolute: "", relative: null, text: "", title: "" };
   const absolute = formatLocalTime(iso, opts);
-  const relative = opts && opts.includeRelative ? formatRelativeTime(iso, opts.now) : null;
+  const relative = opts && opts.includeRelative ? formatRelativeTime(iso, opts.now ?? opts.nowMs) : null;
   const text = relative ? `${absolute} (${relative})` : absolute;
   return { absolute, relative, text, title: String(iso) };
 }
@@ -86,6 +129,83 @@ export function formatDuration(ms: number | null | undefined): string {
   const mins = Math.floor(totalSec / 60);
   const remSec = totalSec % 60;
   return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
+}
+
+/**
+ * Format a byte count as a concise human-readable string ("512 B",
+ * "1.5 KB", "2 MB"). Returns "unavailable" for missing, negative, or
+ * non-finite values so storage surfaces can render one label for a
+ * measurement the daemon could not take.
+ */
+export function formatBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "unavailable";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  if (unit === 0) return `${Math.round(value)} B`;
+  const text = value.toFixed(1).replace(/\.0$/, "");
+  return `${text} ${units[unit]}`;
+}
+
+/**
+ * Format a minute count for display ("60 min", "1.5 min"): one decimal
+ * place, with a trailing ".0" dropped so whole minutes read plainly.
+ */
+export function formatMinutes(minutes: number): string {
+  return `${minutes.toFixed(1).replace(/\.0$/, "")} min`;
+}
+
+/**
+ * Shorten a long identifier for table display: ids longer than twelve
+ * characters keep their first twelve plus an ellipsis; shorter ids
+ * render whole.
+ */
+export function shortId(id: string): string {
+  return id.length > 12 ? `${id.slice(0, 12)}…` : id;
+}
+
+/**
+ * Plain-language label for a wake condition. Known conditions (the
+ * WakeCondition union in types.ts, emitted by the wake engine) map to
+ * sentences; unknown conditions are humanized by splitting on dots and
+ * underscores and capitalizing the first letter, so a raw snake_case or
+ * dot-case value never reaches the page.
+ */
+export function wakeConditionLabel(condition: string | null | undefined): string {
+  const known: Record<WakeCondition, string> = {
+    "session.completed": "Session finished",
+    "session.failed": "Session failed",
+    "session.waiting": "Session needs an answer",
+    "intent.note_left": "Note left on a session",
+    "process.failed": "Background process failed",
+    "env.published": "Environment published",
+    "env.publish_failed": "Environment publish failed",
+  };
+  const raw = typeof condition === "string" ? condition.trim() : "";
+  if (!raw) return "Wake update";
+  const mapped = known[raw as WakeCondition];
+  if (mapped) return mapped;
+  const words = raw.split(/[._]+/).filter((w) => w.length > 0);
+  if (!words.length) return "Wake update";
+  const joined = words.join(" ");
+  return joined.charAt(0).toUpperCase() + joined.slice(1);
+}
+
+
+/**
+ * Format integer micro-units of currency as a cost string ("$2.50" for
+ * 2,500,000 micros in USD; "<CODE> 2.50" for other currencies). Returns
+ * "unavailable" for missing, negative, or non-finite values.
+ */
+export function formatCostMicros(costMicros: number | null | undefined, currency?: string | null): string {
+  if (typeof costMicros !== "number" || !Number.isFinite(costMicros) || costMicros < 0) return "unavailable";
+  const amount = (costMicros / 1_000_000).toFixed(2);
+  const code = typeof currency === "string" && currency.trim() ? currency.trim() : "USD";
+  return code === "USD" ? `$${amount}` : `${code} ${amount}`;
 }
 
 export interface ActivitySortable {
@@ -114,9 +234,31 @@ export function sortSessionsByActivity<T extends ActivitySortable>(sessions: rea
 }
 
 export interface DashboardRoute {
-  page: "sessions" | "session_detail" | "environments" | "environment_detail" | "system" | "tokens" | "account";
+  page:
+    | "sessions"
+    | "session_detail"
+    | "environments"
+    | "environment_detail"
+    | "system"
+    | "system_hooks"
+    | "system_storage"
+    | "tokens"
+    | "account"
+    | "admin";
   sessionId: string | null;
   envName?: string | null;
+}
+
+/** The System subpage routes, in nav order. */
+export const SYSTEM_PAGES: readonly DashboardRoute["page"][] = [
+  "system",
+  "system_hooks",
+  "system_storage",
+];
+
+/** Whether a route page is one of the System subpages. */
+export function isSystemRoute(page: DashboardRoute["page"] | null | undefined): boolean {
+  return page === "system" || page === "system_hooks" || page === "system_storage";
 }
 
 /**
@@ -128,8 +270,11 @@ export function resolveDashboardRoute(pathname: string | null | undefined): Dash
   if (path === "/") return { page: "sessions", sessionId: null };
   if (path === "/environments") return { page: "environments", sessionId: null };
   if (path === "/system") return { page: "system", sessionId: null };
+  if (path === "/system/hooks") return { page: "system_hooks", sessionId: null };
+  if (path === "/system/storage") return { page: "system_storage", sessionId: null };
   if (path === "/tokens") return { page: "tokens", sessionId: null };
   if (path === "/account") return { page: "account", sessionId: null };
+  if (path === "/admin") return { page: "admin", sessionId: null };
   const envMatch = path.match(/^\/environments\/([^/]+)$/);
   if (envMatch) {
     let envName = envMatch[1];
@@ -219,6 +364,33 @@ export interface FilterableSession {
   completion_summary?: string | null;
 }
 
+/**
+ * Wire shape of one session summary row (GET /api/sessions), shared by
+ * the legacy bare array and the ENC-1010 paged envelope and mirrored
+ * by SessionSummary in src/web/types.ts. Declared here so the summary
+ * builder carries a concrete return type: the server filter/sort/facet
+ * code consumes summaries as FilterableSession with no cast.
+ */
+export interface SessionSummaryPayload extends FilterableSession {
+  session_id: string;
+  kind: string;
+  status: string;
+  live: boolean;
+  archived: boolean;
+  archived_at: string | null;
+  environment: string | null;
+  project: string | null;
+  provider: string | null;
+  title: string | null;
+  created_at: string | null;
+  last_activity_at: string | null;
+  event_count: number;
+  waiting_question: string | null;
+  todo_progress: { done: number; total: number };
+  last_error: string | null;
+  completion_summary: string | null;
+}
+
 export interface SessionFilterOptions {
   query?: string;
   status?: string;
@@ -226,6 +398,258 @@ export interface SessionFilterOptions {
   provider?: string;
   kind?: string;
   archivedMode?: "exclude" | "only" | "include";
+  /**
+   * Multi-select status categories (ENC-1002). When set, each session's
+   * statusCategory must be listed; archived sessions additionally need
+   * includeArchived (or "archived" in categories), and an empty category
+   * list with includeArchived shows archived sessions of every status.
+   */
+  categories?: readonly string[];
+  includeArchived?: boolean;
+  /** Multi-select environments; null/undefined means unfiltered. */
+  environments?: readonly string[] | null;
+}
+
+/**
+ * ENC-999 zombie threshold: a session with no live handle whose last
+ * activity is older than this is a zombie (both run and setup kinds).
+ * The daemon reap path uses the same 24h threshold.
+ */
+export const ZOMBIE_STALE_MS = 24 * 60 * 60 * 1000;
+
+export type SessionStatusCategoryId = "active" | "waiting" | "done" | "failed" | "stopped";
+export type SessionFilterCategoryId = SessionStatusCategoryId | "archived";
+
+export const SESSION_STATUS_CATEGORIES: readonly { id: SessionStatusCategoryId; label: string }[] = [
+  { id: "active", label: "Active" },
+  { id: "waiting", label: "Waiting" },
+  { id: "done", label: "Done" },
+  { id: "failed", label: "Failed" },
+  { id: "stopped", label: "Stopped" },
+];
+
+/**
+ * Map a raw session status to its filter category. SessionStatus values
+ * are provisioning, running, idle, waiting, done, failed, stopped:
+ * waiting, done, failed, and stopped are their own categories, and every
+ * other status (provisioning, running, idle, a publishing-shaped value,
+ * or any future non-terminal status) falls in Active.
+ */
+export function sessionStatusCategory(status: string | null | undefined): SessionStatusCategoryId {
+  if (status === "waiting") return "waiting";
+  if (status === "done") return "done";
+  if (status === "failed") return "failed";
+  if (status === "stopped") return "stopped";
+  return "active";
+}
+
+/** Filter category for a session: Archived when archived, else its status category. */
+export function sessionFilterCategory(s: FilterableSession | null | undefined): SessionFilterCategoryId {
+  if (s && s.archived) return "archived";
+  return sessionStatusCategory(s ? s.status : undefined);
+}
+
+/**
+ * Finished (terminal) status test, single-sourced for the daemon's
+ * enforcement paths, the dashboard routes, and the client display:
+ * done, failed, or stopped. The daemon stays authoritative; the
+ * client uses this only to display affordances.
+ */
+export function isFinishedStatus(status: unknown): boolean {
+  return status === "done" || status === "failed" || status === "stopped";
+}
+
+export interface ArchivableSessionLike {
+  archived?: boolean;
+  live?: boolean;
+  status?: string | null;
+  environment?: string | null;
+}
+
+/**
+ * Archivable predicate for the Archive finished action: not archived,
+ * no live handle, and a finished status. Single-sourced so the
+ * dashboard count, the client legacy fallback, and (via
+ * isFinishedStatus plus its live-handle check) the daemon bulk
+ * archive agree on the set.
+ */
+export function isArchivableSession(s: ArchivableSessionLike | null | undefined): boolean {
+  return Boolean(s) && !s!.archived && !s!.live && isFinishedStatus(s!.status);
+}
+
+/** Unfiltered facet counts over a full session set (ENC-1010). */
+export interface SessionFacetCounts {
+  status: Record<string, number>;
+  environments: Record<string, number>;
+  /** Archived sessions sit outside the five status buckets, as in the funnel menu. */
+  archived: number;
+}
+
+/**
+ * Derive status/environment/archived facets over the unfiltered set:
+ * status facets exclude archived sessions (their count rides in
+ * `archived`), while environment facets count every session,
+ * archived included. Single-sourced for the server paged envelope
+ * and the client's legacy bare-array fallback.
+ */
+export function deriveSessionFacets(
+  sessions: readonly ArchivableSessionLike[],
+): SessionFacetCounts {
+  const status: Record<string, number> = {};
+  for (const c of SESSION_STATUS_CATEGORIES) status[c.id] = 0;
+  const environments: Record<string, number> = {};
+  let archived = 0;
+  for (const s of sessions) {
+    if (!s) continue;
+    if (s.archived) archived += 1;
+    else {
+      const category = sessionStatusCategory(s.status);
+      status[category] = (status[category] || 0) + 1;
+    }
+    if (typeof s.environment === "string" && s.environment) {
+      environments[s.environment] = (environments[s.environment] || 0) + 1;
+    }
+  }
+  return { status, environments, archived };
+}
+
+/**
+ * Strict integer query value for opt-in paging (ENC-1010): digits only
+ * (an optional leading minus parses, then fails the range check), so
+ * floats, blanks, and trailing junk answer the one plain 400 message.
+ */
+export function parsePagingInt(raw: string, min: number, max: number): number | null {
+  if (!/^-?\d+$/.test(raw)) return null;
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isInteger(value) || value < min || value > max) return null;
+  return value;
+}
+
+export type PagingParamsResult = { limit: number; offset: number } | { error: string };
+
+/**
+ * Shared limit/offset parsing for the paged routes (ENC-1010):
+ * defaults limit 50 and offset 0, limit bounded 1..200, offset any
+ * non-negative safe integer. One validation contract (and wording)
+ * for GET /api/sessions and GET /api/wake.
+ */
+export function parsePagingParams(url: URL): PagingParamsResult {
+  const limitRaw = url.searchParams.get("limit");
+  const limit = limitRaw === null ? 50 : parsePagingInt(limitRaw, 1, 200);
+  if (limit === null) return { error: "limit must be an integer between 1 and 200" };
+  const offsetRaw = url.searchParams.get("offset");
+  const offset = offsetRaw === null ? 0 : parsePagingInt(offsetRaw, 0, Number.MAX_SAFE_INTEGER);
+  if (offset === null) return { error: "offset must be a non-negative integer" };
+  return { limit, offset };
+}
+
+export interface ZombieLikeSession {
+  status?: string | null;
+  live?: boolean;
+  archived?: boolean;
+  last_activity_at?: string | null;
+  created_at?: string | null;
+}
+
+/**
+ * ENC-999 zombie definition: folded status is non-terminal (not done,
+ * failed, or stopped), there is no live handle, and last_activity_at
+ * (falling back to created_at) is older than staleMs (default
+ * ZOMBIE_STALE_MS; the daemon passes its resolved configured value
+ * from /api/system zombie_stale_ms when present). An
+ * unparseable timestamp cannot prove staleness, so it is not a zombie.
+ */
+export function isZombieSession(
+  s: ZombieLikeSession | null | undefined,
+  now?: number | Date,
+  staleMs?: number,
+): boolean {
+  if (!s || s.live) return false;
+  if (isFinishedStatus(s.status)) return false;
+  const ms = Date.parse((s.last_activity_at || s.created_at) || "");
+  if (Number.isNaN(ms)) return false;
+  const nowMs = now instanceof Date ? now.getTime() : typeof now === "number" ? now : Date.now();
+  const threshold = typeof staleMs === "number" && Number.isFinite(staleMs) && staleMs > 0 ? staleMs : ZOMBIE_STALE_MS;
+  return nowMs - ms > threshold;
+}
+
+export type SessionTreeGroupBy = "project" | "environment" | "status" | "none";
+
+export interface TreeGroupableSession {
+  session_id?: string;
+  status?: string | null;
+  live?: boolean;
+  archived?: boolean;
+  environment?: string | null;
+  project?: string | null;
+  created_at?: string | null;
+  last_activity_at?: string | null;
+}
+
+export interface SessionTreeGroup<T extends TreeGroupableSession> {
+  key: string;
+  label: string;
+  sessions: T[];
+}
+
+export interface GroupSessionsForTreeOptions {
+  showArchived?: boolean;
+  /** Accepted for call-site symmetry with zombie checks; grouping itself is time-independent. */
+  now?: number;
+}
+
+/**
+ * ENC-1007: group sessions for the sidebar session tree. Archived sessions
+ * are dropped unless showArchived. Sessions sit newest-first inside each
+ * folder (last_activity_at desc, created_at fallback, via
+ * sortSessionsByActivity), and folders are ordered by their newest
+ * session's activity, newest first. Project folders key on
+ * session.project, falling back to "default" (the daemon creation
+ * default; the Sessions table cell itself shows "-" for a missing
+ * project). Environment folders key on session.environment, falling back
+ * to "-" to mirror the Sessions table cell. Status folders use the
+ * ENC-1002 category id and label. "none" returns one flat group
+ * { key: "all", label: "" } so callers can render rows with no folder
+ * header. Empty input (or everything filtered out) returns [] in every
+ * mode. Pure and non-mutating.
+ */
+export function groupSessionsForTree<T extends TreeGroupableSession>(
+  sessions: readonly T[],
+  by: SessionTreeGroupBy,
+  opts?: GroupSessionsForTreeOptions,
+): SessionTreeGroup<T>[] {
+  if (!Array.isArray(sessions)) return [];
+  const showArchived = Boolean(opts && opts.showArchived);
+  const visible = sessions.filter((s) => Boolean(s) && (showArchived || !s.archived));
+  const sorted = sortSessionsByActivity(visible);
+  if (sorted.length === 0) return [];
+  if (by === "none") return [{ key: "all", label: "", sessions: sorted }];
+  const groups: SessionTreeGroup<T>[] = [];
+  const indexByKey = new Map<string, number>();
+  for (const s of sorted) {
+    let key: string;
+    let label: string;
+    if (by === "environment") {
+      key = s.environment || "-";
+      label = key;
+    } else if (by === "status") {
+      const cat = sessionStatusCategory(s.status);
+      key = cat;
+      const entry = SESSION_STATUS_CATEGORIES.find((c) => c.id === cat);
+      label = entry ? entry.label : cat;
+    } else {
+      key = s.project || "default";
+      label = key;
+    }
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx === undefined) {
+      indexByKey.set(key, groups.length);
+      groups.push({ key, label, sessions: [s] });
+    } else {
+      groups[existingIdx].sessions.push(s);
+    }
+  }
+  return groups;
 }
 
 export interface SessionCounts {
@@ -259,17 +683,30 @@ export function filterSessions<T extends FilterableSession>(
   return sessions.filter((s) => {
     if (!s) return false;
     const isArch = Boolean(s.archived);
-    if (archivedMode === "exclude" && isArch) return false;
-    if (archivedMode === "only" && !isArch) return false;
-
-    if (status === "active") {
-      if (s.status !== "provisioning" && s.status !== "running" && s.status !== "idle" && s.status !== "waiting") {
+    if (Array.isArray(o.categories)) {
+      const includeArchived = o.includeArchived ?? o.categories.includes("archived");
+      const statusCats = o.categories.filter((c) => c !== "archived");
+      const cat = sessionStatusCategory(s.status);
+      if (isArch) {
+        if (!includeArchived) return false;
+        if (statusCats.length > 0 && !statusCats.includes(cat)) return false;
+      } else if (!statusCats.includes(cat)) {
         return false;
       }
-    } else if (status !== "all" && s.status !== status) {
-      return false;
+    } else {
+      if (archivedMode === "exclude" && isArch) return false;
+      if (archivedMode === "only" && !isArch) return false;
+
+      if (status === "active") {
+        if (s.status !== "provisioning" && s.status !== "running" && s.status !== "idle" && s.status !== "waiting") {
+          return false;
+        }
+      } else if (status !== "all" && s.status !== status) {
+        return false;
+      }
     }
 
+    if (Array.isArray(o.environments) && !o.environments.includes(s.environment || "")) return false;
     if (environment !== "all" && (s.environment || "") !== environment) return false;
     if (provider !== "all" && (s.provider || "") !== provider) return false;
     if (kind !== "all" && (s.kind || "run") !== kind) return false;
@@ -295,15 +732,24 @@ export function filterSessions<T extends FilterableSession>(
 
 /**
  * Sort sessions by activity (default), created time, event count, or project name.
+ * opts.direction flips the primary key ("desc" keeps the historical
+ * newest-first for activity/created/events and reverses project A-Z;
+ * "asc" does the opposite). Tie-breaking stays session_id ascending.
  */
-export function sortSessions<T extends FilterableSession>(sessions: readonly T[], sortBy?: string): T[] {
+export function sortSessions<T extends FilterableSession>(
+  sessions: readonly T[],
+  sortBy?: string,
+  opts?: { direction?: "asc" | "desc" },
+): T[] {
+  const dir = opts && opts.direction ? opts.direction : undefined;
   if (sortBy === "created") {
+    const flip = dir === "asc" ? -1 : 1;
     return [...sessions].sort((a, b) => {
       const ta = Date.parse((a && a.created_at) || "");
       const tb = Date.parse((b && b.created_at) || "");
       const av = !Number.isNaN(ta);
       const bv = !Number.isNaN(tb);
-      if (av && bv && ta !== tb) return tb - ta;
+      if (av && bv && ta !== tb) return flip * (tb - ta);
       if (av !== bv) return av ? -1 : 1;
       const sa = String((a && a.session_id) || "");
       const sb = String((b && b.session_id) || "");
@@ -311,10 +757,11 @@ export function sortSessions<T extends FilterableSession>(sessions: readonly T[]
     });
   }
   if (sortBy === "events") {
+    const flip = dir === "asc" ? -1 : 1;
     return [...sessions].sort((a, b) => {
       const ea = typeof a.event_count === "number" ? a.event_count : 0;
       const eb = typeof b.event_count === "number" ? b.event_count : 0;
-      if (ea !== eb) return eb - ea;
+      if (ea !== eb) return flip * (eb - ea);
       const ta = Date.parse((a && (a.last_activity_at || a.created_at)) || "");
       const tb = Date.parse((b && (b.last_activity_at || b.created_at)) || "");
       if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) return tb - ta;
@@ -324,13 +771,27 @@ export function sortSessions<T extends FilterableSession>(sessions: readonly T[]
     });
   }
   if (sortBy === "project") {
+    const flip = dir === "desc" ? -1 : 1;
     return [...sessions].sort((a, b) => {
       const pa = String((a && a.project) || "").toLowerCase();
       const pb = String((b && b.project) || "").toLowerCase();
-      if (pa !== pb) return pa < pb ? -1 : 1;
+      if (pa !== pb) return flip * (pa < pb ? -1 : 1);
       const ta = Date.parse((a && (a.last_activity_at || a.created_at)) || "");
       const tb = Date.parse((b && (b.last_activity_at || b.created_at)) || "");
       if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) return tb - ta;
+      const sa = String((a && a.session_id) || "");
+      const sb = String((b && b.session_id) || "");
+      return sa < sb ? -1 : sa > sb ? 1 : 0;
+    });
+  }
+  if (dir === "asc") {
+    return [...sessions].sort((a, b) => {
+      const ta = Date.parse((a && (a.last_activity_at || a.created_at)) || "");
+      const tb = Date.parse((b && (b.last_activity_at || b.created_at)) || "");
+      const aValid = !Number.isNaN(ta);
+      const bValid = !Number.isNaN(tb);
+      if (aValid && bValid && ta !== tb) return ta - tb;
+      if (aValid !== bValid) return aValid ? -1 : 1;
       const sa = String((a && a.session_id) || "");
       const sb = String((b && b.session_id) || "");
       return sa < sb ? -1 : sa > sb ? 1 : 0;
@@ -416,16 +877,521 @@ export function filterToolCalls<T extends FilterableToolCall>(
   return o.newestFirst ? [...out].reverse() : out;
 }
 
+export interface FallbackFileGroup {
+  path: string;
+  edits: number;
+  /** started_at of the most recent successful edit in the group ("" when unknown). */
+  mostRecent: string;
+}
+
+/**
+ * Group successful structured file edits (session.write/session.edit) by
+ * target path for the no-diff Files changed fallback. Only calls that
+ * finished successfully count: a failed or still-running write/edit did
+ * not change the file. Groups keep first-seen order; mostRecent tracks
+ * the latest started_at in the group.
+ */
+export function fallbackFileGroups(
+  calls: readonly (FilterableToolCall & { started_at?: string })[],
+): FallbackFileGroup[] {
+  if (!Array.isArray(calls)) return [];
+  const groups: FallbackFileGroup[] = [];
+  const indexByPath = new Map<string, number>();
+  for (const c of calls) {
+    if (!c) continue;
+    if (c.tool !== "session.write" && c.tool !== "session.edit") continue;
+    if (!c.target) continue;
+    const succeeded =
+      Boolean(c.finished_at) &&
+      !c.error &&
+      (c.exit_status === undefined || c.exit_status === 0 || c.exit_status === "0" || c.exit_status === "ok");
+    if (!succeeded) continue;
+    const startedAt = c.started_at || "";
+    const existingIdx = indexByPath.get(c.target);
+    if (existingIdx === undefined) {
+      indexByPath.set(c.target, groups.length);
+      groups.push({ path: c.target, edits: 1, mostRecent: startedAt });
+    } else {
+      const group = groups[existingIdx];
+      group.edits += 1;
+      if (Date.parse(startedAt) >= Date.parse(group.mostRecent)) group.mostRecent = startedAt;
+    }
+  }
+  return groups;
+}
+
+export interface DisplayableSession {
+  session_id: string;
+  title?: string | null;
+}
+
+/** Display name for a session: the agent-supplied title when present, else the short id with an ellipsis. */
+export function sessionDisplayName(sess: DisplayableSession): string {
+  if (sess.title && sess.title.trim()) return sess.title;
+  return `${sess.session_id.slice(0, 8)}…`;
+}
+
+export interface FilterableEvent {
+  type?: string;
+  payload?: unknown;
+}
+
+/**
+ * Filter events by query text, event type, and display order. The query
+ * matches case-insensitively against the event type and its compact
+ * payload JSON. A string type of "all", "" or undefined means
+ * unfiltered; any array type restricts to exactly the listed types
+ * (an empty array matches no events). Pure and non-mutating.
+ */
+export function filterEvents<T extends FilterableEvent>(
+  rows: readonly T[],
+  opts?: { query?: string; type?: string | readonly string[]; newestFirst?: boolean },
+): T[] {
+  if (!Array.isArray(rows)) return [];
+  const o = opts || {};
+  const typeFilter: ReadonlySet<string> | null = Array.isArray(o.type)
+    ? new Set(o.type)
+    : typeof o.type === "string" && o.type !== "" && o.type !== "all"
+      ? new Set([o.type])
+      : null;
+  const q = typeof o.query === "string" ? o.query.trim().toLowerCase() : "";
+
+  const out = rows.filter((ev) => {
+    if (!ev) return false;
+    if (typeFilter && !typeFilter.has(typeof ev.type === "string" ? ev.type : "")) return false;
+    if (q) {
+      let payloadText = "";
+      try {
+        payloadText = JSON.stringify(ev.payload) ?? "";
+      } catch {
+        payloadText = "";
+      }
+      const hay = [typeof ev.type === "string" ? ev.type : "", payloadText].join("\n").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  return o.newestFirst ? [...out].reverse() : out;
+}
+
+export interface FilterableMessage {
+  text?: string;
+}
+
+/**
+ * Filter messages by query text and display order. The query matches
+ * case-insensitively against the message text.
+ */
+export function filterMessages<T extends FilterableMessage>(
+  messages: readonly T[],
+  opts?: { query?: string; newestFirst?: boolean },
+): T[] {
+  if (!Array.isArray(messages)) return [];
+  const o = opts || {};
+  const q = typeof o.query === "string" ? o.query.trim().toLowerCase() : "";
+
+  const out = messages.filter((m) => {
+    if (!m) return false;
+    if (q) {
+      const hay = (typeof m.text === "string" ? m.text : "").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  return o.newestFirst ? [...out].reverse() : out;
+}
+
+export interface FilterableFile {
+  path?: string;
+}
+
+/**
+ * Filter file rows by query text. The query is trimmed and matched
+ * case-insensitively as a substring of the full path (which includes
+ * the basename). Pure and non-mutating; non-array input returns [].
+ */
+export function filterFiles<T extends FilterableFile>(
+  rows: readonly T[],
+  opts?: { query?: string },
+): T[] {
+  if (!Array.isArray(rows)) return [];
+  const q = typeof opts?.query === "string" ? opts.query.trim().toLowerCase() : "";
+  return rows.filter((r) => {
+    if (!r) return false;
+    if (!q) return true;
+    const hay = (typeof r.path === "string" ? r.path : "").toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+/**
+ * Split a path into its directory portion and basename. The name is
+ * the segment after the last "/"; the dir is everything before it (""
+ * when there is no slash). A trailing slash is trimmed first, so
+ * "a/b/" splits as dir "a", name "b". Non-string or empty input
+ * returns two empty strings. Pure.
+ */
+export function splitFilePath(path: string | null | undefined): { dir: string; name: string } {
+  if (typeof path !== "string") return { dir: "", name: "" };
+  const trimmed = path.replace(/\/+$/, "");
+  if (!trimmed) return { dir: "", name: "" };
+  const idx = trimmed.lastIndexOf("/");
+  if (idx < 0) return { dir: "", name: trimmed };
+  return { dir: trimmed.slice(0, idx), name: trimmed.slice(idx + 1) };
+}
+
+export type FileCategory = "test" | "source" | "config" | "resource" | "other";
+
+/**
+ * Coarse category for a file path, by ordered rules: "test" when the
+ * basename matches /Test\./ or /(Test|Tests)\.[^.]+$/ or any path
+ * segment is test, tests, or __tests__; "config" when the extension
+ * is .kts, .toml, .gradle, .properties, .json, .yaml, or .yml, or the
+ * basename is build.gradle, build.gradle.kts, settings.gradle,
+ * settings.gradle.kts, or gradle.properties; "resource" for .xml;
+ * "source" for common code and style extensions (.kt, .java, .ts,
+ * .tsx, .js, .jsx, .mjs, .cjs, .py, .rs, .go, .swift, .c, .cpp, .cc,
+ * .h, .hpp, .css, .scss, .html, .vue, .svelte); otherwise "other".
+ * Extension matching is case-insensitive. Pure.
+ */
+export function fileCategory(path: string | null | undefined): FileCategory {
+  if (typeof path !== "string" || !path) return "other";
+  const { name } = splitFilePath(path);
+  const segments = path.replace(/\/+$/, "").split("/");
+  const isTestSegment = segments.some((s) => s === "test" || s === "tests" || s === "__tests__");
+  if (isTestSegment || /Test\./.test(name) || /(Test|Tests)\.[^.]+$/.test(name)) return "test";
+  const dotIdx = name.lastIndexOf(".");
+  const ext = dotIdx >= 0 ? name.slice(dotIdx).toLowerCase() : "";
+  const configNames = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties"];
+  if (configNames.includes(name) || [".kts", ".toml", ".gradle", ".properties", ".json", ".yaml", ".yml"].includes(ext)) {
+    return "config";
+  }
+  if (ext === ".xml") return "resource";
+  const sourceExts = [
+    ".kt", ".java", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rs", ".go", ".swift",
+    ".c", ".cpp", ".cc", ".h", ".hpp", ".css", ".scss", ".html", ".vue", ".svelte",
+  ];
+  if (sourceExts.includes(ext)) return "source";
+  return "other";
+}
+
+/**
+ * Shared leading path segments across all paths (split on "/"). The
+ * prefix never consumes the filename segment of the shortest path, so
+ * a bare filename anywhere yields []. Non-array or empty input
+ * returns []; non-string entries are ignored. Pure and non-mutating.
+ */
+export function commonStripPrefix(paths: readonly string[]): string[] {
+  if (!Array.isArray(paths)) return [];
+  const lists: string[][] = [];
+  for (const p of paths) {
+    if (typeof p !== "string" || !p) continue;
+    lists.push(p.replace(/\/+$/, "").split("/"));
+  }
+  if (!lists.length) return [];
+  const maxLen = Math.min(...lists.map((segs) => Math.max(0, segs.length - 1)));
+  const prefix: string[] = [];
+  for (let i = 0; i < maxLen; i += 1) {
+    const seg = lists[0][i];
+    if (!lists.every((segs) => segs[i] === seg)) break;
+    prefix.push(seg);
+  }
+  return prefix;
+}
+
+/**
+ * Directory portion of a path after stripping a common prefix (see
+ * commonStripPrefix). Returns "" when the file sits at the stripped
+ * root; a non-matching prefix leaves the full directory intact. Pure.
+ */
+export function displayDirFor(path: string, prefix: readonly string[]): string {
+  const pfx = Array.isArray(prefix) ? prefix : [];
+  const segs = typeof path === "string" ? path.replace(/\/+$/, "").split("/") : [];
+  const remaining = pfx.every((seg, i) => segs[i] === seg) ? segs.slice(pfx.length) : segs;
+  return remaining.slice(0, -1).join("/");
+}
+
+/**
+ * Group key for a path under a common prefix: the first remaining
+ * segment, or "(root)" when the stripped path is a bare filename.
+ * Pure.
+ */
+export function fileGroupKey(path: string, prefix: readonly string[]): string {
+  const pfx = Array.isArray(prefix) ? prefix : [];
+  const segs = typeof path === "string" ? path.replace(/\/+$/, "").split("/") : [];
+  const remaining = pfx.every((seg, i) => segs[i] === seg) ? segs.slice(pfx.length) : segs;
+  return remaining.length > 1 ? remaining[0] : "(root)";
+}
+
+export interface FilterableProcess {
+  command?: string;
+  pid?: number;
+  started_at?: string;
+  exited_at?: string;
+  exit_code?: number | null;
+}
+
+export type ProcessStatusKind = "running" | "failed" | "ok" | "exited";
+
+/**
+ * Status bucket for a background process: "running" when there is no
+ * exited_at; otherwise "failed" when exit_code is a nonzero number,
+ * "ok" when exit_code is 0, and "exited" when no exit code was
+ * recorded. A missing process record is "exited". Pure.
+ */
+export function processStatusKind(p: FilterableProcess | null | undefined): ProcessStatusKind {
+  if (!p || typeof p !== "object") return "exited";
+  if (!p.exited_at) return "running";
+  if (p.exit_code != null && p.exit_code !== 0) return "failed";
+  if (p.exit_code === 0) return "ok";
+  return "exited";
+}
+
+/**
+ * Wall-clock runtime of a process in milliseconds: exited_at (or nowMs,
+ * defaulting to Date.now()) minus started_at. Returns null when either
+ * timestamp is unparseable or the result is negative. Pure.
+ */
+export function processDurationMs(
+  p: FilterableProcess | null | undefined,
+  nowMs?: number,
+): number | null {
+  if (!p || typeof p !== "object") return null;
+  const start = Date.parse(typeof p.started_at === "string" ? p.started_at : "");
+  if (Number.isNaN(start)) return null;
+  const endRaw = p.exited_at ?? null;
+  const end = endRaw ? Date.parse(endRaw) : typeof nowMs === "number" ? nowMs : Date.now();
+  if (typeof end !== "number" || Number.isNaN(end)) return null;
+  const diff = end - start;
+  return diff < 0 ? null : diff;
+}
+
+/**
+ * Display form of a shell command with leading "cd <dir> &&" segments
+ * stripped. Only a "cd" at the very start of the command (word
+ * boundary, followed by its directory and "&&") is removed, repeatedly
+ * for consecutive cd segments; a "cd" later in the command is left
+ * alone. When stripping would leave nothing, the original trimmed
+ * command is returned. Non-string or empty input returns "". Pure.
+ */
+export function displayProcessCommand(command: string | null | undefined): string {
+  if (typeof command !== "string") return "";
+  const original = command.trim();
+  if (!original) return "";
+  let rest = original;
+  const cdPattern = /^cd\s+[^\s&]+\s*&&\s*/;
+  let match = cdPattern.exec(rest);
+  while (match) {
+    rest = rest.slice(match[0].length);
+    match = cdPattern.exec(rest);
+  }
+  return rest ? rest : original;
+}
+
+/**
+ * Filter background processes by status bucket and query text. Status
+ * "all" (the default) matches every process; "running", "failed",
+ * and "exited" match processStatusKind buckets, where the exited
+ * bucket covers both "ok" and "exited" kinds. The query is trimmed
+ * and matched case-insensitively as a substring of the full command
+ * or String(pid ?? ""). Order is preserved (never reversed). Pure and
+ * non-mutating; non-array input returns [].
+ */
+export function filterProcesses<T extends FilterableProcess>(
+  list: readonly T[],
+  opts?: { query?: string; status?: string },
+): T[] {
+  if (!Array.isArray(list)) return [];
+  const status = typeof opts?.status === "string" && opts.status ? opts.status : "all";
+  const q = typeof opts?.query === "string" ? opts.query.trim().toLowerCase() : "";
+  return list.filter((p) => {
+    if (!p) return false;
+    if (status !== "all") {
+      const kind = processStatusKind(p);
+      if (status === "running" && kind !== "running") return false;
+      if (status === "failed" && kind !== "failed") return false;
+      if (status === "exited" && kind !== "ok" && kind !== "exited") return false;
+    }
+    if (q) {
+      const hay = `${typeof p.command === "string" ? p.command : ""}\n${String(p.pid ?? "")}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
 export interface DisplayableEnvironment {
   name?: string | null;
   curated?: boolean;
+  curated_default?: boolean;
   display_name?: string | null;
 }
 
 /** Display name for an environment: the curated friendly name when present, else the slug. */
 export function environmentDisplayName(env: DisplayableEnvironment | null | undefined): string {
-  if (env && env.curated && env.display_name) return env.display_name;
+  if (env && (env.curated || env.curated_default) && env.display_name) return env.display_name;
   return (env && env.name) || "";
+}
+
+/**
+ * ENC-1003: true when an environment belongs in the Curated defaults
+ * section. Tenant-projected curated views carry curated:true from the
+ * daemon projection; operator-owned curated environments carry
+ * curated:false in the fold, so the dashboard enrichment supplies
+ * curated_default from the ENC-806 slug allowlist. Either flag counts.
+ */
+export function isCuratedDefaultEnvironment(env: DisplayableEnvironment | null | undefined): boolean {
+  return Boolean(env && (env.curated_default || env.curated));
+}
+
+/** Partition environments into Curated defaults and Your environments, preserving order within each. */
+export function partitionEnvironmentsByCurated<T extends DisplayableEnvironment>(
+  envs: readonly T[],
+): { curatedDefaults: T[]; yourEnvironments: T[] } {
+  const curatedDefaults: T[] = [];
+  const yourEnvironments: T[] = [];
+  if (!Array.isArray(envs)) return { curatedDefaults, yourEnvironments };
+  for (const env of envs) {
+    if (isCuratedDefaultEnvironment(env)) curatedDefaults.push(env);
+    else yourEnvironments.push(env);
+  }
+  return { curatedDefaults, yourEnvironments };
+}
+
+export interface PublishStepEnvironment {
+  status?: string | null;
+  provider?: string | null;
+  version?: number | null;
+  current_script?: string | null;
+  script_revision?: number | null;
+  script_sha256?: string | null;
+  pending_script_revision?: number | null;
+  approved_script_revision?: number | null;
+  last_publish_error?: { message?: string | null } | null;
+}
+
+export type EnvPublishStepState = "done" | "current" | "todo";
+
+export interface EnvPublishStep {
+  label: string;
+  state: EnvPublishStepState;
+}
+
+export interface EnvPublishStepResult {
+  steps: EnvPublishStep[];
+  currentIndex: number;
+  actorText: string;
+}
+
+/**
+ * ENC-1003 publish stepper derivation from EnvironmentState.
+ * Steps: Setup, Script set, Approve, Publish (verify), Published.
+ * Mapping (status is the folded status union):
+ * - published: steps 1-4 done, step 5 current and done.
+ * - publishing: 1-3 done, 4 current (verification running), 5 todo.
+ * - approved: 1-3 done, 4 current awaiting the operator Publish click, 5 todo.
+ * - pending_approval: 1-2 done, 3 current awaiting the operator Approve click, 4-5 todo.
+ * - draft with no script yet (no current_script and no revision/SHA):
+ *   1 done, 2 current, 3-5 todo. The setup session owns this step.
+ * - draft with a script (current_script or revision/SHA present), awaiting
+ *   submission for approval: 1-2 done, 3 current, 4-5 todo. The setup
+ *   session submits; the operator cannot act until pending_approval.
+ * - any other or missing status falls back to the draft derivation.
+ */
+export function envPublishStep(env: PublishStepEnvironment | null | undefined): EnvPublishStepResult {
+  const labels = ["Setup", "Script set", "Approve", "Publish (verify)", "Published"];
+  const e = env || {};
+  const status = typeof e.status === "string" ? e.status : "";
+  const hasScript =
+    Boolean(e.current_script) ||
+    (typeof e.script_revision === "number" && e.script_revision > 0) ||
+    Boolean(e.script_sha256);
+  let currentIndex = 0;
+  let actorText = "";
+  if (status === "published") {
+    currentIndex = 4;
+    actorText =
+      typeof e.version === "number" && e.version > 0 ? `Published v${e.version}.` : "Published.";
+  } else if (status === "publishing") {
+    currentIndex = 3;
+    actorText = e.provider
+      ? `Verifying the setup on a ${e.provider === "sprites" ? "Sprites" : e.provider} VM...`
+      : "Verifying the setup on a VM...";
+  } else if (status === "approved") {
+    currentIndex = 3;
+    actorText = e.last_publish_error
+      ? "Approved. Publish again when ready."
+      : "Approved. Publish when ready.";
+  } else if (status === "pending_approval") {
+    currentIndex = 2;
+    const rev =
+      typeof e.pending_script_revision === "number"
+        ? e.pending_script_revision
+        : typeof e.script_revision === "number"
+          ? e.script_revision
+          : null;
+    actorText = rev ? `Waiting for you to approve script rev ${rev}.` : "Waiting for you to approve the setup script.";
+  } else if (hasScript) {
+    // draft (or unknown status) with a script set, awaiting submission.
+    currentIndex = 2;
+    const rev = typeof e.script_revision === "number" && e.script_revision > 0 ? e.script_revision : null;
+    actorText = rev
+      ? `Script rev ${rev} set. Waiting for the setup session to submit it for approval.`
+      : "Script set. Waiting for the setup session to submit it for approval.";
+  } else {
+    // draft (or unknown status) with no script yet.
+    currentIndex = 1;
+    actorText = "Waiting for the setup session to set a script.";
+  }
+  const steps: EnvPublishStep[] = labels.map((label, i) => ({
+    label,
+    state: i < currentIndex || (status === "published" && i <= currentIndex) ? "done" : i === currentIndex ? "current" : "todo",
+  }));
+  return { steps, currentIndex, actorText };
+}
+
+/**
+ * ENC-1003: render a raw publish failure as one plain sentence. Quota
+ * failures (free_plan_limit, quota, or a 402-shaped message) read as a
+ * sprite quota message. Other messages keep the daemon's own sentence
+ * with JSON-ish braces stripped. Empty input reads as a generic failure.
+ * Never returns raw JSON.
+ */
+export function publishErrorMessage(raw: string | null | undefined): string {
+  const generic = "Publish failed. Try again.";
+  const quotaMessage =
+    "Sprite quota reached. Free a sprite or wait for one to finish. A live sprite may be holding the free plan slot.";
+  const quotaPattern = /free[_\s-]?plan[_\s-]?limit|quota|\b402\b/i;
+  if (typeof raw !== "string") return generic;
+  let text = raw.trim();
+  if (!text) return generic;
+  if (quotaPattern.test(text)) return quotaMessage;
+  let fromJson = false;
+  if (text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text) as { error?: unknown; message?: unknown } | null;
+      const inner =
+        parsed && typeof parsed.error === "string"
+          ? parsed.error
+          : parsed && typeof parsed.message === "string"
+            ? parsed.message
+            : "";
+      if (!inner.trim()) return generic;
+      text = inner.trim();
+      fromJson = true;
+    } catch {
+      return generic;
+    }
+  }
+  if (quotaPattern.test(text)) return quotaMessage;
+  if (fromJson) return text;
+  const cleaned = text
+    .replace(/[{}]/g, " ")
+    .replace(/^\s*"(error|message)"\s*:\s*"/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return generic;
+  return cleaned;
 }
 
 export interface FilterableEnvironment {
@@ -514,4 +1480,65 @@ export function computeEnvironmentCounts(envs: readonly FilterableEnvironment[])
     else if (e.status === "draft") counts.draft += 1;
   }
   return counts;
+}
+
+/** Internal session-detail tab ids. */
+export type SessionViewTab = "toolcalls" | "events" | "messages" | "files" | "processes" | "notes";
+
+/** Parsed session-detail view params; only present params are set. */
+export interface ParsedSessionView {
+  tab?: SessionViewTab;
+  q?: string;
+  status?: string;
+  type?: string;
+  focus?: string;
+}
+
+/** Session-detail view to serialize into the URL search string. */
+export interface SessionViewToSerialize {
+  tab: SessionViewTab;
+  q?: string;
+  status?: string;
+  type?: string;
+  focus?: string;
+}
+
+/**
+ * Parse a session-detail search string into tab and per-tab filter params.
+ * The toolcalls tab uses the URL form "tool-calls"; an unknown tab value is
+ * dropped (tab stays undefined). q/status/type/focus are present only when
+ * the param exists, so an explicit empty type ("type=") survives as "".
+ * Pure.
+ */
+export function parseSessionViewFromSearch(search: string): ParsedSessionView {
+  const params = new URLSearchParams(typeof search === "string" ? search : "");
+  const out: ParsedSessionView = {};
+  const rawTab = params.get("tab");
+  if (rawTab === "tool-calls") out.tab = "toolcalls";
+  else if (rawTab === "events" || rawTab === "messages" || rawTab === "files" || rawTab === "processes" || rawTab === "notes") {
+    out.tab = rawTab;
+  }
+  if (params.has("q")) out.q = params.get("q") ?? "";
+  if (params.has("status")) out.status = params.get("status") ?? "";
+  if (params.has("type")) out.type = params.get("type") ?? "";
+  if (params.has("focus")) out.focus = params.get("focus") ?? "";
+  return out;
+}
+
+/**
+ * Serialize a session-detail view into a search string ("?tab=...").
+ * The tab is always set (toolcalls uses the URL form "tool-calls");
+ * q/status/type/focus are set only when provided (not undefined), so an
+ * explicit empty type is preserved as "type=". Returns "" only if the
+ * params end up empty, which cannot happen while tab is always set. Pure.
+ */
+export function buildSessionViewSearch(view: SessionViewToSerialize): string {
+  const params = new URLSearchParams();
+  params.set("tab", view.tab === "toolcalls" ? "tool-calls" : view.tab);
+  if (view.q !== undefined) params.set("q", view.q);
+  if (view.status !== undefined) params.set("status", view.status);
+  if (view.type !== undefined) params.set("type", view.type);
+  if (view.focus !== undefined) params.set("focus", view.focus);
+  const text = params.toString();
+  return text ? `?${text}` : "";
 }

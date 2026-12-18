@@ -1,16 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { resolveDashboardRoute } from "../dashboard-format.js";
-import { BottomNav, Header } from "./components/Header.js";
+import { isSystemRoute, resolveDashboardRoute } from "../dashboard-format.js";
+import { BottomNav } from "./components/Header.js";
+import { Sidebar } from "./components/Sidebar.js";
 import { QuickJumpModal } from "./components/QuickJumpModal.js";
 import { ToastHost } from "./components/ToastHost.js";
 import { api } from "./api.js";
-import { DashboardActionsContext, NowContext } from "./context.js";
+import { DashboardActionsContext, NowProvider } from "./context.js";
 import { AccountPage } from "./pages/AccountPage.js";
+import { AdminPage } from "./pages/AdminPage.js";
 import { EnvironmentDetailPage } from "./pages/EnvironmentDetailPage.js";
 import { EnvironmentsPage } from "./pages/EnvironmentsPage.js";
 import { SessionDetailPage } from "./pages/SessionDetailPage.js";
 import { SessionsPage } from "./pages/SessionsPage.js";
-import { SystemPage } from "./pages/SystemPage.js";
+import { SystemHooksPage } from "./pages/SystemHooksPage.js";
+import { SystemOverviewPage } from "./pages/SystemOverviewPage.js";
+import { SystemStoragePage } from "./pages/SystemStoragePage.js";
 import { TokensPage } from "./pages/TokensPage.js";
 import type {
   AccountInfo,
@@ -34,6 +38,17 @@ function readThemePref(): ThemePref {
   return "auto";
 }
 
+function readSidebarCollapsed(): boolean {
+  try {
+    if (typeof localStorage !== "undefined") {
+      return localStorage.getItem("cac_sidebar_collapsed") === "1";
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return false;
+}
+
 function applyThemeToRoot(mode: ThemePref): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
@@ -55,8 +70,11 @@ export function App({ hashMode = false }: AppProps) {
     search: typeof location !== "undefined" && typeof location.search === "string" ? location.search : "",
   }));
   const [refreshTick, setRefreshTick] = useState(0);
-  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [detailRefreshTick, setDetailRefreshTick] = useState(0);
   const [themePref, setThemePref] = useState<ThemePref>(() => readThemePref());
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
+    readSidebarCollapsed(),
+  );
   const [liveState, setLiveState] = useState<LiveConnectionState>("connecting");
   const [liveText, setLiveText] = useState("Connecting...");
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
@@ -68,17 +86,21 @@ export function App({ hashMode = false }: AppProps) {
   });
   const [account, setAccount] = useState<AccountInfo | null>(null);
   const [accountResolved, setAccountResolved] = useState(false);
+  // Server-resolved zombie threshold (ENC-999) from /api/system; undefined
+  // (tenant principals, failed fetch) falls back to the 24h mirror constant.
+  const [zombieStaleMs, setZombieStaleMs] = useState<number | undefined>(undefined);
 
   const toastSeqRef = useRef(0);
   const toastTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const draftNotesRef = useRef<Map<string, string>>(new Map());
   const toolFilterRef = useRef<Map<string, ToolCallFilterState>>(new Map());
-  const eventLogOpenRef = useRef<Map<string, boolean>>(new Map());
 
   const route = useMemo(
     () => resolveDashboardRoute(urlState.pathname) || { page: "sessions" as const, sessionId: null },
     [urlState.pathname],
   );
+  const routedSessionIdRef = useRef<string | null>(null);
+  routedSessionIdRef.current = route.sessionId ?? null;
 
   useEffect(() => {
     applyThemeToRoot(themePref);
@@ -105,11 +127,45 @@ export function App({ hashMode = false }: AppProps) {
     };
   }, []);
 
+  useEffect(() => {
+    // /api/system is operator-only: tenants keep the mirror-constant fallback
+    // and never poll it (the server also 404s the surface for them).
+    if (account?.kind !== "operator") return;
+    let active = true;
+    void api<{ zombie_stale_ms?: number }>("/api/system")
+      .then((res) => {
+        if (!active) return;
+        if (typeof res.zombie_stale_ms === "number" && res.zombie_stale_ms > 0) {
+          setZombieStaleMs(res.zombie_stale_ms);
+        }
+      })
+      .catch(() => {
+        // Operator-only surface: tenants and failures keep the fallback.
+      });
+    return () => {
+      active = false;
+    };
+  }, [account?.kind]);
+
   const cycleTheme = useCallback(() => {
     setThemePref((prev) => {
       const next: ThemePref = prev === "auto" ? "dark" : prev === "dark" ? "light" : "auto";
       try {
         if (typeof localStorage !== "undefined") localStorage.setItem("cac_theme", next);
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem("cac_sidebar_collapsed", next ? "1" : "0");
+        }
       } catch {
         // ignore storage errors
       }
@@ -137,6 +193,7 @@ export function App({ hashMode = false }: AppProps) {
 
   const triggerRefresh = useCallback(() => {
     setRefreshTick((t) => t + 1);
+    setDetailRefreshTick((t) => t + 1);
   }, []);
 
   const navigate = useCallback((href: string) => {
@@ -233,13 +290,6 @@ export function App({ hashMode = false }: AppProps) {
   }, [navigate]);
 
   useEffect(() => {
-    const interval = setInterval(() => {
-      setNowTick(Date.now());
-    }, 60_000);
-    return () => clearInterval(interval);
-  }, []);
-
-  useEffect(() => {
     if (typeof EventSource === "undefined") return;
     const es = new EventSource("/api/events");
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -255,11 +305,28 @@ export function App({ hashMode = false }: AppProps) {
           : "Disconnected",
       );
     };
-    es.onmessage = () => {
+    let pendingSessionId: string | null = null;
+    es.onmessage = (e: MessageEvent) => {
       if (refreshTimer) return;
+      let parsedSessionId: string | null = null;
+      try {
+        const parsed: unknown = JSON.parse(String(e.data ?? ""));
+        if (parsed && typeof parsed === "object") {
+          const sid = (parsed as Record<string, unknown>).session_id;
+          if (typeof sid === "string" && sid) parsedSessionId = sid;
+        }
+      } catch {
+        parsedSessionId = null;
+      }
+      pendingSessionId = parsedSessionId;
       refreshTimer = setTimeout(() => {
         refreshTimer = null;
+        const sid = pendingSessionId;
+        pendingSessionId = null;
         setRefreshTick((t) => t + 1);
+        if (sid && sid === routedSessionIdRef.current) {
+          setDetailRefreshTick((t) => t + 1);
+        }
       }, 150);
     };
     return () => {
@@ -285,13 +352,15 @@ export function App({ hashMode = false }: AppProps) {
     [navigate, showToast, triggerRefresh],
   );
 
+  const isSystem = isSystemRoute(route.page);
+
   return (
     <DashboardActionsContext.Provider value={actions}>
-      <NowContext.Provider value={nowTick}>
+      <NowProvider>
         <a className="skip-link" href="#main">
           Skip to content
         </a>
-        <Header
+        <Sidebar
           route={route}
           accountKind={account?.kind ?? null}
           badges={badges}
@@ -301,15 +370,21 @@ export function App({ hashMode = false }: AppProps) {
           liveState={liveState}
           liveText={liveText}
           hashMode={hashMode}
+          collapsed={sidebarCollapsed}
+          onToggleCollapsed={toggleSidebarCollapsed}
+          refreshTick={refreshTick}
+          zombieStaleMs={zombieStaleMs}
         />
+        <div className="main-column">
         <main id="main" tabIndex={-1}>
           {route.page === "session_detail" && route.sessionId ? (
             <SessionDetailPage
               sessionId={route.sessionId}
-              refreshTick={refreshTick}
+              refreshTick={detailRefreshTick}
+              urlSearch={urlState.search}
+              zombieStaleMs={zombieStaleMs}
               draftNotesMap={draftNotesRef.current}
               toolFilterMap={toolFilterRef.current}
-              eventLogOpenMap={eventLogOpenRef.current}
             />
           ) : route.page === "environment_detail" && route.envName ? (
             <EnvironmentDetailPage envName={route.envName} refreshTick={refreshTick} />
@@ -318,12 +393,20 @@ export function App({ hashMode = false }: AppProps) {
               refreshTick={refreshTick}
               onPendingCountChange={handlePendingCount}
             />
-          ) : route.page === "system" && account?.kind === "tenant" ? (
+          ) : route.page === "admin" && account?.kind === "operator" ? (
+            <AdminPage />
+          ) : route.page === "admin" ? (
+            <p className="muted">Not found.</p>
+          ) : isSystem && account?.kind === "tenant" ? (
             <AccountPage account={account} accountResolved={accountResolved} />
-          ) : route.page === "system" && !accountResolved ? (
+          ) : isSystem && !accountResolved ? (
             <p className="muted">Loading...</p>
           ) : route.page === "system" ? (
-            <SystemPage refreshTick={refreshTick} onDlqCountChange={handleDlqCount} />
+            <SystemOverviewPage refreshTick={refreshTick} onDlqCountChange={handleDlqCount} />
+          ) : route.page === "system_hooks" ? (
+            <SystemHooksPage refreshTick={refreshTick} />
+          ) : route.page === "system_storage" ? (
+            <SystemStoragePage refreshTick={refreshTick} />
           ) : route.page === "account" ? (
             <AccountPage account={account} accountResolved={accountResolved} />
           ) : route.page === "tokens" ? (
@@ -333,9 +416,11 @@ export function App({ hashMode = false }: AppProps) {
               urlSearch={urlState.search}
               refreshTick={refreshTick}
               onWaitingCountChange={handleWaitingCount}
+              zombieStaleMs={zombieStaleMs}
             />
           )}
         </main>
+        </div>
         <BottomNav route={route} accountKind={account?.kind ?? null} />
         <ToastHost toasts={toasts} />
         <QuickJumpModal
@@ -343,7 +428,7 @@ export function App({ hashMode = false }: AppProps) {
           onClose={() => setQuickJumpOpen(false)}
           accountKind={account?.kind ?? null}
         />
-      </NowContext.Provider>
+      </NowProvider>
     </DashboardActionsContext.Provider>
   );
 }

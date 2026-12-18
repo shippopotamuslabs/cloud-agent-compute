@@ -75,8 +75,13 @@ import {
 import { isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
 import { handleDashboardMcpTokens } from "./dashboard-mcp-tokens.js";
 import { handleDashboardGitHub } from "./dashboard-github.js";
+import { handleDashboardAdmin } from "./dashboard-admin.js";
+import { handleDashboardEnvironments } from "./dashboard-environments.js";
+import { handleDashboardSessions } from "./dashboard-sessions.js";
+import { handleDashboardWake } from "./dashboard-wake.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
+import { curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
 
 export interface DashboardOptions {
@@ -161,28 +166,6 @@ function isDashboardHtmlPath(path: string): boolean {
   return resolveDashboardRoute(path) !== null;
 }
 
-function sessionSummary(s: SessionState, daemon: Daemon, principal: Principal): Record<string, unknown> {
-  const doneTodos = s.todos.filter((t) => t.status === "done").length;
-  return {
-    session_id: s.session_id,
-    kind: s.kind,
-    status: s.status,
-    live: daemon.isSessionLive(s.session_id, principal),
-    archived: s.archived,
-    archived_at: s.archived_at,
-    environment: s.environment,
-    project: s.project,
-    provider: s.provider,
-    created_at: s.created_at,
-    last_activity_at: s.last_activity_at,
-    event_count: s.event_count,
-    waiting_question: s.waiting ? s.waiting.question : null,
-    todo_progress: { done: doneTodos, total: s.todos.length },
-    last_error: s.failure ? s.failure.error : null,
-    completion_summary: s.completion ? s.completion.summary : null,
-  };
-}
-
 function enrichEnvironment(
   env: EnvironmentState,
   sessions: readonly SessionState[],
@@ -197,11 +180,20 @@ function enrichEnvironment(
     if (daemon.isSessionLive(s.session_id, principal)) liveSessionCount += 1;
   }
   const setupSessionLive = env.setup_session_id ? daemon.isSessionLive(env.setup_session_id, principal) : false;
+  // ENC-1003: operator-owned curated environments carry curated:false in
+  // the fold (only tenant-projected views set curated:true), so derive
+  // curated_default from the ENC-806 slug allowlist for the Curated
+  // defaults section. The curated flag itself stays untouched: vault
+  // and archive gating key off it, and the operator keeps managing
+  // their own curated environments.
+  const curatedSlug = isCuratedEnvironmentSlug(env.name);
   return {
     ...env,
     session_count: sessionCount,
     live_session_count: liveSessionCount,
     setup_session_live: setupSessionLive,
+    curated_default: Boolean(env.curated) || curatedSlug,
+    display_name: env.display_name ?? (curatedSlug ? curatedDisplayName(env.name) ?? null : env.display_name),
   };
 }
 
@@ -637,6 +629,14 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
 
       try {
         // ---- HTML shell (sessions, detail, environments, system share one shell; React routes by path) ----
+        // The Admin shell is operator-only (ENC-1005): a tenant principal
+        // receives the same 404 answer an unknown HTML path receives, so
+        // the surface reads as absent. The daemon gate here is the security
+        // boundary; the React route guard is only a courtesy.
+        if (req.method === "GET" && path === "/admin" && isTenantPrincipal(principal)) {
+          sendJson(res, 404, { error: "not found" });
+          return;
+        }
         if (req.method === "GET" && resolveDashboardRoute(path) !== null) {
           res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
           res.end(buildDashboardPage({ hashMode }));
@@ -768,8 +768,22 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           }
           return;
         }
-        if (req.method === "GET" && path === "/api/sessions") {
-          sendJson(res, 200, daemon.listSessionStates(principal).map((s) => sessionSummary(s, daemon, principal)));
+        // ---- sessions list (ENC-1010): extracted into
+        // dashboard-sessions.ts like the GitHub, MCP token, admin,
+        // and environment routes. ----
+        if (
+          await handleDashboardSessions({
+            daemon,
+            principal,
+            req,
+            res,
+            path,
+            url,
+            sendJson,
+            readRequestBody,
+            parseJsonObject,
+          })
+        ) {
           return;
         }
         if (req.method === "GET" && path === "/api/environments") {
@@ -851,6 +865,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           const wakes = daemon.listAllWakeRecords(principal);
           const pendingWakes = wakes.filter((w) => !w.delivered).length;
           const recentWakes = wakes.slice(-25).reverse();
+          const spritesQuota = await daemon.listSpriteQuota();
           sendJson(res, 200, {
             dlq_count: dlq.length,
             dlq,
@@ -860,8 +875,14 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             uptime_ms: Math.max(0, Date.now() - Date.parse(daemon.startedAt)),
             broker: opts.brokerLabel ?? "local",
             sse_clients: sseClients.size,
+            zombie_stale_ms: daemon.getZombieStaleMs(),
             providers: daemon.providerStatus(),
-            storage: daemon.getStorageStats(principal),
+            sprites_quota: spritesQuota,
+            webhook: { configured: daemon.isWakeWebhookConfigured() },
+            storage: {
+              ...daemon.getStorageStats(principal),
+              tenant_event_budget_bytes: daemon.getTenantEventBudgetBytes(),
+            },
             counts: {
               sessions_total: sessions.length,
               sessions_live: daemon.liveSessionCount(principal),
@@ -881,19 +902,59 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
 
-        // ---- Phase 4: hook feed (machine endpoints, not UI controls) ----
-        if (req.method === "GET" && path === "/api/wake") {
-          sendJson(res, 200, daemon.listPendingWakes(principal));
+        // ---- Admin section (ENC-1005): operator-only, extracted into
+        // dashboard-admin.ts like the GitHub and MCP token routes. ----
+        if (
+          await handleDashboardAdmin({
+            daemon,
+            principal,
+            req,
+            res,
+            path,
+            url,
+            sendJson,
+            readRequestBody,
+            parseJsonObject,
+          })
+        ) {
           return;
         }
-        const wakeDelivered = path.match(/^\/api\/wake\/(\d+)\/delivered$/);
-        if (req.method === "POST" && wakeDelivered) {
-          const id = Number.parseInt(wakeDelivered[1], 10);
-          if (!daemon.markWakeDelivered(id, principal)) {
-            sendJson(res, 404, { error: `no undelivered wake record ${id}` });
-            return;
-          }
-          sendJson(res, 200, { ok: true, id });
+
+        // ---- Phase 4: hook feed (machine endpoints, not UI controls;
+        // ENC-1010 paging lives in dashboard-wake.ts like the GitHub,
+        // MCP token, admin, and environment routes). ----
+        if (
+          await handleDashboardWake({
+            daemon,
+            principal,
+            req,
+            res,
+            path,
+            url,
+            sendJson,
+            readRequestBody,
+            parseJsonObject,
+          })
+        ) {
+          return;
+        }
+
+        // ---- environment creation (ENC-1013): extracted into
+        // dashboard-environments.ts like the GitHub, MCP token, and
+        // admin routes. ----
+        if (
+          await handleDashboardEnvironments({
+            daemon,
+            principal,
+            req,
+            res,
+            path,
+            url,
+            sendJson,
+            readRequestBody,
+            parseJsonObject,
+          })
+        ) {
           return;
         }
 
@@ -924,7 +985,35 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
 
-        // ---- session management: stop, archive, unarchive ----
+        // ---- session management: stop, reap, archive, unarchive ----
+        // ENC-1010 bulk archive: exact literal checked before the
+        // :id-shaped patterns below so "archive-finished" can never be
+        // read as a session id.
+        if (req.method === "POST" && path === "/api/sessions/archive-finished") {
+          try {
+            const archived = await daemon.archiveFinishedSessions(principal);
+            sendJson(res, 201, { ok: true, archived });
+          } catch (err) {
+            sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+          }
+          return;
+        }
+        const sessionReap = path.match(/^\/api\/sessions\/([^/]+)\/reap$/);
+        if (req.method === "POST" && sessionReap) {
+          const sessionId = decodeURIComponent(sessionReap[1]);
+          try {
+            const result = await daemon.reapSessionFromDashboard(sessionId, principal);
+            sendJson(res, 200, { ok: true, session_id: sessionId, ...result });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const status =
+              err instanceof SessionManagementConflictError ? 409
+              : msg.startsWith("unknown session") ? 404
+              : 400;
+            sendJson(res, status, { error: msg });
+          }
+          return;
+        }
         const sessionStop = path.match(/^\/api\/sessions\/([^/]+)\/stop$/);
         if (req.method === "POST" && sessionStop) {
           const sessionId = decodeURIComponent(sessionStop[1]);
@@ -1100,6 +1189,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             req,
             res,
             path,
+            url,
             sendJson,
             readRequestBody,
             parseJsonObject,
@@ -1116,6 +1206,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             req,
             res,
             path,
+            url,
             sendJson,
             readRequestBody,
             parseJsonObject,

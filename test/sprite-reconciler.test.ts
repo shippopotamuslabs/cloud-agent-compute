@@ -107,6 +107,7 @@ function makeDaemon(
     graceMs?: number;
     intervalMs?: number;
     enabled?: boolean;
+    zombieStaleMs?: number;
     now?: () => number;
     onDeadSessionSettled?: (s: DeadSessionSettlement) => void | Promise<void>;
     tenantId?: string;
@@ -121,6 +122,7 @@ function makeDaemon(
       intervalMs: opts.intervalMs ?? 60_000,
       graceMs: opts.graceMs ?? 600_000,
       enabled: opts.enabled,
+      zombieStaleMs: opts.zombieStaleMs,
       now: opts.now,
     },
     onDeadSessionSettled: opts.onDeadSessionSettled,
@@ -259,10 +261,10 @@ test("pure orphan (no registry row) is reaped after grace with a null session se
     });
     try {
       let r = await daemon.reconcileSpritesOnce();
-      assert.deepEqual(r, { reaped: 0, candidates: 1 });
+      assert.deepEqual(r, { reaped: 0, candidates: 1, zombieReaped: 0 });
       nowMs += 1_000;
       r = await daemon.reconcileSpritesOnce();
-      assert.deepEqual(r, { reaped: 1, candidates: 0 });
+      assert.deepEqual(r, { reaped: 1, candidates: 0, zombieReaped: 0 });
       assert.equal(mock.live.has(name), false);
       assert.deepEqual(settlements, [
         {
@@ -308,16 +310,16 @@ test("a sprite that becomes live during grace is protected and its candidate is 
     const daemon = makeDaemon(dataDir, mock, { graceMs: 1_000, now: () => nowMs });
     try {
       let r = await daemon.reconcileSpritesOnce();
-      assert.deepEqual(r, { reaped: 0, candidates: 1 });
+      assert.deepEqual(r, { reaped: 0, candidates: 1, zombieReaped: 0 });
       nowMs += 1_000; // grace expired, but the session is now live
       insertFakeLive(daemon, "sean", "became-live-sid", name);
       r = await daemon.reconcileSpritesOnce();
-      assert.deepEqual(r, { reaped: 0, candidates: 0 });
+      assert.deepEqual(r, { reaped: 0, candidates: 0, zombieReaped: 0 });
       assert.ok(mock.live.has(name));
       // Candidate was cleared: after losing liveness it needs a full new grace.
       removeFakeLive(daemon, "sean", "became-live-sid");
       r = await daemon.reconcileSpritesOnce();
-      assert.deepEqual(r, { reaped: 0, candidates: 1 });
+      assert.deepEqual(r, { reaped: 0, candidates: 1, zombieReaped: 0 });
       nowMs += 999;
       r = await daemon.reconcileSpritesOnce();
       assert.equal(r.reaped, 0);
@@ -352,7 +354,7 @@ test("grace boundary with DELETE failure: candidate retained, no hook until a su
       nowMs += 1; // boundary
       mock.deleteFail = true;
       r = await daemon.reconcileSpritesOnce();
-      assert.deepEqual(r, { reaped: 0, candidates: 1 }, "failed DELETE retains the candidate");
+      assert.deepEqual(r, { reaped: 0, candidates: 1, zombieReaped: 0 }, "failed DELETE retains the candidate");
       assert.ok(mock.live.has(name));
       assert.equal(settlements.length, 0, "hook not fired on failure");
       mock.deleteFail = false;
@@ -381,7 +383,7 @@ test("DELETE 404 is already-gone: candidate dropped, logged, no hook", { timeout
     try {
       mock.delete404 = true;
       let r = await daemon.reconcileSpritesOnce();
-      assert.deepEqual(r, { reaped: 0, candidates: 0 });
+      assert.deepEqual(r, { reaped: 0, candidates: 0, zombieReaped: 0 });
       assert.equal(settlements.length, 0, "no hook on already-gone");
       assert.ok(mock.live.has(name), "mock still lists it; a later tick re-observes it");
       mock.delete404 = false;
@@ -412,7 +414,7 @@ test("never-ours sprites are untouched: foreign, unknown-tenant segment, and ver
     try {
       for (let i = 0; i < 2; i++) {
         const r = await daemon.reconcileSpritesOnce();
-        assert.deepEqual(r, { reaped: 0, candidates: 0 });
+        assert.deepEqual(r, { reaped: 0, candidates: 0, zombieReaped: 0 });
       }
       for (const n of [foreign, unknownTenant, verifyNew, verifyLegacy]) {
         assert.ok(mock.live.has(n), `${n} untouched`);
@@ -458,7 +460,7 @@ test("legacy Sean sprite: protected while live, reaped when the registered sessi
       assert.ok(mock.live.has(legacy));
       removeFakeLive(daemon, "sean", "legacy-sid-1");
       r = await daemon.reconcileSpritesOnce();
-      assert.deepEqual(r, { reaped: 0, candidates: 1 });
+      assert.deepEqual(r, { reaped: 0, candidates: 1, zombieReaped: 0 });
       nowMs += 1_000;
       r = await daemon.reconcileSpritesOnce();
       assert.equal(r.reaped, 1);
@@ -537,7 +539,7 @@ test("cross-tenant negative: colliding-prefix pair — dead A reaped, live B int
       assert.notEqual(nameA, nameB, "new segments keep the colliding-prefix pair apart");
 
       let r = await d2.reconcileSpritesOnce();
-      assert.deepEqual(r, { reaped: 0, candidates: 1 }, "only dead A is a candidate; live B is protected");
+      assert.deepEqual(r, { reaped: 0, candidates: 1, zombieReaped: 0 }, "only dead A is a candidate; live B is protected");
       nowMs += 1_000;
       r = await d2.reconcileSpritesOnce();
       assert.equal(r.reaped, 1);
@@ -596,12 +598,12 @@ test("list failure tick deletes nothing and the next tick recovers", { timeout: 
     try {
       mock.listFail = true;
       let r = await daemon.reconcileSpritesOnce();
-      assert.deepEqual(r, { reaped: 0, candidates: 0 });
+      assert.deepEqual(r, { reaped: 0, candidates: 0, zombieReaped: 0 });
       assert.ok(mock.live.has(name));
       assert.deepEqual(mock.deletes, []);
       mock.listFail = false;
       r = await daemon.reconcileSpritesOnce();
-      assert.deepEqual(r, { reaped: 0, candidates: 1 }, "recovery tick registers the candidate");
+      assert.deepEqual(r, { reaped: 0, candidates: 1, zombieReaped: 0 }, "recovery tick registers the candidate");
       nowMs += 1_000;
       r = await daemon.reconcileSpritesOnce();
       assert.equal(r.reaped, 1);
@@ -645,7 +647,7 @@ test("disabled reaper makes zero list calls and leaves sprites untouched", { tim
       await daemon.waitForBootSweep();
       mock.listCalls = 0; // exclude the boot sweep's own listing
       const r = await daemon.reconcileSpritesOnce();
-      assert.deepEqual(r, { reaped: 0, candidates: 0 });
+      assert.deepEqual(r, { reaped: 0, candidates: 0, zombieReaped: 0 });
       assert.equal(mock.listCalls, 0, "direct tick made no list call");
       await new Promise((res) => setTimeout(res, 60));
       assert.equal(mock.listCalls, 0, "no interval ticks while disabled");
@@ -711,7 +713,7 @@ test("ambiguous legacy name with an active publish verify ref is not reaped (liv
         abortController: new AbortController(),
       });
       let r = await daemon.reconcileSpritesOnce();
-      assert.deepEqual(r, { reaped: 0, candidates: 0 }, "live verify ref is protected");
+      assert.deepEqual(r, { reaped: 0, candidates: 0, zombieReaped: 0 }, "live verify ref is protected");
       assert.ok(mock.live.has(name));
       assert.deepEqual(mock.deletes, []);
       assert.equal(settlements.length, 0);
@@ -741,4 +743,236 @@ test("overlap guard: concurrent ticks share one in-flight run", { timeout: 30_00
       await daemon.shutdown();
     }
   });
+});
+
+test("ENC-1005 status ring: a reap is recorded newest-first with last run retained", { timeout: 30_000 }, async () => {
+  const { SpriteReconciler } = await import("../src/sprite-reconciler.js");
+  const sessionId = "dddddddd-eeee-4fff-8000-111122223333";
+  const name = nameFor("tenant-a", sessionId);
+  const fixedNow = 1_700_000_000_000;
+  const destroyed: string[] = [];
+  const reconciler = new SpriteReconciler({
+    store: {
+      listSessionProviderRefs: () => [],
+      listTenants: () => ["tenant-a"],
+    },
+    provider: () => ({
+      listSessionVms: async () => [{ provider_ref: name }],
+      destroyByRef: async (ref: string) => {
+        destroyed.push(ref);
+      },
+    }),
+    providerName: "sprites",
+    ownerTenantId: "owner-tenant",
+    liveRefs: () => new Set<string>(),
+    liveTenants: () => [],
+    now: () => fixedNow,
+    graceMs: 0,
+    enabled: true,
+  });
+
+  assert.deepEqual(reconciler.getStatus(), {
+    last_run_at: null,
+    last_reaped: 0,
+    inflight: false,
+    candidates: 0,
+    recent_reaps: [],
+    zombie_sessions_reaped: 0,
+    recent_zombie_reaps: [],
+  });
+
+  const result = await reconciler.reconcileOnce();
+  assert.equal(result.reaped, 1);
+  assert.deepEqual(destroyed, [name]);
+
+  const status = reconciler.getStatus();
+  assert.equal(status.last_run_at, new Date(fixedNow).toISOString());
+  assert.equal(status.last_reaped, 1);
+  assert.equal(status.inflight, false);
+  assert.equal(status.candidates, 0);
+  assert.deepEqual(status.recent_reaps, [
+    { name, tenant_id: "tenant-a", session_id: null, reaped_at: new Date(fixedNow).toISOString() },
+  ]);
+  assert.equal(status.zombie_sessions_reaped, 0);
+  assert.deepEqual(status.recent_zombie_reaps, []);
+});
+
+test("ENC-999 zombie sweep: reaped candidate records count, ring entry, and exact log line", { timeout: 30_000 }, async () => {
+  const { SpriteReconciler } = await import("../src/sprite-reconciler.js");
+  const fixedNow = 1_700_000_000_000;
+  const ageMs = 49 * 60 * 60 * 1000;
+  const reapCalls: Array<[string, string, number]> = [];
+  const reconciler = new SpriteReconciler({
+    store: {
+      listSessionProviderRefs: () => [],
+      listTenants: () => ["tenant-a"],
+    },
+    provider: () => ({
+      listSessionVms: async () => [],
+      destroyByRef: async () => {},
+    }),
+    providerName: "sprites",
+    ownerTenantId: "owner-tenant",
+    liveRefs: () => new Set<string>(),
+    liveTenants: () => [],
+    now: () => fixedNow,
+    graceMs: 0,
+    enabled: true,
+    listZombieCandidates: (nowMs) => {
+      assert.equal(nowMs, fixedNow);
+      return [{ tenantId: "tenant-a", sessionId: "zombie-1", ageMs }];
+    },
+    reapZombie: async (tenantId, sessionId, nowMs) => {
+      reapCalls.push([tenantId, sessionId, nowMs]);
+      return { destroyedRef: "cac-zombie-1", ageMs };
+    },
+  });
+  assert.equal(reconciler.zombieEnabled, true);
+
+  const stderrLines: string[] = [];
+  const origWrite = process.stderr.write.bind(process.stderr);
+  (process.stderr as any).write = (chunk: unknown) => {
+    stderrLines.push(String(chunk));
+    return true;
+  };
+  let result;
+  try {
+    result = await reconciler.reconcileOnce();
+  } finally {
+    (process.stderr as any).write = origWrite;
+  }
+  assert.deepEqual(result, { reaped: 0, candidates: 0, zombieReaped: 1 });
+  assert.deepEqual(reapCalls, [["tenant-a", "zombie-1", fixedNow]]);
+  assert.ok(
+    stderrLines.some(
+      (l) =>
+        l ===
+        "[cac] sprite reconciler: reaped zombie session zombie-1 (tenant tenant-a, age 49h, sprite cac-zombie-1)\n",
+    ),
+    `exact zombie reap log line, got: ${JSON.stringify(stderrLines)}`,
+  );
+  const status = reconciler.getStatus();
+  assert.equal(status.zombie_sessions_reaped, 1);
+  assert.deepEqual(status.recent_zombie_reaps, [
+    {
+      tenant_id: "tenant-a",
+      session_id: "zombie-1",
+      sprite_name: "cac-zombie-1",
+      age_ms: ageMs,
+      reaped_at: new Date(fixedNow).toISOString(),
+    },
+  ]);
+});
+
+test("ENC-999 zombie sweep: a null core result skips the candidate uncounted", { timeout: 30_000 }, async () => {
+  const { SpriteReconciler } = await import("../src/sprite-reconciler.js");
+  const reconciler = new SpriteReconciler({
+    store: {
+      listSessionProviderRefs: () => [],
+      listTenants: () => ["tenant-a"],
+    },
+    provider: () => null,
+    providerName: "sprites",
+    ownerTenantId: "owner-tenant",
+    liveRefs: () => new Set<string>(),
+    liveTenants: () => [],
+    now: () => 1_700_000_000_000,
+    graceMs: 0,
+    enabled: true,
+    listZombieCandidates: () => [{ tenantId: "tenant-a", sessionId: "race-skip", ageMs: 1000 }],
+    reapZombie: async () => null,
+  });
+  const result = await reconciler.reconcileOnce();
+  assert.deepEqual(result, { reaped: 0, candidates: 0, zombieReaped: 0 });
+  const status = reconciler.getStatus();
+  assert.equal(status.zombie_sessions_reaped, 0);
+  assert.deepEqual(status.recent_zombie_reaps, []);
+});
+
+test("ENC-999 zombie sweep: one candidate failure is logged and later candidates still reap", { timeout: 30_000 }, async () => {
+  const { SpriteReconciler } = await import("../src/sprite-reconciler.js");
+  const reconciler = new SpriteReconciler({
+    store: {
+      listSessionProviderRefs: () => [],
+      listTenants: () => ["tenant-a"],
+    },
+    provider: () => null,
+    providerName: "sprites",
+    ownerTenantId: "owner-tenant",
+    liveRefs: () => new Set<string>(),
+    liveTenants: () => [],
+    now: () => 1_700_000_000_000,
+    graceMs: 0,
+    enabled: true,
+    listZombieCandidates: () => [
+      { tenantId: "tenant-a", sessionId: "bad-zombie", ageMs: 1000 },
+      { tenantId: "tenant-a", sessionId: "good-zombie", ageMs: 2000 },
+    ],
+    reapZombie: async (tenantId, sessionId) => {
+      if (sessionId === "bad-zombie") throw new Error("destroy boom");
+      return { destroyedRef: null, ageMs: 2000 };
+    },
+  });
+
+  const stderrLines: string[] = [];
+  const origWrite = process.stderr.write.bind(process.stderr);
+  (process.stderr as any).write = (chunk: unknown) => {
+    stderrLines.push(String(chunk));
+    return true;
+  };
+  let result;
+  try {
+    result = await reconciler.reconcileOnce();
+  } finally {
+    (process.stderr as any).write = origWrite;
+  }
+  assert.deepEqual(result, { reaped: 0, candidates: 0, zombieReaped: 1 });
+  assert.ok(
+    stderrLines.some(
+      (l) =>
+        l ===
+        "[cac] sprite reconciler: zombie reap failed for session bad-zombie (tenant tenant-a): destroy boom\n",
+    ),
+    `exact zombie failure log line, got: ${JSON.stringify(stderrLines)}`,
+  );
+  assert.ok(
+    stderrLines.some(
+      (l) =>
+        l ===
+        "[cac] sprite reconciler: reaped zombie session good-zombie (tenant tenant-a, age 0h, sprite none)\n",
+    ),
+    `second candidate still reaped, got: ${JSON.stringify(stderrLines)}`,
+  );
+  const status = reconciler.getStatus();
+  assert.equal(status.zombie_sessions_reaped, 1);
+  assert.equal(status.recent_zombie_reaps[0].session_id, "good-zombie");
+  assert.equal(status.recent_zombie_reaps[0].sprite_name, null);
+});
+
+test("ENC-999 zombie sweep runs when the Sprites provider is unavailable", { timeout: 30_000 }, async () => {
+  const { SpriteReconciler } = await import("../src/sprite-reconciler.js");
+  const reapedIds: string[] = [];
+  const reconciler = new SpriteReconciler({
+    store: {
+      listSessionProviderRefs: () => [],
+      listTenants: () => ["tenant-a"],
+    },
+    provider: () => null,
+    providerName: "sprites",
+    ownerTenantId: "owner-tenant",
+    liveRefs: () => new Set<string>(),
+    liveTenants: () => [],
+    now: () => 1_700_000_000_000,
+    graceMs: 0,
+    enabled: true,
+    listZombieCandidates: () => [{ tenantId: "tenant-a", sessionId: "no-provider-zombie", ageMs: 5000 }],
+    reapZombie: async (tenantId, sessionId) => {
+      reapedIds.push(sessionId);
+      return { destroyedRef: "cac-x", ageMs: 5000 };
+    },
+  });
+  const result = await reconciler.reconcileOnce();
+  assert.deepEqual(result, { reaped: 0, candidates: 0, zombieReaped: 1 });
+  assert.deepEqual(reapedIds, ["no-provider-zombie"]);
+  assert.equal(reconciler.getStatus().zombie_sessions_reaped, 1);
 });

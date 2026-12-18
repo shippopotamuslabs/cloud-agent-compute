@@ -232,8 +232,11 @@ test("env.publish_failed keeps environment approved and exposes last_publish_err
       await dom.flush(30);
 
       const rendered = view.container.textContent || "";
-      assert.ok(rendered.includes("Published script (v1"), "renders published script label");
-      assert.ok(rendered.includes("Pending approval script"), "renders pending draft script label");
+      // ENC-1003: script bodies and their labels live on the detail page;
+      // the list shows the publish stepper instead.
+      assert.equal(rendered.includes("Published script (v1"), false, "no published script label on the list");
+      assert.equal(rendered.includes("Pending approval script"), false, "no pending script label on the list");
+      assert.ok(rendered.includes("Publish (verify)"), "renders the publish stepper on the list row");
       assert.ok(rendered.includes("apt-get update exited 100"), "renders last_publish_error");
 
       const approveBtn = await view.findByRole("button", { name: "Approve" });

@@ -629,16 +629,39 @@ the acting principal:
   spend.
 - `GET /api/system` belongs to the operator view. Owner break-glass
   principals receive the full payload (version, broker, uptime, live
-  stream count, providers, tenant counts, wakes, and dead letters).
+  stream count, providers, sprite quota (`sprites_quota` with limit,
+  in_use, and holders), wake webhook status (`webhook.configured`),
+  storage numbers (including `tenant_event_budget_bytes`), tenant
+  counts, wakes, and dead letters).
   Tenant principals receive `404 {"error": "not found"}`, the same
   answer an unknown API route receives.
 - Tenant view: Sessions, Environments, Tokens, and Account entries fill
-  the header and the mobile bar, and a visit to `/system` shows the
-  Account page. The Account page shows tenant id, account type, and
+  the header and the mobile bar, and a visit to `/system` or a System
+  subpage shows the Account page. The Account page shows tenant id, account type, and
   entitlement state in plain words, with a link to the Tokens page.
   Usage reporting is `GET /api/usage` (below).
-- Operator view: the System page runs exactly as before, plus an
-  Account nav entry showing the operator account.
+- Operator view: the System section splits into Overview (`/system`:
+  overview cards, sprite quota, compute providers, dead-letter queue),
+  Hooks (`/system/hooks`), and Storage (`/system/storage`: per-tenant
+  event log sizes, database and file sizes, volume free space, and the
+  tenant event budget), plus an Account nav entry showing the operator
+  account.
+- Admin section (`/admin`, operator principals only): tenant principals
+  receive the same `404 {"error": "not found"}` answer as an unknown
+  route, for the page and for every admin API path. The APIs are
+  `GET /api/admin/tenants` (per-tenant event counts and payload bytes,
+  trailing-30-day usage totals, the rate card version, the current
+  tenant event budget, and the rate card), `GET /api/admin/rate-card`
+  (version, currency, and per-provider micros per hour),
+  `GET /api/admin/vault-status` (whether Secret Manager is configured
+  and its project id),
+  `GET /api/admin/reconciler` (last run, reaped count, inflight and
+  candidate counts, and recent sprite reaps), and
+  `POST /api/admin/budget` with `{"bytes": <positive integer> | null}` to
+  set or clear the per-tenant event budget. A budget set through the API
+  applies immediately and stays in memory until restart; cac.json and
+  the environment remain the boot source. The change is audit-logged to
+  the daemon stderr as an `[cac] admin audit:` line.
 
 The wake feed keeps its own credential domain in both views. The wake
 token still opens only the wake routes and acts as the owner break-glass
@@ -750,10 +773,12 @@ session gets exactly what its environment's published checkpoint
 contains.
 
 Dashboard routes: `GET /`, `GET /sessions/<id>`, `GET /environments`,
-`GET /environments/<name>`, and `GET /system` (UI), `GET /api/sessions`,
+`GET /environments/<name>`, `GET /admin` (operator UI), and `GET /system` (UI), `GET /api/sessions`,
 `GET /api/sessions/<id>`, `GET /api/sessions/<id>/events`,
 `GET /api/environments`, `GET /api/environments/<name>`,
-`GET /api/system` (overview, providers, wakes, DLQ), `GET /api/events` (SSE),
+`GET /api/system` (overview, providers, wakes, DLQ),
+`GET /api/admin/tenants|rate-card|vault-status|reconciler` and
+`POST /api/admin/budget` (operator admin surface), `GET /api/events` (SSE),
 `GET /api/vault/secrets` (vault secret names),
 management writes `POST /api/sessions/<id>/notes|stop|archive|unarchive`,
 `POST /api/environments/<name>/approve|reject|publish|archive|unarchive`, and

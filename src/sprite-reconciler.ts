@@ -30,6 +30,19 @@ export interface SpriteReconcilerProvider {
   destroyByRef(providerRef: string): Promise<void>;
 }
 
+/** One zombie session candidate (ENC-999): stale, non-terminal, handle-less. */
+export interface ZombieCandidate {
+  tenantId: string;
+  sessionId: string;
+  ageMs: number;
+}
+
+/** Outcome of one successful zombie reap (ENC-999 core reap). */
+export interface ZombieReapResult {
+  destroyedRef: string | null;
+  ageMs: number;
+}
+
 export interface SpriteReconcilerDeps {
   store: SpriteReconcilerStore;
   /** Sprites-scoped provider accessor; null when unavailable or uncapable. */
@@ -46,9 +59,29 @@ export interface SpriteReconcilerDeps {
   graceMs: number;
   enabled: boolean;
   onSettled?: DeadSessionSettledObserver;
+  /** ENC-999 zombie enumeration; absent disables the zombie sweep. */
+  listZombieCandidates?: (nowMs: number) => ZombieCandidate[] | Promise<ZombieCandidate[]>;
+  /** ENC-999 zombie reap core; null means the core re-check skipped the session. */
+  reapZombie?: (tenantId: string, sessionId: string, nowMs: number) => Promise<ZombieReapResult | null>;
 }
 
 type SessionRefRow = { tenantId: string; sessionId: string };
+
+/**
+ * Provider-ref -> session attribution map built from registry rows:
+ * the one builder shared by the reconciler's sessionRefMap and the
+ * daemon's sprite-quota holder attribution, so both read the registry
+ * the same way. Later rows win on a duplicate provider_ref.
+ */
+export function buildSessionRefMap(
+  rows: readonly { tenant_id: string; session_id: string; provider_ref: string }[],
+): Map<string, SessionRefRow> {
+  const refMap = new Map<string, SessionRefRow>();
+  for (const row of rows) {
+    refMap.set(row.provider_ref, { tenantId: row.tenant_id, sessionId: row.session_id });
+  }
+  return refMap;
+}
 
 /**
  * Sprite-orphan reconciliation tick (ENC-809), overlap-guarded.
@@ -70,11 +103,44 @@ type SessionRefRow = { tenantId: string; sessionId: string };
  * this Sprites org scope. A second daemon sharing either would see
  * the first daemon's live sprites as orphans after grace.
  */
+/** One recorded reap in the status ring (ENC-1005 admin surface). */
+export interface RecentReap {
+  name: string;
+  tenant_id: string | null;
+  session_id: string | null;
+  reaped_at: string;
+}
+
+/** One recorded zombie reap in its own status ring (ENC-999). */
+export interface RecentZombieReap {
+  tenant_id: string | null;
+  session_id: string;
+  sprite_name: string | null;
+  age_ms: number;
+  reaped_at: string;
+}
+
+/** One reconciliation tick result: sprite reaps, zombie reaps, sprite candidates. */
+export interface ReconcileResult {
+  reaped: number;
+  candidates: number;
+  zombieReaped: number;
+}
+
+const RECENT_REAPS_CAP = 50;
+
 export class SpriteReconciler {
   private readonly deps: SpriteReconcilerDeps;
-  private inflightRun: Promise<{ reaped: number; candidates: number }> | null = null;
+  private inflightRun: Promise<ReconcileResult> | null = null;
   /** Sprite name -> daemon-observed first-seen time (ms), for grace. In memory only. */
   private firstSeen = new Map<string, number>();
+  private lastRunAt: string | null = null;
+  private lastReaped = 0;
+  /** Newest first. Sprite reaps only; zombie reaps keep a separate ring. */
+  private recentReaps: RecentReap[] = [];
+  private zombieReapedTotal = 0;
+  /** Newest first. ENC-999 zombie reaps (separate from the sprite ring above). */
+  private recentZombieReaps: RecentZombieReap[] = [];
 
   constructor(deps: SpriteReconcilerDeps) {
     this.deps = deps;
@@ -90,25 +156,53 @@ export class SpriteReconciler {
     return this.firstSeen.size;
   }
 
-  get inflight(): Promise<{ reaped: number; candidates: number }> | null {
+  /** Whether the ENC-999 zombie sweep is wired and enabled. */
+  get zombieEnabled(): boolean {
+    return this.deps.enabled && !!this.deps.listZombieCandidates && !!this.deps.reapZombie;
+  }
+
+  get inflight(): Promise<ReconcileResult> | null {
     return this.inflightRun;
   }
 
-  async reconcileOnce(): Promise<{ reaped: number; candidates: number }> {
+  async reconcileOnce(): Promise<ReconcileResult> {
     if (this.inflightRun) return this.inflightRun;
-    this.inflightRun = this.runReconcile().finally(() => {
-      this.inflightRun = null;
-    });
+    this.inflightRun = this.runReconcile()
+      .then((result) => {
+        this.lastRunAt = new Date(this.deps.now()).toISOString();
+        this.lastReaped = result.reaped;
+        return result;
+      })
+      .finally(() => {
+        this.inflightRun = null;
+      });
     return this.inflightRun;
+  }
+
+  /** Read-only status for the ENC-1005 admin surface. In memory only. */
+  getStatus(): {
+    last_run_at: string | null;
+    last_reaped: number;
+    inflight: boolean;
+    candidates: number;
+    recent_reaps: RecentReap[];
+    zombie_sessions_reaped: number;
+    recent_zombie_reaps: RecentZombieReap[];
+  } {
+    return {
+      last_run_at: this.lastRunAt,
+      last_reaped: this.lastReaped,
+      inflight: this.inflightRun !== null,
+      candidates: this.firstSeen.size,
+      recent_reaps: [...this.recentReaps],
+      zombie_sessions_reaped: this.zombieReapedTotal,
+      recent_zombie_reaps: [...this.recentZombieReaps],
+    };
   }
 
   /** Provider-ref -> session attribution map, built from one registry read. */
   private sessionRefMap(): Map<string, SessionRefRow> {
-    const refMap = new Map<string, SessionRefRow>();
-    for (const row of this.deps.store.listSessionProviderRefs(this.deps.providerName)) {
-      refMap.set(row.provider_ref, { tenantId: row.tenant_id, sessionId: row.session_id });
-    }
-    return refMap;
+    return buildSessionRefMap(this.deps.store.listSessionProviderRefs(this.deps.providerName));
   }
 
   /**
@@ -117,6 +211,13 @@ export class SpriteReconciler {
    * and never changes the reap outcome.
    */
   private async notifySettled(settlement: DeadSessionSettlement): Promise<void> {
+    this.recentReaps.unshift({
+      name: settlement.providerRef,
+      tenant_id: settlement.tenantId,
+      session_id: settlement.sessionId,
+      reaped_at: settlement.reapedAt,
+    });
+    if (this.recentReaps.length > RECENT_REAPS_CAP) this.recentReaps.length = RECENT_REAPS_CAP;
     if (!this.deps.onSettled) return;
     try {
       await this.deps.onSettled(settlement);
@@ -128,16 +229,61 @@ export class SpriteReconciler {
     }
   }
 
-  private async runReconcile(): Promise<{ reaped: number; candidates: number }> {
+  private async runReconcile(): Promise<ReconcileResult> {
+    // ENC-999 zombie sweep first, on the same tick and code path as the
+    // sprite sweep below. It runs even when no Sprites provider is
+    // armed: a zombie session needs a terminal event and metering
+    // settlement whether or not a sprite exists to destroy.
+    let zombieReaped = 0;
+    if (this.zombieEnabled) {
+      const listZombieCandidates = this.deps.listZombieCandidates!;
+      const reapZombie = this.deps.reapZombie!;
+      const zombieNow = this.deps.now();
+      let candidates: ZombieCandidate[] = [];
+      try {
+        candidates = await listZombieCandidates(zombieNow);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`[cac] sprite reconciler: zombie candidate listing failed: ${msg}\n`);
+      }
+      for (const candidate of candidates) {
+        try {
+          const reaped = await reapZombie(candidate.tenantId, candidate.sessionId, zombieNow);
+          if (!reaped) continue;
+          zombieReaped += 1;
+          this.zombieReapedTotal += 1;
+          this.recentZombieReaps.unshift({
+            tenant_id: candidate.tenantId,
+            session_id: candidate.sessionId,
+            sprite_name: reaped.destroyedRef,
+            age_ms: reaped.ageMs,
+            reaped_at: new Date(zombieNow).toISOString(),
+          });
+          if (this.recentZombieReaps.length > RECENT_REAPS_CAP) {
+            this.recentZombieReaps.length = RECENT_REAPS_CAP;
+          }
+          const ageHours = Math.round(reaped.ageMs / (60 * 60 * 1000));
+          process.stderr.write(
+            `[cac] sprite reconciler: reaped zombie session ${candidate.sessionId} (tenant ${candidate.tenantId}, age ${ageHours}h, sprite ${reaped.destroyedRef ?? "none"})\n`,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          process.stderr.write(
+            `[cac] sprite reconciler: zombie reap failed for session ${candidate.sessionId} (tenant ${candidate.tenantId}): ${msg}\n`,
+          );
+        }
+      }
+    }
+
     const provider = this.armedProvider();
-    if (!provider) return { reaped: 0, candidates: this.firstSeen.size };
+    if (!provider) return { reaped: 0, candidates: this.firstSeen.size, zombieReaped };
     let sprites;
     try {
       sprites = await provider.listSessionVms();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`[cac] sprite reconciler: failed to list sprites: ${msg}\n`);
-      return { reaped: 0, candidates: this.firstSeen.size };
+      return { reaped: 0, candidates: this.firstSeen.size, zombieReaped };
     }
 
     const now = this.deps.now();
@@ -230,6 +376,6 @@ export class SpriteReconciler {
     for (const name of [...this.firstSeen.keys()]) {
       if (!listed.has(name)) this.firstSeen.delete(name);
     }
-    return { reaped, candidates: this.firstSeen.size };
+    return { reaped, candidates: this.firstSeen.size, zombieReaped };
   }
 }

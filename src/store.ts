@@ -13,6 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  ADMIN_AUDIT_SESSION_ID,
   isEventType,
   type EnvironmentState,
   type EnvScriptVersion,
@@ -27,8 +28,10 @@ import {
 } from "./types.js";
 import type { MeteringRecord } from "./metering.js";
 import { FoldCache, applySessionEvent, materializeSession, type SessionFoldAcc } from "./fold-cache.js";
+import { normalizeSessionTitle } from "./session-title.js";
 
 export { normalizeTodo } from "./fold-cache.js";
+export { normalizeSessionTitle } from "./session-title.js";
 
 export interface McpTokenSummary {
   id: string;
@@ -77,6 +80,17 @@ export interface EventStoreOptions extends StorageBudgetOptions {}
  * spelling of unlimited (config's parsePositiveBytes rejects it too),
  * so a programmatic 0 cannot silently mean something different here.
  */
+/**
+ * The runtime "positive integer or null" rule for the per-tenant event
+ * budget (ENC-1005), owned here where the field lives: the store
+ * setter throws on a violation, the daemon setter validates through
+ * this predicate before its audit append, and the admin route maps a
+ * violation to its 400 response.
+ */
+export function isValidTenantEventBudgetBytes(bytes: unknown): boolean {
+  return bytes === null || (typeof bytes === "number" && Number.isInteger(bytes) && bytes >= 1);
+}
+
 function normalizeBudgetOption(value: number | undefined, name: string): number | null {
   if (value === undefined) return null;
   if (!Number.isInteger(value) || value < 1) {
@@ -84,6 +98,7 @@ function normalizeBudgetOption(value: number | undefined, name: string): number 
   }
   return value;
 }
+
 
 export interface StorageStats {
   tenants: { tenantId: string; events: number; payloadBytes: number }[];
@@ -95,7 +110,7 @@ export class EventStore {
   private db: DatabaseSync;
   private appendListeners = new Set<(ev: SessionEvent) => void>();
   private readonly dbPath: string;
-  private readonly tenantEventBudgetBytes: number | null;
+  private tenantEventBudgetBytes: number | null;
   private readonly maxEventBytes: number | null;
   private foldCache = new FoldCache();
   private usageByTenant = new Map<string, { events: number; bytes: number }>();
@@ -112,6 +127,14 @@ export class EventStore {
     return () => this.appendListeners.delete(fn);
   }
 
+  /** Add a sessions column when missing, re-reading PRAGMA table_info per column. */
+  private ensureSessionColumn(name: string, ddl: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(sessions)`).all() as unknown as { name: string }[];
+    if (!cols.some((c) => c.name === name)) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN ${ddl}`);
+    }
+  }
+
   constructor(path: string, opts: EventStoreOptions = {}) {
     this.dbPath = path;
     this.tenantEventBudgetBytes = normalizeBudgetOption(opts.tenantEventBudgetBytes, "tenantEventBudgetBytes");
@@ -126,6 +149,7 @@ export class EventStore {
         provider    TEXT NOT NULL,
         checkpoint_ref TEXT,
         setup_script   TEXT,
+        repo        TEXT,
         created_at  TEXT NOT NULL,
         PRIMARY KEY (tenant_id, name)
       );
@@ -138,6 +162,8 @@ export class EventStore {
         provider_ref TEXT,
         workdir     TEXT,
         kind        TEXT NOT NULL DEFAULT 'run',
+        title       TEXT,
+        diff_base   TEXT,
         created_at  TEXT NOT NULL,
         PRIMARY KEY (tenant_id, session_id)
       );
@@ -211,10 +237,23 @@ export class EventStore {
     this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_tokens_digest ON mcp_tokens (digest);`);
     // Migration for stores created before Phase 3: sessions gain a kind
     // column ('run' | 'setup'). Fresh databases already have it above.
-    const cols = this.db.prepare(`PRAGMA table_info(sessions)`).all() as unknown as { name: string }[];
-    if (!cols.some((c) => c.name === "kind")) {
-      this.db.exec(`ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'run'`);
+    this.ensureSessionColumn("kind", `kind TEXT NOT NULL DEFAULT 'run'`);
+    // Migration for stores created before ENC-1011: sessions gain a
+    // nullable title column (the agent-supplied plain-language name).
+    // Existing rows stay NULL (unnamed); there is no backfill. Fresh
+    // databases already have the column above.
+    this.ensureSessionColumn("title", `title TEXT`);
+    // Migration for stores created before ENC-1013: environments gain a
+    // nullable repo column (the bound GitHub slug; null = unbound and
+    // behavior unchanged), and sessions gain a nullable diff_base
+    // column (the baseline HEAD captured at session start for
+    // settle-time diff capture). Existing rows stay NULL; fresh
+    // databases already have both columns above.
+    const envCols = this.db.prepare(`PRAGMA table_info(environments)`).all() as unknown as { name: string }[];
+    if (!envCols.some((c) => c.name === "repo")) {
+      this.db.exec(`ALTER TABLE environments ADD COLUMN repo TEXT`);
     }
+    this.ensureSessionColumn("diff_base", `diff_base TEXT`);
     // Seed usage counters now, at construction/boot — after the DDL
     // above guarantees the events table exists, and before the daemon
     // serves requests or appends — so the one-time grouped scan never
@@ -247,32 +286,39 @@ export class EventStore {
     provider: string,
     checkpointRef: string | null = null,
     setupScript: string | null = null,
+    repo: string | null = null,
   ): void {
-    // Registry-seeded fold fields (provider/checkpoint_ref/created_at) can
+    // Registry-seeded fold fields (provider/checkpoint_ref/repo/created_at) can
     // move here without any event; writeEnvironment also drops the
-    // memoized env fold (ENC-812).
+    // memoized env fold (ENC-812). ON CONFLICT DO NOTHING keeps the
+    // first row (and its repo binding) when a setup pass restarts.
     this.writeEnvironment(tenantId, name, () =>
       this.db
         .prepare(
-          `INSERT INTO environments (tenant_id, name, provider, checkpoint_ref, setup_script, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)
+          `INSERT INTO environments (tenant_id, name, provider, checkpoint_ref, setup_script, repo, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (tenant_id, name) DO NOTHING`,
         )
-        .run(tenantId, name, provider, checkpointRef, setupScript, new Date().toISOString()),
+        .run(tenantId, name, provider, checkpointRef, setupScript, repo, new Date().toISOString()),
     );
   }
 
-  getEnvironment(tenantId: string, name: string): { name: string; provider: string; checkpoint_ref: string | null } | null {
+  getEnvironment(
+    tenantId: string,
+    name: string,
+  ): { name: string; provider: string; checkpoint_ref: string | null; repo: string | null } | null {
     const row = this.db
-      .prepare(`SELECT name, provider, checkpoint_ref FROM environments WHERE tenant_id = ? AND name = ?`)
-      .get(tenantId, name) as { name: string; provider: string; checkpoint_ref: string | null } | undefined;
+      .prepare(`SELECT name, provider, checkpoint_ref, repo FROM environments WHERE tenant_id = ? AND name = ?`)
+      .get(tenantId, name) as { name: string; provider: string; checkpoint_ref: string | null; repo: string | null } | undefined;
     return row ?? null;
   }
 
-  listEnvironments(tenantId: string): { name: string; provider: string; checkpoint_ref: string | null; created_at: string }[] {
+  listEnvironments(
+    tenantId: string,
+  ): { name: string; provider: string; checkpoint_ref: string | null; repo: string | null; created_at: string }[] {
     return this.db
-      .prepare(`SELECT name, provider, checkpoint_ref, created_at FROM environments WHERE tenant_id = ? ORDER BY created_at`)
-      .all(tenantId) as unknown as { name: string; provider: string; checkpoint_ref: string | null; created_at: string }[];
+      .prepare(`SELECT name, provider, checkpoint_ref, repo, created_at FROM environments WHERE tenant_id = ? ORDER BY created_at`)
+      .all(tenantId) as unknown as { name: string; provider: string; checkpoint_ref: string | null; repo: string | null; created_at: string }[];
   }
 
   /** Registry metadata update on publish (the state machine itself is folded from events). */
@@ -302,11 +348,14 @@ export class EventStore {
     provider_ref: string | null;
     workdir: string | null;
     kind?: "run" | "setup";
-  }): void {
+    /** Agent-supplied plain-language name (ENC-1011); normalized here, null when unnamed. */
+    title?: string | null;
+  }): string | null {
+    const title = normalizeSessionTitle(row.title);
     this.db
       .prepare(
-        `INSERT INTO sessions (tenant_id, session_id, environment, project, provider, provider_ref, workdir, kind, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO sessions (tenant_id, session_id, environment, project, provider, provider_ref, workdir, kind, title, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         row.tenant_id,
@@ -317,8 +366,10 @@ export class EventStore {
         row.provider_ref,
         row.workdir,
         row.kind ?? "run",
+        title,
         new Date().toISOString(),
       );
+    return title;
   }
 
   sessionExists(tenantId: string, sessionId: string): boolean {
@@ -337,11 +388,16 @@ export class EventStore {
     project: string | null;
     kind: SessionKind;
     provider: string;
+    provider_ref: string | null;
+    workdir: string | null;
+    title: string | null;
+    /** Baseline HEAD for settle-time diff capture (ENC-1013); null when none was captured. */
+    diff_base: string | null;
     created_at: string;
   } | null {
     const row = this.db
       .prepare(
-        `SELECT session_id, environment, project, kind, provider, created_at FROM sessions WHERE tenant_id = ? AND session_id = ?`,
+        `SELECT session_id, environment, project, kind, provider, provider_ref, workdir, title, diff_base, created_at FROM sessions WHERE tenant_id = ? AND session_id = ?`,
       )
       .get(tenantId, sessionId) as
       | {
@@ -350,6 +406,10 @@ export class EventStore {
           project: string | null;
           kind: string;
           provider: string;
+          provider_ref: string | null;
+          workdir: string | null;
+          title: string | null;
+          diff_base: string | null;
           created_at: string;
         }
       | undefined;
@@ -360,8 +420,24 @@ export class EventStore {
       project: row.project,
       kind: row.kind === "setup" ? "setup" : "run",
       provider: row.provider,
+      provider_ref: row.provider_ref ?? null,
+      workdir: row.workdir ?? null,
+      title: row.title ?? null,
+      diff_base: row.diff_base ?? null,
       created_at: row.created_at,
     };
+  }
+
+  /**
+   * Record the settle-capture baseline HEAD for one run session
+   * (ENC-1013). Registry metadata like title: written once after the
+   * bootstrap clone, read directly by capture (never folded), so a
+   * daemon restart between baseline and settle loses nothing.
+   */
+  setSessionDiffBase(tenantId: string, sessionId: string, diffBase: string): void {
+    this.db
+      .prepare(`UPDATE sessions SET diff_base = ? WHERE tenant_id = ? AND session_id = ?`)
+      .run(diffBase, tenantId, sessionId);
   }
 
   // ---- metering records (ENC-810) ----
@@ -580,6 +656,29 @@ export class EventStore {
    * per-tenant housekeeping (the publish sweep) covers them all. Tenant ids
    * only; no row data.
    */
+  /** Current per-tenant event budget in bytes, or null when unlimited. */
+  getTenantEventBudgetBytes(): number | null {
+    return this.tenantEventBudgetBytes;
+  }
+
+  /**
+   * Set the per-tenant event budget at runtime: applies immediately to
+   * new appends and stays in memory only, so a restart falls back to
+   * the boot source (cac.json / env). Null clears the cap. Anything
+   * else must be a positive integer byte count.
+   */
+  setTenantEventBudgetBytes(bytes: number | null): number | null {
+    if (bytes === null) {
+      this.tenantEventBudgetBytes = null;
+      return null;
+    }
+    if (!isValidTenantEventBudgetBytes(bytes)) {
+      throw new Error("tenant event budget bytes must be a positive integer or null");
+    }
+    this.tenantEventBudgetBytes = bytes;
+    return bytes;
+  }
+
   listTenants(): string[] {
     const rows = this.db
       .prepare(
@@ -793,17 +892,18 @@ export class EventStore {
 
     const checked = this.checkGrowthBudget(ev);
     if (checked === "duplicate") return "duplicate";
-    const { payloadJson, payloadBytes, usage } = checked;
+    const { payloadJson, payloadBytes } = checked;
 
-    const res = this.db
-      .prepare(
-        `INSERT INTO events (tenant_id, session_id, seq, type, ts, payload) VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (tenant_id, session_id, seq) DO NOTHING`,
-      )
-      .run(ev.tenant_id, ev.session_id, ev.seq, ev.type, ev.ts, payloadJson);
-    if (Number(res.changes) !== 1) return "duplicate";
-    usage.bytes += payloadBytes;
-    usage.events += 1;
+    const inserted = this.insertEventRow({
+      tenantId: ev.tenant_id,
+      sessionId: ev.session_id,
+      seq: ev.seq,
+      type: ev.type,
+      ts: ev.ts,
+      payloadJson,
+      payloadBytes,
+    });
+    if (!inserted) return "duplicate";
     // Fold caches move before listeners fire, so a fold-on-append reader
     // (the wake engine) already sees this event's state (ENC-812).
     this.foldCache.noteAppendedEvent(ev);
@@ -815,6 +915,99 @@ export class EventStore {
       }
     }
     return "appended";
+  }
+
+  /**
+   * Durably append one operator audit event (ENC-1005) to the audit
+   * stream and return the persisted event. No schema change and no
+   * sessions-table row: the well-known ADMIN_AUDIT_SESSION_ID is used
+   * only as the events.session_id stream key under the operator
+   * tenant, so the stream is excluded from session listings BY
+   * CONSTRUCTION (listSessions/listSessionStates enumerate the
+   * sessions table, and foldSessionState returns null without a row).
+   * Seq is lastSeq(audit key) + 1, assigned synchronously (the store
+   * is single-process), matching appendEvent's per-stream sequencing.
+   *
+   * Deliberate divergences from appendEvent: the sessionExists check
+   * is skipped (there is no row by design; a real registered session
+   * under the reserved id is refused instead of co-mingled), the
+   * tenant budget does not reject the append (auditing a budget clear
+   * must succeed while over budget; the per-event cap still applies)
+   * but payload bytes/events still count in the tenant usage counter,
+   * and neither fold caches nor append listeners are notified (the
+   * audit stream has no fold and is not a session stream for SSE or
+   * wake consumers; applySessionEvent would ignore the type anyway).
+   */
+  appendAuditEvent(tenantId: string, payload: Record<string, unknown>): SessionEvent {
+    if (typeof tenantId !== "string" || tenantId.length === 0)
+      throw new EventValidationError("audit tenant_id missing");
+    if (payload === null || typeof payload !== "object" || Array.isArray(payload))
+      throw new EventValidationError("audit payload must be an object");
+    if (this.sessionExists(tenantId, ADMIN_AUDIT_SESSION_ID))
+      throw new EventValidationError(
+        `session id ${ADMIN_AUDIT_SESSION_ID} is registered as a real session for tenant ${tenantId}; refusing to co-mingle the admin audit stream`,
+      );
+    const payloadJson = JSON.stringify(payload);
+    const payloadBytes = Buffer.byteLength(payloadJson, "utf8");
+    if (this.maxEventBytes !== null && payloadBytes > this.maxEventBytes) {
+      throw new EventBudgetExceededError(
+        `audit payload exceeds maxEventBytes for tenant ${tenantId}: ${payloadBytes} > ${this.maxEventBytes} bytes`,
+      );
+    }
+    const seq = this.lastSeq(tenantId, ADMIN_AUDIT_SESSION_ID) + 1;
+    const ts = new Date().toISOString();
+    const inserted = this.insertEventRow({
+      tenantId,
+      sessionId: ADMIN_AUDIT_SESSION_ID,
+      seq,
+      type: "admin.audit",
+      ts,
+      payloadJson,
+      payloadBytes,
+    });
+    if (!inserted) {
+      // Unreachable with synchronous seq assignment on a single-process
+      // store; surfaced loudly rather than silently dropping the audit.
+      throw new Error(`admin audit append conflict for tenant ${tenantId} at seq ${seq}`);
+    }
+    return {
+      tenant_id: tenantId,
+      session_id: ADMIN_AUDIT_SESSION_ID,
+      seq,
+      type: "admin.audit",
+      ts,
+      payload,
+    };
+  }
+
+  /**
+   * Insert one event row and count it in the tenant usage counter.
+   * Shared insert mechanics for appendEvent and appendAuditEvent: the
+   * ON CONFLICT DO NOTHING statement, the changes check, and the
+   * usage increment. Returns false when the row already existed (a
+   * redelivery); callers keep their own validation, budget, and
+   * notification behavior around it.
+   */
+  private insertEventRow(args: {
+    tenantId: string;
+    sessionId: string;
+    seq: number;
+    type: string;
+    ts: string;
+    payloadJson: string;
+    payloadBytes: number;
+  }): boolean {
+    const res = this.db
+      .prepare(
+        `INSERT INTO events (tenant_id, session_id, seq, type, ts, payload) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (tenant_id, session_id, seq) DO NOTHING`,
+      )
+      .run(args.tenantId, args.sessionId, args.seq, args.type, args.ts, args.payloadJson);
+    if (Number(res.changes) !== 1) return false;
+    const usage = this.tenantUsage(args.tenantId);
+    usage.bytes += args.payloadBytes;
+    usage.events += 1;
+    return true;
   }
 
   /**
@@ -839,7 +1032,12 @@ export class EventStore {
     const payloadJson = JSON.stringify(ev.payload);
     const payloadBytes = Buffer.byteLength(payloadJson, "utf8");
     const budget = this.tenantEventBudgetBytes;
-    const exempt = ev.type === "session.archived" || ev.type === "session.unarchived";
+    // admin.audit is exempt from tenant-budget rejection for the same
+    // reason as archive/unarchive: the audit record of clearing an
+    // over-budget tenant's budget must itself be writable. (The
+    // dedicated audit append below bypasses this check entirely and
+    // only honors the per-event cap; bytes are still counted.)
+    const exempt = ev.type === "session.archived" || ev.type === "session.unarchived" || ev.type === "admin.audit";
     const usage = this.tenantUsage(ev.tenant_id);
     const overBudget = budget !== null && !exempt && usage.bytes + payloadBytes > budget;
     const overPerEvent = this.maxEventBytes !== null && payloadBytes > this.maxEventBytes;
@@ -980,6 +1178,14 @@ export class EventStore {
     return Number(row.n);
   }
 
+  /** Whether any persisted event of one type exists for a session, without loading the log. */
+  hasEventType(tenantId: string, sessionId: string, type: string): boolean {
+    const row = this.db
+      .prepare(`SELECT 1 AS present FROM events WHERE tenant_id = ? AND session_id = ? AND type = ? LIMIT 1`)
+      .get(tenantId, sessionId, type) as { present: number } | undefined;
+    return row !== undefined;
+  }
+
   /**
    * Derive current session state by folding the append-only log in seq
    * order. The accumulator is cached in memory and updated incrementally
@@ -994,8 +1200,8 @@ export class EventStore {
     }
     if (!this.sessionExists(tenantId, sessionId)) return null;
     const reg = this.db
-      .prepare(`SELECT environment, project, provider, created_at, kind FROM sessions WHERE tenant_id = ? AND session_id = ?`)
-      .get(tenantId, sessionId) as { environment: string | null; project: string | null; provider: string; created_at: string; kind: string };
+      .prepare(`SELECT environment, project, provider, title, created_at, kind FROM sessions WHERE tenant_id = ? AND session_id = ?`)
+      .get(tenantId, sessionId) as { environment: string | null; project: string | null; provider: string; title: string | null; created_at: string; kind: string };
 
     const state: SessionState = {
       tenant_id: tenantId,
@@ -1005,6 +1211,11 @@ export class EventStore {
       environment: reg.environment,
       project: reg.project,
       provider: reg.provider,
+      // environment, project, provider, and title are registry-seeded
+      // from the sessions row, never folded from events.
+      // The fold cache stores this accumulator, so cached folds carry
+      // the title too; it never changes after creation.
+      title: reg.title ?? null,
       created_at: reg.created_at,
       last_activity_at: null,
       todos: [],
@@ -1015,6 +1226,9 @@ export class EventStore {
       waiting: null,
       completion: null,
       failure: null,
+      // Settle-time diff capture (ENC-1013) folds from the
+      // session.diff_captured event; null until one lands.
+      diff: null,
       archived: false,
       archived_at: null,
       last_seq: 0,
@@ -1103,15 +1317,51 @@ export class EventStore {
     };
   }
 
-  /** Wake records for the tenant, oldest first; optionally only undelivered ones. */
-  listWakeRecords(tenantId: string, opts: { undeliveredOnly?: boolean } = {}): WakeRecord[] {
+  /** Count wake records for the tenant, optionally filtered by delivery state. */
+  countWakeRecords(
+    tenantId: string,
+    opts: { undeliveredOnly?: boolean; deliveredOnly?: boolean } = {},
+  ): number {
+    const where = opts.undeliveredOnly
+      ? "AND delivered = 0"
+      : opts.deliveredOnly
+        ? "AND delivered = 1"
+        : "";
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS n FROM wake_records WHERE tenant_id = ? ${where}`)
+      .get(tenantId) as { n: number | bigint } | undefined;
+    return row ? Number(row.n) : 0;
+  }
+
+  /**
+   * Wake records for the tenant, oldest first by default; optionally only
+   * undelivered (or only delivered) ones, newest first, and paged with
+   * limit/offset (ENC-1010). Unpaged callers keep the legacy full list.
+   */
+  listWakeRecords(
+    tenantId: string,
+    opts: {
+      undeliveredOnly?: boolean;
+      deliveredOnly?: boolean;
+      limit?: number;
+      offset?: number;
+      order?: "asc" | "desc";
+    } = {},
+  ): WakeRecord[] {
+    const where = opts.undeliveredOnly
+      ? "AND delivered = 0"
+      : opts.deliveredOnly
+        ? "AND delivered = 1"
+        : "";
+    const order = opts.order === "desc" ? "DESC" : "ASC";
+    const paged = typeof opts.limit === "number";
     const rows = this.db
       .prepare(
         `SELECT id, session_id, condition, event_seq, detail, created_at, delivered, delivered_at
-         FROM wake_records WHERE tenant_id = ? ${opts.undeliveredOnly ? "AND delivered = 0" : ""}
-         ORDER BY id ASC`,
+         FROM wake_records WHERE tenant_id = ? ${where}
+         ORDER BY id ${order}${paged ? " LIMIT ? OFFSET ?" : ""}`,
       )
-      .all(tenantId) as unknown as {
+      .all(...(paged ? [tenantId, opts.limit as number, opts.offset ?? 0] : [tenantId])) as unknown as {
       id: number;
       session_id: string;
       condition: string;
@@ -1191,8 +1441,8 @@ export class EventStore {
       return structuredClone(hit);
     }
     const reg = this.db
-      .prepare(`SELECT provider, checkpoint_ref, created_at FROM environments WHERE tenant_id = ? AND name = ?`)
-      .get(tenantId, name) as { provider: string; checkpoint_ref: string | null; created_at: string } | undefined;
+      .prepare(`SELECT provider, checkpoint_ref, repo, created_at FROM environments WHERE tenant_id = ? AND name = ?`)
+      .get(tenantId, name) as { provider: string; checkpoint_ref: string | null; repo: string | null; created_at: string } | undefined;
     if (!reg) return null;
 
     const state: EnvironmentState = {
@@ -1224,6 +1474,9 @@ export class EventStore {
       curated: false,
       display_name: null,
       owner_tenant_id: tenantId,
+      // Bound GitHub slug (ENC-1013), registry-seeded like provider:
+      // null for unbound environments, existing rows included.
+      repo: reg.repo ?? null,
       archived: false,
       archived_at: null,
       created_at: reg.created_at,

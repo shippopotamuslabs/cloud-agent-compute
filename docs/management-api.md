@@ -86,11 +86,18 @@ tokens only.
 
 - An unknown `GET /api/*` path answers 404. An unmatched non-GET
   `/api/*` path answers 405.
-- Pagination in v1: list endpoints return the complete list in
-  creation order. There are no cursor, limit, or offset parameters in
-  version 1, and clients must read the whole list. The store supplies
-  the order: sessions and environments in creation order, tokens in
-  creation order.
+- Pagination in v1 (ENC-1010): the unpaged form remains the default.
+  List endpoints called without paging parameters return the complete
+  list in creation order, as before, and clients must read the whole
+  list. Two lists also accept opt-in paging parameters and answer an
+  envelope instead of a bare array: `GET /api/sessions` (limit,
+  offset, status, environment, kind, archived, q, sort) and
+  `GET /api/wake` (scope, limit, offset). Page size defaults to 50
+  and caps at 200 (limit must be an integer from 1 to 200; offset a
+  non-negative integer). Invalid paging values answer 400 with a
+  plain `{"error": "..."}` message. Every other list stays unpaged
+  in version 1. The store supplies the unpaged order: sessions and
+  environments in creation order, tokens in creation order.
 - Field naming mirrors the domain folds. Session and environment
   payloads use snake_case keys (`session_id`, `script_sha256`,
   `todo_progress`). Account and MCP token surfaces use camelCase
@@ -228,14 +235,50 @@ order. Each element is a session summary: `session_id`, `kind`,
 `status`, `live`, `archived`, `archived_at`, `environment`,
 `project`, `provider`, `created_at`, `last_activity_at`,
 `event_count`, `waiting_question`, `todo_progress` (`{done, total}`),
-`last_error`, and `completion_summary`. Errors: 401.
+`last_error`, `completion_summary`, and `title` (the agent-supplied
+plain-language session name, or null when the session is unnamed).
+Errors: 401.
+
+Paged form (ENC-1010, additive): passing any of `limit`, `offset`,
+`status`, `environment`, `kind`, `archived`, `q`, or `sort` answers
+an envelope instead of the bare array:
+`{"sessions": [...], "total": <filtered count>, "limit": <n>,
+"offset": <n>, "session_total": <all sessions>, "running_total":
+<raw running count>, "archivable_total": <count>, "facets":
+{"status": {"active": n, "waiting": n, "done": n, "failed": n,
+"stopped": n}, "environments": {"<name>": n}, "archived": n}}`.
+`sessions` elements keep the summary shape above. Parameters:
+`limit` (integer 1 to 200, default 50; `offset` alone keeps the
+default), `offset` (integer >= 0, default 0), `status` (comma list
+of category ids `active`, `waiting`, `done`, `failed`, `stopped`;
+absent means all five, empty means none), `environment` (comma list
+of names), `kind` (`run`, `setup`, or `all`), `archived` (`include`
+or `exclude`, default `exclude`), `q` (search text over project,
+environment, provider, session id, waiting question, last error,
+and completion summary), and `sort` (`activity-desc` default,
+`activity-asc`, `project-asc`, or `project-desc`). `total` counts
+the filtered set before slicing; `session_total`,
+`running_total`, `archivable_total`, and `facets` cover the full
+unfiltered set on every page. `running_total` counts the raw
+`running` status. `archivable_total` counts sessions eligible for
+Archive finished: not archived, no live handle, and a finished
+status (`done`, `failed`, or `stopped`). Status facets exclude
+archived sessions, whose count rides in `facets.archived`;
+environment facets count every session, archived included. Errors:
+401; 400 for a limit outside 1 to 200 or non-integer, a negative or
+non-integer offset, an unknown status category, a kind outside
+`run`/`setup`/`all`, an archived value outside
+`include`/`exclude`, or an unknown sort (plain `{"error": "..."}`
+messages).
 
 #### GET /api/sessions/:id
 
 200 with the full folded session state (all summary fields in their
 state form, plus `todos`, `messages`, `tool_calls`, `processes`,
-`intent_notes`, `waiting`, `completion`, `failure`, `last_seq`) and a
-`live` flag. Errors: 401; 404 `{"error": "unknown session"}` for an
+`intent_notes`, `waiting`, `completion`, `failure`, `diff`, `last_seq`)
+and a `live` flag. `diff` is null until settle-time capture lands for
+a repository-bound session, then `{base, diff, truncated}`; the list
+summary never carries diff text. Errors: 401; 404 `{"error": "unknown session"}` for an
 unknown id or another tenant's session, byte-identical either way.
 
 #### GET /api/sessions/:id/events
@@ -266,6 +309,17 @@ Restores an archived session. No request body is required. 201 with
 Errors: 401; 404 unknown or another tenant's session; 409 when the
 session holds the conflicting archived state.
 
+#### POST /api/sessions/archive-finished
+
+Archives every finished, unarchived session of the caller in one
+call (ENC-1010). No request body is required. Eligibility matches
+the single-session archive action in bulk: not archived, no live
+handle, and a finished status (`done`, `failed`, or `stopped`);
+each archived session appends its own `session.archived` event
+through the same path. 201 with
+`{"ok": true, "archived": <n>}`. A second call right after answers
+`{"ok": true, "archived": 0}`. Errors: 401.
+
 #### POST /api/sessions/:id/notes
 
 Appends an intent note to the session log. Body:
@@ -282,8 +336,22 @@ Appends an intent note to the session log. Body:
 order. Each element is the full folded environment state plus
 `session_count`, `live_session_count`, and `setup_session_live`.
 Environment state carries the additive fields `curated` (boolean),
-`display_name` (string or null), and `owner_tenant_id` (string).
+`display_name` (string or null), `owner_tenant_id` (string), and
+`repo` (string or null: the GitHub slug bound at creation, cloned
+into sessions of this environment; null when unbound).
 Errors: 401.
+
+#### POST /api/environments
+
+Starts a setup session for a named environment. Body:
+`{"environment": "...", "provider"?: "...", "repo"?: "owner/name"}`.
+`repo` binds one GitHub repository at creation: a connected GitHub
+App installation is required first (Account page GitHub section),
+and the slug must be accessible with that installation. 201 with
+`{"ok": true, "session_id": "...", "environment": "...", "provider":
+"...", "repo": <string|null>}`. Errors: 401; 400 for a malformed
+slug, a missing GitHub connection, an inaccessible repository, or
+another creation refusal (message verbatim).
 
 #### GET /api/environments/:name
 
@@ -460,6 +528,32 @@ bound secret still delivers; a failed mint (for example a revoked
 installation) degrades the same way on both the tenant and operator
 paths.
 
+### Wake feed (machine endpoint)
+
+`GET /api/wake` is the hook feed, unlocked by the wake token (or the
+operator credential), never by a tenant Firebase token. Without
+paging parameters it answers the legacy bare array of undelivered
+wake records, oldest first, unchanged for the hook CLI. Passing
+`scope`, `limit`, or `offset` answers a paged envelope (ENC-1010):
+`{"records": [...], "total": <scope count>, "pending_total": <n>,
+"delivered_total": <n>, "limit": <n>, "offset": <n>, "scope":
+"<scope>"}`. Parameters: `scope` (`pending`, `delivered`, or
+`all`; a limit without a scope defaults to `pending`), `limit`
+(integer 1 to 200, default 50), and `offset` (integer >= 0, default
+0). Ordering: `pending` keeps the legacy hook order (id ascending);
+`delivered` is newest first (id descending); `all` reads the
+pending group first (id descending inside the group), then the
+delivered group (id descending), so a page crossing the group
+boundary fills from the head of the delivered group. `total` counts
+the requested scope; `pending_total` and `delivered_total` count
+their groups either way. Records keep the wake record shape (`id`,
+`tenant_id`, `session_id`, `condition`, `event_seq`, `detail`,
+`created_at`, `delivered`, `delivered_at`). Errors: 401; 400 for a
+scope outside `pending`/`delivered`/`all`, a limit outside 1 to 200
+or non-integer, or a negative or non-integer offset (plain
+`{"error": "..."}` messages). `POST /api/wake/:id/delivered` is
+unchanged.
+
 ### Live updates
 
 #### GET /api/events
@@ -473,6 +567,40 @@ comments keep the stream warm. Errors: 401; 503
 `{"error": "too many event streams"}` at the stream limit. Polling
 the GET endpoints above is equally supported; clients pick either
 pattern.
+
+### Operator reconciler status
+
+#### GET /api/admin/reconciler
+
+Operator-only (a tenant caller receives the standard 404 body). This
+surface sits outside the v1 client contract above; its shape is
+recorded here and in `docs/management-api.examples.json` because the
+contract test holds it. Answers 200:
+
+```json
+{
+  "last_run_at": "2026-01-01T00:00:00.000Z",
+  "last_reaped": 0,
+  "inflight": false,
+  "candidates": 0,
+  "recent_reaps": [],
+  "zombie_sessions_reaped": 0,
+  "recent_zombie_reaps": []
+}
+```
+
+`last_run_at` is the last tick time (or null before the first tick),
+`last_reaped` counts sprites reaped by that tick, `inflight` reports
+a running tick, and `candidates` counts sprites inside their grace
+window. `recent_reaps` lists recent sprite reaps, newest first, as
+`{"name", "tenant_id", "session_id", "reaped_at"}` entries capped at
+50. `zombie_sessions_reaped` is the lifetime count of zombie sessions
+reaped by the same reconciler (ENC-999), and `recent_zombie_reaps`
+lists recent zombie reaps, newest first and capped at 50, as
+`{"tenant_id", "session_id", "sprite_name", "age_ms", "reaped_at"}`
+entries (`sprite_name` is null when the session had no sprite to
+destroy). The Admin page renders the zombie fields only when present,
+so a daemon predating this deploy shows the panel unchanged.
 
 ## Worked boundary cases
 

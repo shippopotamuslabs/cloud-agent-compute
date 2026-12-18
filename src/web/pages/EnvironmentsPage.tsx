@@ -5,11 +5,13 @@ import {
   environmentDisplayName,
   filterEnvironments,
   formatDuration,
+  isCuratedDefaultEnvironment,
+  partitionEnvironmentsByCurated,
 } from "../../dashboard-format.js";
 import { api } from "../api.js";
 import {
   EnvManagementControls,
-  EnvScripts,
+  EnvPublishStepper,
   EnvStatusBanners,
 } from "../components/EnvCardParts.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
@@ -45,6 +47,11 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
   const [loadError, setLoadError] = useState<string | null>(null);
   const [filter, setFilter] = useState<EnvFilterState>(DEFAULT_ENV_FILTER);
   const [archiveTarget, setArchiveTarget] = useState<string | null>(null);
+  const [newEnvName, setNewEnvName] = useState("");
+  const [newEnvProvider, setNewEnvProvider] = useState("");
+  const [newEnvRepo, setNewEnvRepo] = useState("");
+  const [createBusy, setCreateBusy] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
   const reqSeqRef = useRef(0);
 
   useEffect(() => {
@@ -72,6 +79,12 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
 
   const counts = useMemo(() => computeEnvironmentCounts(envs || []), [envs]);
   const filtered = useMemo(() => filterEnvironments(envs || [], filter), [envs, filter]);
+  // ENC-1003: chips/search filter first, then partition into Curated
+  // defaults (ENC-806 slugs) and Your environments.
+  const { curatedDefaults, yourEnvironments } = useMemo(
+    () => partitionEnvironmentsByCurated(filtered),
+    [filtered],
+  );
   const provOptions = useMemo(() => {
     const provs = new Set<string>();
     for (const x of envs || []) {
@@ -79,6 +92,87 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
     }
     return [["all", "All providers"], ...[...provs].map((p) => [p, p])] as Array<[string, string]>;
   }, [envs]);
+
+  // ENC-1003: list rows carry no script body; the script lives on the
+  // detail page (Details link, Show script toggle, Copy script there).
+  function renderEnvCard(env: EnvironmentView) {
+    const histLen = Array.isArray(env.script_history) ? env.script_history.length : 0;
+    const metaParts: string[] = [
+      env.provider || "",
+      env.repo || "",
+      env.version > 0 ? `v${env.version} published` : "unpublished",
+      env.script_revision ? `script rev ${env.script_revision} of ${histLen}` : "",
+    ];
+    if (typeof env.published_verification_duration_ms === "number") {
+      const vd = formatDuration(env.published_verification_duration_ms);
+      if (vd) metaParts.push(`verified in ${vd}`);
+    }
+    const envTs = env.updated_at || env.created_at;
+    const sessLabel =
+      typeof env.session_count === "number"
+        ? `${env.session_count}${env.session_count === 1 ? " session" : " sessions"}${
+            (env.live_session_count || 0) > 0 ? ` (${env.live_session_count} live)` : ""
+          }`
+        : null;
+    const hasMetaText = metaParts.some(Boolean);
+    return (
+      <div key={env.name} className="call env-card">
+        <div className="env-card-head">
+          <div className="env-card-title-block">
+            <div className="env-card-title">
+              <a className="env-card-name" href={`/environments/${encodeURIComponent(env.name)}`}>
+                {environmentDisplayName(env)}
+              </a>
+              <StatusBadge status={env.status} />
+              {isCuratedDefaultEnvironment(env) && <CuratedBadge />}
+              {env.archived && <span className="tag tag-archived">Archived</span>}
+            </div>
+            <div className="env-card-meta">
+              {metaParts.filter(Boolean).join(" · ")}
+              {envTs && hasMetaText ? " · " : null}
+              {envTs && (
+                <>
+                  {env.updated_at ? "updated " : "created "}
+                  <TimeDisplay iso={envTs} includeRelative />
+                </>
+              )}
+              {(sessLabel || env.setup_session_id) && (hasMetaText || envTs) ? " · " : null}
+              {sessLabel && (
+                <a className="env-meta-link" href={`/?env=${encodeURIComponent(env.name)}`}>
+                  {sessLabel}
+                </a>
+              )}
+              {sessLabel && env.setup_session_id ? " · " : null}
+              {env.setup_session_id && (
+                <a
+                  className="env-meta-link"
+                  href={`/sessions/${encodeURIComponent(env.setup_session_id)}`}
+                >
+                  {env.setup_session_live ? "Setup session (live)" : "Setup session"}
+                </a>
+              )}
+            </div>
+          </div>
+          <div className="env-card-actions">
+            <EnvManagementControls
+              env={env}
+              compact
+              onRequestArchiveConfirm={(name) => setArchiveTarget(name)}
+            />
+            <a
+              className="btn-ghost btn-sm env-details-link"
+              href={`/environments/${encodeURIComponent(env.name)}`}
+            >
+              Details
+              <span aria-hidden="true">→</span>
+            </a>
+          </div>
+        </div>
+        <EnvPublishStepper env={env} />
+        <EnvStatusBanners env={env} />
+      </div>
+    );
+  }
 
   if (loadError && envs === null) {
     return <p className="err">{`Load failed (${loadError}). Reload to try again.`}</p>;
@@ -88,7 +182,7 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
   }
 
   return (
-    <section>
+    <section className="env-page">
       <h2>Environments</h2>
       <div className="body">
         <div className="kpi-strip">
@@ -175,6 +269,69 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
           </button>
         </div>
 
+        <form
+          className="env-create-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setCreateError(null);
+            setCreateBusy(true);
+            const repo = newEnvRepo.trim();
+            void api("/api/environments", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                environment: newEnvName.trim(),
+                ...(newEnvProvider.trim() ? { provider: newEnvProvider.trim() } : {}),
+                ...(repo ? { repo } : {}),
+              }),
+            })
+              .then(() => {
+                setNewEnvName("");
+                setNewEnvProvider("");
+                setNewEnvRepo("");
+                showToast("Environment created. Its setup session is live.", "ok");
+                triggerRefresh();
+              })
+              .catch((err) => {
+                setCreateError(err instanceof Error ? err.message : String(err));
+              })
+              .finally(() => setCreateBusy(false));
+          }}
+        >
+          <label htmlFor="env-create-name">Environment name</label>
+          <input
+            id="env-create-name"
+            type="text"
+            value={newEnvName}
+            onChange={(e) => setNewEnvName(e.target.value)}
+            placeholder="my-environment"
+          />
+          <label htmlFor="env-create-provider">Provider</label>
+          <input
+            id="env-create-provider"
+            type="text"
+            value={newEnvProvider}
+            onChange={(e) => setNewEnvProvider(e.target.value)}
+            placeholder="Optional"
+          />
+          <label htmlFor="env-create-repo">Repository</label>
+          <input
+            id="env-create-repo"
+            type="text"
+            value={newEnvRepo}
+            onChange={(e) => setNewEnvRepo(e.target.value)}
+            placeholder="owner/name"
+          />
+          <p className="muted small">
+            Optional. Connect GitHub on the Account page first, then bind one repository like owner/name. Sessions clone it at
+            start.
+          </p>
+          <button type="submit" className="btn-ghost btn-sm" disabled={createBusy || !newEnvName.trim()}>
+            Create environment
+          </button>
+          {createError && <p className="err">{createError}</p>}
+        </form>
+
         <div>
           {archiveTarget && (
             <InlineConfirm
@@ -209,73 +366,20 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
               </button>
             </div>
           ) : (
-            filtered.map((env) => {
-              const histLen = Array.isArray(env.script_history) ? env.script_history.length : 0;
-              const metaParts: string[] = [
-                env.provider || "",
-                env.version > 0 ? `v${env.version} published` : "unpublished",
-                env.script_revision ? `script rev ${env.script_revision} of ${histLen}` : "",
-              ];
-              if (typeof env.published_verification_duration_ms === "number") {
-                const vd = formatDuration(env.published_verification_duration_ms);
-                if (vd) metaParts.push(`verified in ${vd}`);
-              }
-              const envTs = env.updated_at || env.created_at;
-              const sessLabel =
-                typeof env.session_count === "number"
-                  ? `${env.session_count}${env.session_count === 1 ? " session" : " sessions"}${
-                      (env.live_session_count || 0) > 0 ? ` (${env.live_session_count} live)` : ""
-                    }`
-                  : null;
-
-              return (
-                <div key={env.name} className="call env-card">
-                  <div className="env-card-head">
-                    <div className="env-card-title">
-                      <a className="tool" href={`/environments/${encodeURIComponent(env.name)}`}>
-                        {environmentDisplayName(env)}
-                      </a>
-                      <StatusBadge status={env.status} />
-                      {env.curated && <CuratedBadge />}
-                      {env.archived && <span className="tag tag-archived">Archived</span>}
-                      <span className="meta">
-                        {metaParts.filter(Boolean).join(" · ")}
-                        {envTs && (
-                          <>
-                            {env.updated_at ? " · updated " : " · created "}
-                            <TimeDisplay iso={envTs} includeRelative />
-                          </>
-                        )}
-                      </span>
-                    </div>
-                    <div className="env-actions">
-                      {sessLabel && (
-                        <a className="small" href={`/?env=${encodeURIComponent(env.name)}`}>
-                          {sessLabel}
-                        </a>
-                      )}
-                      {env.setup_session_id && (
-                        <a
-                          className="small"
-                          href={`/sessions/${encodeURIComponent(env.setup_session_id)}`}
-                        >
-                          {env.setup_session_live ? "Setup session (live)" : "Setup session"}
-                        </a>
-                      )}
-                      <a className="small" href={`/environments/${encodeURIComponent(env.name)}`}>
-                        Details
-                      </a>
-                    </div>
-                  </div>
-                  <EnvStatusBanners env={env} />
-                  <EnvScripts env={env} />
-                  <EnvManagementControls
-                    env={env}
-                    onRequestArchiveConfirm={(name) => setArchiveTarget(name)}
-                  />
-                </div>
-              );
-            })
+            <>
+              {curatedDefaults.length > 0 && (
+                <>
+                  <h3 className="env-section-heading">Curated defaults</h3>
+                  {curatedDefaults.map(renderEnvCard)}
+                </>
+              )}
+              {yourEnvironments.length > 0 && (
+                <>
+                  <h3 className="env-section-heading">Your environments</h3>
+                  {yourEnvironments.map(renderEnvCard)}
+                </>
+              )}
+            </>
           )}
         </div>
       </div>

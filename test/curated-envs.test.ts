@@ -160,6 +160,8 @@ test("curated806: projection allowlists the published snapshot and scrubs every 
     curated: false,
     display_name: null,
     owner_tenant_id: OWNER,
+    // ENC-1013: an operator repo binding must never cross to tenants.
+    repo: "shippopotamuslabs/stratum",
     archived: false,
     archived_at: ts(7),
     created_at: ts(0),
@@ -199,6 +201,7 @@ test("curated806: projection allowlists the published snapshot and scrubs every 
     curated: true,
     display_name: "Python (documents & data)",
     owner_tenant_id: OWNER,
+    repo: null,
     archived: false,
     archived_at: null,
     created_at: ts(0),
