@@ -545,6 +545,20 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
               last_activity_at: "2026-12-01T10:00:00Z",
               event_count: 3,
             },
+            {
+              // Folded running but not live and not yet zombie-stale: Stop
+              // must still be offered (the daemon answers was_live: false).
+              session_id: "folded-5555",
+              kind: "run",
+              status: "running",
+              live: false,
+              archived: false,
+              environment: "default",
+              project: "folded-proj",
+              provider: "sprites",
+              last_activity_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+              event_count: 2,
+            },
           ],
         };
       }
@@ -648,7 +662,7 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
 
     // Copy session ID from Actions popup menu
     const menuTriggers = await view.findAllByRole("button", { name: /^Actions for session / });
-    dom.fireEvent.click(menuTriggers[0]);
+    dom.fireEvent.click(menuTriggers.find((b) => b.getAttribute("aria-label") === "Actions for session run-live")!);
     const copyMenuItem = await view.findByRole("menuitem", { name: "Copy ID" });
     dom.fireEvent.click(copyMenuItem);
     await dom.flush(15);
@@ -697,7 +711,7 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     // Environment funnel menu lists distinct environments with counts
     dom.fireEvent.click(view.getByRole("button", { name: "Filter by environment" }));
     assert.ok(view.getByRole("checkbox", { name: "android (2)" }), "environment menu counts android sessions");
-    assert.ok(view.getByRole("checkbox", { name: "default (2)" }), "environment menu counts default sessions");
+    assert.ok(view.getByRole("checkbox", { name: "default (3)" }), "environment menu counts default sessions");
     dom.fireEvent.click(view.getByRole("button", { name: "Filter by environment" }));
 
     // Archived-only via the status funnel shows only old-proj in the table
@@ -722,6 +736,27 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     const sortedTable = view.container.querySelector("table")!;
     assert.ok((sortedTable.textContent || "").indexOf("bloviate") < (sortedTable.textContent || "").indexOf("stratum"), "project sort ascending");
     dom.fireEvent.click(view.getByRole("button", { name: "Sort by last activity" }));
+
+    // Folded-running non-live (not zombie-stale) row exposes Stop, no Reap
+    dom.fireEvent.click(view.getByRole("button", { name: "Actions for session folded-5" }));
+    assert.ok(view.getByRole("menuitem", { name: "Stop" }), "non-live non-terminal row offers Stop");
+    assert.equal(
+      Array.from(view.container.querySelectorAll('[role="menuitem"]')).some((b) => b.textContent === "Reap"),
+      false,
+      "non-zombie row does not offer Reap",
+    );
+    dom.fireEvent.click(view.getByRole("button", { name: "Actions for session folded-5" }));
+    await dom.flush(15);
+
+    // Terminal rows do not offer Stop
+    dom.fireEvent.click(view.getByRole("button", { name: "Actions for session done-old" }));
+    assert.equal(
+      Array.from(view.container.querySelectorAll('[role="menuitem"]')).some((b) => b.textContent === "Stop"),
+      false,
+      "terminal row hides Stop",
+    );
+    dom.fireEvent.click(view.getByRole("button", { name: "Actions for session done-old" }));
+    await dom.flush(15);
 
     // Reap the zombie via its Actions menu -> Confirm reap
     dom.fireEvent.click(view.getByRole("button", { name: "Actions for session zombie-4" }));
@@ -751,7 +786,7 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     await dom.flush(30);
     assert.ok((mainEl.textContent || "").includes("session.created"));
 
-    // Zombie detail: No live VM pill, Reap (not Stop) in the header, rail recent-events tail
+    // Zombie detail: No live VM pill, Reap and Stop in the header, rail recent-events tail
     dom.fireEvent.click(mainEl.querySelector('.session-detail-topbar a[href="/"]')!);
     await dom.flush(30);
     dom.fireEvent.click(view.container.querySelector('a[href="/sessions/zombie-4444"]')!);
@@ -760,7 +795,7 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     assert.ok((zombieHeader.textContent || "").includes("No live VM"), "zombie detail shows the No live VM tag");
     assert.ok(view.getByRole("button", { name: "Reap session" }), "zombie detail offers Reap session");
     const buttonLabels = Array.from(view.container.querySelectorAll("button")).map((b) => b.textContent || "");
-    assert.equal(buttonLabels.includes("Stop session"), false, "zombie detail hides Stop session");
+    assert.equal(buttonLabels.includes("Stop session"), true, "zombie detail offers Stop session for its non-terminal status");
     const zombieRail = mainEl.querySelector(".session-detail-rail")!;
     assert.ok((zombieRail.textContent || "").includes("tool_call.started"), "rail tail shows the newest event type");
     dom.fireEvent.click(view.getByRole("link", { name: "Open full event log" }));

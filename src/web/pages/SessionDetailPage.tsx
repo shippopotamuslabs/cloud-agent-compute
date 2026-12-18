@@ -338,7 +338,7 @@ export function SessionDetailPage({
         <div className="env-actions session-actions">
           <span className="mono small muted">{sessionId}</span>
           <CopyButton text={sessionId} label="Copy ID" />
-          {st.live && (
+          {(st.live || !isTerminalStatus(st.status)) && (
             <button
               type="button"
               className="btn-danger btn-sm"

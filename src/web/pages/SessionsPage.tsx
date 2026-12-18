@@ -886,7 +886,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
                                   >
                                     Copy ID
                                   </button>
-                                  {sess.live && (
+                                  {(sess.live || !isTerminalStatus(sess.status)) && (
                                     <button
                                       type="button"
                                       role="menuitem"
