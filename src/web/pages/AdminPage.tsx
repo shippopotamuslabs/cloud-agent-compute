@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { formatBytes, formatCostMicros } from "../../dashboard-format.js";
+import { formatBytes, formatCostMicros, formatMinutes, shortId } from "../../dashboard-format.js";
 import { api } from "../api.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
@@ -12,14 +12,6 @@ import type {
   SystemDlqItem,
   SystemPayload,
 } from "../types.js";
-
-function formatMinutes(minutes: number): string {
-  return `${minutes.toFixed(1).replace(/\.0$/, "")} min`;
-}
-
-function shortId(id: string): string {
-  return id.length > 12 ? `${id.slice(0, 12)}…` : id;
-}
 
 function PanelError({ message }: { message: string }) {
   return <p className="muted small">{`Unavailable right now (${message}).`}</p>;
@@ -273,27 +265,9 @@ function VaultPanel({
                 <span className="system-row-value mono">{vault.project_id}</span>
               </div>
             ) : null}
-            {vault.expected_secret_name ? (
-              <div className="system-row">
-                <span className="system-row-label">Expected secret</span>
-                <span className="system-row-value mono">{vault.expected_secret_name}</span>
-              </div>
-            ) : null}
           </>
         ) : (
-          <>
-            <p className="muted">
-              {vault.expected_secret_name
-                ? `Waiting on Fly secret ${vault.expected_secret_name}. Secret Manager is not configured yet.`
-                : "Secret Manager is not configured yet."}
-            </p>
-            {vault.expected_secret_name ? (
-              <div className="system-row">
-                <span className="system-row-label">Expected secret</span>
-                <span className="system-row-value mono">{vault.expected_secret_name}</span>
-              </div>
-            ) : null}
-          </>
+          <p className="muted">Secret Manager is not configured yet.</p>
         )}
       </div>
     </section>
@@ -416,7 +390,6 @@ export function AdminPage() {
   const [tenants, setTenants] = useState<AdminTenantsPayload | null>(null);
   const [tenantsError, setTenantsError] = useState<string | null>(null);
   const [rateCard, setRateCard] = useState<AdminRateCard | null>(null);
-  const [rateCardError, setRateCardError] = useState<string | null>(null);
   const [vault, setVault] = useState<AdminVaultStatus | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [dlq, setDlq] = useState<SystemDlqItem[] | null>(null);
@@ -438,7 +411,6 @@ export function AdminPage() {
       setTenantsError(null);
       if (res.rate_card) {
         setRateCard(res.rate_card);
-        setRateCardError(null);
       }
     } catch (e) {
       if (seq !== reqSeqRef.current) return;
@@ -448,12 +420,6 @@ export function AdminPage() {
 
   useEffect(() => {
     void loadTenants();
-    void api<AdminRateCard>("/api/admin/rate-card")
-      .then((res) => {
-        setRateCard(res);
-        setRateCardError(null);
-      })
-      .catch((e) => setRateCardError(e instanceof Error ? e.message : String(e)));
     void api<AdminVaultStatus>("/api/admin/vault-status")
       .then((res) => {
         setVault(res);
@@ -477,7 +443,7 @@ export function AdminPage() {
   return (
     <>
       <TenantsPanel payload={tenants} loadError={tenantsError} onBudgetChanged={loadTenants} />
-      <RateCardPanel rateCard={rateCard} loadError={rateCardError} />
+      <RateCardPanel rateCard={rateCard} loadError={tenantsError} />
       <VaultPanel vault={vault} loadError={vaultError} />
       <DlqPanel dlq={dlq} loadError={dlqError} />
       <ReconcilerPanel status={reconciler} loadError={reconcilerError} />

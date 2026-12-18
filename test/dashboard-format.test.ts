@@ -20,6 +20,7 @@ import {
   filterSessions,
   filterToolCalls,
   formatBytes,
+  formatMinutes,
   formatCostMicros,
   formatDuration,
   formatLocalTime,
@@ -29,6 +30,7 @@ import {
   isZombieSession,
   partitionEnvironmentsByCurated,
   publishErrorMessage,
+  shortId,
   resolveDashboardRoute,
   sessionFilterCategory,
   sessionStatusCategory,
@@ -109,6 +111,16 @@ test("formatDuration formats ms, seconds, and minutes cleanly", () => {
   assert.equal(formatDuration(Number.NaN), "");
   assert.equal(formatDuration(null), "");
   assert.equal(formatDuration(undefined), "");
+});
+
+test("formatMinutes and shortId render shared display helpers (ENC-1005)", () => {
+  assert.equal(formatMinutes(60), "60 min");
+  assert.equal(formatMinutes(0), "0 min");
+  assert.equal(formatMinutes(1.5), "1.5 min");
+  assert.equal(formatMinutes(90.25), "90.3 min");
+  assert.equal(shortId("tenant-alpha-12345"), "tenant-alpha…");
+  assert.equal(shortId("short"), "short");
+  assert.equal(shortId("123456789012"), "123456789012");
 });
 
 test("formatBytes formats bytes through KB/MB/GB and reports unavailable for missing values", () => {

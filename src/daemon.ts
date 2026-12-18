@@ -11,7 +11,13 @@ import { Outbox } from "./outbox.js";
 import { EventPump } from "./pump.js";
 import { makeBootstrapFile, PUBLISH_STRATEGY, runBootstrapScript } from "./env-bootstrap.js";
 import { assertScriptHasNoSecrets, redactSecrets, validateSetupScriptSize } from "./script-safety.js";
-import { EventStore, sha256Hex, type StorageBudgetOptions, type StorageStats } from "./store.js";
+import {
+  EventStore,
+  isValidTenantEventBudgetBytes,
+  sha256Hex,
+  type StorageBudgetOptions,
+  type StorageStats,
+} from "./store.js";
 import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
   DEFAULT_TENANT,
@@ -85,6 +91,7 @@ import { parseSessionSpriteName, SpritesProvider, type SpritesOptions } from "./
 import { FlyMachinesProvider, type FlyMachinesOptions } from "./providers/fly-machines.js";
 import {
   SpriteReconciler,
+  type RecentReap,
   type DeadSessionSettledObserver,
   type SpriteReconcilerProvider,
 } from "./sprite-reconciler.js";
@@ -628,7 +635,7 @@ export class Daemon {
    * intentional (different audiences: log tail vs event record).
    */
   setTenantEventBudgetBytes(bytes: number | null): number | null {
-    if (bytes !== null && (!Number.isInteger(bytes) || bytes < 1)) {
+    if (!isValidTenantEventBudgetBytes(bytes)) {
       throw new Error("tenant event budget bytes must be a positive integer or null");
     }
     this.store.appendAuditEvent(this.tenantId, {
@@ -664,27 +671,23 @@ export class Daemon {
 
   /**
    * Read-only vault / Secret Manager status for the ENC-1005 admin surface.
-   * Assumes an operator caller (gated at the route layer). Config names no
-   * single Fly secret the deployment waits on: service-account material
-   * arrives through several env vars (key JSON, key file, or PEM), so
-   * expected_secret_name reports null and the configured flag plus project
-   * id carry the mechanism. Names and identifiers only, never values.
-   * Per-tenant vault presence is omitted: the catalog cache is a short-TTL
-   * in-memory cache, so its contents would misreport presence.
+   * Assumes an operator caller (gated at the route layer). Project id comes
+   * from the secretManagerProjectId option, falling back to the declared
+   * projectId on the secret manager client. Names and identifiers only,
+   * never values. Per-tenant vault presence is omitted: the catalog cache
+   * is a short-TTL in-memory cache, so its contents would misreport presence.
    */
   getVaultStatus(): {
     secret_manager_configured: boolean;
     project_id: string | null;
-    expected_secret_name: string | null;
   } {
     const configured = Boolean(this.secretManager);
-    const fromClient = (this.secretManager as { projectId?: unknown } | undefined)?.projectId;
+    const fromClient = this.secretManager?.projectId;
     return {
       secret_manager_configured: configured,
       project_id: configured
         ? (this.secretManagerProjectId ?? (typeof fromClient === "string" && fromClient !== "" ? fromClient : null))
         : null,
-      expected_secret_name: null,
     };
   }
 
@@ -694,7 +697,7 @@ export class Daemon {
     last_reaped: number;
     inflight: boolean;
     candidates: number;
-    recent_reaps: { name: string; tenant_id: string | null; session_id: string | null; reaped_at: string }[];
+    recent_reaps: RecentReap[];
   } {
     return this.spriteReconciler.getStatus();
   }

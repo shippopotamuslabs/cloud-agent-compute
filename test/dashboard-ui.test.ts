@@ -1884,7 +1884,7 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
       }
       if (url === "/api/admin/rate-card") return { ok: true, json: async () => rateCard };
       if (url === "/api/admin/vault-status") {
-        return { ok: true, json: async () => ({ secret_manager_configured: true, project_id: "cac-prod", expected_secret_name: null }) };
+        return { ok: true, json: async () => ({ secret_manager_configured: true, project_id: "cac-prod" }) };
       }
       if (url === "/api/admin/reconciler") {
         return {
@@ -1978,6 +1978,7 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     assert.ok((view.container.querySelector("#toast-host")!.textContent || "").includes("Per-tenant event budget cleared."), "clear success toast");
     assert.ok((view.container.querySelector("main")!.textContent || "").includes("No budget set (unlimited)."), "budget display returns to unlimited after clear");
     assert.ok(fetchedPaths.includes("/api/admin/tenants"), "tenants endpoint fetched");
+    assert.equal(fetchedPaths.includes("/api/admin/rate-card"), false, "rate card comes from the tenants payload, never the standalone endpoint");
   } finally {
     await dom.cleanup();
   }
@@ -1994,7 +1995,7 @@ test("admin page: vault waiting state, DLQ empty state, and reconciler empty sta
         return { ok: true, json: async () => ({ version: "rc-1", currency: "USD", providers: [] }) };
       }
       if (url === "/api/admin/vault-status") {
-        return { ok: true, json: async () => ({ secret_manager_configured: false, project_id: null, expected_secret_name: "CAC_GCP_SA_KEY" }) };
+        return { ok: true, json: async () => ({ secret_manager_configured: false, project_id: null }) };
       }
       if (url === "/api/admin/reconciler") {
         return { ok: true, json: async () => ({ last_run_at: null, last_reaped: 0, inflight: false, candidates: 0, recent_reaps: [] }) };
@@ -2007,7 +2008,6 @@ test("admin page: vault waiting state, DLQ empty state, and reconciler empty sta
     const view = dom.render(React.createElement(AdminPage));
     await dom.flush(30);
     const text = view.container.textContent || "";
-    assert.ok(text.includes("Waiting on Fly secret CAC_GCP_SA_KEY."), "vault waiting sentence names the expected secret");
     assert.ok(text.includes("Secret Manager is not configured yet."), "vault unconfigured sentence");
     assert.ok(text.includes("Dead-letter queue is empty. Every published event landed in the log."), "DLQ empty state");
     assert.ok(text.includes("No sprites reaped yet."), "reconciler empty state");

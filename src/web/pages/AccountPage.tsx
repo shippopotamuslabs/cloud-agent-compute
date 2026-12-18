@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { formatCostMicros, formatLocalTime } from "../../dashboard-format.js";
+import { formatCostMicros, formatLocalTime, formatMinutes } from "../../dashboard-format.js";
 import { api } from "../api.js";
 import type { AccountInfo, UsagePayload } from "../types.js";
 
@@ -30,12 +30,6 @@ function entitlementLine(account: AccountInfo): string {
     return "Entitlement approval arrives from the operator. Session creation opens with that approval.";
   }
   return "The entitlement check is unavailable right now. Session creation pauses during the check outage and opens when the check answers again.";
-}
-
-function formatMinutes(lifetimeMs: number): string {
-  const minutes = lifetimeMs / 60_000;
-  const text = minutes.toFixed(1).replace(/\.0$/, "");
-  return `${text} min`;
 }
 
 function UsagePanel() {
@@ -94,7 +88,7 @@ function UsagePanel() {
                     <tr key={row.provider}>
                       <td>{row.provider}</td>
                       <td className="system-num mono">{row.sessions}</td>
-                      <td className="system-num mono">{formatMinutes(row.lifetimeMs)}</td>
+                      <td className="system-num mono">{formatMinutes(row.lifetimeMs / 60_000)}</td>
                       <td className="system-num mono">{formatCostMicros(row.costMicros, usage.currency)}</td>
                     </tr>
                   ))}
@@ -103,7 +97,7 @@ function UsagePanel() {
                   <tr>
                     <td>Total</td>
                     <td className="system-num mono">{usage.totals.sessions}</td>
-                    <td className="system-num mono">{`${usage.totals.minutes.toFixed(1).replace(/\.0$/, "")} min`}</td>
+                    <td className="system-num mono">{formatMinutes(usage.totals.minutes)}</td>
                     <td className="system-num mono">{formatCostMicros(usage.totals.costMicros, usage.currency)}</td>
                   </tr>
                 </tfoot>

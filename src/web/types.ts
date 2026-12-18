@@ -200,7 +200,6 @@ export interface AdminTenantsPayload {
 export interface AdminVaultStatus {
   secret_manager_configured: boolean;
   project_id: string | null;
-  expected_secret_name: string | null;
 }
 
 export interface AdminRecentReap {

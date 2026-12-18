@@ -17,6 +17,8 @@ export interface TenantCiphertext {
 
 /** Minimal surface the daemon depends on, so tests inject a fake. */
 export interface SecretManagerLike {
+  /** GCP project the client reads and writes under, when the client knows one. */
+  readonly projectId?: string;
   listTenantSecretNames(uid: string): Promise<string[]>;
   getCiphertext(uid: string, name: string): Promise<TenantCiphertext | null>;
   putCiphertext(uid: string, name: string, alias: string, bytes: Buffer): Promise<void>;
@@ -87,7 +89,7 @@ function base64urlJson(value: Record<string, unknown>): string {
 }
 
 export class SecretManagerClient implements SecretManagerLike {
-  private readonly projectId: string;
+  readonly projectId: string;
   private readonly clientEmail: string;
   private readonly privateKeyPem: string;
   private readonly apiUrl: string;

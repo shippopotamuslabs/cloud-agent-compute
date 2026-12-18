@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { formatBytes, formatDuration, wakeConditionLabel } from "../../dashboard-format.js";
+import { formatBytes, formatDuration, shortId, wakeConditionLabel } from "../../dashboard-format.js";
 import { api } from "../api.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
 import { useDashboardActions } from "../context.js";
@@ -236,7 +236,7 @@ export function SystemStoragePage({ refreshTick }: SystemStoragePageProps) {
                 {storage.tenants.map((t) => (
                   <tr key={t.tenantId}>
                     <td className="mono" title={t.tenantId}>
-                      {t.tenantId.length > 12 ? `${t.tenantId.slice(0, 12)}…` : t.tenantId}
+                      {shortId(t.tenantId)}
                     </td>
                     <td className="system-num mono">{t.events}</td>
                     <td className="system-num mono">{formatBytes(t.payloadBytes)}</td>
