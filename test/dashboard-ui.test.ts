@@ -170,6 +170,13 @@ test("dashboard and login page apply dark/light gospel palette, glass sidebar, p
     assert.ok(dashHtml.includes('id="nav-sessions" href="/"'), "nav links to Sessions");
     assert.ok(dashHtml.includes('id="nav-envs" href="/environments"'), "nav links to Environments");
     assert.ok(dashHtml.includes('id="nav-system" href="/system"'), "nav links to System");
+    for (const label of ["Sessions", "Environments", "System", "Tokens", "Account"]) {
+      assert.ok(dashHtml.includes(`aria-label="${label}" title="${label}"`), `shell nav link ${label} has accessible name and tooltip`);
+    }
+    assert.ok(dashHtml.includes('cac_sidebar_collapsed'), "pre-paint script applies saved sidebar state");
+    assert.ok(dashHtml.includes('data-collapsed","true"'), "pre-paint script sets collapsed before React bundle");
+    assert.match(dashHtml, /#live-text\s*\{[^}]*clip:\s*rect\(0, 0, 0, 0\)/, "live text stays in accessibility tree when collapsed");
+    assert.match(dashHtml, /\.kpi-pill\s*\{[^}]*border-radius:\s*9999px/, "kpi-pill keeps full-pill resting shape");
 
     // Hash-mode auth redirects /environments and /system to /login, while /api/* returns 401
     for (const pagePath of ["/environments", "/system"]) {

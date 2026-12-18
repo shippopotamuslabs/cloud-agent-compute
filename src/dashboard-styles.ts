@@ -378,7 +378,7 @@ export const DASHBOARD_CSS = `
   .sidebar[data-collapsed="true"] .sidebar .live, .sidebar[data-collapsed="true"] .live { justify-content: center; }
   .sidebar-icon { width: 20px; height: 20px; flex-shrink: 0; display: none; }
   .sidebar[data-collapsed="true"] .sidebar-icon { display: block; }
-  .sidebar[data-collapsed="true"] #live-text { display: none; }
+  .sidebar[data-collapsed="true"] #live-text { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
   .bottom-nav a {
     display: inline-flex;
     align-items: center;
@@ -672,7 +672,7 @@ export const DASHBOARD_CSS = `
     margin-bottom: 10px;
   }
   .kpi-pill {
-    border-radius: 6px;
+    border-radius: 9999px;
     min-height: 34px;
     padding: 4px 12px;
     font-size: 12px;
@@ -1029,7 +1029,7 @@ export const DASHBOARD_CSS = `
     .sidebar .sidebar-group { justify-content: center; padding-left: 4px; padding-right: 4px; flex-wrap: wrap; font-size: 15px; }
     .sidebar .sidebar-footer-btn { justify-content: center; padding-left: 4px; padding-right: 4px; }
     .sidebar .sidebar-icon { display: block; }
-    .sidebar #live-text { display: none; }
+    .sidebar #live-text { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
     .sidebar .live { justify-content: center; }
   }
   @media (max-width: 760px) {

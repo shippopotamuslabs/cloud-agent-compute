@@ -90,6 +90,8 @@ export function Sidebar({
             href="/"
             className={`sidebar-group${isSessions ? " active" : ""}`}
             aria-current={isSessions ? "page" : undefined}
+            aria-label="Sessions"
+            title="Sessions"
           >
             <span className="sidebar-label-text">Sessions</span>
             <SidebarIcon>
@@ -114,6 +116,8 @@ export function Sidebar({
             href="/environments"
             className={`sidebar-group${isEnvs ? " active" : ""}`}
             aria-current={isEnvs ? "page" : undefined}
+            aria-label="Environments"
+            title="Environments"
           >
             <span className="sidebar-label-text">Environments</span>
             <SidebarIcon>
@@ -137,6 +141,8 @@ export function Sidebar({
               href="/system"
               className={`sidebar-group${isSys ? " active" : ""}`}
               aria-current={isSys ? "page" : undefined}
+              aria-label="System"
+              title="System"
             >
               <span className="sidebar-label-text">System</span>
               <SidebarIcon>
@@ -159,6 +165,8 @@ export function Sidebar({
             href="/tokens"
             className={`sidebar-group${isTokens ? " active" : ""}`}
             aria-current={isTokens ? "page" : undefined}
+            aria-label="Tokens"
+            title="Tokens"
           >
             <span className="sidebar-label-text">Tokens</span>
             <SidebarIcon>
@@ -173,6 +181,8 @@ export function Sidebar({
             href="/account"
             className={`sidebar-group${isAccount ? " active" : ""}`}
             aria-current={isAccount ? "page" : undefined}
+            aria-label="Account"
+            title="Account"
           >
             <span className="sidebar-label-text">Account</span>
             <SidebarIcon>
@@ -212,7 +222,7 @@ export function Sidebar({
             <path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" stroke="none" />
           </SidebarIcon>
         </button>
-        <span className={liveClass} id="live" aria-live="polite">
+        <span className={liveClass} id="live" aria-live="polite" title={liveText}>
           <span className="live-dot" aria-hidden="true" />
           <span id="live-text">{liveText}</span>
         </span>
