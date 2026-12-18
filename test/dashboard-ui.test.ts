@@ -3472,3 +3472,46 @@ test("session detail Files changed: no diff and no structured file tools renders
     await dom.cleanup();
   }
 });
+
+test("sessions page row environment shows under project grouping when the labels collide (ENC-1009)", { timeout: 30_000 }, async () => {
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/sessions") {
+        return {
+          ok: true,
+          json: async () => [
+            { session_id: "gggg77778888", title: null, kind: "run", project: null, environment: "default", provider: "local", status: "done", live: false, created_at: "2026-12-06T11:00:00Z", last_activity_at: "2026-12-06T12:00:00Z", event_count: 3 },
+          ],
+        };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    dom.win.localStorage.setItem("cac_sidebar_groupby", "project");
+    const page = dom.render(
+      React.createElement(SessionsPage, { urlSearch: "", refreshTick: 0, onWaitingCountChange: () => {} }),
+    );
+    await dom.flush(30);
+    // Projectless sessions land in the "default" project group; their
+    // "default" environment tag must still render under project grouping.
+    const envTag = page.container.querySelector(".session-row .session-row-env");
+    assert.ok(envTag, "environment tag renders under project grouping despite the label collision");
+    assert.equal(envTag.textContent, "default");
+
+    // Under environment grouping the same tag is suppressed (group titled "default").
+    dom.win.localStorage.setItem("cac_sidebar_groupby", "environment");
+    page.rerender(
+      React.createElement(SessionsPage, { urlSearch: "", refreshTick: 1, onWaitingCountChange: () => {} }),
+    );
+    await dom.flush(30);
+    assert.equal(
+      page.container.querySelectorAll(".session-row .session-row-env").length,
+      0,
+      "environment tag omitted only under environment grouping",
+    );
+  } finally {
+    await dom.cleanup();
+  }
+});

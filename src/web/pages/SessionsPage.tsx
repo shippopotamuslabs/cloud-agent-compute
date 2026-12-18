@@ -547,7 +547,11 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
     const timeText = exactTime
       ? relativeTime ?? formatTimestamp(exactTime).absolute ?? exactTime
       : "-";
-    const showEnv = Boolean(sess.environment) && sess.environment !== groupLabel;
+    // Suppress the row environment only when the group title already says it
+    // (environment grouping); a project/status label that happens to match
+    // the environment name must not hide the tag.
+    const showEnv =
+      Boolean(sess.environment) && !(groupBy === "environment" && sess.environment === groupLabel);
     return (
       <div key={sess.session_id} className={`session-row-wrap${isExpanded ? " is-expanded" : ""}`}>
         <div
