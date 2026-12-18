@@ -38,6 +38,10 @@ test("normalizeSessionTitle: strips bidi, format, C1, and BOM characters", () =>
   assert.equal(normalizeSessionTitle("\uFEFFhello"), "hello");
   assert.equal(normalizeSessionTitle("a\u0085b"), "a b");
   assert.equal(normalizeSessionTitle("a\u2060b\u200Fc"), "a b c");
+  // Bidi isolates U+2066-U+2069 (and the deprecated format controls after
+  // them in the same block) are stripped too, not just U+2060-U+2064.
+  assert.equal(normalizeSessionTitle("a\u2066b\u2069c"), "a b c");
+  assert.equal(normalizeSessionTitle("a\u2066\u2067\u2068\u2069b"), "a b");
 });
 
 test("normalizeSessionTitle: truncates by code point, not UTF-16 unit", () => {
