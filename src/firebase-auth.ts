@@ -14,7 +14,7 @@
 // only, never token material.
 
 import { constants, createPublicKey, createVerify } from "node:crypto";
-import { tenantPrincipal, type Principal } from "./principal.js";
+import { dashboardOperatorPrincipal, tenantPrincipal, type Principal } from "./principal.js";
 
 /** Minimal JWK shape this verifier consumes (RSA public keys from the JWKS). */
 export interface FirebaseJwk {
@@ -66,13 +66,24 @@ export interface FirebaseClaims {
 }
 
 /**
- * Tenant principal from verified Firebase claims. Tenant principals are
- * built only through tenantPrincipal(), from verified Firebase claims or
- * from verified per-user MCP token resolution, with uid === tenantId
- * enforced in that one constructor.
+ * Principal from verified Firebase claims (ENC-1044). Claims carrying
+ * the admin custom claim (auth.token.admin === true, the Firebase
+ * custom-claim shape) build the dashboard-scoped operator principal;
+ * every other verified claims set builds a tenant principal through
+ * tenantPrincipal(). This function is the one place the admin claim is
+ * read, and it runs only on claims a verifier has already accepted, so
+ * a forged or absent token can never reach it. The claim check is a
+ * strict boolean true: truthy stand-ins (the string "true", 1) stay
+ * tenant principals.
  */
 export function principalFromFirebaseClaims(claims: FirebaseClaims): Principal {
+  if (claims.admin === true) return dashboardOperatorPrincipal(claims.sub);
   return tenantPrincipal(claims.sub);
+}
+
+/** True when verified Firebase claims carry the admin custom claim. */
+export function hasAdminClaim(claims: FirebaseClaims): boolean {
+  return claims.admin === true;
 }
 
 export interface JwksFetchResult {

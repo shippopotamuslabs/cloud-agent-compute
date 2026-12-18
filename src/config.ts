@@ -58,6 +58,7 @@ export interface CacConfigFile {
     assertionSecretPrevious?: string;
     assertionKid?: string;
     assertionKidPrevious?: string;
+    breakglassBearerRetired?: boolean;
   };
   wake?: {
     webhookUrl?: string;
@@ -149,6 +150,16 @@ export interface CacConfig {
     assertionSecretPrevious?: string;
     assertionKid: string;
     assertionKidPrevious: string;
+    /**
+     * Break-glass retirement (ENC-1044): true when the MCP HTTP
+     * transport refuses the legacy bearer presented with no tenant
+     * assertion. Resolved from CAC_BREAKGLASS_BEARER_MODE ("retire"
+     * retires, "allow" keeps) over the cac.json field. Defaults false:
+     * the direct break-glass path stays live until the operator flips
+     * the flag after the dashboard admin sign-in and the
+     * gateway-assertion cutover are both verified.
+     */
+    breakglassBearerRetired: boolean;
   };
   wake: {
     webhookUrl?: string;
@@ -357,6 +368,7 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
       assertionSecretPrevious: optionalString(h, "assertionSecretPrevious", "http"),
       assertionKid: optionalString(h, "assertionKid", "http"),
       assertionKidPrevious: optionalString(h, "assertionKidPrevious", "http"),
+      breakglassBearerRetired: optionalBoolean(h, "breakglassBearerRetired", "http"),
     };
   }
 
@@ -631,6 +643,22 @@ export function loadConfig(opts?: {
   const assertionKidPrevious =
     nonEmpty(env.CAC_ASSERTION_KID_PREVIOUS) ?? file.http?.assertionKidPrevious ?? "k0";
 
+  // Break-glass retirement (ENC-1044). The env mode names the state
+  // plainly: "retire" retires the no-assertion bearer path, "allow"
+  // keeps it. Any other value is a config error, never a silent
+  // default, because this flag decides whether a credential path
+  // lives. Unset falls back to the cac.json field, then to allow.
+  const breakglassMode = nonEmpty(env.CAC_BREAKGLASS_BEARER_MODE);
+  if (breakglassMode !== undefined && breakglassMode !== "retire" && breakglassMode !== "allow") {
+    throw new Error(
+      'config error: CAC_BREAKGLASS_BEARER_MODE must be "retire" or "allow"',
+    );
+  }
+  const breakglassBearerRetired =
+    breakglassMode !== undefined
+      ? breakglassMode === "retire"
+      : (file.http?.breakglassBearerRetired ?? false);
+
   const port =
     env.CAC_DASHBOARD_PORT !== undefined && env.CAC_DASHBOARD_PORT !== ""
       ? parsePort(env.CAC_DASHBOARD_PORT, "CAC_DASHBOARD_PORT")
@@ -807,6 +835,7 @@ export function loadConfig(opts?: {
       assertionSecretPrevious,
       assertionKid,
       assertionKidPrevious,
+      breakglassBearerRetired,
     },
     wake: {
       webhookUrl: nonEmpty(env.CAC_WAKE_WEBHOOK_URL) ?? file.wake?.webhookUrl,
@@ -896,6 +925,7 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
       assertionSecretPrevious: maskSecret(cfg.http.assertionSecretPrevious),
       assertionKid: cfg.http.assertionKid,
       assertionKidPrevious: cfg.http.assertionKidPrevious,
+      breakglassBearerRetired: cfg.http.breakglassBearerRetired,
     },
     wake: {
       webhookUrl: cfg.wake.webhookUrl ?? null,

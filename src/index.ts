@@ -166,6 +166,7 @@ if (dashboardPassword || dashboardPasswordHash) {
       server: mcpServer,
       token: mcpPassword || undefined,
       assertionKeyring: assertionKeyringFromConfig(cfg.http),
+      breakglassBearerRetired: cfg.http.breakglassBearerRetired,
     },
     brokerLabel,
     version: packageVersion,
@@ -180,6 +181,13 @@ if (dashboardPassword || dashboardPasswordHash) {
   // call refused, and the warning below says so.
   process.stderr.write(
     `[cac] mcp http: http://${host ?? "127.0.0.1"}:${dashboard.port}/mcp (bearer auth: per-user tokens${mcpPassword ? " and legacy owner break-glass" : ""}${cfg.http.assertionSecret && mcpPassword ? ", gateway tenant assertions" : ""})\n`,
+  );
+  // Break-glass retirement state (ENC-1044): logged at boot so the
+  // live mode is visible in the daemon log. The default keeps the
+  // direct bearer path; "retired" means the bearer transports gateway
+  // assertions only.
+  process.stderr.write(
+    `[cac] mcp break-glass bearer: ${cfg.http.breakglassBearerRetired ? "retired (gateway assertions only)" : "allowed (direct bearer path live)"}\n`,
   );
   if (cfg.http.assertionSecret && !mcpPassword) {
     process.stderr.write(
