@@ -59,8 +59,31 @@ export function dashboardOperatorPrincipal(uid: string): Principal {
   return { kind: "operator", tenantId: uid, uid };
 }
 
-/** Operator principals are the dashboard operator kind and the owner break-glass kind. */
-export function isOperatorPrincipal(
+/**
+ * Owner break-glass principals only: the legacy credential path. This
+ * predicate guards the break-glass privileges themselves: the
+ * entitlement spend-gate bypass and the env-sourced vault catalog and
+ * bindings. The Firebase dashboard operator kind deliberately does NOT
+ * match here: an admin-claim sign-in reaches the operator surfaces,
+ * and spends and vault access stay on the tenant path for its own
+ * tenant, gated like any tenant.
+ */
+export function isOwnerBreakglass(
+  principal: Principal,
+): principal is Extract<Principal, { kind: "owner-breakglass" }> {
+  return principal.kind === "owner-breakglass";
+}
+
+/**
+ * Dashboard operator surfaces: the Admin section, the system surface,
+ * the account surface's operator kind, and storage stats. Both
+ * operator kinds match (the legacy break-glass credentials and the
+ * Firebase admin-claim operator), because those surfaces are the
+ * operator views either sign-in was built for. Privileges beyond the
+ * surfaces (spend-gate bypass, env-sourced vault) key off
+ * isOwnerBreakglass instead, never this predicate.
+ */
+export function isDashboardOperator(
   principal: Principal,
 ): principal is Extract<Principal, { kind: "owner-breakglass" | "operator" }> {
   return principal.kind === "owner-breakglass" || principal.kind === "operator";

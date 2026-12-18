@@ -18,7 +18,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,13 +30,16 @@ import { hashPassword } from "../src/password.js";
 import { loadConfig, formatRedactedConfig } from "../src/config.js";
 import { tenantPrincipal } from "../src/principal.js";
 import {
-  CAC_ASSERTION_AUDIENCE,
   CAC_ASSERTION_HEADER_NAME,
-  CAC_ASSERTION_TTL_MS,
   type AssertionKeyring,
 } from "../src/tenant-assertion.js";
 import {
+  TEST_ASSERTION_SECRET,
+  craftAssertion,
+} from "./helpers/tenant-assertion.js";
+import {
   TEST_PASSWORD as PASSWORD,
+  TEST_WAKE_TOKEN as WAKE_TOKEN,
   makeTestVerifier,
   makeTokenWithClaims,
 } from "./helpers/firebase-auth.js";
@@ -44,34 +47,11 @@ import {
 const ADMIN_UID = "uid-operator-1";
 const TENANT_UID = "uid-tenant-9";
 const MCP_TOKEN = "test-mcp-credential";
-const CURRENT_SECRET = "test-assertion-secret-current";
+const CURRENT_SECRET = TEST_ASSERTION_SECRET;
 const KEYRING: AssertionKeyring = { current: { kid: "k1", secret: CURRENT_SECRET } };
 
 function fakeReq(headers: Record<string, string>): IncomingMessage {
   return { headers } as unknown as IncomingMessage;
-}
-
-function base64UrlEncode(data: string | Buffer): string {
-  const buffer = typeof data === "string" ? Buffer.from(data, "utf8") : data;
-  return buffer.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-/** Crafts a gateway assertion the way the gateway signer does (test fixtures only). */
-function craftAssertion(sub: string, secret: string = CURRENT_SECRET): string {
-  const now = Date.now();
-  const header = base64UrlEncode(JSON.stringify({ alg: "HS256", typ: "cac-assertion", kid: "k1" }));
-  const payload = base64UrlEncode(
-    JSON.stringify({
-      sub,
-      aud: CAC_ASSERTION_AUDIENCE,
-      iat: now,
-      exp: now + CAC_ASSERTION_TTL_MS,
-      jti: randomUUID(),
-    }),
-  );
-  const signingInput = `${header}.${payload}`;
-  const signature = createHmac("sha256", secret).update(signingInput, "utf8").digest();
-  return `${signingInput}.${base64UrlEncode(signature)}`;
 }
 
 interface Rig {
@@ -87,6 +67,7 @@ async function startRig(opts: { breakglassBearerRetired?: boolean } = {}): Promi
   daemon.start();
   const dash = await startDashboard(daemon, {
     passwordHash: await hashPassword(PASSWORD),
+    wakeToken: WAKE_TOKEN,
     port: 0,
     firebaseVerifier: makeTestVerifier(),
     mcp: {
@@ -142,9 +123,14 @@ test(
       // The account surface reports the operator kind.
       const account = await fetch(rig.base + "/api/account", { headers: adminBearer });
       assert.equal(account.status, 200);
-      const accountBody = (await account.json()) as { kind: string; tenantId: string };
+      const accountBody = (await account.json()) as { kind: string; tenantId: string; entitlement: string };
       assert.equal(accountBody.kind, "operator");
       assert.equal(accountBody.tenantId, ADMIN_UID);
+      // The admin claim grants the operator surfaces only: the spend
+      // gate still evaluates the operator as its own tenant (this rig
+      // has no entitlement client, so the verdict is "unavailable"),
+      // never the break-glass bypass verdict.
+      assert.equal(accountBody.entitlement, "unavailable");
 
       // Exchange: the session cookie binds the operator principal and
       // carries admin access for the session.
@@ -305,7 +291,7 @@ test(
       // Bearer + invalid assertion: refused with the assertion code, as before.
       const badAssertion = await rpc(rig, list, {
         credential: MCP_TOKEN,
-        assertion: craftAssertion("sean-tenant", "forged-secret"),
+        assertion: craftAssertion({ sub: "sean-tenant", secret: "forged-secret" }),
       });
       assert.equal(badAssertion.status, 401);
       assert.equal(((await badAssertion.json()) as { error: string }).error, "assertion_bad_signature");
@@ -314,7 +300,7 @@ test(
       // is the replacement path for the owner's own MCP access.
       const gatewayList = await rpc(rig, list, {
         credential: MCP_TOKEN,
-        assertion: craftAssertion("sean-tenant"),
+        assertion: craftAssertion({ sub: "sean-tenant" }),
       });
       assert.equal(gatewayList.status, 200, "gateway assertion call works with the flag set");
       const listBody = (await gatewayList.json()) as { result: { tools: { name: string }[] } };
@@ -323,7 +309,7 @@ test(
       const gatewayCall = await rpc(
         rig,
         { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "session.list", arguments: {} } },
-        { credential: MCP_TOKEN, assertion: craftAssertion("sean-tenant") },
+        { credential: MCP_TOKEN, assertion: craftAssertion({ sub: "sean-tenant" }) },
       );
       assert.equal(gatewayCall.status, 200, "gateway assertion tool call works with the flag set");
       const callBody = (await gatewayCall.json()) as { result: { content: { text: string }[]; isError?: boolean } };
@@ -363,31 +349,83 @@ test("breakglass config: mode env, cac.json field, default, and invalid mode", (
   try {
     // Default: current behavior, break-glass allowed.
     const dflt = loadConfig({ cwd, env: {} });
-    assert.equal(dflt.http.breakglassBearerRetired, false);
+    assert.equal(dflt.http.breakglassBearerMode, "allow");
     assert.equal(
-      (formatRedactedConfig(dflt).http as Record<string, unknown>).breakglassBearerRetired,
-      false,
+      (formatRedactedConfig(dflt).http as Record<string, unknown>).breakglassBearerMode,
+      "allow",
     );
 
-    // Env mode retires; env mode allow keeps, and env wins over the file.
+    // Env mode retires; the cac.json field carries the same enum, and
+    // the env var wins over the file.
     assert.equal(
-      loadConfig({ cwd, env: { CAC_BREAKGLASS_BEARER_MODE: "retire" } }).http.breakglassBearerRetired,
-      true,
+      loadConfig({ cwd, env: { CAC_BREAKGLASS_BEARER_MODE: "retire" } }).http.breakglassBearerMode,
+      "retire",
     );
-    writeFileSync(join(cwd, "cac.json"), JSON.stringify({ http: { breakglassBearerRetired: true } }));
-    assert.equal(loadConfig({ cwd, env: {} }).http.breakglassBearerRetired, true, "cac.json field retires");
+    writeFileSync(join(cwd, "cac.json"), JSON.stringify({ http: { breakglassBearerMode: "retire" } }));
+    assert.equal(loadConfig({ cwd, env: {} }).http.breakglassBearerMode, "retire", "cac.json field retires");
     assert.equal(
-      loadConfig({ cwd, env: { CAC_BREAKGLASS_BEARER_MODE: "allow" } }).http.breakglassBearerRetired,
-      false,
+      loadConfig({ cwd, env: { CAC_BREAKGLASS_BEARER_MODE: "allow" } }).http.breakglassBearerMode,
+      "allow",
       "env mode allow overrides the cac.json field",
     );
 
-    // An unknown mode is a config error, never a silent default.
+    // An unknown mode is a config error from either source, never a
+    // silent default.
     assert.throws(
       () => loadConfig({ cwd, env: { CAC_BREAKGLASS_BEARER_MODE: "sometimes" } }),
+      /CAC_BREAKGLASS_BEARER_MODE must be "retire" or "allow"/,
+    );
+    writeFileSync(join(cwd, "cac.json"), JSON.stringify({ http: { breakglassBearerMode: "sometimes" } }));
+    assert.throws(
+      () => loadConfig({ cwd, env: {} }),
       /CAC_BREAKGLASS_BEARER_MODE must be "retire" or "allow"/,
     );
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+test(
+  "dashboard admin sign-in: the wake feed stays in its own credential domain",
+  { timeout: 60_000 },
+  async () => {
+    const rig = await startRig();
+    try {
+      const adminToken = makeTokenWithClaims({ admin: true }, { sub: ADMIN_UID });
+      const adminBearer = { authorization: `Bearer ${adminToken}` };
+
+      // Admin-claim bearer on the wake routes: refused, like a tenant.
+      const wake = await fetch(rig.base + "/api/wake", { headers: adminBearer });
+      assert.equal(wake.status, 401, "admin-claim bearer must not unlock /api/wake");
+      await wake.text();
+      const delivered = await fetch(rig.base + "/api/wake/999/delivered", {
+        method: "POST",
+        headers: adminBearer,
+      });
+      assert.equal(delivered.status, 401, "admin-claim bearer must not unlock wake delivered");
+      await delivered.text();
+
+      // Admin-claim cookie session (the exchange binding): refused too.
+      const exchange = await fetch(rig.base + "/api/auth/firebase", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ idToken: adminToken }),
+      });
+      assert.equal(exchange.status, 200);
+      await exchange.text();
+      const cookie = (exchange.headers.get("set-cookie") ?? "").split(";")[0];
+      const wakeCookie = await fetch(rig.base + "/api/wake", { headers: { cookie } });
+      assert.equal(wakeCookie.status, 401, "admin-claim cookie session must not unlock /api/wake");
+      await wakeCookie.text();
+
+      // Positive control: the wake token still works, unchanged.
+      const wakeOk = await fetch(rig.base + "/api/wake", {
+        headers: { authorization: `Bearer ${WAKE_TOKEN}` },
+      });
+      assert.equal(wakeOk.status, 200);
+      await wakeOk.text();
+    } finally {
+      await rig.cleanup();
+    }
+  },
+);

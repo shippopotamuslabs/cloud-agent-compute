@@ -72,7 +72,7 @@ import {
   principalFromFirebaseClaims,
   type FirebaseIdTokenVerifierLike,
 } from "./firebase-auth.js";
-import { isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
+import { isOwnerBreakglass, isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
 import {
   createTenantAssertionVerifier,
   type AssertionKeyring,
@@ -164,8 +164,9 @@ export interface RunningDashboard {
    * credential. Null means unauthenticated. This is the same resolution
    * the HTTP gate uses; it exists as a seam so tests (and later
    * per-request tenant threading, ENC-801) can observe the binding.
-   * Note the gate applies one extra rule on top: tenant principals are
-   * refused on the wake routes.
+   * Note the gate applies one extra rule on top: the wake routes are
+   * an allowlist, and every principal short of owner break-glass is
+   * refused there.
    */
   resolvePrincipal(req: IncomingMessage, url?: URL | string): Promise<Principal | null>;
 }
@@ -609,14 +610,16 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       }
 
       // ---- auth: every other route, no exceptions ----
-      // The wake routes keep their own credential domain: a tenant
-      // principal (Firebase Bearer or Firebase cookie session) never
-      // passes here. The wake token itself, and legacy dashboard
-      // credentials (break-glass principals), keep today's behavior.
+      // The wake routes keep their own credential domain, gated as an
+      // allowlist: the wake token itself, or a legacy dashboard
+      // credential (owner break-glass principal), passes. Every other
+      // principal kind is refused here, tenant and dashboard operator
+      // alike, so a Firebase sign-in (Bearer or cookie session, admin
+      // claim or not) never unlocks the wake feed.
       const requestPrincipal = wakeAuthed ? null : await resolvePrincipal(req, url);
-      const tenantOnWakeRoute =
-        isWakeRoute && requestPrincipal?.kind === "tenant";
-      if (!wakeAuthed && (tenantOnWakeRoute || requestPrincipal === null)) {
+      const nonBreakglassOnWakeRoute =
+        isWakeRoute && requestPrincipal !== null && !isOwnerBreakglass(requestPrincipal);
+      if (!wakeAuthed && (nonBreakglassOnWakeRoute || requestPrincipal === null)) {
         // Diagnostic (kept deliberately): never log credential values, only
         // the shape of what was PRESENTED — which channels carried something
         // and how long it was. The expected credential's shape is never

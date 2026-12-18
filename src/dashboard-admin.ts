@@ -12,7 +12,7 @@
 // when this handler returns false.
 
 import type { DashboardHandlerRequest } from "./dashboard-handler-types.js";
-import { isOperatorPrincipal } from "./principal.js";
+import { isDashboardOperator } from "./principal.js";
 import { isValidTenantEventBudgetBytes } from "./store.js";
 
 export type { DashboardParseJsonObject, DashboardReadRequestBody, DashboardSendJson } from "./dashboard-handler-types.js";
@@ -25,7 +25,7 @@ export async function handleDashboardAdmin(request: DashboardAdminRequest): Prom
   // Section-level operator gate: principals short of operator never
   // reach a route body, so the tenant-absent behavior does not depend
   // on fall-through ordering past each route.
-  if (path.startsWith("/api/admin/") && !isOperatorPrincipal(principal)) return false;
+  if (path.startsWith("/api/admin/") && !isDashboardOperator(principal)) return false;
 
   if (req.method === "GET" && path === "/api/admin/tenants") {
     sendJson(res, 200, daemon.getAdminTenantRollups());

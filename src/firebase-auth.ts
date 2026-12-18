@@ -81,11 +81,6 @@ export function principalFromFirebaseClaims(claims: FirebaseClaims): Principal {
   return tenantPrincipal(claims.sub);
 }
 
-/** True when verified Firebase claims carry the admin custom claim. */
-export function hasAdminClaim(claims: FirebaseClaims): boolean {
-  return claims.admin === true;
-}
-
 export interface JwksFetchResult {
   keys: FirebaseJwk[];
   maxAgeSec?: number;

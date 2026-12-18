@@ -461,7 +461,7 @@ runtime.
 | `CAC_ASSERTION_SECRET_PREVIOUS` | `http.assertionSecretPrevious` | Previous assertion HMAC secret, verify-only during rotation (secret) | unset |
 | `CAC_ASSERTION_KID` | `http.assertionKid` | Key id of the current assertion secret; matches the gateway's `CAC_ASSERTION_KID` | `k1` |
 | `CAC_ASSERTION_KID_PREVIOUS` | `http.assertionKidPrevious` | Key id of the previous assertion secret | `k0` |
-| `CAC_BREAKGLASS_BEARER_MODE` | `http.breakglassBearerRetired` | Break-glass bearer mode on `/mcp` (ENC-1044): `allow` keeps the legacy bearer as the owner break-glass path; `retire` makes the bearer a gateway-assertion transport only, and a bearer call with no assertion is refused. Flip to `retire` only after the dashboard admin sign-in and the gateway-assertion MCP cutover are both verified | `allow` |
+| `CAC_BREAKGLASS_BEARER_MODE` | `http.breakglassBearerMode` | Break-glass bearer mode on `/mcp` (ENC-1044): `allow` keeps the legacy bearer as the owner break-glass path; `retire` makes the bearer a gateway-assertion transport only, and a bearer call with no assertion is refused. Flip to `retire` only after the dashboard admin sign-in and the gateway-assertion MCP cutover are both verified | `allow` |
 | `CAC_FIREBASE_PROJECT_ID` | `firebase.projectId` | Firebase project id: expected ID-token audience and issuer | `enclave-497101` |
 | `CAC_ENTITLEMENT_URL` | `entitlement.url` | Enclave entitlement endpoint (POST `{uid, tenantId}`); unset keeps tenant spend closed | unset |
 | `CAC_ENTITLEMENT_TOKEN` | `entitlement.token` | Bearer token for the entitlement endpoint (secret) | unset |
