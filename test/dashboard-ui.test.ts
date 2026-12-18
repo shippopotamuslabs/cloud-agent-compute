@@ -119,14 +119,18 @@ test("dashboard and login page apply dark/light gospel palette, glass sidebar, p
 
     // Layout & density CSS checks: wide container, fixed 5-col + actions Sessions table, detail panel, popup menu, session-detail top bar, System grid
     assert.match(dashHtml, /main\s*\{[^}]*max-width:\s*none/, "full-width main column");
-    assert.match(dashHtml, /table\.sessions-table\s*\{\s*table-layout:\s*fixed/, "fixed sessions table layout");
+    assert.match(dashHtml, /\.session-group-card\s*\{[^}]*border-radius:\s*12px/, "rounded sessions group cards");
+    assert.match(dashHtml, /\.sessions-page-inner\s*\{[^}]*max-width:\s*72rem[^}]*margin-inline-start:\s*0/, "left-aligned max-width sessions container (no void beside the sidebar)");
+    assert.match(dashHtml, /\.session-status-dot\.is-pulsing\s*\{[^}]*animation:/, "pulsing running status dot");
+    assert.ok(dashHtml.includes("@keyframes session-status-pulse"), "status pulse keyframes");
+    assert.ok(dashHtml.includes(".session-row .row-menu-trigger"), "kebab opacity scoped to session rows");
+    assert.equal(dashHtml.includes("table.sessions-table"), false, "sessions table anatomy retired");
     for (const cls of [
-      "col.col-status",
-      "col.col-project",
-      "col.col-env",
-      "col.col-session",
-      "col.col-activity",
-      "col.col-actions",
+      ".session-group-card",
+      ".sessions-page-inner",
+      ".session-status-dot",
+      ".session-id-copy",
+      ".sessions-status-pill",
       ".session-detail-topbar",
       ".session-pills",
       ".row-menu-popup",
@@ -355,7 +359,9 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     await dom.flush(25);
 
     const sectionTitles = () =>
-      Array.from(view.container.querySelectorAll("main section > h2")).map((el) => el.textContent || "");
+      Array.from(view.container.querySelectorAll("main section > h2, main section .sessions-heading > h2")).map(
+        (el) => el.textContent || "",
+      );
     const navSessions = view.container.querySelector("#nav-sessions")!;
     const navEnvs = view.container.querySelector("#nav-envs")!;
     const navSettings = view.container.querySelector("#nav-settings")!;
@@ -696,8 +702,8 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     searchInput.focus();
     dom.fireEvent.change(searchInput, { target: { value: "stratum" } });
     await dom.flush(15);
-    assert.equal((view.container.querySelector("table")?.textContent || "").includes("bloviate"), false);
-    assert.ok((view.container.querySelector("table")?.textContent || "").includes("stratum"));
+    assert.equal((view.container.querySelector(".sessions-page-inner")?.textContent || "").includes("bloviate"), false);
+    assert.ok((view.container.querySelector(".sessions-page-inner")?.textContent || "").includes("stratum"));
 
     liveSessionState = "done";
     dom.act(() => {
@@ -741,22 +747,33 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     dom.fireEvent.click(view.getByRole("checkbox", { name: "Archived (1)" }));
     dom.fireEvent.click(view.getByRole("checkbox", { name: "All" }));
     dom.fireEvent.click(view.getByRole("button", { name: "Filter by status" }));
-    const archTable = view.container.querySelector("table")!;
-    assert.ok(archTable);
-    assert.ok((archTable.textContent || "").includes("old-proj"));
-    assert.equal((archTable.textContent || "").includes("stratum"), false);
+    const archRowsText = Array.from(view.container.querySelectorAll(".session-row"))
+      .map((el) => el.textContent || "")
+      .join("\n");
+    assert.ok(archRowsText.includes("old-proj"));
+    assert.equal(archRowsText.includes("stratum"), false, "archived-only rows exclude live sessions (banner aside)");
 
     // Switch back to all statuses with archived excluded
     dom.fireEvent.click(view.getByRole("button", { name: "Filter by status" }));
     dom.fireEvent.click(view.getByRole("checkbox", { name: "All" }));
     dom.fireEvent.click(view.getByRole("checkbox", { name: "Archived (1)" }));
     dom.fireEvent.click(view.getByRole("button", { name: "Filter by status" }));
-    assert.ok((view.container.querySelector("table")?.textContent || "").includes("stratum"), "back to the default view");
+    assert.ok(
+      Array.from(view.container.querySelectorAll(".session-row")).some((el) =>
+        (el.textContent || "").includes("stratum"),
+      ),
+      "back to the default view",
+    );
 
-    // Project header sorts ascending
+    // Project header sorts ascending within groups (ENC-1009: folder order
+    // stays newest-activity, so the global project order no longer holds;
+    // the header sort state and the group order carry the assertion).
     dom.fireEvent.click(view.getByRole("button", { name: "Sort by project" }));
-    const sortedTable = view.container.querySelector("table")!;
-    assert.ok((sortedTable.textContent || "").indexOf("bloviate") < (sortedTable.textContent || "").indexOf("stratum"), "project sort ascending");
+    const projectSortBtn = view.getByRole("button", { name: "Sort by project" });
+    assert.equal(projectSortBtn.getAttribute("aria-pressed"), "true", "project sort pressed");
+    assert.ok((projectSortBtn.textContent || "").includes("↑"), "project sort ascending arrow");
+    const sortedListText = view.container.querySelector(".sessions-page-inner")?.textContent || "";
+    assert.ok(sortedListText.indexOf("stratum") < sortedListText.indexOf("bloviate"), "project groups keep activity folder order");
     dom.fireEvent.click(view.getByRole("button", { name: "Sort by last activity" }));
 
     // Reap the zombie via its Actions menu -> Confirm reap
@@ -1245,14 +1262,18 @@ test("sessions table shows 5 default columns, expandable details, more-vert menu
     const view = dom.render(React.createElement(App, { hashMode: false }));
     await dom.flush(30);
 
-    // 1. Sessions table headers: exactly 5 default columns + Actions
-    const thTexts = Array.from(view.container.querySelectorAll("table.sessions-table thead th")).map((th) =>
-      (th.textContent || "").trim(),
-    );
-    assert.deepEqual(thTexts, ["Status", "Project", "Environment", "Session", "Last activity↓", "Actions"]);
+    // 1. Card layout: no table headers; toolbar sort and status controls carry the state
+    assert.equal(view.container.querySelector("table.sessions-table"), null, "no sessions table");
+    assert.equal(view.container.querySelectorAll(".session-group-card").length > 0, true, "group cards render");
+    assert.equal(view.container.querySelectorAll(".session-row").length, 2, "two session rows render");
+    const activitySortBtn = view.getByRole("button", { name: "Sort by last activity" });
+    assert.equal(activitySortBtn.getAttribute("aria-pressed"), "true", "activity sort pressed by default");
+    assert.ok((activitySortBtn.textContent || "").includes("↓"), "activity sort descending arrow by default");
+    assert.ok(view.getByRole("button", { name: "Filter by status" }), "status funnel in toolbar");
+    assert.ok(view.getByRole("button", { name: "Filter by environment" }), "environment funnel in toolbar");
 
     // Default collapsed rows omit Provider and Event count cells
-    const tableTextBefore = view.container.querySelector("table.sessions-table")?.textContent || "";
+    const tableTextBefore = view.container.querySelector(".sessions-page-inner")?.textContent || "";
     assert.equal(tableTextBefore.includes("fly-machines"), false);
     assert.equal(view.container.querySelector(".session-detail-row"), null);
 
@@ -1271,7 +1292,7 @@ test("sessions table shows 5 default columns, expandable details, more-vert menu
     assert.ok(detailText.includes("Setup script exited with status 1: missing dependency"), "expanded row shows error text");
 
     // Clicking the second row itself expands it
-    const secondRow = Array.from(view.container.querySelectorAll("tr.session-row"))[1];
+    const secondRow = Array.from(view.container.querySelectorAll("div.session-row"))[1];
     dom.fireEvent.click(secondRow);
     await dom.flush(10);
     const expandedPanels = view.container.querySelectorAll(".session-detail-panel");
@@ -1357,7 +1378,7 @@ test("sessions table shows 5 default columns, expandable details, more-vert menu
     dom.fireEvent.click(backLink);
     await dom.flush(25);
     assert.equal(dom.win.location.pathname, "/");
-    assert.ok(view.container.querySelector("table.sessions-table"));
+    assert.ok(view.container.querySelector(".session-group-card"), "group cards render after returning to the list");
   } finally {
     await dom.cleanup();
   }
@@ -2770,7 +2791,7 @@ test("sidebar tree row shows the session title instead of the short id, with the
   }
 });
 
-test("sessions table session cell shows the title instead of the short id, keeping href and title attribute (ENC-1011)", { timeout: 30_000 }, async () => {
+test("sessions row title shows the title, then project, then short id, keeping href and title attribute (ENC-1011)", { timeout: 30_000 }, async () => {
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/",
     fetchImpl: async (url: string) => {
@@ -2780,6 +2801,7 @@ test("sessions table session cell shows the title instead of the short id, keepi
           json: async () => [
             { session_id: "aaaa11112222", title: "Fix the login page", kind: "run", project: "alpha", environment: "env-one", provider: "local", status: "running", live: true, created_at: "2026-12-06T12:00:00Z", last_activity_at: "2026-12-06T12:00:00Z", event_count: 3 },
             { session_id: "bbbb22223333", title: null, kind: "run", project: "beta", environment: "env-one", provider: "local", status: "done", created_at: "2026-12-06T11:00:00Z", last_activity_at: "2026-12-06T11:00:00Z", event_count: 3 },
+            { session_id: "cccc33334444", title: null, kind: "run", project: null, environment: "env-one", provider: "local", status: "done", created_at: "2026-12-06T10:00:00Z", last_activity_at: "2026-12-06T10:00:00Z", event_count: 3 },
           ],
         };
       }
@@ -2792,15 +2814,304 @@ test("sessions table session cell shows the title instead of the short id, keepi
     );
     await dom.flush(30);
 
-    const titledCell = view.container.querySelector('.col-session a[href="/sessions/aaaa11112222"]')!;
-    assert.ok(titledCell, "titled session cell link renders");
-    assert.equal(titledCell.textContent, "Fix the login page", "cell shows the title text");
+    const titledCell = view.container.querySelector('.session-row-title[href="/sessions/aaaa11112222"]')!;
+    assert.ok(titledCell, "titled session row link renders");
+    assert.equal(titledCell.textContent, "Fix the login page", "row shows the title text");
     assert.equal(titledCell.getAttribute("title"), "aaaa11112222", "title attribute still carries the full session id");
 
-    const untitledCell = view.container.querySelector('.col-session a[href="/sessions/bbbb22223333"]')!;
-    assert.ok(untitledCell, "untitled session cell link renders");
-    assert.equal(untitledCell.textContent, "bbbb2222\u2026", "untitled cell falls back to the short id");
+    const untitledCell = view.container.querySelector('.session-row-title[href="/sessions/bbbb22223333"]')!;
+    assert.ok(untitledCell, "untitled session row link renders");
+    assert.equal(untitledCell.textContent, "beta", "untitled row falls back to the project name");
     assert.equal(untitledCell.getAttribute("title"), "bbbb22223333", "untitled title attribute is the session id as before");
+
+    const bareCell = view.container.querySelector('.session-row-title[href="/sessions/cccc33334444"]')!;
+    assert.ok(bareCell, "projectless session row link renders");
+    assert.equal(bareCell.textContent, "cccc3333\u2026", "row without title or project falls back to the short id");
+    assert.equal(bareCell.getAttribute("title"), "cccc33334444", "bare title attribute is the session id");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("sessions page groups rows by the sidebar choice with collapsible subheaders, funnel, sort, and archived toggle inside groups (ENC-1009)", { timeout: 30_000 }, async () => {
+  const sessionData = [
+    { session_id: "aaaa11112222", title: null, kind: "run", project: "alpha", environment: "env-one", provider: "local", status: "running", live: true, created_at: "2026-12-06T11:00:00Z", last_activity_at: "2026-12-06T12:00:00Z", event_count: 3 },
+    { session_id: "bbbb22223333", title: null, kind: "run", project: "alpha", environment: "env-two", provider: "local", status: "done", live: false, created_at: "2026-12-06T10:00:00Z", last_activity_at: "2026-12-06T11:00:00Z", event_count: 3 },
+    { session_id: "cccc33334444", title: null, kind: "run", project: "beta", environment: "env-one", provider: "local", status: "waiting", live: true, created_at: "2026-12-06T09:00:00Z", last_activity_at: "2026-12-06T10:00:00Z", event_count: 3 },
+    { session_id: "dddd44445555", title: null, kind: "run", project: "beta", environment: "env-two", provider: "local", status: "running", live: false, created_at: "2026-12-06T08:00:00Z", last_activity_at: "2026-12-06T09:00:00Z", event_count: 3 },
+    { session_id: "eeee55556666", title: null, kind: "run", project: "beta", environment: "env-one", provider: "local", status: "done", live: false, archived: true, created_at: "2026-12-06T12:30:00Z", last_activity_at: "2026-12-06T13:00:00Z", event_count: 3 },
+    { session_id: "ffff66667777", title: null, kind: "run", environment: "env-two", provider: "local", status: "failed", live: false, created_at: "2026-12-06T07:00:00Z", last_activity_at: "2026-12-06T08:00:00Z", event_count: 3 },
+  ];
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/sessions") return { ok: true, json: async () => sessionData };
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    assert.ok(DASHBOARD_CSS.includes(".sessions-group-toggle"), "group toggle style exists");
+    assert.ok(DASHBOARD_CSS.includes(".session-group-card"), "group card style exists");
+    assert.equal(DASHBOARD_CSS.includes("sessions-group-row"), false, "old group row band retired");
+    dom.win.localStorage.setItem("cac_sidebar_groupby", "project");
+    let page = dom.render(
+      React.createElement(SessionsPage, { urlSearch: "", refreshTick: 0, onWaitingCountChange: () => {} }),
+    );
+    await dom.flush(30);
+
+    const groupLabels = () =>
+      Array.from(page.container.querySelectorAll(".sessions-group-label")).map((el) => el.textContent || "");
+    const groupCounts = () =>
+      Array.from(page.container.querySelectorAll(".sessions-group-count")).map((el) => el.textContent || "");
+    const rowHrefs = () =>
+      Array.from(page.container.querySelectorAll(".session-row-title")).map((el) => el.getAttribute("href"));
+    const rerenderPage = (urlSearch: string, refreshTick: number) => {
+      page.rerender(
+        React.createElement(SessionsPage, { urlSearch, refreshTick, onWaitingCountChange: () => {} }),
+      );
+    };
+
+    // Default project grouping: subheader rows carry label and filtered count,
+    // sessions nest newest-first under their group, thead funnels stay put,
+    // and the archived session stays hidden by default.
+    assert.ok(page.getByRole("button", { name: "Filter by status" }), "status funnel still present");
+    assert.ok(page.getByRole("button", { name: "Filter by environment" }), "environment funnel still present");
+    assert.deepEqual(groupLabels(), ["alpha", "beta", "default"]);
+    assert.deepEqual(groupCounts(), ["2", "2", "1"]);
+    assert.deepEqual(rowHrefs(), [
+      "/sessions/aaaa11112222",
+      "/sessions/bbbb22223333",
+      "/sessions/cccc33334444",
+      "/sessions/dddd44445555",
+      "/sessions/ffff66667777",
+    ]);
+    const firstCard = page.container.querySelector(".session-group-card")!;
+    assert.ok(firstCard, "first group renders as a card");
+    assert.ok((firstCard.querySelector(".sessions-group-toggle")?.textContent || "").includes("alpha"), "card header carries the group label");
+    assert.equal(firstCard.querySelector(".sessions-group-count")?.textContent, "2", "card header carries the count pill");
+    const alphaToggle = page.getByRole("button", { name: "Collapse alpha group" });
+    assert.equal(alphaToggle.getAttribute("aria-expanded"), "true");
+
+    // Collapse hides only that group, persists under the page key, and stays
+    // collapsed across a remount; the sidebar collapsed key stays untouched.
+    dom.fireEvent.click(alphaToggle);
+    await dom.flush(15);
+    assert.equal(page.getByRole("button", { name: "Expand alpha group" }).getAttribute("aria-expanded"), "false");
+    assert.ok(
+      (page.getByRole("button", { name: "Expand alpha group" }).textContent || "").includes("1 running"),
+      "collapsed group header summarizes running sessions",
+    );
+    assert.deepEqual(rowHrefs(), [
+      "/sessions/cccc33334444",
+      "/sessions/dddd44445555",
+      "/sessions/ffff66667777",
+    ]);
+    assert.deepEqual(
+      JSON.parse(dom.win.localStorage.getItem("cac_sessions_page_collapsed") || "[]"),
+      ["project:alpha"],
+      "collapsed keys persisted under the sessions page key",
+    );
+    assert.equal(dom.win.localStorage.getItem("cac_sidebar_tree_collapsed"), null, "sidebar collapse state untouched");
+    page.unmount();
+    page = dom.render(
+      React.createElement(SessionsPage, { urlSearch: "", refreshTick: 0, onWaitingCountChange: () => {} }),
+    );
+    await dom.flush(30);
+    assert.ok(page.getByRole("button", { name: "Expand alpha group" }), "collapse survives a remount from storage");
+    assert.equal(rowHrefs().includes("/sessions/aaaa11112222"), false);
+    dom.fireEvent.click(page.getByRole("button", { name: "Expand alpha group" }));
+    await dom.flush(15);
+    assert.ok(rowHrefs().includes("/sessions/aaaa11112222"), "expand restores the group rows");
+    assert.deepEqual(JSON.parse(dom.win.localStorage.getItem("cac_sessions_page_collapsed") || "[]"), []);
+
+    // Changing the sidebar picker regroups this page on the next refresh cycle.
+    dom.win.localStorage.setItem("cac_sidebar_groupby", "environment");
+    rerenderPage("", 1);
+    await dom.flush(30);
+    assert.deepEqual(groupLabels(), ["env-one", "env-two"]);
+    assert.deepEqual(groupCounts(), ["2", "3"]);
+    assert.equal(
+      page.container.querySelectorAll(".session-row .session-row-env").length,
+      0,
+      "row environment omitted when it equals the group label",
+    );
+    assert.deepEqual(rowHrefs(), [
+      "/sessions/aaaa11112222",
+      "/sessions/cccc33334444",
+      "/sessions/bbbb22223333",
+      "/sessions/dddd44445555",
+      "/sessions/ffff66667777",
+    ]);
+
+    dom.win.localStorage.setItem("cac_sidebar_groupby", "status");
+    rerenderPage("", 2);
+    await dom.flush(30);
+    assert.deepEqual(groupLabels(), ["Active", "Done", "Waiting", "Failed"]);
+    assert.deepEqual(groupCounts(), ["2", "1", "1", "1"]);
+
+    // None renders the flat table: no group rows, global activity order.
+    dom.win.localStorage.setItem("cac_sidebar_groupby", "none");
+    rerenderPage("", 3);
+    await dom.flush(30);
+    assert.equal(page.container.querySelectorAll(".sessions-group-toggle").length, 0, "none renders no group headers");
+    assert.equal(page.container.querySelectorAll(".session-group-card.is-flat").length, 1, "none renders one flat card");
+    assert.deepEqual(rowHrefs(), [
+      "/sessions/aaaa11112222",
+      "/sessions/bbbb22223333",
+      "/sessions/cccc33334444",
+      "/sessions/dddd44445555",
+      "/sessions/ffff66667777",
+    ]);
+
+    // Column sort applies within groups; folder order stays activity based.
+    dom.win.localStorage.setItem("cac_sidebar_groupby", "project");
+    rerenderPage("?sort=activity-asc", 4);
+    await dom.flush(30);
+    assert.deepEqual(groupLabels(), ["alpha", "beta", "default"]);
+    assert.deepEqual(rowHrefs(), [
+      "/sessions/bbbb22223333",
+      "/sessions/aaaa11112222",
+      "/sessions/dddd44445555",
+      "/sessions/cccc33334444",
+      "/sessions/ffff66667777",
+    ]);
+
+    // Archived shows inside its project group only with the page toggle on.
+    rerenderPage("?archived=include", 4);
+    await dom.flush(30);
+    assert.deepEqual(groupLabels(), ["beta", "alpha", "default"]);
+    assert.deepEqual(groupCounts(), ["3", "2", "1"]);
+    assert.ok(rowHrefs().includes("/sessions/eeee55556666"), "archived session shows in the beta group");
+
+    // The status funnel filters within groups and counts follow the filter.
+    rerenderPage("", 4);
+    await dom.flush(30);
+    dom.fireEvent.click(page.getByRole("button", { name: "Filter by status" }));
+    dom.fireEvent.click(page.getByRole("checkbox", { name: "Done (1)" }));
+    await dom.flush(15);
+    assert.deepEqual(groupLabels(), ["alpha", "beta", "default"]);
+    assert.deepEqual(groupCounts(), ["1", "2", "1"]);
+    assert.equal(rowHrefs().includes("/sessions/bbbb22223333"), false, "funneled-out session leaves its group");
+    dom.fireEvent.click(page.getByRole("button", { name: "Filter by status" }));
+
+    // Filtered-empty keeps the existing empty state and renders no table.
+    rerenderPage("?q=zzz-no-match", 4);
+    await dom.flush(30);
+    assert.equal(page.container.querySelector(".session-group-card"), null);
+    assert.ok((page.container.textContent || "").includes("No sessions match these filters."));
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("sessions cards: heading counts, status pills, status dots, chips, copy pill, and relative time (ENC-1009 redesign)", { timeout: 30_000 }, async () => {
+  const sessionData = [
+    { session_id: "run-a1111111", title: "Alpha work", kind: "run", project: "alpha", environment: "env-one", provider: "local", status: "running", live: true, created_at: "2026-12-06T11:00:00Z", last_activity_at: "2026-12-06T12:00:00Z", event_count: 3, todo_progress: { done: 1, total: 2 } },
+    { session_id: "setup-b2222222", title: null, kind: "setup", project: "beta", environment: "env-one", provider: "local", status: "failed", live: false, created_at: "2026-12-06T10:00:00Z", last_activity_at: "2026-12-06T11:00:00Z", event_count: 3, last_error: "boom" },
+    { session_id: "done-c3333333", title: null, kind: "run", project: "alpha", environment: "env-two", provider: "local", status: "done", live: false, created_at: "2026-12-06T09:00:00Z", last_activity_at: "2026-12-06T10:00:00Z", event_count: 3 },
+    { session_id: "zombie-d4444444", title: null, kind: "run", project: "gamma", environment: "env-two", provider: "local", status: "running", live: false, created_at: "2026-12-01T09:00:00Z", last_activity_at: "2026-12-01T10:00:00Z", event_count: 3 },
+    { session_id: "arch-e5555555", title: null, kind: "run", project: "alpha", environment: "env-one", provider: "local", status: "done", live: false, archived: true, created_at: "2026-12-06T08:00:00Z", last_activity_at: "2026-12-06T09:00:00Z", event_count: 3 },
+  ];
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/sessions") return { ok: true, json: async () => sessionData };
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  const toasts: string[] = [];
+  try {
+    const page = dom.render(
+      React.createElement(
+        DashboardActionsContext.Provider,
+        {
+          value: {
+            navigate: () => {},
+            showToast: (message: string) => {
+              toasts.push(message);
+            },
+            triggerRefresh: () => {},
+          },
+        },
+        React.createElement(SessionsPage, { urlSearch: "", refreshTick: 0, onWaitingCountChange: () => {} }),
+      ),
+    );
+    await dom.flush(30);
+
+    // Heading: h2 text stays exactly Sessions; counts live in the muted summary beside it.
+    const heading = page.container.querySelector(".sessions-heading")!;
+    assert.equal(heading.querySelector("h2")?.textContent, "Sessions", "h2 text is exactly Sessions");
+    assert.equal(
+      heading.querySelector(".sessions-heading-summary")?.textContent,
+      "5 sessions · 2 running",
+      "heading summary counts all sessions and raw running sessions",
+    );
+    assert.ok(page.container.querySelector(".sessions-page-inner"), "content sits in the centered container");
+    assert.equal(page.container.querySelector("table.sessions-table"), null, "no sessions table");
+
+    const rowFor = (href: string) =>
+      page.container.querySelector(`.session-row:has(a[href="${href}"])`)!;
+    const rowHrefs = () =>
+      Array.from(page.container.querySelectorAll(".session-row-title")).map((el) => el.getAttribute("href"));
+
+    assert.deepEqual(rowHrefs(), [
+      "/sessions/run-a1111111",
+      "/sessions/done-c3333333",
+      "/sessions/setup-b2222222",
+      "/sessions/zombie-d4444444",
+    ]);
+
+    // Status dots: running pulses, done does not; every dot carries its st-* class.
+    const runningDot = rowFor("/sessions/run-a1111111").querySelector(".session-status-dot")!;
+    assert.ok(runningDot.classList.contains("st-running"), "running dot carries st-running");
+    assert.ok(runningDot.classList.contains("is-pulsing"), "running dot pulses");
+    const doneDot = rowFor("/sessions/done-c3333333").querySelector(".session-status-dot")!;
+    assert.ok(doneDot.classList.contains("st-done"), "done dot carries st-done");
+    assert.equal(doneDot.classList.contains("is-pulsing"), false, "done dot does not pulse");
+
+    // Chips keep the old badge conditions, inline beside the title.
+    const runningRowText = rowFor("/sessions/run-a1111111").textContent || "";
+    assert.ok(runningRowText.includes("Live VM"), "live row shows the Live VM chip");
+    assert.ok(runningRowText.includes("Todos: 1/2"), "live row shows todo progress");
+    assert.equal(runningRowText.includes("No live VM"), false, "live row shows no zombie chip");
+    assert.ok((rowFor("/sessions/setup-b2222222").textContent || "").includes("Setup"), "setup row shows the Setup chip");
+    assert.ok((rowFor("/sessions/zombie-d4444444").textContent || "").includes("No live VM"), "zombie row shows the No live VM chip");
+    assert.ok((rowFor("/sessions/setup-b2222222").textContent || "").includes("Error: boom"), "error subline preserved");
+
+    // Relative time: visible text with the exact datetime in the title attribute.
+    const timeEl = rowFor("/sessions/run-a1111111").querySelector("time.session-row-time")!;
+    assert.equal(timeEl.getAttribute("title"), "2026-12-06T12:00:00Z", "time title carries the exact datetime");
+    assert.ok((timeEl.textContent || "").trim().length > 0, "relative time text renders");
+
+    // Copy pill: writes the full id, toasts, and does not navigate.
+    const copyPill = page.getByRole("button", { name: "Copy session ID run-a1111111" });
+    assert.equal(copyPill.getAttribute("title"), "run-a1111111", "copy pill title carries the full session id");
+    dom.fireEvent.click(copyPill);
+    await dom.flush(20);
+    assert.deepEqual(dom.copiedTexts, ["run-a1111111"], "copy pill writes the full session id");
+    assert.ok(toasts.includes("Session ID copied."), "copy pill toasts success");
+    assert.equal(dom.win.location.pathname, "/", "copy pill does not navigate");
+
+    // Kebab stays low-opacity until hover or open; that is CSS, so assert the classes.
+    const kebab = rowFor("/sessions/run-a1111111").querySelector(".row-menu-trigger")!;
+    assert.ok(kebab, "kebab trigger keeps its class");
+    assert.ok(DASHBOARD_CSS.includes(".session-row .row-menu-trigger"), "kebab opacity rule scoped to rows");
+    assert.ok(DASHBOARD_CSS.includes("opacity: 0.35"), "kebab rests at low opacity");
+
+    // Status pills: All is pressed by default; Done narrows to exactly done; All restores.
+    const allPill = page.getByRole("button", { name: "All" });
+    const donePill = page.getByRole("button", { name: "Done" });
+    assert.equal(allPill.getAttribute("aria-pressed"), "true", "All pill pressed by default");
+    assert.equal(donePill.getAttribute("aria-pressed"), "false", "Done pill unpressed by default");
+    dom.fireEvent.click(donePill);
+    await dom.flush(20);
+    assert.equal(donePill.getAttribute("aria-pressed"), "true", "Done pill pressed after click");
+    assert.equal(allPill.getAttribute("aria-pressed"), "false", "All pill unpressed after Done click");
+    assert.deepEqual(rowHrefs(), ["/sessions/done-c3333333"], "Done pill shows only done sessions");
+    dom.fireEvent.click(allPill);
+    await dom.flush(20);
+    assert.equal(allPill.getAttribute("aria-pressed"), "true", "All pill pressed after restore");
+    assert.equal(rowHrefs().length, 4, "All pill restores every visible session");
   } finally {
     await dom.cleanup();
   }
