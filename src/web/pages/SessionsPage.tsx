@@ -16,7 +16,7 @@ import { api, copyToClipboard } from "../api.js";
 import { Chevron } from "../components/Chevron.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import { useDashboardActions } from "../context.js";
-import type { SessionSummary, SessionsFilterState } from "../types.js";
+import type { SessionFacets, SessionSummary, SessionsFilterState } from "../types.js";
 
 function isTerminalStatus(status: string): boolean {
   return status === "done" || status === "failed" || status === "stopped";
@@ -122,7 +122,63 @@ const DEFAULT_FILTER: SessionsFilterState = {
   sortDir: "desc",
 };
 
-function applySessionsFilter(
+const SESSIONS_PAGE_SIZE = 50;
+
+/**
+ * ENC-1010 paged fetch builder: filter state becomes query params so
+ * filtering, sorting, and slicing happen server-side. All five status
+ * categories omit the status param; a null environment selection omits
+ * the environment param; kind all omits kind. The server sorts only
+ * activity and project, so other URL sort keys omit sort and keep
+ * their within-group client post-sort.
+ */
+function buildSessionsPagedPath(f: SessionsFilterState, offset: number, limit: number): string {
+  const p = new URLSearchParams();
+  p.set("limit", String(limit));
+  p.set("offset", String(offset));
+  const cats = ALL_STATUS_CATEGORIES.filter((id) => f.statusCategories.includes(id));
+  if (cats.length !== ALL_STATUS_CATEGORIES.length) p.set("status", cats.join(","));
+  if (f.environments !== null) p.set("environment", f.environments.join(","));
+  if (f.kind === "run" || f.kind === "setup") p.set("kind", f.kind);
+  p.set("archived", f.includeArchived ? "include" : "exclude");
+  if (f.query) p.set("q", f.query);
+  if (f.sortBy === "activity" || f.sortBy === "project") p.set("sort", `${f.sortBy}-${f.sortDir}`);
+  return `/api/sessions?${p.toString()}`;
+}
+
+interface SessionsPageData {
+  sessions: SessionSummary[];
+  total: number;
+  sessionTotal: number;
+  runningTotal: number;
+  archivableTotal: number;
+  facets: SessionFacets;
+  legacy: boolean;
+}
+
+function deriveSessionFacets(sessions: readonly SessionSummary[]): SessionFacets {
+  const status: Record<string, number> = {};
+  for (const c of SESSION_STATUS_CATEGORIES) status[c.id] = 0;
+  const environments: Record<string, number> = {};
+  let archived = 0;
+  for (const s of sessions) {
+    if (s.archived) archived += 1;
+    else {
+      const cat = sessionStatusCategory(s.status);
+      status[cat] = (status[cat] || 0) + 1;
+    }
+    if (s.environment) environments[s.environment] = (environments[s.environment] || 0) + 1;
+  }
+  return { status, environments, archived };
+}
+
+/**
+ * Legacy-only client filter (ENC-1010 pre-deploy tolerance): a daemon
+ * that predates paging ignores the params and answers every session,
+ * so the old client-side filter applies to that bare array alone.
+ * Paged envelopes arrive pre-filtered and never take this path.
+ */
+function filterLegacySessions(
   sessions: readonly SessionSummary[],
   f: SessionsFilterState,
 ): SessionSummary[] {
@@ -133,6 +189,53 @@ function applySessionsFilter(
     environments: f.environments,
     kind: f.kind,
   });
+}
+
+function deriveArchivableCount(sessions: readonly SessionSummary[]): number {
+  return sessions.filter((s) => !s.archived && !s.live && isTerminalStatus(s.status)).length;
+}
+
+/**
+ * Normalize a paged envelope, tolerating a legacy bare array from a
+ * daemon that predates ENC-1010 (it ignores the paging params): the
+ * array reads as one fully loaded page, with totals and facets
+ * derived from it, so the page keeps working before the deploy.
+ */
+function normalizeSessionsResponse(data: unknown): SessionsPageData {
+  if (Array.isArray(data)) {
+    const sessions = data as SessionSummary[];
+    return {
+      sessions,
+      total: sessions.length,
+      sessionTotal: sessions.length,
+      runningTotal: sessions.filter((s) => s.status === "running").length,
+      archivableTotal: deriveArchivableCount(sessions),
+      facets: deriveSessionFacets(sessions),
+      legacy: true,
+    };
+  }
+  const body = (data ?? {}) as Record<string, unknown>;
+  const sessions = Array.isArray(body.sessions) ? (body.sessions as SessionSummary[]) : [];
+  const facetsRaw = (body.facets ?? {}) as Record<string, unknown>;
+  const facets: SessionFacets = {
+    status: (facetsRaw.status as Record<string, number> | undefined) ?? {},
+    environments: (facetsRaw.environments as Record<string, number> | undefined) ?? {},
+    archived: typeof facetsRaw.archived === "number" ? facetsRaw.archived : 0,
+  };
+  const hasFacets = facetsRaw.status !== undefined || facetsRaw.environments !== undefined;
+  return {
+    sessions,
+    total: typeof body.total === "number" ? body.total : sessions.length,
+    sessionTotal: typeof body.session_total === "number" ? body.session_total : sessions.length,
+    runningTotal:
+      typeof body.running_total === "number"
+        ? body.running_total
+        : sessions.filter((s) => s.status === "running").length,
+    archivableTotal:
+      typeof body.archivable_total === "number" ? body.archivable_total : deriveArchivableCount(sessions),
+    facets: hasFacets ? facets : deriveSessionFacets(sessions),
+    legacy: false,
+  };
 }
 
 // ENC-1009: the Sessions page mirrors the sidebar tree grouping choice
@@ -192,7 +295,7 @@ function FunnelIcon() {
 type PendingConfirm =
   | { kind: "stop"; sessionId: string }
   | { kind: "reap"; sessionId: string }
-  | { kind: "bulk_archive"; sessionIds: string[] };
+  | { kind: "bulk_archive"; count: number };
 
 type HeaderMenuId = "status" | "environment";
 
@@ -205,6 +308,15 @@ export interface SessionsPageProps {
 export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: SessionsPageProps) {
   const { showToast, triggerRefresh } = useDashboardActions();
   const [sessions, setSessions] = useState<SessionSummary[] | null>(null);
+  // ENC-1010 envelope state: filtered total plus unfiltered totals and
+  // facets from the latest page response (derived when a pre-deploy
+  // daemon answers a legacy bare array; see normalizeSessionsResponse).
+  const [total, setTotal] = useState<number | null>(null);
+  const [sessionTotal, setSessionTotal] = useState(0);
+  const [runningTotal, setRunningTotal] = useState(0);
+  const [archivableTotal, setArchivableTotal] = useState(0);
+  const [facets, setFacets] = useState<SessionFacets | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [filter, setFilter] = useState<SessionsFilterState>(() => parseSessionsFilterFromSearch(urlSearch));
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
@@ -218,6 +330,13 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
     readSessionsCollapsedKeys(),
   );
   const reqSeqRef = useRef(0);
+  const loadedCountRef = useRef(0);
+  const prevRefreshTickRef = useRef(refreshTick);
+  const lastUrlSearchRef = useRef(urlSearch);
+
+  useEffect(() => {
+    loadedCountRef.current = sessions?.length ?? 0;
+  }, [sessions]);
 
   const toggleGroup = useCallback((groupKey: string) => {
     setCollapsedGroupKeys((prev) => {
@@ -327,24 +446,43 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
   }, [openHeaderMenu]);
 
   useEffect(() => {
+    if (urlSearch === lastUrlSearchRef.current) return;
+    lastUrlSearchRef.current = urlSearch;
     setFilter(parseSessionsFilterFromSearch(urlSearch));
   }, [urlSearch]);
 
+  // ENC-1010: fetch one server-filtered page. A filter, sort, search,
+  // kind, or archived change refetches from offset 0 at page size; a
+  // refreshTick bump refetches everything loaded so far (at least one
+  // page) from offset 0 and replaces, so appends never go stale.
   useEffect(() => {
     document.title = "CAC: Sessions";
     // ENC-1009: re-read the sidebar grouping choice on each fetch cycle so
     // changing the sidebar picker while on this page regroups here on the
     // next refresh, with no second picker on the page itself.
     setGroupBy(readSessionsGroupBy());
+    const isRefresh = refreshTick !== prevRefreshTickRef.current;
+    prevRefreshTickRef.current = refreshTick;
+    const limit = isRefresh ? Math.max(SESSIONS_PAGE_SIZE, loadedCountRef.current) : SESSIONS_PAGE_SIZE;
     const seq = ++reqSeqRef.current;
     let active = true;
-    void api<SessionSummary[]>("/api/sessions")
+    void api<unknown>(buildSessionsPagedPath(filter, 0, limit))
       .then((res) => {
         if (!active || seq !== reqSeqRef.current) return;
-        const sorted = sortSessionsByActivity(res || []);
-        setSessions(sorted);
+        const data = normalizeSessionsResponse(res);
+        const pageSessions = data.legacy ? filterLegacySessions(data.sessions, filter) : data.sessions;
+        setSessions(data.legacy ? sortSessionsByActivity(pageSessions) : pageSessions);
+        setTotal(data.legacy ? pageSessions.length : data.total);
+        setSessionTotal(data.sessionTotal);
+        setRunningTotal(data.runningTotal);
+        setArchivableTotal(data.archivableTotal);
+        setFacets(data.facets);
         setLoadError(null);
-        onWaitingCountChange(sorted.filter((x) => !x.archived && x.status === "waiting").length);
+        onWaitingCountChange(
+          typeof data.facets.status.waiting === "number"
+            ? data.facets.status.waiting
+            : data.sessions.filter((x) => !x.archived && x.status === "waiting").length,
+        );
       })
       .catch((e) => {
         if (!active || seq !== reqSeqRef.current) return;
@@ -353,7 +491,40 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
     return () => {
       active = false;
     };
-  }, [refreshTick, onWaitingCountChange]);
+  }, [refreshTick, filter, onWaitingCountChange]);
+
+  const handleLoadMore = async () => {
+    if (loadingMore || sessions === null || total === null || sessions.length >= total) return;
+    setLoadingMore(true);
+    try {
+      const res = await api<unknown>(buildSessionsPagedPath(filter, sessions.length, SESSIONS_PAGE_SIZE));
+      const data = normalizeSessionsResponse(res);
+      // Activity shifts between paged fetches can duplicate or skip
+      // rows; dedupe by session_id keeping the first occurrence.
+      setSessions((prev) => {
+        const seen = new Set<string>();
+        const merged: SessionSummary[] = [];
+        for (const row of [...(prev ?? []), ...data.sessions]) {
+          if (row.session_id) {
+            if (seen.has(row.session_id)) continue;
+            seen.add(row.session_id);
+          }
+          merged.push(row);
+        }
+        return merged;
+      });
+      setTotal(data.total);
+      setSessionTotal(data.sessionTotal);
+      setRunningTotal(data.runningTotal);
+      setArchivableTotal(data.archivableTotal);
+      setFacets(data.facets);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      showToast(`Load more failed (${msg}). Try again.`, "err");
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   const updateFilter = useCallback((updater: (prev: SessionsFilterState) => SessionsFilterState) => {
     setFilter((prev) => {
@@ -376,64 +547,48 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
     [sessions],
   );
   const nowMs = useMemo(() => Date.now(), [sessions]);
-  const baseFiltered = useMemo(
-    () => applySessionsFilter(sessions || [], filter),
-    [sessions, filter],
-  );
+  // ENC-1010: loaded rows arrive server-filtered, sorted, and sliced,
+  // so the display list is the loaded page itself (the legacy
+  // bare-array path pre-filters in the fetch effect). Grouping and
+  // the within-group sortSessions post-sort remain (ENC-1009), and
+  // server sort and client post-sort agree.
+  const loadedSessions = sessions || [];
   const filtered = useMemo(
-    () => sortSessions(baseFiltered, filter.sortBy, { direction: filter.sortDir }),
-    [baseFiltered, filter.sortBy, filter.sortDir],
+    () => sortSessions(loadedSessions, filter.sortBy, { direction: filter.sortDir }),
+    [loadedSessions, filter.sortBy, filter.sortDir],
   );
-  // ENC-1009: group the already-filtered list. applySessionsFilter has
-  // already excluded archived sessions unless the page Archived toggle is
-  // on (DEFAULT_FILTER includeArchived false), so showArchived is true
-  // here: archived rows are governed solely by the page filter and are
-  // neither dropped twice nor leaked in. Column sorts apply within each
-  // group via sortSessions; folder order stays groupSessionsForTree
+  // ENC-1009: group the loaded list with showArchived true: archived
+  // rows are governed solely by the server filter (archived=exclude
+  // unless the page Archived toggle is on) and are neither dropped
+  // twice nor leaked in. Column sorts apply within each group via
+  // sortSessions; folder order stays groupSessionsForTree
   // newest-activity order.
   const groups = useMemo(
     () =>
-      groupSessionsForTree(baseFiltered, groupBy, { showArchived: true }).map((g) => ({
+      groupSessionsForTree(loadedSessions, groupBy, { showArchived: true }).map((g) => ({
         ...g,
         sessions: sortSessions(g.sessions, filter.sortBy, { direction: filter.sortDir }),
       })),
-    [baseFiltered, groupBy, filter.sortBy, filter.sortDir],
+    [loadedSessions, groupBy, filter.sortBy, filter.sortDir],
   );
   const collapsedGroupSet = useMemo(() => new Set(collapsedGroupKeys), [collapsedGroupKeys]);
-  const archivable = useMemo(
-    () =>
-      applySessionsFilter(sessions || [], filter).filter(
-        (x) => !x.archived && !x.live && isTerminalStatus(x.status),
-      ),
-    [sessions, filter],
-  );
 
-  // Menu counts are computed over the loaded sessions respecting the
-  // search query (and kind), before status/environment filtering applies.
-  const countBase = useMemo(
-    () =>
-      filterSessions(sessions || [], {
-        query: filter.query,
-        kind: filter.kind,
-        archivedMode: "include",
-      }),
-    [sessions, filter.query, filter.kind],
-  );
+  // Funnel menu counts come from the envelope facets over the full
+  // unfiltered set (derived from the loaded rows only when a legacy
+  // bare array left no facets state, which normalize prevents in
+  // practice; the fallback keeps the menus resilient).
   const statusCounts = useMemo(() => {
+    const source = facets ?? deriveSessionFacets(loadedSessions);
     const counts: Record<string, number> = {};
-    for (const c of SESSION_STATUS_CATEGORIES) counts[c.id] = 0;
-    let archived = 0;
-    for (const x of countBase) {
-      if (x.archived) archived += 1;
-      else counts[sessionStatusCategory(x.status)] = (counts[sessionStatusCategory(x.status)] || 0) + 1;
-    }
-    return { byCategory: counts, archived };
-  }, [countBase]);
+    for (const c of SESSION_STATUS_CATEGORIES) counts[c.id] = source.status[c.id] || 0;
+    return { byCategory: counts, archived: source.archived || 0 };
+  }, [facets, loadedSessions]);
 
   const envMenuOptions = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const x of countBase) {
-      if (x.environment) counts.set(x.environment, (counts.get(x.environment) || 0) + 1);
+    const source = facets ?? deriveSessionFacets(loadedSessions);
+    for (const [name, count] of Object.entries(source.environments)) {
+      if (name && typeof count === "number") counts.set(name, count);
     }
     if (filter.environments) {
       for (const env of filter.environments) {
@@ -443,7 +598,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
     return [...counts.entries()]
       .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
       .map(([name, count]) => ({ name, count }));
-  }, [countBase, filter.environments]);
+  }, [facets, loadedSessions, filter.environments]);
 
   const allStatusChecked = filter.statusCategories.length === ALL_STATUS_CATEGORIES.length;
   const statusFilterActive = !allStatusChecked || filter.includeArchived;
@@ -516,8 +671,10 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
   }
 
   const filteredFlag = isSessionsFiltered(filter);
-  const totalSessions = sessions.length;
-  const runningSessions = sessions.filter((x) => x.status === "running").length;
+  // Heading totals come from the envelope (or the legacy derivation),
+  // never from the loaded page alone.
+  const totalSessions = sessionTotal;
+  const runningSessions = runningTotal;
 
   const renderSessionRow = (sess: SessionSummary, groupLabel: string) => {
     const subText = sess.waiting_question
@@ -990,18 +1147,18 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
             >
               Clear filters
             </button>
-            {!(filter.includeArchived && filter.statusCategories.length === 0) && archivable.length > 0 && (
+            {!(filter.includeArchived && filter.statusCategories.length === 0) && archivableTotal > 0 && (
               <button
                 type="button"
                 className="btn-ghost btn-sm"
                 onClick={() =>
                   setPendingConfirm({
                     kind: "bulk_archive",
-                    sessionIds: archivable.map((x) => x.session_id),
+                    count: archivableTotal,
                   })
                 }
               >
-                {`Archive finished (${archivable.length})`}
+                {`Archive finished (${archivableTotal})`}
               </button>
             )}
           </div>
@@ -1009,20 +1166,17 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
           <div>
                       {pendingConfirm?.kind === "bulk_archive" && (
 <InlineConfirm
-promptText={`Archive ${pendingConfirm.sessionIds.length} finished ${
-pendingConfirm.sessionIds.length === 1 ? "session" : "sessions"
+promptText={`Archive ${pendingConfirm.count} finished ${
+pendingConfirm.count === 1 ? "session" : "sessions"
 }? Their event logs remain readable under Archived.`}
 confirmLabel="Archive all"
 confirmClassName="btn-primary"
 onCancel={() => setPendingConfirm(null)}
 onConfirm={async () => {
-let doneCount = 0;
-for (const targetId of pendingConfirm.sessionIds) {
-await api(`/api/sessions/${encodeURIComponent(targetId)}/archive`, {
+const res = await api<{ ok?: boolean; archived?: number }>("/api/sessions/archive-finished", {
   method: "POST",
 });
-doneCount += 1;
-}
+const doneCount = typeof res?.archived === "number" ? res.archived : pendingConfirm.count;
 setPendingConfirm(null);
 showToast(
 `Archived ${doneCount} ${doneCount === 1 ? "session" : "sessions"}.`,
@@ -1073,9 +1227,9 @@ triggerRefresh();
           </div>
 
           <div>
-            {!sessions.length ? (
+            {sessionTotal === 0 ? (
               <p className="muted">No sessions yet. Start a session through MCP and it shows up here.</p>
-            ) : !filtered.length ? (
+            ) : (total ?? sessions.length) === 0 ? (
               <div className="env-actions">
                 <span className="muted">No sessions match these filters.</span>
                 <button type="button" className="btn-ghost btn-sm" onClick={resetFilters}>
@@ -1138,6 +1292,18 @@ triggerRefresh();
                     </section>
                   );
                 })}
+              </div>
+            )}
+            {total !== null && sessions.length < total && (
+              <div className="env-actions">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  disabled={loadingMore}
+                  onClick={() => void handleLoadMore()}
+                >
+                  {loadingMore ? "Loading..." : "Load more"}
+                </button>
               </div>
             )}
           </div>

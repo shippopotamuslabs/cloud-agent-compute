@@ -30,6 +30,26 @@ export type SessionDetail = Omit<SessionState, "diff"> & {
   diff?: SessionDiffInfo | null;
 };
 
+/** Facets over the full unfiltered session set (ENC-1010 paged envelope). */
+export interface SessionFacets {
+  status: Record<string, number>;
+  environments: Record<string, number>;
+  /** Archived sessions sit outside the five status buckets, as in the funnel menu. */
+  archived: number;
+}
+
+/** Paged GET /api/sessions envelope (ENC-1010); absent params answer the legacy bare array. */
+export interface SessionsPagedResponse {
+  sessions: SessionSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+  session_total: number;
+  running_total: number;
+  archivable_total: number;
+  facets: SessionFacets;
+}
+
 export interface SessionEventRow {
   seq: number;
   type: string;
@@ -174,6 +194,17 @@ export interface ToolCallFilterState {
 }
 
 export type ToastTone = "ok" | "err" | "info";
+
+/** Paged GET /api/wake envelope (ENC-1010); absent params answer the legacy pending bare array. */
+export interface WakePagedResponse {
+  records: SystemWakeRecord[];
+  total: number;
+  pending_total: number;
+  delivered_total: number;
+  limit: number;
+  offset: number;
+  scope: string;
+}
 
 export interface ToastItem {
   id: number;

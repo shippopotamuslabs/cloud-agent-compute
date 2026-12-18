@@ -207,6 +207,74 @@ test("management contract805: documented GETs match the fixture; account carries
     const sessions = await call(h, "GET", "/api/sessions", { headers: h.asA });
     assert.equal(sessions.status, 200);
     assertStructural(fixture["GET /api/sessions"], sessions.body, "GET /api/sessions");
+    assert.ok(Array.isArray(sessions.body), "unpaged sessions stay a bare array (ENC-1010)");
+
+    // ENC-1010 paged form: envelope shape plus exact totals/facets
+    // over the seeded tenant-A set (sess-a running, two running
+    // setup sessions; contract-env x2, reject-env x1).
+    const pagedSessions = await call(h, "GET", "/api/sessions?limit=2&offset=0", { headers: h.asA });
+    assert.equal(pagedSessions.status, 200);
+    assertStructural(fixture["GET /api/sessions (paged)"], pagedSessions.body, "GET /api/sessions (paged)");
+    assert.equal(pagedSessions.body.sessions.length, 2);
+    assert.equal(pagedSessions.body.total, 3);
+    assert.equal(pagedSessions.body.limit, 2);
+    assert.equal(pagedSessions.body.offset, 0);
+    assert.equal(pagedSessions.body.session_total, 3);
+    assert.equal(pagedSessions.body.running_total, 3);
+    assert.equal(pagedSessions.body.archivable_total, 0);
+    assert.deepEqual(pagedSessions.body.facets, {
+      status: { active: 3, waiting: 0, done: 0, failed: 0, stopped: 0 },
+      environments: { "contract-env": 2, "reject-env": 1 },
+      archived: 0,
+    });
+    const pagedSessionsPage2 = await call(h, "GET", "/api/sessions?limit=2&offset=2", { headers: h.asA });
+    assert.equal(pagedSessionsPage2.status, 200);
+    assert.equal(pagedSessionsPage2.body.sessions.length, 1);
+    assert.equal(pagedSessionsPage2.body.total, 3);
+
+    // Bulk archive with nothing finished answers the documented shape.
+    const bulkArchive = await call(h, "POST", "/api/sessions/archive-finished", { headers: h.asA });
+    assert.equal(bulkArchive.status, 201);
+    assert.deepEqual(bulkArchive.body, { ok: true, archived: 0 });
+    assertStructural(fixture["POST /api/sessions/archive-finished"], bulkArchive.body, "POST /api/sessions/archive-finished");
+
+    // ENC-1010 wake paged form (wake token, operator tenant): seed
+    // one delivered and one pending record, then read both scopes.
+    h.daemon.store.insertWakeRecord({
+      tenant_id: OWNER_TENANT,
+      session_id: "sess-a",
+      condition: "session.completed",
+      event_seq: 901,
+      detail: {},
+      created_at: ts(901),
+    });
+    h.daemon.store.insertWakeRecord({
+      tenant_id: OWNER_TENANT,
+      session_id: "sess-a",
+      condition: "session.waiting",
+      event_seq: 902,
+      detail: {},
+      created_at: ts(902),
+    });
+    const deliveredRec = h.daemon.store.getWakeRecordByEvent(OWNER_TENANT, "sess-a", 901);
+    assert.ok(deliveredRec);
+    assert.equal(h.daemon.store.markWakeDelivered(OWNER_TENANT, deliveredRec.id), true);
+    const wakeLegacy = await call(h, "GET", "/api/wake", { headers: h.asWake });
+    assert.equal(wakeLegacy.status, 200);
+    assert.ok(Array.isArray(wakeLegacy.body), "unpaged wake stays the legacy pending bare array");
+    assert.equal(wakeLegacy.body.length, 1);
+    assert.equal(wakeLegacy.body[0].event_seq, 902);
+    const wakePending = await call(h, "GET", "/api/wake?scope=pending&limit=50&offset=0", { headers: h.asWake });
+    assert.equal(wakePending.status, 200);
+    assertStructural(fixture["GET /api/wake (paged)"], wakePending.body, "GET /api/wake (paged)");
+    assert.equal(wakePending.body.total, 1);
+    assert.equal(wakePending.body.pending_total, 1);
+    assert.equal(wakePending.body.delivered_total, 1);
+    assert.equal(wakePending.body.scope, "pending");
+    const wakeAll = await call(h, "GET", "/api/wake?scope=all&limit=50&offset=0", { headers: h.asWake });
+    assert.equal(wakeAll.status, 200);
+    assert.deepEqual(wakeAll.body.records.map((r: any) => r.event_seq), [902, 901], "all scope reads pending group first");
+    assert.equal(wakeAll.body.total, 2);
 
     const detail = await call(h, "GET", "/api/sessions/sess-a", { headers: h.asA });
     assert.equal(detail.status, 200);

@@ -1317,15 +1317,51 @@ export class EventStore {
     };
   }
 
-  /** Wake records for the tenant, oldest first; optionally only undelivered ones. */
-  listWakeRecords(tenantId: string, opts: { undeliveredOnly?: boolean } = {}): WakeRecord[] {
+  /** Count wake records for the tenant, optionally filtered by delivery state. */
+  countWakeRecords(
+    tenantId: string,
+    opts: { undeliveredOnly?: boolean; deliveredOnly?: boolean } = {},
+  ): number {
+    const where = opts.undeliveredOnly
+      ? "AND delivered = 0"
+      : opts.deliveredOnly
+        ? "AND delivered = 1"
+        : "";
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS n FROM wake_records WHERE tenant_id = ? ${where}`)
+      .get(tenantId) as { n: number | bigint } | undefined;
+    return row ? Number(row.n) : 0;
+  }
+
+  /**
+   * Wake records for the tenant, oldest first by default; optionally only
+   * undelivered (or only delivered) ones, newest first, and paged with
+   * limit/offset (ENC-1010). Unpaged callers keep the legacy full list.
+   */
+  listWakeRecords(
+    tenantId: string,
+    opts: {
+      undeliveredOnly?: boolean;
+      deliveredOnly?: boolean;
+      limit?: number;
+      offset?: number;
+      order?: "asc" | "desc";
+    } = {},
+  ): WakeRecord[] {
+    const where = opts.undeliveredOnly
+      ? "AND delivered = 0"
+      : opts.deliveredOnly
+        ? "AND delivered = 1"
+        : "";
+    const order = opts.order === "desc" ? "DESC" : "ASC";
+    const paged = typeof opts.limit === "number";
     const rows = this.db
       .prepare(
         `SELECT id, session_id, condition, event_seq, detail, created_at, delivered, delivered_at
-         FROM wake_records WHERE tenant_id = ? ${opts.undeliveredOnly ? "AND delivered = 0" : ""}
-         ORDER BY id ASC`,
+         FROM wake_records WHERE tenant_id = ? ${where}
+         ORDER BY id ${order}${paged ? " LIMIT ? OFFSET ?" : ""}`,
       )
-      .all(tenantId) as unknown as {
+      .all(...(paged ? [tenantId, opts.limit as number, opts.offset ?? 0] : [tenantId])) as unknown as {
       id: number;
       session_id: string;
       condition: string;

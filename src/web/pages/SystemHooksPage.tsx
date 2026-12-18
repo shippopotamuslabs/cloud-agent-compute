@@ -3,10 +3,10 @@ import { wakeConditionLabel } from "../../dashboard-format.js";
 import { api } from "../api.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
 import { useDashboardActions } from "../context.js";
-import type { SystemWakeRecord } from "../types.js";
+import type { SystemWakeRecord, WakePagedResponse } from "../types.js";
 import { SystemLoading, useSystemPayload } from "./system-shared.js";
 
-const HOOKS_DISPLAY_CAP = 50;
+const HOOKS_PAGE_SIZE = 50;
 
 function wakeRecordKey(record: SystemWakeRecord): string {
   return typeof record.id === "number"
@@ -14,24 +14,20 @@ function wakeRecordKey(record: SystemWakeRecord): string {
     : `${record.session_id}:${record.event_seq}:${record.condition}`;
 }
 
-/**
- * Merge the pending feed (GET /api/wake, authoritative for pending
- * records) with the recent context from GET /api/system wakes.recent,
- * deduped by record id. Pending records come first; within each group
- * the newest record comes first.
- */
-function mergeWakeRecords(
-  pending: readonly SystemWakeRecord[],
-  recent: readonly SystemWakeRecord[],
-): SystemWakeRecord[] {
-  const byKey = new Map<string, SystemWakeRecord>();
-  for (const record of recent) {
-    if (record && typeof record.session_id === "string") byKey.set(wakeRecordKey(record), record);
-  }
-  for (const record of pending) {
-    if (record && typeof record.session_id === "string") byKey.set(wakeRecordKey(record), record);
-  }
-  return [...byKey.values()].sort((a, b) => {
+function buildWakePath(scope: "pending" | "delivered" | "all", limit: number, offset: number): string {
+  return `/api/wake?scope=${scope}&limit=${limit}&offset=${offset}`;
+}
+
+interface WakePageData {
+  records: SystemWakeRecord[];
+  total: number;
+  pendingTotal: number;
+  deliveredTotal: number;
+}
+
+/** Display order for a legacy bare array: pending first, newest first within each group. */
+function sortWakeRecords(records: readonly SystemWakeRecord[]): SystemWakeRecord[] {
+  return [...records].sort((a, b) => {
     if (a.delivered !== b.delivered) return a.delivered ? 1 : -1;
     const ta = Date.parse(a.created_at || "");
     const tb = Date.parse(b.created_at || "");
@@ -40,6 +36,46 @@ function mergeWakeRecords(
     if (vb !== va) return vb - va;
     return (b.id ?? 0) - (a.id ?? 0);
   });
+}
+
+function dedupeWakeRecordsByKey(records: readonly SystemWakeRecord[]): SystemWakeRecord[] {
+  const seen = new Set<string>();
+  const out: SystemWakeRecord[] = [];
+  for (const record of records) {
+    if (!record || typeof record.session_id !== "string") continue;
+    const key = wakeRecordKey(record);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(record);
+  }
+  return out;
+}
+
+/**
+ * Normalize a paged wake envelope, tolerating a legacy bare array
+ * from a daemon that predates ENC-1010 (it ignores the paging params
+ * and answers the pending feed): the array reads as one fully loaded
+ * page in display order, with totals derived from it, so the page
+ * keeps working before the deploy.
+ */
+function normalizeWakeResponse(data: unknown): WakePageData {
+  if (Array.isArray(data)) {
+    const records = dedupeWakeRecordsByKey(sortWakeRecords(data as SystemWakeRecord[]));
+    const pendingTotal = records.filter((r) => !r.delivered).length;
+    return { records, total: records.length, pendingTotal, deliveredTotal: records.length - pendingTotal };
+  }
+  const body = (data ?? {}) as Partial<WakePagedResponse>;
+  const records = Array.isArray(body.records) ? body.records : [];
+  const pendingTotal =
+    typeof body.pending_total === "number" ? body.pending_total : records.filter((r) => !r.delivered).length;
+  const deliveredTotal =
+    typeof body.delivered_total === "number" ? body.delivered_total : records.filter((r) => r.delivered).length;
+  return {
+    records,
+    total: typeof body.total === "number" ? body.total : records.length,
+    pendingTotal,
+    deliveredTotal,
+  };
 }
 
 export interface SystemHooksPageProps {
@@ -51,22 +87,48 @@ export function SystemHooksPage({ refreshTick }: SystemHooksPageProps) {
   const [reloadTick, setReloadTick] = useState(0);
   const sysLoad = useSystemPayload("CAC: System hooks", refreshTick, undefined, reloadTick);
   const { sys } = sysLoad;
-  const [pending, setPending] = useState<SystemWakeRecord[] | null>(null);
+  const [records, setRecords] = useState<SystemWakeRecord[] | null>(null);
+  // ENC-1010 envelope totals: exact scope counts, never page-derived.
+  const [total, setTotal] = useState(0);
+  const [pendingTotal, setPendingTotal] = useState(0);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [wakeError, setWakeError] = useState<string | null>(null);
+  const [wakeUnavailable, setWakeUnavailable] = useState(false);
   const [markingIds, setMarkingIds] = useState<number[]>([]);
   const [markingAll, setMarkingAll] = useState(false);
   const wakeSeqRef = useRef(0);
+  const loadedCountRef = useRef(0);
 
+  useEffect(() => {
+    loadedCountRef.current = records?.length ?? 0;
+  }, [records]);
+
+  // Wake rows come from one paged scope=all fetch (pending group
+  // first, then delivered, newest first inside each group, server
+  // side). /api/system still answers the webhook panel and, when the
+  // wake feed itself fails, the daemon totals for the header counts.
   const loadWake = useCallback(async () => {
     const seq = ++wakeSeqRef.current;
+    const limit = Math.max(HOOKS_PAGE_SIZE, loadedCountRef.current);
     try {
-      const res = await api<SystemWakeRecord[]>("/api/wake");
+      const res = await api<unknown>(buildWakePath("all", limit, 0));
       if (seq !== wakeSeqRef.current) return;
-      setPending(Array.isArray(res) ? res : []);
+      const data = normalizeWakeResponse(res);
+      setRecords(data.records);
+      setTotal(data.total);
+      setPendingTotal(data.pendingTotal);
       setWakeError(null);
+      setWakeUnavailable(false);
     } catch (e) {
       if (seq !== wakeSeqRef.current) return;
       setWakeError(e instanceof Error ? e.message : String(e));
+      setWakeUnavailable(true);
+      // Fall back to the recent context carried by /api/system so the
+      // page still renders; header counts prefer the daemon totals.
+      setRecords((prev) => {
+        if (prev !== null) return prev;
+        return null;
+      });
     }
   }, []);
 
@@ -78,6 +140,24 @@ export function SystemHooksPage({ refreshTick }: SystemHooksPageProps) {
     await loadWake();
     setReloadTick((t) => t + 1);
   }, [loadWake]);
+
+  const loadMore = async () => {
+    if (loadingMore || records === null || records.length >= total) return;
+    setLoadingMore(true);
+    try {
+      const data = normalizeWakeResponse(
+        await api<unknown>(buildWakePath("all", HOOKS_PAGE_SIZE, records.length)),
+      );
+      setRecords((prev) => dedupeWakeRecordsByKey([...(prev ?? []), ...data.records]));
+      setTotal(data.total);
+      setPendingTotal(data.pendingTotal);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      showToast(`Load more failed (${msg}). Try again.`, "err");
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   const markDelivered = async (id: number) => {
     if (markingIds.includes(id) || markingAll) return;
@@ -94,27 +174,44 @@ export function SystemHooksPage({ refreshTick }: SystemHooksPageProps) {
     }
   };
 
-  const wakeFeedUnavailable = pending === null;
-
   const markAllDelivered = async () => {
-    if (markingAll || markingIds.length > 0 || wakeFeedUnavailable) return;
-    const ids = mergeWakeRecords(pending ?? [], sys?.wakes?.recent ?? [])
-      .filter((r) => !r.delivered && typeof r.id === "number")
-      .map((r) => r.id as number);
-    if (!ids.length) return;
+    if (markingAll || markingIds.length > 0 || wakeUnavailable) return;
     setMarkingAll(true);
     let marked = 0;
     let failed = 0;
     try {
-      for (const id of ids) {
+      // Drain loop (ENC-1010): refetch the head pending page after
+      // each batch until none remain, a fetch or mark fails, or the
+      // safety bound stops an unbounded feed. A failed batch still
+      // attempts its remaining records before stopping, so the
+      // aggregate counts cover the whole last page.
+      for (let page = 0; page < 100; page += 1) {
+        let data: WakePageData;
         try {
-          await api(`/api/wake/${id}/delivered`, { method: "POST" });
-          marked += 1;
+          data = normalizeWakeResponse(
+            await api<unknown>(buildWakePath("pending", HOOKS_PAGE_SIZE, 0)),
+          );
         } catch {
           failed += 1;
+          break;
         }
+        const ids = data.records
+          .filter((r) => !r.delivered && typeof r.id === "number")
+          .map((r) => r.id as number);
+        if (data.pendingTotal === 0 || ids.length === 0) break;
+        let pageFailed = false;
+        for (const id of ids) {
+          try {
+            await api(`/api/wake/${id}/delivered`, { method: "POST" });
+            marked += 1;
+          } catch {
+            failed += 1;
+            pageFailed = true;
+          }
+        }
+        if (pageFailed) break;
       }
-      if (failed === 0) {
+      if (failed === 0 && marked > 0) {
         showToast(`Marked ${marked} delivered.`, "ok");
       } else if (marked > 0) {
         showToast(`Marked ${marked} delivered. ${failed} could not be marked delivered.`, "err");
@@ -127,19 +224,20 @@ export function SystemHooksPage({ refreshTick }: SystemHooksPageProps) {
     }
   };
 
-  if (sys === null && pending === null) {
+  if (sys === null && records === null) {
     return <SystemLoading sys={null} loadError={sysLoad.loadError ?? wakeError} />;
   }
 
-  const allRecords = mergeWakeRecords(pending ?? [], sys?.wakes?.recent ?? []);
+  const allRecords = records ?? (wakeUnavailable ? normalizeWakeResponse(sys?.wakes?.recent ?? []).records : []);
   const pendingRecords = allRecords.filter((r) => !r.delivered);
-  const shown = allRecords.slice(0, HOOKS_DISPLAY_CAP);
+  const shown = allRecords;
   const webhook = sys?.webhook;
-  // Header counts come from the daemon totals when the /api/system
-  // payload is present: the merged list is capped (recent is the last
-  // 25) and understates both numbers once the feed grows past it.
-  const pendingCount = sys?.wakes?.pending ?? pendingRecords.length;
-  const totalCount = sys?.wakes?.total ?? allRecords.length;
+  // Header counts: exact envelope totals from the paged wake feed.
+  // When that feed is unavailable they come from the /api/system
+  // daemon totals instead, never the capped recent page.
+  const pendingCount =
+    wakeUnavailable && sys?.wakes ? sys.wakes.pending : pendingTotal || pendingRecords.length;
+  const totalCount = wakeUnavailable && sys?.wakes ? sys.wakes.total : total || allRecords.length;
 
   return (
     <>
@@ -166,15 +264,15 @@ export function SystemHooksPage({ refreshTick }: SystemHooksPageProps) {
                   disabled={
                     markingAll ||
                     markingIds.length > 0 ||
-                    pendingRecords.length === 0 ||
-                    wakeFeedUnavailable
+                    pendingCount === 0 ||
+                    wakeUnavailable
                   }
                   onClick={() => void markAllDelivered()}
                 >
                   Mark all delivered
                 </button>
               </div>
-              {pendingRecords.length === 0 && pendingCount === 0 ? (
+              {pendingCount === 0 ? (
                 <p className="muted small">All wake records have been delivered.</p>
               ) : null}
               <table className="system-table">
@@ -227,10 +325,20 @@ export function SystemHooksPage({ refreshTick }: SystemHooksPageProps) {
                   ))}
                 </tbody>
               </table>
-              {allRecords.length > HOOKS_DISPLAY_CAP ? (
-                <p className="muted small">
-                  {`Showing ${HOOKS_DISPLAY_CAP} of ${allRecords.length} wake records.`}
-                </p>
+              {allRecords.length < totalCount ? (
+                <>
+                  <p className="muted small">
+                    {`Showing ${allRecords.length} of ${totalCount} wake records.`}
+                  </p>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm"
+                    disabled={loadingMore || wakeUnavailable}
+                    onClick={() => void loadMore()}
+                  >
+                    {loadingMore ? "Loading..." : "Load more"}
+                  </button>
+                </>
               ) : null}
             </>
           )}
