@@ -103,6 +103,8 @@ export interface SystemPayload {
   providers?: SystemProviderInfo[];
   sprites_quota?: SystemSpriteQuota;
   webhook?: { configured: boolean };
+  /** Resolved zombie stale threshold (ENC-999); operator payload only. */
+  zombie_stale_ms?: number;
   storage?: SystemStorageStats;
   counts?: {
     sessions_total: number;

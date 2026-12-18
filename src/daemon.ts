@@ -435,6 +435,12 @@ export class Daemon {
   /** Last sprite-quota snapshot and its expiry; see listSpriteQuota. */
   private spriteQuotaCache: { value: SpriteQuota; expiresAt: number } | null = null;
   private spriteQuotaInflight: Promise<SpriteQuota> | null = null;
+  /** In-flight zombie reaps by tenant+session key: overlapping sweep and
+   * dashboard reaps join the same promise (one capture, one destroy, one
+   * terminal event). Entries clear on settle. */
+  private readonly zombieReapInflight = new Map<string, Promise<{ destroyedRef: string | null; ageMs: number } | null>>();
+  /** In-flight settle diff captures by tenant+session key (same join rule). */
+  private readonly diffCaptureInflight = new Map<string, Promise<void>>();
   private readonly spriteReconciler: SpriteReconciler;
   /** Delivered bootstrap-file path per session (shred target at exchange). */
   private vaultDeliveredPaths = new TenantScopedMap<string>();
@@ -3004,7 +3010,18 @@ export class Daemon {
    * without issuing a single git command beyond the baseline record
    * check in the registry row.
    */
-  private async captureSessionDiffNow(tenantId: string, sessionId: string, channel: ExecChannel): Promise<void> {
+  private captureSessionDiffNow(tenantId: string, sessionId: string, channel: ExecChannel): Promise<void> {
+    const key = `${tenantId}\n${sessionId}`;
+    const existing = this.diffCaptureInflight.get(key);
+    if (existing) return existing;
+    const promise = this.captureSessionDiffNowInner(tenantId, sessionId, channel).finally(() => {
+      if (this.diffCaptureInflight.get(key) === promise) this.diffCaptureInflight.delete(key);
+    });
+    this.diffCaptureInflight.set(key, promise);
+    return promise;
+  }
+
+  private async captureSessionDiffNowInner(tenantId: string, sessionId: string, channel: ExecChannel): Promise<void> {
     try {
       const reg = this.store.getSessionRecord(tenantId, sessionId);
       if (!reg || reg.kind !== "run" || !reg.diff_base) return;
@@ -3202,6 +3219,22 @@ export class Daemon {
     return { stopped: true, was_live: false, status: "stopped" };
   }
 
+  /** Resolved zombie stale threshold in ms (ENC-999), for the dashboard. */
+  getZombieStaleMs(): number {
+    return this.zombieStaleMs;
+  }
+
+  /** Humanized configured zombie threshold for conflict messages. */
+  private zombieStaleDurationText(): string {
+    const ms = this.zombieStaleMs;
+    const dayMs = 24 * 60 * 60 * 1000;
+    if (ms === dayMs) return "a day";
+    if (ms % dayMs === 0) return `${ms / dayMs} days`;
+    if (ms % (60 * 60 * 1000) === 0) return `${ms / (60 * 60 * 1000)} hours`;
+    if (ms % (60 * 1000) === 0) return `${ms / (60 * 1000)} minutes`;
+    return `${Math.round(ms / 1000)} seconds`;
+  }
+
   /**
    * Reap a zombie session (ENC-999 definition, checked on demand): a
    * non-terminal session with no live handle whose last activity is
@@ -3229,16 +3262,17 @@ export class Daemon {
     const ageMs = Number.isNaN(lastMs) ? 0 : Date.now() - lastMs;
     if (Number.isNaN(lastMs) || ageMs <= this.zombieStaleMs) {
       throw new SessionManagementConflictError(
-        `session ${sessionId} is not stale yet; wait until a day has passed since its last activity`,
+        `session ${sessionId} is not stale yet (reapable after ${this.zombieStaleDurationText()} of inactivity)`,
       );
     }
     const core = await this.reapZombieSessionCore(tenantId, sessionId, Date.now());
     if (!core) {
-      // The core re-check raced the pre-checks above (for example the
-      // session became live or terminal in between); surface the same
-      // stale conflict the pre-check would have thrown.
+      // Reachable when this call joined an in-flight sweep reap that
+      // started before the pre-checks above and then skipped (the
+      // session became live, terminal, or young again mid-reap), so
+      // the shared result is a skip rather than a destroy.
       throw new SessionManagementConflictError(
-        `session ${sessionId} is not stale yet; wait until a day has passed since its last activity`,
+        `session ${sessionId} changed state and was not reaped; reload and try again`,
       );
     }
     const ageHours = Math.round(core.ageMs / (60 * 60 * 1000));
@@ -3262,7 +3296,22 @@ export class Daemon {
    * event, so the session stays reappable) except HTTP 404, which is
    * the goal state already reached.
    */
-  private async reapZombieSessionCore(
+  private reapZombieSessionCore(
+    tenantId: string,
+    sessionId: string,
+    nowMs: number,
+  ): Promise<{ destroyedRef: string | null; ageMs: number } | null> {
+    const key = `${tenantId}\n${sessionId}`;
+    const existing = this.zombieReapInflight.get(key);
+    if (existing) return existing;
+    const promise = this.reapZombieSessionCoreInner(tenantId, sessionId, nowMs).finally(() => {
+      if (this.zombieReapInflight.get(key) === promise) this.zombieReapInflight.delete(key);
+    });
+    this.zombieReapInflight.set(key, promise);
+    return promise;
+  }
+
+  private async reapZombieSessionCoreInner(
     tenantId: string,
     sessionId: string,
     nowMs: number,
@@ -3298,6 +3347,13 @@ export class Daemon {
         .getEvents(tenantId, sessionId)
         .some((e) => e.type === "session.diff_captured");
       if (channel && !alreadyCaptured) await this.captureSessionDiffNow(tenantId, sessionId, channel);
+      // Re-check after the capture await: a session that became live or
+      // terminal while the diff ran must not be destroyed or terminated.
+      if (this.live.has(tenantId, sessionId)) return null;
+      const latest = this.store.foldSessionState(tenantId, sessionId);
+      if (!latest || latest.status === "done" || latest.status === "failed" || latest.status === "stopped") {
+        return null;
+      }
       if (row && provider?.destroyByRef) {
         try {
           await provider.destroyByRef(row.provider_ref);

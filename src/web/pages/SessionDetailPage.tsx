@@ -358,6 +358,7 @@ export interface SessionDetailPageProps {
   draftNotesMap: Map<string, string>;
   toolFilterMap: Map<string, ToolCallFilterState>;
   urlSearch?: string;
+  zombieStaleMs?: number;
 }
 
 export function SessionDetailPage({
@@ -366,6 +367,7 @@ export function SessionDetailPage({
   draftNotesMap,
   toolFilterMap,
   urlSearch = "",
+  zombieStaleMs,
 }: SessionDetailPageProps) {
   const { showToast, triggerRefresh } = useDashboardActions();
   const [st, setSt] = useState<SessionDetail | null>(null);
@@ -1231,7 +1233,7 @@ export function SessionDetailPage({
 
   const doneCount = st.todos.filter((t) => t.status === "done").length;
 
-  const zombie = isZombieSession(st);
+  const zombie = isZombieSession(st, undefined, zombieStaleMs);
   const shortId = sessionId.slice(0, 8);
   // Title fallback mirrors the Sessions page primary line.
   const displayTitle = st.title?.trim() || st.project || `${shortId}…`;

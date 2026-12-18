@@ -473,6 +473,123 @@ test("dashboard reap: zombie reaped with sprite destroy, live/young/terminal/unk
   }
 });
 
+test("dashboard reap: overlapping reaps join one capture/destroy/terminal event (ENC-999)", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-reap-conc-"));
+  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
+  daemon.start();
+  try {
+    const owner = ownerBreakglassPrincipal(daemon.tenantId);
+    const destroyed: string[] = [];
+    const local = (daemon as any).providers.get("local");
+    local.destroyByRef = async (ref: string) => {
+      destroyed.push(ref);
+      await new Promise((resolve) => setTimeout(resolve, 75));
+    };
+    const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+    daemon.store.registerSession({
+      tenant_id: "test-tenant",
+      session_id: "conc-zombie",
+      environment: "default",
+      project: "reap-proj",
+      provider: "local",
+      provider_ref: "/tmp/conc-ref",
+      workdir: "/tmp/nonexistent",
+      kind: "run",
+    });
+    daemon.store.appendEvent({
+      tenant_id: "test-tenant",
+      session_id: "conc-zombie",
+      seq: 1,
+      type: "session.created",
+      ts: twoDaysAgo,
+      payload: { environment: "default", project: "reap-proj", provider: "local" },
+    });
+
+    const [first, second] = await Promise.all([
+      daemon.reapSessionFromDashboard("conc-zombie", owner),
+      daemon.reapSessionFromDashboard("conc-zombie", owner),
+    ]);
+    assert.equal(first.reaped, true, "first overlapping reap succeeds");
+    assert.equal(second.reaped, true, "second overlapping reap joins the shared result");
+    assert.deepEqual(destroyed, ["/tmp/conc-ref"], "destroy ran exactly once for two overlapping reaps");
+    const events = daemon.getSessionEvents("conc-zombie", owner)!;
+    const stopped = events.filter((e) => e.type === "session.state_changed" && e.payload.status === "stopped");
+    assert.equal(stopped.length, 1, "exactly one terminal stopped event appended");
+    assert.equal(events.filter((e) => e.type === "session.diff_captured").length, 0, "no duplicate diff capture events");
+    const settled = daemon.store.listMeteringRecords("test-tenant").filter((r) => r.sessionId === "conc-zombie");
+    assert.equal(settled.length, 1, "metering settled exactly once");
+
+    // Sequential reap after settlement is a normal already-stopped conflict.
+    await assert.rejects(() => daemon.reapSessionFromDashboard("conc-zombie", owner), /already stopped/);
+  } finally {
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("dashboard reap: configured zombie threshold drives the conflict message and /api/system (ENC-999)", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-reap-threshold-"));
+  const fortyEightHours = 48 * 60 * 60 * 1000;
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "test-tenant",
+    spriteReaper: { zombieStaleMs: fortyEightHours },
+  });
+  daemon.start();
+  let dash: RunningDashboard | null = null;
+  try {
+    const pass = "dash-threshold-password";
+    dash = await startDashboard(daemon, {
+      passwordHash: await hashPassword(pass),
+      port: 0,
+      brokerLabel: "local",
+      version: "0.9.9-test",
+    });
+    const authed = { authorization: `Bearer ${pass}` };
+    const sysRes = await fetch(`http://127.0.0.1:${dash.port}/api/system`, { headers: authed });
+    assert.equal(sysRes.status, 200);
+    const sys = (await sysRes.json()) as any;
+    assert.equal(sys.zombie_stale_ms, fortyEightHours, "system payload carries the configured threshold");
+
+    const owner = ownerBreakglassPrincipal(daemon.tenantId);
+    (daemon as any).providers.get("local").destroyByRef = async () => {};
+    const registerStale = (sessionId: string, tsIso: string) => {
+      daemon.store.registerSession({
+        tenant_id: "test-tenant",
+        session_id: sessionId,
+        environment: "default",
+        project: "reap-proj",
+        provider: "local",
+        provider_ref: `/tmp/${sessionId}-ref`,
+        workdir: "/tmp/nonexistent",
+        kind: "run",
+      });
+      daemon.store.appendEvent({
+        tenant_id: "test-tenant",
+        session_id: sessionId,
+        seq: 1,
+        type: "session.created",
+        ts: tsIso,
+        payload: { environment: "default", project: "reap-proj", provider: "local" },
+      });
+    };
+    // 25h old: stale at the 24h default, young at the configured 48h.
+    registerStale("young-at-48h", new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString());
+    await assert.rejects(
+      () => daemon.reapSessionFromDashboard("young-at-48h", owner),
+      /not stale yet \(reapable after 2 days of inactivity\)/,
+      "conflict message reflects the configured threshold, not a hardcoded day",
+    );
+    registerStale("old-at-48h", new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString());
+    const reaped = await daemon.reapSessionFromDashboard("old-at-48h", owner);
+    assert.equal(reaped.reaped, true, "session older than the configured threshold reaps");
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("ENC-999 reconciler sweep reaps a stale handle-less zombie and spares live and young sessions", { timeout: 60_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-zombie-sweep-"));
   const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });

@@ -875,6 +875,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             uptime_ms: Math.max(0, Date.now() - Date.parse(daemon.startedAt)),
             broker: opts.brokerLabel ?? "local",
             sse_clients: sseClients.size,
+            zombie_stale_ms: daemon.getZombieStaleMs(),
             providers: daemon.providerStatus(),
             sprites_quota: spritesQuota,
             webhook: { configured: daemon.isWakeWebhookConfigured() },

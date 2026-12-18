@@ -554,19 +554,23 @@ export interface ZombieLikeSession {
 /**
  * ENC-999 zombie definition: folded status is non-terminal (not done,
  * failed, or stopped), there is no live handle, and last_activity_at
- * (falling back to created_at) is older than ZOMBIE_STALE_MS. An
+ * (falling back to created_at) is older than staleMs (default
+ * ZOMBIE_STALE_MS; the daemon passes its resolved configured value
+ * from /api/system zombie_stale_ms when present). An
  * unparseable timestamp cannot prove staleness, so it is not a zombie.
  */
 export function isZombieSession(
   s: ZombieLikeSession | null | undefined,
   now?: number | Date,
+  staleMs?: number,
 ): boolean {
   if (!s || s.live) return false;
   if (isFinishedStatus(s.status)) return false;
   const ms = Date.parse((s.last_activity_at || s.created_at) || "");
   if (Number.isNaN(ms)) return false;
   const nowMs = now instanceof Date ? now.getTime() : typeof now === "number" ? now : Date.now();
-  return nowMs - ms > ZOMBIE_STALE_MS;
+  const threshold = typeof staleMs === "number" && Number.isFinite(staleMs) && staleMs > 0 ? staleMs : ZOMBIE_STALE_MS;
+  return nowMs - ms > threshold;
 }
 
 export type SessionTreeGroupBy = "project" | "environment" | "status" | "none";

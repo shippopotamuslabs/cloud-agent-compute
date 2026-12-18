@@ -648,6 +648,15 @@ test("isZombieSession implements the ENC-999 three-part definition", () => {
   assert.equal(isZombieSession({ status: "running", live: false, last_activity_at: "nope", created_at: stale }, now), false, "unparseable activity cannot prove staleness");
   assert.equal(isZombieSession(null, now), false);
   assert.equal(isZombieSession(undefined, now), false);
+  // Server-configured threshold (ENC-999): a 48h threshold spares a session
+  // that is stale at the 24h default, and a 1h threshold flags younger ones.
+  const fortyEightHours = 48 * 60 * 60 * 1000;
+  const thirtyHoursOld = new Date(now - 30 * 60 * 60 * 1000).toISOString();
+  assert.equal(isZombieSession({ status: "running", live: false, last_activity_at: thirtyHoursOld }, now), true, "default 24h threshold flags 30h-old session");
+  assert.equal(isZombieSession({ status: "running", live: false, last_activity_at: thirtyHoursOld }, now, fortyEightHours), false, "48h threshold spares 30h-old session");
+  const twoHoursOld = new Date(now - 2 * 60 * 60 * 1000).toISOString();
+  assert.equal(isZombieSession({ status: "running", live: false, last_activity_at: twoHoursOld }, now, 60 * 60 * 1000), true, "1h threshold flags 2h-old session");
+  assert.equal(isZombieSession({ status: "running", live: false, last_activity_at: twoHoursOld }, now, 0), false, "non-positive threshold falls back to the default");
 });
 
 test("filterSessions multi-select categories and environments, and sortSessions direction", () => {

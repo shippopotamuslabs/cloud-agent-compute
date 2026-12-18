@@ -86,6 +86,9 @@ export function App({ hashMode = false }: AppProps) {
   });
   const [account, setAccount] = useState<AccountInfo | null>(null);
   const [accountResolved, setAccountResolved] = useState(false);
+  // Server-resolved zombie threshold (ENC-999) from /api/system; undefined
+  // (tenant principals, failed fetch) falls back to the 24h mirror constant.
+  const [zombieStaleMs, setZombieStaleMs] = useState<number | undefined>(undefined);
 
   const toastSeqRef = useRef(0);
   const toastTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
@@ -123,6 +126,26 @@ export function App({ hashMode = false }: AppProps) {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    // /api/system is operator-only: tenants keep the mirror-constant fallback
+    // and never poll it (the server also 404s the surface for them).
+    if (account?.kind !== "operator") return;
+    let active = true;
+    void api<{ zombie_stale_ms?: number }>("/api/system")
+      .then((res) => {
+        if (!active) return;
+        if (typeof res.zombie_stale_ms === "number" && res.zombie_stale_ms > 0) {
+          setZombieStaleMs(res.zombie_stale_ms);
+        }
+      })
+      .catch(() => {
+        // Operator-only surface: tenants and failures keep the fallback.
+      });
+    return () => {
+      active = false;
+    };
+  }, [account?.kind]);
 
   const cycleTheme = useCallback(() => {
     setThemePref((prev) => {
@@ -350,6 +373,7 @@ export function App({ hashMode = false }: AppProps) {
           collapsed={sidebarCollapsed}
           onToggleCollapsed={toggleSidebarCollapsed}
           refreshTick={refreshTick}
+          zombieStaleMs={zombieStaleMs}
         />
         <div className="main-column">
         <main id="main" tabIndex={-1}>
@@ -358,6 +382,7 @@ export function App({ hashMode = false }: AppProps) {
               sessionId={route.sessionId}
               refreshTick={detailRefreshTick}
               urlSearch={urlState.search}
+              zombieStaleMs={zombieStaleMs}
               draftNotesMap={draftNotesRef.current}
               toolFilterMap={toolFilterRef.current}
             />
@@ -391,6 +416,7 @@ export function App({ hashMode = false }: AppProps) {
               urlSearch={urlState.search}
               refreshTick={refreshTick}
               onWaitingCountChange={handleWaitingCount}
+              zombieStaleMs={zombieStaleMs}
             />
           )}
         </main>

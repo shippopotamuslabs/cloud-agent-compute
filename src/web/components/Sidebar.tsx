@@ -211,6 +211,7 @@ export interface SidebarProps {
   collapsed: boolean;
   onToggleCollapsed: () => void;
   refreshTick: number;
+  zombieStaleMs?: number;
 }
 
 export function Sidebar({
@@ -226,6 +227,7 @@ export function Sidebar({
   collapsed,
   onToggleCollapsed,
   refreshTick,
+  zombieStaleMs,
 }: SidebarProps) {
   const isSessions = route.page === "sessions" || route.page === "session_detail";
   const isEnvs = route.page === "environments" || route.page === "environment_detail";
@@ -459,7 +461,7 @@ export function Sidebar({
                     {badges.sessionsWaiting > 0 ? String(badges.sessionsWaiting) : ""}
                   </span>
                 </a>
-                <SessionTree route={route} refreshTick={refreshTick} />
+                <SessionTree route={route} refreshTick={refreshTick} zombieStaleMs={zombieStaleMs} />
               </>
             )}
           </div>

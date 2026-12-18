@@ -66,6 +66,7 @@ function writeStorage(key: string, value: string): void {
 export interface SessionTreeProps {
   route: DashboardRoute;
   refreshTick: number;
+  zombieStaleMs?: number;
 }
 
 const SKEL_FOLDERS: readonly { label: number; rows: readonly number[] }[] = [
@@ -76,7 +77,7 @@ const SKEL_FOLDERS: readonly { label: number; rows: readonly number[] }[] = [
   { label: 124, rows: [84, 72] },
 ];
 
-export function SessionTree({ route, refreshTick }: SessionTreeProps) {
+export function SessionTree({ route, refreshTick, zombieStaleMs }: SessionTreeProps) {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [groupBy, setGroupBy] = useState<SessionTreeGroupBy>(() => readGroupBy());
@@ -171,7 +172,7 @@ export function SessionTree({ route, refreshTick }: SessionTreeProps) {
   };
 
   const renderRow = (sess: SessionSummary) => {
-    const zombie = isZombieSession(sess, nowMs);
+    const zombie = isZombieSession(sess, nowMs, zombieStaleMs);
     const isActive =
       route.page === "session_detail" && route.sessionId === sess.session_id;
     const label = sessionDisplayName(sess);

@@ -301,9 +301,10 @@ export interface SessionsPageProps {
   urlSearch: string;
   refreshTick: number;
   onWaitingCountChange: (count: number) => void;
+  zombieStaleMs?: number;
 }
 
-export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: SessionsPageProps) {
+export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zombieStaleMs }: SessionsPageProps) {
   const { showToast, triggerRefresh } = useDashboardActions();
   const [sessions, setSessions] = useState<SessionSummary[] | null>(null);
   // ENC-1010 envelope state: filtered total plus unfiltered totals and
@@ -765,13 +766,13 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
                 {titleText}
               </a>
               {(sess.live ||
-                (!sess.live && isZombieSession(sess, nowMs)) ||
+                (!sess.live && isZombieSession(sess, nowMs, zombieStaleMs)) ||
                 sess.kind === "setup" ||
                 sess.archived ||
                 showTodos) && (
                 <span className="session-row-chips">
                   {sess.live && <span className="tag tag-live session-chip">Live VM</span>}
-                  {!sess.live && isZombieSession(sess, nowMs) && (
+                  {!sess.live && isZombieSession(sess, nowMs, zombieStaleMs) && (
                     <span className="tag tag-zombie session-chip">No live VM</span>
                   )}
                   {sess.kind === "setup" && <span className="tag tag-setup session-chip">Setup</span>}
@@ -872,7 +873,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
                       Stop
                     </button>
                   )}
-                  {!sess.live && isZombieSession(sess, nowMs) && (
+                  {!sess.live && isZombieSession(sess, nowMs, zombieStaleMs) && (
                     <button
                       type="button"
                       role="menuitem"
@@ -885,7 +886,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
                       Reap
                     </button>
                   )}
-                  {!sess.live && !isZombieSession(sess, nowMs) && isFinishedStatus(sess.status) && !sess.archived && (
+                  {!sess.live && !isZombieSession(sess, nowMs, zombieStaleMs) && isFinishedStatus(sess.status) && !sess.archived && (
                     <button
                       type="button"
                       role="menuitem"
