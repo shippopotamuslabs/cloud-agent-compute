@@ -674,20 +674,28 @@ export function publishErrorMessage(raw: string | null | undefined): string {
   let text = raw.trim();
   if (!text) return generic;
   if (quotaPattern.test(text)) return quotaMessage;
+  let fromJson = false;
   if (text.startsWith("{")) {
     try {
       const parsed = JSON.parse(text) as { error?: unknown; message?: unknown } | null;
-      const inner = parsed && typeof parsed.error === "string" ? parsed.error : parsed && typeof parsed.message === "string" ? parsed.message : "";
-      if (inner.trim()) text = inner.trim();
+      const inner =
+        parsed && typeof parsed.error === "string"
+          ? parsed.error
+          : parsed && typeof parsed.message === "string"
+            ? parsed.message
+            : "";
+      if (!inner.trim()) return generic;
+      text = inner.trim();
+      fromJson = true;
     } catch {
-      // Not parseable JSON: fall through and strip braces below.
+      return generic;
     }
   }
   if (quotaPattern.test(text)) return quotaMessage;
+  if (fromJson) return text;
   const cleaned = text
     .replace(/[{}]/g, " ")
-    .replace(/^"(error|message)"\s*:\s*"/i, "")
-    .replace(/"$/i, "")
+    .replace(/^\s*"(error|message)"\s*:\s*"/i, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return generic;
