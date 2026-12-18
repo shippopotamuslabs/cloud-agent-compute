@@ -19,6 +19,7 @@ import {
   type StorageStats,
 } from "./store.js";
 import { normalizeSessionTitle } from "./session-title.js";
+import { isFinishedStatus } from "./dashboard-format.js";
 import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
   DEFAULT_TENANT,
@@ -3142,7 +3143,7 @@ export class Daemon {
       return { stopped: true, was_live: true, status: after?.status ?? "stopped" };
     }
     const state = this.getState(sessionId, principal)!;
-    if (state.status === "done" || state.status === "failed" || state.status === "stopped") {
+    if (isFinishedStatus(state.status)) {
       throw new SessionManagementConflictError(`session ${sessionId} is already ${state.status}`);
     }
     await this.pump.drain();
@@ -3197,7 +3198,7 @@ export class Daemon {
       throw new SessionManagementConflictError(`session ${sessionId} is live; stop it instead`);
     }
     const state = this.getState(sessionId, principal)!;
-    if (state.status === "done" || state.status === "failed" || state.status === "stopped") {
+    if (isFinishedStatus(state.status)) {
       throw new SessionManagementConflictError(`session ${sessionId} is already ${state.status}`);
     }
     const lastActivity = state.last_activity_at || state.created_at;
@@ -3315,7 +3316,7 @@ export class Daemon {
     for (const state of states) {
       if (state.archived) continue;
       if (this.isSessionLive(state.session_id, principal)) continue;
-      if (state.status !== "done" && state.status !== "failed" && state.status !== "stopped") continue;
+      if (!isFinishedStatus(state.status)) continue;
       try {
         await this.setSessionArchived(state.session_id, true, principal);
         archived += 1;

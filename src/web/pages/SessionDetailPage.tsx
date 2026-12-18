@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseUnifiedDiff } from "../../dashboard-diff.js";
-import { fallbackFileGroups as groupFallbackFiles, filterToolCalls, formatDuration, isZombieSession } from "../../dashboard-format.js";
+import { fallbackFileGroups as groupFallbackFiles, filterToolCalls, formatDuration, isFinishedStatus, isZombieSession } from "../../dashboard-format.js";
 import { api } from "../api.js";
 import { CopyButton } from "../components/CopyButton.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
@@ -9,10 +9,6 @@ import { StatusBadge } from "../components/StatusBadge.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
 import { useDashboardActions } from "../context.js";
 import type { SessionDetail, SessionEventRow, ToolCallFilterState } from "../types.js";
-
-function isTerminalStatus(status: string): boolean {
-  return status === "done" || status === "failed" || status === "stopped";
-}
 
 /** Compact wall-clock runtime from two timestamps already carried by state. */
 function formatRuntime(ms: number): string {
@@ -259,7 +255,7 @@ export function SessionDetailPage({
   // No finished_at exists on SessionState: completion/failure carry the
   // terminal timestamp, and a stopped session ends at its last activity.
   const finishIso =
-    st.completion?.at || st.failure?.at || (isTerminalStatus(st.status) ? st.last_activity_at : null);
+    st.completion?.at || st.failure?.at || (isFinishedStatus(st.status) ? st.last_activity_at : null);
   const finishMs = finishIso ? Date.parse(finishIso) : NaN;
   const runtimeEndMs = Number.isFinite(finishMs)
     ? finishMs
@@ -365,7 +361,7 @@ export function SessionDetailPage({
         <div className="env-actions session-actions">
           <span className="mono small muted">{sessionId}</span>
           <CopyButton text={sessionId} label="Copy ID" />
-          {(st.live || !isTerminalStatus(st.status)) && (
+          {(st.live || !isFinishedStatus(st.status)) && (
             <button
               type="button"
               className="btn-danger btn-sm"
@@ -383,7 +379,7 @@ export function SessionDetailPage({
               Reap session
             </button>
           )}
-          {!st.archived && isTerminalStatus(st.status) && (
+          {!st.archived && isFinishedStatus(st.status) && (
             <button
               type="button"
               className="btn-ghost btn-sm"
@@ -395,7 +391,7 @@ export function SessionDetailPage({
               Archive session
             </button>
           )}
-          {st.archived && isTerminalStatus(st.status) && (
+          {st.archived && isFinishedStatus(st.status) && (
             <button
               type="button"
               className="btn-ghost btn-sm"

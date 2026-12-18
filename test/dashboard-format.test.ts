@@ -30,7 +30,11 @@ import {
   groupSessionsForTree,
   isCuratedDefaultEnvironment,
   isSystemRoute,
+  deriveSessionFacets,
+  isArchivableSession,
+  isFinishedStatus,
   isZombieSession,
+  parsePagingParams,
   partitionEnvironmentsByCurated,
   publishErrorMessage,
   shortId,
@@ -982,4 +986,52 @@ test("parseUnifiedDiff handles an escaped quote-space inside a quoted header pat
   const files = parseUnifiedDiff(diff);
   assert.equal(files.length, 1);
   assert.equal(files[0].path, 'weird" name.ts');
+});
+
+test("isFinishedStatus covers exactly done, failed, and stopped (ENC-1010)", () => {
+  for (const status of ["done", "failed", "stopped"]) assert.equal(isFinishedStatus(status), true, status);
+  for (const status of ["running", "waiting", "idle", "provisioning", "", null, undefined, 42]) {
+    assert.equal(isFinishedStatus(status), false, String(status));
+  }
+});
+
+test("isArchivableSession requires unarchived, not live, and finished (ENC-1010)", () => {
+  assert.equal(isArchivableSession({ archived: false, live: false, status: "done" }), true);
+  assert.equal(isArchivableSession({ archived: true, live: false, status: "done" }), false);
+  assert.equal(isArchivableSession({ archived: false, live: true, status: "failed" }), false);
+  assert.equal(isArchivableSession({ archived: false, live: false, status: "running" }), false);
+  assert.equal(isArchivableSession({}), false);
+  assert.equal(isArchivableSession(null), false);
+});
+
+test("deriveSessionFacets excludes archived from status buckets but counts them by environment (ENC-1010)", () => {
+  const facets = deriveSessionFacets([
+    { status: "running", archived: false, environment: "env-a" },
+    { status: "done", archived: false, environment: "env-a" },
+    { status: "done", archived: true, environment: "env-b" },
+    { status: "waiting", archived: false, environment: null },
+    { status: "mystery", archived: false, environment: "" },
+  ]);
+  assert.deepEqual(facets, {
+    status: { active: 2, waiting: 1, done: 1, failed: 0, stopped: 0 },
+    environments: { "env-a": 2, "env-b": 1 },
+    archived: 1,
+  });
+});
+
+test("parsePagingParams defaults and validates limit/offset for both paged routes (ENC-1010)", () => {
+  assert.deepEqual(parsePagingParams(new URL("http://x/api/sessions")), { limit: 50, offset: 0 });
+  assert.deepEqual(parsePagingParams(new URL("http://x/api/wake?limit=7&offset=3")), { limit: 7, offset: 3 });
+  assert.deepEqual(parsePagingParams(new URL("http://x/?limit=0")), {
+    error: "limit must be an integer between 1 and 200",
+  });
+  assert.deepEqual(parsePagingParams(new URL("http://x/?limit=201")), {
+    error: "limit must be an integer between 1 and 200",
+  });
+  assert.deepEqual(parsePagingParams(new URL("http://x/?offset=-1")), {
+    error: "offset must be a non-negative integer",
+  });
+  assert.deepEqual(parsePagingParams(new URL("http://x/?limit=1.5")), {
+    error: "limit must be an integer between 1 and 200",
+  });
 });

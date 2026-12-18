@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   SESSION_STATUS_CATEGORIES,
+  deriveSessionFacets,
   formatRelativeTime,
   formatTimestamp,
   filterSessions,
   groupSessionsForTree,
+  isArchivableSession,
+  isFinishedStatus,
   isZombieSession,
   sessionDisplayName,
   sessionStatusCategory,
@@ -17,10 +20,6 @@ import { Chevron } from "../components/Chevron.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import { useDashboardActions } from "../context.js";
 import type { SessionFacets, SessionSummary, SessionsFilterState } from "../types.js";
-
-function isTerminalStatus(status: string): boolean {
-  return status === "done" || status === "failed" || status === "stopped";
-}
 
 const ALL_STATUS_CATEGORIES = SESSION_STATUS_CATEGORIES.map((c) => c.id as string);
 
@@ -112,6 +111,25 @@ function isSessionsFiltered(f: SessionsFilterState): boolean {
   );
 }
 
+function sessionsFiltersEqual(a: SessionsFilterState, b: SessionsFilterState): boolean {
+  const aEnvs = a.environments;
+  const bEnvs = b.environments;
+  return (
+    a.query === b.query &&
+    a.includeArchived === b.includeArchived &&
+    a.kind === b.kind &&
+    a.sortBy === b.sortBy &&
+    a.sortDir === b.sortDir &&
+    a.statusCategories.length === b.statusCategories.length &&
+    a.statusCategories.every((c, i) => c === b.statusCategories[i]) &&
+    ((aEnvs === null && bEnvs === null) ||
+      (aEnvs !== null &&
+        bEnvs !== null &&
+        aEnvs.length === bEnvs.length &&
+        aEnvs.every((e, i) => e === bEnvs[i])))
+  );
+}
+
 const DEFAULT_FILTER: SessionsFilterState = {
   query: "",
   statusCategories: [...ALL_STATUS_CATEGORIES],
@@ -156,22 +174,6 @@ interface SessionsPageData {
   legacy: boolean;
 }
 
-function deriveSessionFacets(sessions: readonly SessionSummary[]): SessionFacets {
-  const status: Record<string, number> = {};
-  for (const c of SESSION_STATUS_CATEGORIES) status[c.id] = 0;
-  const environments: Record<string, number> = {};
-  let archived = 0;
-  for (const s of sessions) {
-    if (s.archived) archived += 1;
-    else {
-      const cat = sessionStatusCategory(s.status);
-      status[cat] = (status[cat] || 0) + 1;
-    }
-    if (s.environment) environments[s.environment] = (environments[s.environment] || 0) + 1;
-  }
-  return { status, environments, archived };
-}
-
 /**
  * Legacy-only client filter (ENC-1010 pre-deploy tolerance): a daemon
  * that predates paging ignores the params and answers every session,
@@ -191,10 +193,6 @@ function filterLegacySessions(
   });
 }
 
-function deriveArchivableCount(sessions: readonly SessionSummary[]): number {
-  return sessions.filter((s) => !s.archived && !s.live && isTerminalStatus(s.status)).length;
-}
-
 /**
  * Normalize a paged envelope, tolerating a legacy bare array from a
  * daemon that predates ENC-1010 (it ignores the paging params): the
@@ -209,7 +207,7 @@ function normalizeSessionsResponse(data: unknown): SessionsPageData {
       total: sessions.length,
       sessionTotal: sessions.length,
       runningTotal: sessions.filter((s) => s.status === "running").length,
-      archivableTotal: deriveArchivableCount(sessions),
+      archivableTotal: sessions.filter(isArchivableSession).length,
       facets: deriveSessionFacets(sessions),
       legacy: true,
     };
@@ -232,7 +230,7 @@ function normalizeSessionsResponse(data: unknown): SessionsPageData {
         ? body.running_total
         : sessions.filter((s) => s.status === "running").length,
     archivableTotal:
-      typeof body.archivable_total === "number" ? body.archivable_total : deriveArchivableCount(sessions),
+      typeof body.archivable_total === "number" ? body.archivable_total : sessions.filter(isArchivableSession).length,
     facets: hasFacets ? facets : deriveSessionFacets(sessions),
     legacy: false,
   };
@@ -330,13 +328,12 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
     readSessionsCollapsedKeys(),
   );
   const reqSeqRef = useRef(0);
-  const loadedCountRef = useRef(0);
-  const prevRefreshTickRef = useRef(refreshTick);
-  const lastUrlSearchRef = useRef(urlSearch);
-
-  useEffect(() => {
-    loadedCountRef.current = sessions?.length ?? 0;
-  }, [sessions]);
+  // Mount guard for the refresh effect below: React runs every
+  // effect on mount, and the mount fetch belongs to the filter
+  // effect, so the refresh effect stands down until refreshTick
+  // actually changes. This captures the mount-time prop once; it
+  // does not mirror changing state.
+  const initialRefreshTickRef = useRef(refreshTick);
 
   const toggleGroup = useCallback((groupKey: string) => {
     setCollapsedGroupKeys((prev) => {
@@ -446,24 +443,22 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
   }, [openHeaderMenu]);
 
   useEffect(() => {
-    if (urlSearch === lastUrlSearchRef.current) return;
-    lastUrlSearchRef.current = urlSearch;
-    setFilter(parseSessionsFilterFromSearch(urlSearch));
+    const next = parseSessionsFilterFromSearch(urlSearch);
+    // A shallow-equal parse keeps the current filter object, so a
+    // urlSearch echo of our own replaceState sync (updateFilter
+    // below) does not trigger a redundant refetch.
+    setFilter((prev) => (sessionsFiltersEqual(prev, next) ? prev : next));
   }, [urlSearch]);
 
-  // ENC-1010: fetch one server-filtered page. A filter, sort, search,
-  // kind, or archived change refetches from offset 0 at page size; a
-  // refreshTick bump refetches everything loaded so far (at least one
-  // page) from offset 0 and replaces, so appends never go stale.
-  useEffect(() => {
+  // ENC-1010: fetch one server-filtered page at the given limit.
+  // The sequence number plus the cleanup flag discard stale
+  // responses when a newer fetch supersedes this one.
+  const fetchSessionsPage = (limit: number) => {
     document.title = "CAC: Sessions";
     // ENC-1009: re-read the sidebar grouping choice on each fetch cycle so
     // changing the sidebar picker while on this page regroups here on the
     // next refresh, with no second picker on the page itself.
     setGroupBy(readSessionsGroupBy());
-    const isRefresh = refreshTick !== prevRefreshTickRef.current;
-    prevRefreshTickRef.current = refreshTick;
-    const limit = isRefresh ? Math.max(SESSIONS_PAGE_SIZE, loadedCountRef.current) : SESSIONS_PAGE_SIZE;
     const seq = ++reqSeqRef.current;
     let active = true;
     void api<unknown>(buildSessionsPagedPath(filter, 0, limit))
@@ -491,7 +486,25 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
     return () => {
       active = false;
     };
-  }, [refreshTick, filter, onWaitingCountChange]);
+  };
+
+  // A filter, sort, search, kind, or archived change refetches
+  // from offset 0 at page size.
+  useEffect(() => fetchSessionsPage(SESSIONS_PAGE_SIZE), [filter, onWaitingCountChange]);
+
+  // A refreshTick bump refetches everything loaded so far (at
+  // least one page) from offset 0 and replaces, so appends never
+  // go stale. Declared after the filter effect so a simultaneous
+  // filter+tick change settles on this wider fetch (the sequence
+  // guard discards the page-size one). sessions is deliberately
+  // not a dependency: a tick change re-renders with the latest
+  // loaded rows before this effect runs, so the closure value is
+  // the current loaded count; depending on sessions would
+  // refetch after every applied page.
+  useEffect(() => {
+    if (refreshTick === initialRefreshTickRef.current) return;
+    return fetchSessionsPage(Math.max(SESSIONS_PAGE_SIZE, sessions?.length ?? 0));
+  }, [refreshTick]);
 
   const handleLoadMore = async () => {
     if (loadingMore || sessions === null || total === null || sessions.length >= total) return;
@@ -846,7 +859,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
                   >
                     Copy ID
                   </button>
-                  {(sess.live || !isTerminalStatus(sess.status)) && (
+                  {(sess.live || !isFinishedStatus(sess.status)) && (
                     <button
                       type="button"
                       role="menuitem"
@@ -872,7 +885,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
                       Reap
                     </button>
                   )}
-                  {!sess.live && !isZombieSession(sess, nowMs) && isTerminalStatus(sess.status) && !sess.archived && (
+                  {!sess.live && !isZombieSession(sess, nowMs) && isFinishedStatus(sess.status) && !sess.archived && (
                     <button
                       type="button"
                       role="menuitem"

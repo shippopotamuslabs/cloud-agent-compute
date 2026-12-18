@@ -38,18 +38,6 @@ export interface SessionFacets {
   archived: number;
 }
 
-/** Paged GET /api/sessions envelope (ENC-1010); absent params answer the legacy bare array. */
-export interface SessionsPagedResponse {
-  sessions: SessionSummary[];
-  total: number;
-  limit: number;
-  offset: number;
-  session_total: number;
-  running_total: number;
-  archivable_total: number;
-  facets: SessionFacets;
-}
-
 export interface SessionEventRow {
   seq: number;
   type: string;

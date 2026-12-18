@@ -324,6 +324,33 @@ export interface FilterableSession {
   completion_summary?: string | null;
 }
 
+/**
+ * Wire shape of one session summary row (GET /api/sessions), shared by
+ * the legacy bare array and the ENC-1010 paged envelope and mirrored
+ * by SessionSummary in src/web/types.ts. Declared here so the summary
+ * builder carries a concrete return type: the server filter/sort/facet
+ * code consumes summaries as FilterableSession with no cast.
+ */
+export interface SessionSummaryPayload extends FilterableSession {
+  session_id: string;
+  kind: string;
+  status: string;
+  live: boolean;
+  archived: boolean;
+  archived_at: string | null;
+  environment: string | null;
+  project: string | null;
+  provider: string | null;
+  title: string | null;
+  created_at: string | null;
+  last_activity_at: string | null;
+  event_count: number;
+  waiting_question: string | null;
+  todo_progress: { done: number; total: number };
+  last_error: string | null;
+  completion_summary: string | null;
+}
+
 export interface SessionFilterOptions {
   query?: string;
   status?: string;
@@ -382,6 +409,100 @@ export function sessionFilterCategory(s: FilterableSession | null | undefined): 
   return sessionStatusCategory(s ? s.status : undefined);
 }
 
+/**
+ * Finished (terminal) status test, single-sourced for the daemon's
+ * enforcement paths, the dashboard routes, and the client display:
+ * done, failed, or stopped. The daemon stays authoritative; the
+ * client uses this only to display affordances.
+ */
+export function isFinishedStatus(status: unknown): boolean {
+  return status === "done" || status === "failed" || status === "stopped";
+}
+
+export interface ArchivableSessionLike {
+  archived?: boolean;
+  live?: boolean;
+  status?: string | null;
+  environment?: string | null;
+}
+
+/**
+ * Archivable predicate for the Archive finished action: not archived,
+ * no live handle, and a finished status. Single-sourced so the
+ * dashboard count, the client legacy fallback, and (via
+ * isFinishedStatus plus its live-handle check) the daemon bulk
+ * archive agree on the set.
+ */
+export function isArchivableSession(s: ArchivableSessionLike | null | undefined): boolean {
+  return Boolean(s) && !s!.archived && !s!.live && isFinishedStatus(s!.status);
+}
+
+/** Unfiltered facet counts over a full session set (ENC-1010). */
+export interface SessionFacetCounts {
+  status: Record<string, number>;
+  environments: Record<string, number>;
+  /** Archived sessions sit outside the five status buckets, as in the funnel menu. */
+  archived: number;
+}
+
+/**
+ * Derive status/environment/archived facets over the unfiltered set:
+ * status facets exclude archived sessions (their count rides in
+ * `archived`), while environment facets count every session,
+ * archived included. Single-sourced for the server paged envelope
+ * and the client's legacy bare-array fallback.
+ */
+export function deriveSessionFacets(
+  sessions: readonly ArchivableSessionLike[],
+): SessionFacetCounts {
+  const status: Record<string, number> = {};
+  for (const c of SESSION_STATUS_CATEGORIES) status[c.id] = 0;
+  const environments: Record<string, number> = {};
+  let archived = 0;
+  for (const s of sessions) {
+    if (!s) continue;
+    if (s.archived) archived += 1;
+    else {
+      const category = sessionStatusCategory(s.status);
+      status[category] = (status[category] || 0) + 1;
+    }
+    if (typeof s.environment === "string" && s.environment) {
+      environments[s.environment] = (environments[s.environment] || 0) + 1;
+    }
+  }
+  return { status, environments, archived };
+}
+
+/**
+ * Strict integer query value for opt-in paging (ENC-1010): digits only
+ * (an optional leading minus parses, then fails the range check), so
+ * floats, blanks, and trailing junk answer the one plain 400 message.
+ */
+export function parsePagingInt(raw: string, min: number, max: number): number | null {
+  if (!/^-?\d+$/.test(raw)) return null;
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isInteger(value) || value < min || value > max) return null;
+  return value;
+}
+
+export type PagingParamsResult = { limit: number; offset: number } | { error: string };
+
+/**
+ * Shared limit/offset parsing for the paged routes (ENC-1010):
+ * defaults limit 50 and offset 0, limit bounded 1..200, offset any
+ * non-negative safe integer. One validation contract (and wording)
+ * for GET /api/sessions and GET /api/wake.
+ */
+export function parsePagingParams(url: URL): PagingParamsResult {
+  const limitRaw = url.searchParams.get("limit");
+  const limit = limitRaw === null ? 50 : parsePagingInt(limitRaw, 1, 200);
+  if (limit === null) return { error: "limit must be an integer between 1 and 200" };
+  const offsetRaw = url.searchParams.get("offset");
+  const offset = offsetRaw === null ? 0 : parsePagingInt(offsetRaw, 0, Number.MAX_SAFE_INTEGER);
+  if (offset === null) return { error: "offset must be a non-negative integer" };
+  return { limit, offset };
+}
+
 export interface ZombieLikeSession {
   status?: string | null;
   live?: boolean;
@@ -401,7 +522,7 @@ export function isZombieSession(
   now?: number | Date,
 ): boolean {
   if (!s || s.live) return false;
-  if (s.status === "done" || s.status === "failed" || s.status === "stopped") return false;
+  if (isFinishedStatus(s.status)) return false;
   const ms = Date.parse((s.last_activity_at || s.created_at) || "");
   if (Number.isNaN(ms)) return false;
   const nowMs = now instanceof Date ? now.getTime() : typeof now === "number" ? now : Date.now();

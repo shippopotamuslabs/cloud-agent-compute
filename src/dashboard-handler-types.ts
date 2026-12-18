@@ -27,6 +27,8 @@ export interface DashboardHandlerRequest {
   req: IncomingMessage;
   res: ServerResponse;
   path: string;
+  /** Full request URL, for handlers that read query params (the paged routes). */
+  url: URL;
   sendJson: DashboardSendJson;
   readRequestBody: DashboardReadRequestBody;
   parseJsonObject: DashboardParseJsonObject;

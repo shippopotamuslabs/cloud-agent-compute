@@ -8,6 +8,14 @@ import { SystemLoading, useSystemPayload } from "./system-shared.js";
 
 const HOOKS_PAGE_SIZE = 50;
 
+// Safety bound for the mark-all drain loop in markAllDelivered:
+// each iteration refetches one pending page after marking it, so
+// 100 pages at HOOKS_PAGE_SIZE covers 5,000 records per mark-all
+// action. It is a guard against an unbounded (or failing-to-drain)
+// feed, not a correctness requirement: hitting it stops the drain
+// and the final reload shows whatever still remains pending.
+const MAX_DRAIN_PAGES = 100;
+
 function wakeRecordKey(record: SystemWakeRecord): string {
   return typeof record.id === "number"
     ? `id:${record.id}`
@@ -22,7 +30,6 @@ interface WakePageData {
   records: SystemWakeRecord[];
   total: number;
   pendingTotal: number;
-  deliveredTotal: number;
 }
 
 /** Display order for a legacy bare array: pending first, newest first within each group. */
@@ -62,19 +69,16 @@ function normalizeWakeResponse(data: unknown): WakePageData {
   if (Array.isArray(data)) {
     const records = dedupeWakeRecordsByKey(sortWakeRecords(data as SystemWakeRecord[]));
     const pendingTotal = records.filter((r) => !r.delivered).length;
-    return { records, total: records.length, pendingTotal, deliveredTotal: records.length - pendingTotal };
+    return { records, total: records.length, pendingTotal };
   }
   const body = (data ?? {}) as Partial<WakePagedResponse>;
   const records = Array.isArray(body.records) ? body.records : [];
   const pendingTotal =
     typeof body.pending_total === "number" ? body.pending_total : records.filter((r) => !r.delivered).length;
-  const deliveredTotal =
-    typeof body.delivered_total === "number" ? body.delivered_total : records.filter((r) => r.delivered).length;
   return {
     records,
     total: typeof body.total === "number" ? body.total : records.length,
     pendingTotal,
-    deliveredTotal,
   };
 }
 
@@ -123,12 +127,10 @@ export function SystemHooksPage({ refreshTick }: SystemHooksPageProps) {
       if (seq !== wakeSeqRef.current) return;
       setWakeError(e instanceof Error ? e.message : String(e));
       setWakeUnavailable(true);
-      // Fall back to the recent context carried by /api/system so the
-      // page still renders; header counts prefer the daemon totals.
-      setRecords((prev) => {
-        if (prev !== null) return prev;
-        return null;
-      });
+      // records stays as-is (null on a cold load): the render falls
+      // back to the recent context carried by /api/system so the
+      // page still renders, and header counts prefer the daemon
+      // totals while wakeUnavailable is set.
     }
   }, []);
 
@@ -185,7 +187,7 @@ export function SystemHooksPage({ refreshTick }: SystemHooksPageProps) {
       // safety bound stops an unbounded feed. A failed batch still
       // attempts its remaining records before stopping, so the
       // aggregate counts cover the whole last page.
-      for (let page = 0; page < 100; page += 1) {
+      for (let page = 0; page < MAX_DRAIN_PAGES; page += 1) {
         let data: WakePageData;
         try {
           data = normalizeWakeResponse(
