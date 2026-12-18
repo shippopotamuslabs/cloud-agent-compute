@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { LocalBroker } from "../src/broker.js";
 import { EventPump } from "../src/pump.js";
 import { formatRedactedConfig, loadConfig } from "../src/config.js";
-import { EventStore, EventBudgetExceededError } from "../src/store.js";
+import { EventStore, EventBudgetExceededError, isValidTenantEventBudgetBytes } from "../src/store.js";
 import { tenantPrincipal } from "../src/principal.js";
 import type { SessionEvent } from "../src/types.js";
 import {
@@ -729,4 +729,52 @@ test("usage counters are seeded at construction, not lazily on first stats/appen
 test("EventStore rejects a 0 budget instead of treating it as unlimited", () => {
   assert.throws(() => new EventStore(":memory:", { tenantEventBudgetBytes: 0 }), /positive integer/);
   assert.throws(() => new EventStore(":memory:", { maxEventBytes: 0 }), /positive integer/);
+});
+
+test("EventStore owns the tenant event budget: get/set, validation predicate, and error message", () => {
+  assert.equal(isValidTenantEventBudgetBytes(null), true);
+  assert.equal(isValidTenantEventBudgetBytes(5), true);
+  assert.equal(isValidTenantEventBudgetBytes(0), false);
+  assert.equal(isValidTenantEventBudgetBytes(-1), false);
+  assert.equal(isValidTenantEventBudgetBytes(1.5), false);
+  assert.equal(isValidTenantEventBudgetBytes("5"), false);
+  assert.equal(isValidTenantEventBudgetBytes(undefined), false);
+
+  const store = new EventStore(":memory:", { tenantEventBudgetBytes: 1000 });
+  try {
+    assert.equal(store.getTenantEventBudgetBytes(), 1000);
+    assert.equal(store.setTenantEventBudgetBytes(2000), 2000);
+    assert.equal(store.getTenantEventBudgetBytes(), 2000);
+    assert.throws(
+      () => store.setTenantEventBudgetBytes(0),
+      /tenant event budget bytes must be a positive integer or null/,
+    );
+    assert.throws(
+      () => store.setTenantEventBudgetBytes(1.5),
+      /tenant event budget bytes must be a positive integer or null/,
+    );
+    assert.equal(store.getTenantEventBudgetBytes(), 2000, "failed set leaves the budget unchanged");
+    assert.equal(store.setTenantEventBudgetBytes(null), null);
+    assert.equal(store.getTenantEventBudgetBytes(), null);
+  } finally {
+    store.close();
+  }
+});
+
+test("Daemon tenant budget delegates to the EventStore (get and set)", { timeout: 60_000 }, async () => {
+  const h = await makeTestHarness({ dataDirPrefix: "cac-growth-budget-delegate-" });
+  try {
+    assert.equal(h.daemon.getTenantEventBudgetBytes(), null);
+    assert.equal(h.daemon.setTenantEventBudgetBytes(4096), 4096);
+    assert.equal(h.daemon.getTenantEventBudgetBytes(), 4096);
+    assert.equal(h.daemon.store.getTenantEventBudgetBytes(), 4096, "store owns the delegated value");
+    assert.throws(
+      () => h.daemon.setTenantEventBudgetBytes(0),
+      /tenant event budget bytes must be a positive integer or null/,
+    );
+    assert.equal(h.daemon.setTenantEventBudgetBytes(null), null);
+    assert.equal(h.daemon.store.getTenantEventBudgetBytes(), null);
+  } finally {
+    await cleanupTestHarness(h);
+  }
 });

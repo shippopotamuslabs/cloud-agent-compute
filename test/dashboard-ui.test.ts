@@ -11,7 +11,9 @@ import { hashPassword } from "../src/password.js";
 import { App } from "../src/web/App.js";
 import { DashboardActionsContext } from "../src/web/context.js";
 import { AccountPage } from "../src/web/pages/AccountPage.js";
-import { SystemHooksPage, SystemOverviewPage, SystemStoragePage } from "../src/web/pages/SystemPage.js";
+import { SystemHooksPage } from "../src/web/pages/SystemHooksPage.js";
+import { SystemOverviewPage } from "../src/web/pages/SystemOverviewPage.js";
+import { SystemStoragePage } from "../src/web/pages/SystemStoragePage.js";
 import { setupReactDomEnv } from "./helpers/react-dom-env.js";
 
 function collectWebSources(dir: string): string[] {
@@ -1776,6 +1778,113 @@ test("system hooks: mark all delivered posts each pending record and reports par
       toasts.some((t) => t.message === "Marked 2 delivered. 1 could not be marked delivered." && t.tone === "err"),
       "partial failure toast summarizes marked and failed counts",
     );
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("system hooks: counts come from daemon totals when the wake feed fails and Mark all is disabled", { timeout: 30_000 }, async () => {
+  const recent = [
+    { id: 21, condition: "session.completed", session_id: "11111111-aaaa-4bbb-8ccc-dddddddddddd", event_seq: 3, created_at: "2026-12-06T10:00:00Z", delivered: false },
+    { id: 22, condition: "session.waiting", session_id: "22222222-bbbb-4ccc-8ddd-eeeeeeeeeeee", event_seq: 5, created_at: "2026-12-06T12:00:00Z", delivered: true },
+  ];
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/system/hooks",
+    fetchImpl: async (url: string) => {
+      if (url === "/api/wake") {
+        return { ok: false, status: 503, json: async () => ({ error: "wake feed down" }) };
+      }
+      if (url === "/api/system") {
+        return {
+          ok: true,
+          json: async () => ({
+            dlq_count: 0,
+            dlq: [],
+            webhook: { configured: false },
+            wakes: { pending: 30, total: 40, recent },
+          }),
+        };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const view = dom.render(
+      React.createElement(
+        DashboardActionsContext.Provider,
+        {
+          value: { navigate: () => {}, showToast: () => {}, triggerRefresh: () => {} },
+        },
+        React.createElement(SystemHooksPage, { refreshTick: 0 }),
+      ),
+    );
+    await dom.flush(30);
+    const text = view.container.textContent || "";
+    assert.ok(text.includes("30 pending, 40 total"), "header counts come from the daemon totals, not the capped merged feed");
+    assert.ok(text.includes("Pending wake feed unavailable"), "partial wake-feed failure is surfaced instead of silently clearing the error");
+    const markAll = Array.from(view.container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Mark all delivered",
+    );
+    assert.ok(markAll, "mark all button rendered");
+    assert.equal((markAll as HTMLButtonElement).disabled, true, "Mark all is disabled while the pending feed is unavailable");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("system hooks: Mark all delivered is disabled while a per-row mark is in flight", { timeout: 30_000 }, async () => {
+  const pending = [
+    { id: 31, condition: "session.completed", session_id: "11111111-aaaa-4bbb-8ccc-dddddddddddd", event_seq: 3, created_at: "2026-12-06T10:00:00Z", delivered: false },
+    { id: 32, condition: "session.waiting", session_id: "22222222-bbbb-4ccc-8ddd-eeeeeeeeeeee", event_seq: 5, created_at: "2026-12-06T12:00:00Z", delivered: false },
+  ];
+  const releaseRef: { fn: (() => void) | null } = { fn: null };
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/system/hooks",
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      if (url === "/api/wake") return { ok: true, json: async () => pending };
+      if (url === "/api/system") {
+        return {
+          ok: true,
+          json: async () => ({ dlq_count: 0, dlq: [], webhook: { configured: false }, wakes: { pending: 2, total: 2, recent: pending } }),
+        };
+      }
+      if (url === "/api/wake/32/delivered" && init?.method === "POST") {
+        return await new Promise<{ ok: boolean; json: () => Promise<{ ok: boolean }> }>((resolve) => {
+          releaseRef.fn = () => resolve({ ok: true, json: async () => ({ ok: true }) });
+        });
+      }
+      const deliveredMatch = url.match(/^\/api\/wake\/(\d+)\/delivered$/);
+      if (deliveredMatch && init?.method === "POST") {
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const view = dom.render(
+      React.createElement(
+        DashboardActionsContext.Provider,
+        {
+          value: { navigate: () => {}, showToast: () => {}, triggerRefresh: () => {} },
+        },
+        React.createElement(SystemHooksPage, { refreshTick: 0 }),
+      ),
+    );
+    await dom.flush(30);
+    const markButtons = Array.from(view.container.querySelectorAll("button")).filter(
+      (b) => b.textContent === "Mark delivered",
+    );
+    assert.equal(markButtons.length, 2, "both pending records offer per-row mark");
+    dom.fireEvent.click(markButtons[0]);
+    await dom.flush(30);
+    const markAllInFlight = Array.from(view.container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Mark all delivered",
+    ) as HTMLButtonElement;
+    assert.ok(markAllInFlight, "mark all button rendered while a per-row mark is in flight");
+    assert.equal(markAllInFlight.disabled, true, "Mark all is disabled while a per-row mark is in flight");
+    assert.ok(releaseRef.fn, "per-row POST is in flight");
+    releaseRef.fn!();
+    await dom.flush(30);
   } finally {
     await dom.cleanup();
   }

@@ -23,9 +23,11 @@ import {
   formatCostMicros,
   formatDuration,
   formatLocalTime,
+  formatMinutes,
   formatRelativeTime,
   formatTimestamp,
   isCuratedDefaultEnvironment,
+  isSystemRoute,
   isZombieSession,
   partitionEnvironmentsByCurated,
   publishErrorMessage,
@@ -35,6 +37,7 @@ import {
   sortSessions,
   sortSessionsByActivity,
   wakeConditionLabel,
+  SYSTEM_PAGES,
   ZOMBIE_STALE_MS,
 } from "../src/dashboard-format.js";
 import {
@@ -142,6 +145,21 @@ test("wakeConditionLabel maps known conditions to sentences and humanizes unknow
     assert.equal(label.includes("_"), false, `no underscore survives for ${value}`);
     assert.equal(label.includes("."), false, `no dot survives for ${value}`);
   }
+});
+
+test("formatMinutes renders whole and tenth minutes; isSystemRoute covers exactly the System subpages", () => {
+  assert.equal(formatMinutes(0), "0 min");
+  assert.equal(formatMinutes(90_000), "1.5 min");
+  assert.equal(formatMinutes(5_400_000), "90 min");
+  assert.equal(formatMinutes(61_000), "1 min");
+  assert.deepEqual([...SYSTEM_PAGES], ["system", "system_hooks", "system_storage"]);
+  assert.equal(isSystemRoute("system"), true);
+  assert.equal(isSystemRoute("system_hooks"), true);
+  assert.equal(isSystemRoute("system_storage"), true);
+  assert.equal(isSystemRoute("sessions"), false);
+  assert.equal(isSystemRoute("account"), false);
+  assert.equal(isSystemRoute(undefined), false);
+  assert.equal(isSystemRoute(null), false);
 });
 
 test("formatCostMicros formats micro-USD and reports unavailable for missing values", () => {

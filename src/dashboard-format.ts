@@ -1,6 +1,9 @@
 // Pure formatting helpers shared between Node unit tests and the inline
 // dashboard <script> (embedded via Function.prototype.toString). Keep every
 // exported function self-contained: no external imports and no module-scope state.
+// (A type-only import such as WakeCondition below is erased at compile time
+// and does not break that runtime constraint.)
+import type { WakeCondition } from "./types.js";
 
 export interface FormatTimeOptions {
   locale?: string;
@@ -116,7 +119,7 @@ export function formatBytes(bytes: number | null | undefined): string {
  * dot-case value never reaches the page.
  */
 export function wakeConditionLabel(condition: string | null | undefined): string {
-  const known: Record<string, string> = {
+  const known: Record<WakeCondition, string> = {
     "session.completed": "Session finished",
     "session.failed": "Session failed",
     "session.waiting": "Session needs an answer",
@@ -127,12 +130,23 @@ export function wakeConditionLabel(condition: string | null | undefined): string
   };
   const raw = typeof condition === "string" ? condition.trim() : "";
   if (!raw) return "Wake update";
-  const mapped = known[raw];
+  const mapped = known[raw as WakeCondition];
   if (mapped) return mapped;
   const words = raw.split(/[._]+/).filter((w) => w.length > 0);
   if (!words.length) return "Wake update";
   const joined = words.join(" ");
   return joined.charAt(0).toUpperCase() + joined.slice(1);
+}
+
+/**
+ * Format a lifetime in milliseconds as a whole-or-tenth minute count
+ * ("90 min" for 5,400,000 ms, "1.5 min" for 90,000 ms), matching the
+ * totals-row rendering on the Account usage panel.
+ */
+export function formatMinutes(lifetimeMs: number): string {
+  const minutes = lifetimeMs / 60_000;
+  const text = minutes.toFixed(1).replace(/\.0$/, "");
+  return `${text} min`;
 }
 
 /**
@@ -185,6 +199,18 @@ export interface DashboardRoute {
     | "account";
   sessionId: string | null;
   envName?: string | null;
+}
+
+/** The System subpage routes, in nav order. */
+export const SYSTEM_PAGES: readonly DashboardRoute["page"][] = [
+  "system",
+  "system_hooks",
+  "system_storage",
+];
+
+/** Whether a route page is one of the System subpages. */
+export function isSystemRoute(page: DashboardRoute["page"] | null | undefined): boolean {
+  return page === "system" || page === "system_hooks" || page === "system_storage";
 }
 
 /**

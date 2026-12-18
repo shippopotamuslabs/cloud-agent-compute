@@ -1,4 +1,4 @@
-import type { DashboardRoute } from "../../dashboard-format.js";
+import { isSystemRoute, type DashboardRoute } from "../../dashboard-format.js";
 
 export function BottomNav({
   route,
@@ -9,8 +9,7 @@ export function BottomNav({
 }) {
   const isSessions = route.page === "sessions" || route.page === "session_detail";
   const isEnvs = route.page === "environments" || route.page === "environment_detail";
-  const isSys =
-    route.page === "system" || route.page === "system_hooks" || route.page === "system_storage";
+  const isSys = isSystemRoute(route.page);
   const isTokens = route.page === "tokens";
   const isAccount = route.page === "account";
   const showSystem = accountKind !== "tenant";

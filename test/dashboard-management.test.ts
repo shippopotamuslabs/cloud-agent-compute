@@ -488,9 +488,11 @@ test("dashboard management API: /api/system enrichments carry sprite quota holde
     environment: "default",
     project: "quota",
   });
+  let spriteListings = 0;
   const spritesServer: Server = createServer((req, res) => {
     const url = new URL(req.url!, "http://127.0.0.1");
     if (req.method === "GET" && url.pathname === "/v1/sprites") {
+      spriteListings += 1;
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({
         sprites: [
@@ -548,6 +550,15 @@ test("dashboard management API: /api/system enrichments carry sprite quota holde
     assert.equal(rawText.includes("hooks.example.invalid"), false, "webhook URL never reaches the payload");
     assert.equal(rawText.includes("do-not-leak"), false, "webhook URL query never reaches the payload");
     assert.equal(sys.storage.tenant_event_budget_bytes, 12345);
+
+    // The quota snapshot is cached: a second /api/system poll within
+    // the TTL serves the same holders without relisting Sprites.
+    const listingsAfterFirst = spriteListings;
+    const sysRes2 = await fetch(`${base}/api/system`, { headers: authed });
+    assert.equal(sysRes2.status, 200);
+    const sys2 = (await sysRes2.json()) as any;
+    assert.deepEqual(sys2.sprites_quota, sys.sprites_quota);
+    assert.equal(spriteListings, listingsAfterFirst, "second poll does not relist Sprites");
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();

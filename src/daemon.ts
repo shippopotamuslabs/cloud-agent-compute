@@ -11,7 +11,13 @@ import { Outbox } from "./outbox.js";
 import { EventPump } from "./pump.js";
 import { makeBootstrapFile, PUBLISH_STRATEGY, runBootstrapScript } from "./env-bootstrap.js";
 import { assertScriptHasNoSecrets, redactSecrets, validateSetupScriptSize } from "./script-safety.js";
-import { EventStore, sha256Hex, type StorageBudgetOptions, type StorageStats } from "./store.js";
+import {
+  EventStore,
+  isValidTenantEventBudgetBytes,
+  sha256Hex,
+  type StorageBudgetOptions,
+  type StorageStats,
+} from "./store.js";
 import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
   DEFAULT_TENANT,
@@ -85,6 +91,7 @@ import { parseSessionSpriteName, SpritesProvider, type SpritesOptions } from "./
 import { FlyMachinesProvider, type FlyMachinesOptions } from "./providers/fly-machines.js";
 import {
   SpriteReconciler,
+  buildSessionRefMap,
   type DeadSessionSettledObserver,
   type SpriteReconcilerProvider,
 } from "./sprite-reconciler.js";
@@ -96,6 +103,9 @@ const SPRITES_PROVIDER_NAME = "sprites";
 
 /** Fly Sprites free plan cap; move to config when plans vary. */
 export const SPRITES_FREE_PLAN_LIMIT = 3;
+
+/** Sprite-quota snapshot cache TTL; see listSpriteQuota. */
+export const SPRITE_QUOTA_CACHE_TTL_MS = 30_000;
 
 export interface SpriteQuotaHolder {
   name: string;
@@ -377,9 +387,11 @@ export class Daemon {
   private readonly spendObserver?: SpendObserver;
   private readonly rateCard: RateCard;
   private readonly onDeadSessionSettled?: DeadSessionSettledObserver;
-  private readonly tenantEventBudgetBytes: number | null;
   private readonly spriteReaperIntervalMs: number;
   private spriteReaperTimer: NodeJS.Timeout | null = null;
+  /** Last sprite-quota snapshot and its expiry; see listSpriteQuota. */
+  private spriteQuotaCache: { value: SpriteQuota; expiresAt: number } | null = null;
+  private spriteQuotaInflight: Promise<SpriteQuota> | null = null;
   private readonly spriteReconciler: SpriteReconciler;
   /** Delivered bootstrap-file path per session (shred target at exchange). */
   private vaultDeliveredPaths = new TenantScopedMap<string>();
@@ -404,7 +416,6 @@ export class Daemon {
     this.secretManager = opts.secretManager;
     this.vaultDekTtlMs = opts.vaultDekTtlMs ?? VAULT_DEK_TTL_MS;
     this.dataDir = opts.dataDir;
-    this.tenantEventBudgetBytes = opts.storage?.tenantEventBudgetBytes ?? null;
     this.store = new EventStore(join(opts.dataDir, "events.db"), opts.storage ?? {});
     this.broker = opts.broker ?? new LocalBroker(join(opts.dataDir, "broker.db"));
     this.pump = new EventPump(this.broker, this.store);
@@ -472,14 +483,28 @@ export class Daemon {
     }
   }
 
-  /** Narrowed Sprites provider for the reconciler, or null when unavailable/uncapable. */
-  private spriteReaperProvider(): SpriteReconcilerProvider | null {
+  /**
+   * Narrowed Sprites listing function, or null when the provider is
+   * unavailable or cannot list. Shared by the reconciler provider
+   * below and the quota read, so both narrow the provider the same way.
+   */
+  private spritesLister(): (() => Promise<ProviderVmRef[]>) | null {
     const sprites = this.providers.get(SPRITES_PROVIDER_NAME);
     if (!sprites?.available()) return null;
-    const { listSessionVms, destroyByRef } = sprites;
-    if (!listSessionVms || !destroyByRef) return null;
+    const { listSessionVms } = sprites;
+    if (!listSessionVms) return null;
+    return () => listSessionVms.call(sprites);
+  }
+
+  /** Narrowed Sprites provider for the reconciler, or null when unavailable/uncapable. */
+  private spriteReaperProvider(): SpriteReconcilerProvider | null {
+    const listSessionVms = this.spritesLister();
+    if (!listSessionVms) return null;
+    const sprites = this.providers.get(SPRITES_PROVIDER_NAME)!;
+    const { destroyByRef } = sprites;
+    if (!destroyByRef) return null;
     return {
-      listSessionVms: () => listSessionVms.call(sprites),
+      listSessionVms,
       destroyByRef: (providerRef: string) => destroyByRef.call(sprites, providerRef),
     };
   }
@@ -567,32 +592,55 @@ export class Daemon {
    * (or have no registry row) report session_id null and still count.
    * Provider unavailable, uncapable, or a failed listing all report
    * the stable empty shape so the surface never breaks on this read.
+   * Successful snapshots are cached for SPRITE_QUOTA_CACHE_TTL_MS with
+   * a single-flight guard (the dashboard polls /api/system on every
+   * refresh tick, and each poll would otherwise issue an external
+   * Sprites listing); a failed listing serves the stale snapshot when
+   * one exists.
    */
   async listSpriteQuota(): Promise<SpriteQuota> {
     const empty: SpriteQuota = { limit: SPRITES_FREE_PLAN_LIMIT, in_use: 0, holders: [] };
-    const sprites = this.providers.get(SPRITES_PROVIDER_NAME);
-    if (!sprites?.available()) return empty;
-    const { listSessionVms } = sprites;
-    if (!listSessionVms) return empty;
-    let vms: ProviderVmRef[];
-    try {
-      vms = await listSessionVms.call(sprites);
-    } catch {
-      return empty;
+    const now = Date.now();
+    if (this.spriteQuotaCache && now < this.spriteQuotaCache.expiresAt) {
+      return this.spriteQuotaCache.value;
     }
-    const refs = new Map<string, string>();
-    for (const row of this.store.listSessionProviderRefs(SPRITES_PROVIDER_NAME)) {
-      refs.set(row.provider_ref, row.session_id);
+    if (!this.spriteQuotaInflight) {
+      this.spriteQuotaInflight = (async (): Promise<SpriteQuota> => {
+        const listSessionVms = this.spritesLister();
+        if (!listSessionVms) return empty;
+        let vms: ProviderVmRef[];
+        try {
+          vms = await listSessionVms();
+        } catch {
+          // Stale-on-error: serve the last good snapshot rather than
+          // flickering the panel to empty on a transient provider fault.
+          return this.spriteQuotaCache?.value ?? empty;
+        }
+        const refs = buildSessionRefMap(
+          this.store.listSessionProviderRefs(SPRITES_PROVIDER_NAME),
+        );
+        const holders = vms.map((vm) => {
+          const name = vm.label ?? vm.provider_ref;
+          const parsed = parseSessionSpriteName(name);
+          return {
+            name,
+            session_id: parsed
+              ? (refs.get(vm.provider_ref)?.sessionId ?? refs.get(name)?.sessionId ?? null)
+              : null,
+          };
+        });
+        const value: SpriteQuota = {
+          limit: SPRITES_FREE_PLAN_LIMIT,
+          in_use: holders.length,
+          holders,
+        };
+        this.spriteQuotaCache = { value, expiresAt: Date.now() + SPRITE_QUOTA_CACHE_TTL_MS };
+        return value;
+      })().finally(() => {
+        this.spriteQuotaInflight = null;
+      });
     }
-    const holders = vms.map((vm) => {
-      const name = vm.label ?? vm.provider_ref;
-      const parsed = parseSessionSpriteName(name);
-      return {
-        name,
-        session_id: parsed ? (refs.get(vm.provider_ref) ?? refs.get(name) ?? null) : null,
-      };
-    });
-    return { limit: SPRITES_FREE_PLAN_LIMIT, in_use: holders.length, holders };
+    return this.spriteQuotaInflight;
   }
 
   /** Whether a wake webhook target is configured (never the URL itself). */
@@ -602,7 +650,19 @@ export class Daemon {
 
   /** Resolved per-tenant event budget in bytes, or null when unlimited. */
   getTenantEventBudgetBytes(): number | null {
-    return this.tenantEventBudgetBytes;
+    return this.store.getTenantEventBudgetBytes();
+  }
+
+  /**
+   * Set the per-tenant event budget at runtime by delegating to the
+   * store, which owns the value. Null clears the cap. Anything else
+   * must be a positive integer byte count (throws otherwise).
+   */
+  setTenantEventBudgetBytes(bytes: number | null): number | null {
+    if (!isValidTenantEventBudgetBytes(bytes)) {
+      throw new Error("tenant event budget bytes must be a positive integer or null");
+    }
+    return this.store.setTenantEventBudgetBytes(bytes);
   }
 
   /**

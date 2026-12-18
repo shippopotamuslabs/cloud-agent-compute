@@ -85,6 +85,16 @@ function normalizeBudgetOption(value: number | undefined, name: string): number 
   return value;
 }
 
+/**
+ * Whether a value is a usable per-tenant event budget: null (unlimited)
+ * or a positive integer byte count. Owned here where the field lives:
+ * the store setter throws on a violation and the daemon setter validates
+ * through this predicate before delegating.
+ */
+export function isValidTenantEventBudgetBytes(bytes: unknown): boolean {
+  return bytes === null || (typeof bytes === "number" && Number.isInteger(bytes) && bytes >= 1);
+}
+
 export interface StorageStats {
   tenants: { tenantId: string; events: number; payloadBytes: number }[];
   database: { bytes: number; freelistBytes: number };
@@ -95,7 +105,7 @@ export class EventStore {
   private db: DatabaseSync;
   private appendListeners = new Set<(ev: SessionEvent) => void>();
   private readonly dbPath: string;
-  private readonly tenantEventBudgetBytes: number | null;
+  private tenantEventBudgetBytes: number | null;
   private readonly maxEventBytes: number | null;
   private foldCache = new FoldCache();
   private usageByTenant = new Map<string, { events: number; bytes: number }>();
@@ -580,6 +590,29 @@ export class EventStore {
    * per-tenant housekeeping (the publish sweep) covers them all. Tenant ids
    * only; no row data.
    */
+  /** Current per-tenant event budget in bytes, or null when unlimited. */
+  getTenantEventBudgetBytes(): number | null {
+    return this.tenantEventBudgetBytes;
+  }
+
+  /**
+   * Set the per-tenant event budget at runtime: applies immediately to
+   * new appends and stays in memory only, so a restart falls back to
+   * the boot source (cac.json / env). Null clears the cap. Anything
+   * else must be a positive integer byte count.
+   */
+  setTenantEventBudgetBytes(bytes: number | null): number | null {
+    if (bytes === null) {
+      this.tenantEventBudgetBytes = null;
+      return null;
+    }
+    if (!isValidTenantEventBudgetBytes(bytes)) {
+      throw new Error("tenant event budget bytes must be a positive integer or null");
+    }
+    this.tenantEventBudgetBytes = bytes;
+    return bytes;
+  }
+
   listTenants(): string[] {
     const rows = this.db
       .prepare(

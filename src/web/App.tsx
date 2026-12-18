@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { resolveDashboardRoute } from "../dashboard-format.js";
+import { isSystemRoute, resolveDashboardRoute } from "../dashboard-format.js";
 import { BottomNav } from "./components/Header.js";
 import { Sidebar } from "./components/Sidebar.js";
 import { QuickJumpModal } from "./components/QuickJumpModal.js";
@@ -11,11 +11,9 @@ import { EnvironmentDetailPage } from "./pages/EnvironmentDetailPage.js";
 import { EnvironmentsPage } from "./pages/EnvironmentsPage.js";
 import { SessionDetailPage } from "./pages/SessionDetailPage.js";
 import { SessionsPage } from "./pages/SessionsPage.js";
-import {
-  SystemHooksPage,
-  SystemOverviewPage,
-  SystemStoragePage,
-} from "./pages/SystemPage.js";
+import { SystemHooksPage } from "./pages/SystemHooksPage.js";
+import { SystemOverviewPage } from "./pages/SystemOverviewPage.js";
+import { SystemStoragePage } from "./pages/SystemStoragePage.js";
 import { TokensPage } from "./pages/TokensPage.js";
 import type {
   AccountInfo,
@@ -318,6 +316,8 @@ export function App({ hashMode = false }: AppProps) {
     [navigate, showToast, triggerRefresh],
   );
 
+  const isSystem = isSystemRoute(route.page);
+
   return (
     <DashboardActionsContext.Provider value={actions}>
       <NowContext.Provider value={nowTick}>
@@ -354,15 +354,9 @@ export function App({ hashMode = false }: AppProps) {
               refreshTick={refreshTick}
               onPendingCountChange={handlePendingCount}
             />
-          ) : (route.page === "system" ||
-              route.page === "system_hooks" ||
-              route.page === "system_storage") &&
-            account?.kind === "tenant" ? (
+          ) : isSystem && account?.kind === "tenant" ? (
             <AccountPage account={account} accountResolved={accountResolved} />
-          ) : (route.page === "system" ||
-              route.page === "system_hooks" ||
-              route.page === "system_storage") &&
-            !accountResolved ? (
+          ) : isSystem && !accountResolved ? (
             <p className="muted">Loading...</p>
           ) : route.page === "system" ? (
             <SystemOverviewPage refreshTick={refreshTick} onDlqCountChange={handleDlqCount} />

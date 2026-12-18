@@ -51,6 +51,22 @@ export interface SpriteReconcilerDeps {
 type SessionRefRow = { tenantId: string; sessionId: string };
 
 /**
+ * Provider-ref -> session attribution map built from registry rows:
+ * the one builder shared by the reconciler's sessionRefMap and the
+ * daemon's sprite-quota holder attribution, so both read the registry
+ * the same way. Later rows win on a duplicate provider_ref.
+ */
+export function buildSessionRefMap(
+  rows: readonly { tenant_id: string; session_id: string; provider_ref: string }[],
+): Map<string, SessionRefRow> {
+  const refMap = new Map<string, SessionRefRow>();
+  for (const row of rows) {
+    refMap.set(row.provider_ref, { tenantId: row.tenant_id, sessionId: row.session_id });
+  }
+  return refMap;
+}
+
+/**
  * Sprite-orphan reconciliation tick (ENC-809), overlap-guarded.
  *
  * Safety argument: a sprite is deleted only when, at the moment just
@@ -104,11 +120,7 @@ export class SpriteReconciler {
 
   /** Provider-ref -> session attribution map, built from one registry read. */
   private sessionRefMap(): Map<string, SessionRefRow> {
-    const refMap = new Map<string, SessionRefRow>();
-    for (const row of this.deps.store.listSessionProviderRefs(this.deps.providerName)) {
-      refMap.set(row.provider_ref, { tenantId: row.tenant_id, sessionId: row.session_id });
-    }
-    return refMap;
+    return buildSessionRefMap(this.deps.store.listSessionProviderRefs(this.deps.providerName));
   }
 
   /**
