@@ -75,6 +75,7 @@ import {
 import { isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
 import { handleDashboardMcpTokens } from "./dashboard-mcp-tokens.js";
 import { handleDashboardGitHub } from "./dashboard-github.js";
+import { handleDashboardAdmin } from "./dashboard-admin.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
 import { curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
@@ -905,45 +906,20 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
 
-        // ---- Admin section (ENC-1005): operator-only, like /api/system.
-        // Tenant principals fall through to the final 404 handler below, so
-        // every admin API path reads as absent (GET: 404 not found, the same
-        // bytes an unknown API route receives; POST budget: 405, the same
-        // answer an unknown POST API path receives). ----
-        if (req.method === "GET" && path === "/api/admin/tenants" && !isTenantPrincipal(principal)) {
-          sendJson(res, 200, daemon.getAdminTenantRollups());
-          return;
-        }
-        if (req.method === "GET" && path === "/api/admin/rate-card" && !isTenantPrincipal(principal)) {
-          sendJson(res, 200, daemon.getAdminRateCard());
-          return;
-        }
-        if (req.method === "GET" && path === "/api/admin/vault-status" && !isTenantPrincipal(principal)) {
-          sendJson(res, 200, daemon.getVaultStatus());
-          return;
-        }
-        if (req.method === "GET" && path === "/api/admin/reconciler" && !isTenantPrincipal(principal)) {
-          sendJson(res, 200, daemon.getReconcilerStatus());
-          return;
-        }
-        if (req.method === "POST" && path === "/api/admin/budget" && !isTenantPrincipal(principal)) {
-          const body = await readRequestBody(req, res, "admin budget body too large");
-          if (body === null) return;
-          const parsed = parseJsonObject(body, res, 'body must be JSON: {"bytes": 12345}');
-          if (!parsed) return;
-          if (!("bytes" in parsed) || (parsed.bytes !== null && (typeof parsed.bytes !== "number" || !Number.isInteger(parsed.bytes) || parsed.bytes < 1))) {
-            sendJson(res, 400, { error: "bytes must be a positive integer or null" });
-            return;
-          }
-          try {
-            const budgetBytes = daemon.setTenantEventBudgetBytes(parsed.bytes as number | null);
-            sendJson(res, 200, { ok: true, budget_bytes: budgetBytes });
-          } catch (err) {
-            // Validation already returned 400 above; a throw here is the
-            // durable audit append failing, in which case the budget was
-            // not applied (audit-first ordering in the daemon setter).
-            sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
-          }
+        // ---- Admin section (ENC-1005): operator-only, extracted into
+        // dashboard-admin.ts like the GitHub and MCP token routes. ----
+        if (
+          await handleDashboardAdmin({
+            daemon,
+            principal,
+            req,
+            res,
+            path,
+            sendJson,
+            readRequestBody,
+            parseJsonObject,
+          })
+        ) {
           return;
         }
 

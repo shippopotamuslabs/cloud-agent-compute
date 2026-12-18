@@ -121,7 +121,6 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
     assert.deepEqual(await vaultRes.json(), {
       secret_manager_configured: true,
       project_id: "test-project",
-      expected_secret_name: null,
     });
 
     const reconcilerRes = await fetch(h.base + "/api/admin/reconciler", { headers: h.asOwner });
@@ -168,7 +167,6 @@ test("admin1005 vault status unconfigured shape", { timeout: 60_000 }, async () 
     assert.deepEqual(await res.json(), {
       secret_manager_configured: false,
       project_id: null,
-      expected_secret_name: null,
     });
   } finally {
     await cleanupTestHarness(h);

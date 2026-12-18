@@ -1,4 +1,4 @@
-import { formatBytes } from "../../dashboard-format.js";
+import { formatBytes, shortId } from "../../dashboard-format.js";
 import { SystemLoading, useSystemPayload } from "./system-shared.js";
 
 export interface SystemStoragePageProps {
@@ -55,7 +55,7 @@ export function SystemStoragePage({ refreshTick }: SystemStoragePageProps) {
                 {storage.tenants.map((t) => (
                   <tr key={t.tenantId}>
                     <td className="mono" title={t.tenantId}>
-                      {t.tenantId.length > 12 ? `${t.tenantId.slice(0, 12)}…` : t.tenantId}
+                      {shortId(t.tenantId)}
                     </td>
                     <td className="system-num mono">{t.events}</td>
                     <td className="system-num mono">{formatBytes(t.payloadBytes)}</td>

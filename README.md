@@ -653,8 +653,8 @@ the acting principal:
   trailing-30-day usage totals, the rate card version, the current
   tenant event budget, and the rate card), `GET /api/admin/rate-card`
   (version, currency, and per-provider micros per hour),
-  `GET /api/admin/vault-status` (whether Secret Manager is configured,
-  its project id, and the expected secret name when config names one),
+  `GET /api/admin/vault-status` (whether Secret Manager is configured
+  and its project id),
   `GET /api/admin/reconciler` (last run, reaped count, inflight and
   candidate counts, and recent sprite reaps), and
   `POST /api/admin/budget` with `{"bytes": <positive integer> | null}` to

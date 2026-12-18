@@ -112,6 +112,23 @@ export function formatBytes(bytes: number | null | undefined): string {
 }
 
 /**
+ * Format a minute count for display ("60 min", "1.5 min"): one decimal
+ * place, with a trailing ".0" dropped so whole minutes read plainly.
+ */
+export function formatMinutes(minutes: number): string {
+  return `${minutes.toFixed(1).replace(/\.0$/, "")} min`;
+}
+
+/**
+ * Shorten a long identifier for table display: ids longer than twelve
+ * characters keep their first twelve plus an ellipsis; shorter ids
+ * render whole.
+ */
+export function shortId(id: string): string {
+  return id.length > 12 ? `${id.slice(0, 12)}…` : id;
+}
+
+/**
  * Plain-language label for a wake condition. Known conditions (the
  * WakeCondition union in types.ts, emitted by the wake engine) map to
  * sentences; unknown conditions are humanized by splitting on dots and
@@ -138,16 +155,6 @@ export function wakeConditionLabel(condition: string | null | undefined): string
   return joined.charAt(0).toUpperCase() + joined.slice(1);
 }
 
-/**
- * Format a lifetime in milliseconds as a whole-or-tenth minute count
- * ("90 min" for 5,400,000 ms, "1.5 min" for 90,000 ms), matching the
- * totals-row rendering on the Account usage panel.
- */
-export function formatMinutes(lifetimeMs: number): string {
-  const minutes = lifetimeMs / 60_000;
-  const text = minutes.toFixed(1).replace(/\.0$/, "");
-  return `${text} min`;
-}
 
 /**
  * Format integer micro-units of currency as a cost string ("$2.50" for

@@ -20,10 +20,10 @@ import {
   filterSessions,
   filterToolCalls,
   formatBytes,
+  formatMinutes,
   formatCostMicros,
   formatDuration,
   formatLocalTime,
-  formatMinutes,
   formatRelativeTime,
   formatTimestamp,
   isCuratedDefaultEnvironment,
@@ -31,6 +31,7 @@ import {
   isZombieSession,
   partitionEnvironmentsByCurated,
   publishErrorMessage,
+  shortId,
   resolveDashboardRoute,
   sessionFilterCategory,
   sessionStatusCategory,
@@ -114,6 +115,16 @@ test("formatDuration formats ms, seconds, and minutes cleanly", () => {
   assert.equal(formatDuration(undefined), "");
 });
 
+test("formatMinutes and shortId render shared display helpers (ENC-1005)", () => {
+  assert.equal(formatMinutes(60), "60 min");
+  assert.equal(formatMinutes(0), "0 min");
+  assert.equal(formatMinutes(1.5), "1.5 min");
+  assert.equal(formatMinutes(90.25), "90.3 min");
+  assert.equal(shortId("tenant-alpha-12345"), "tenant-alpha…");
+  assert.equal(shortId("short"), "short");
+  assert.equal(shortId("123456789012"), "123456789012");
+});
+
 test("formatBytes formats bytes through KB/MB/GB and reports unavailable for missing values", () => {
   assert.equal(formatBytes(0), "0 B");
   assert.equal(formatBytes(512), "512 B");
@@ -149,9 +160,9 @@ test("wakeConditionLabel maps known conditions to sentences and humanizes unknow
 
 test("formatMinutes renders whole and tenth minutes; isSystemRoute covers exactly the System subpages", () => {
   assert.equal(formatMinutes(0), "0 min");
-  assert.equal(formatMinutes(90_000), "1.5 min");
-  assert.equal(formatMinutes(5_400_000), "90 min");
-  assert.equal(formatMinutes(61_000), "1 min");
+  assert.equal(formatMinutes(1.5), "1.5 min");
+  assert.equal(formatMinutes(90), "90 min");
+  assert.equal(formatMinutes(1), "1 min");
   assert.deepEqual([...SYSTEM_PAGES], ["system", "system_hooks", "system_storage"]);
   assert.equal(isSystemRoute("system"), true);
   assert.equal(isSystemRoute("system_hooks"), true);

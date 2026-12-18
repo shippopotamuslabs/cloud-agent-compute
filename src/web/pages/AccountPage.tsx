@@ -88,7 +88,7 @@ function UsagePanel() {
                     <tr key={row.provider}>
                       <td>{row.provider}</td>
                       <td className="system-num mono">{row.sessions}</td>
-                      <td className="system-num mono">{formatMinutes(row.lifetimeMs)}</td>
+                      <td className="system-num mono">{formatMinutes(row.lifetimeMs / 60_000)}</td>
                       <td className="system-num mono">{formatCostMicros(row.costMicros, usage.currency)}</td>
                     </tr>
                   ))}
@@ -97,7 +97,7 @@ function UsagePanel() {
                   <tr>
                     <td>Total</td>
                     <td className="system-num mono">{usage.totals.sessions}</td>
-                    <td className="system-num mono">{formatMinutes(usage.totals.lifetimeMs)}</td>
+                    <td className="system-num mono">{formatMinutes(usage.totals.minutes)}</td>
                     <td className="system-num mono">{formatCostMicros(usage.totals.costMicros, usage.currency)}</td>
                   </tr>
                 </tfoot>

@@ -78,6 +78,17 @@ export interface EventStoreOptions extends StorageBudgetOptions {}
  * spelling of unlimited (config's parsePositiveBytes rejects it too),
  * so a programmatic 0 cannot silently mean something different here.
  */
+/**
+ * The runtime "positive integer or null" rule for the per-tenant event
+ * budget (ENC-1005), owned here where the field lives: the store
+ * setter throws on a violation, the daemon setter validates through
+ * this predicate before its audit append, and the admin route maps a
+ * violation to its 400 response.
+ */
+export function isValidTenantEventBudgetBytes(bytes: unknown): boolean {
+  return bytes === null || (typeof bytes === "number" && Number.isInteger(bytes) && bytes >= 1);
+}
+
 function normalizeBudgetOption(value: number | undefined, name: string): number | null {
   if (value === undefined) return null;
   if (!Number.isInteger(value) || value < 1) {
@@ -827,17 +838,18 @@ export class EventStore {
 
     const checked = this.checkGrowthBudget(ev);
     if (checked === "duplicate") return "duplicate";
-    const { payloadJson, payloadBytes, usage } = checked;
+    const { payloadJson, payloadBytes } = checked;
 
-    const res = this.db
-      .prepare(
-        `INSERT INTO events (tenant_id, session_id, seq, type, ts, payload) VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (tenant_id, session_id, seq) DO NOTHING`,
-      )
-      .run(ev.tenant_id, ev.session_id, ev.seq, ev.type, ev.ts, payloadJson);
-    if (Number(res.changes) !== 1) return "duplicate";
-    usage.bytes += payloadBytes;
-    usage.events += 1;
+    const inserted = this.insertEventRow({
+      tenantId: ev.tenant_id,
+      sessionId: ev.session_id,
+      seq: ev.seq,
+      type: ev.type,
+      ts: ev.ts,
+      payloadJson,
+      payloadBytes,
+    });
+    if (!inserted) return "duplicate";
     // Fold caches move before listeners fire, so a fold-on-append reader
     // (the wake engine) already sees this event's state (ENC-812).
     this.foldCache.noteAppendedEvent(ev);
@@ -890,20 +902,20 @@ export class EventStore {
     }
     const seq = this.lastSeq(tenantId, ADMIN_AUDIT_SESSION_ID) + 1;
     const ts = new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `INSERT INTO events (tenant_id, session_id, seq, type, ts, payload) VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (tenant_id, session_id, seq) DO NOTHING`,
-      )
-      .run(tenantId, ADMIN_AUDIT_SESSION_ID, seq, "admin.audit", ts, payloadJson);
-    if (Number(res.changes) !== 1) {
+    const inserted = this.insertEventRow({
+      tenantId,
+      sessionId: ADMIN_AUDIT_SESSION_ID,
+      seq,
+      type: "admin.audit",
+      ts,
+      payloadJson,
+      payloadBytes,
+    });
+    if (!inserted) {
       // Unreachable with synchronous seq assignment on a single-process
       // store; surfaced loudly rather than silently dropping the audit.
       throw new Error(`admin audit append conflict for tenant ${tenantId} at seq ${seq}`);
     }
-    const usage = this.tenantUsage(tenantId);
-    usage.bytes += payloadBytes;
-    usage.events += 1;
     return {
       tenant_id: tenantId,
       session_id: ADMIN_AUDIT_SESSION_ID,
@@ -912,6 +924,36 @@ export class EventStore {
       ts,
       payload,
     };
+  }
+
+  /**
+   * Insert one event row and count it in the tenant usage counter.
+   * Shared insert mechanics for appendEvent and appendAuditEvent: the
+   * ON CONFLICT DO NOTHING statement, the changes check, and the
+   * usage increment. Returns false when the row already existed (a
+   * redelivery); callers keep their own validation, budget, and
+   * notification behavior around it.
+   */
+  private insertEventRow(args: {
+    tenantId: string;
+    sessionId: string;
+    seq: number;
+    type: string;
+    ts: string;
+    payloadJson: string;
+    payloadBytes: number;
+  }): boolean {
+    const res = this.db
+      .prepare(
+        `INSERT INTO events (tenant_id, session_id, seq, type, ts, payload) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (tenant_id, session_id, seq) DO NOTHING`,
+      )
+      .run(args.tenantId, args.sessionId, args.seq, args.type, args.ts, args.payloadJson);
+    if (Number(res.changes) !== 1) return false;
+    const usage = this.tenantUsage(args.tenantId);
+    usage.bytes += args.payloadBytes;
+    usage.events += 1;
+    return true;
   }
 
   /**
