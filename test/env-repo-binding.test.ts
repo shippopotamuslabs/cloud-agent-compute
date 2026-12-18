@@ -498,6 +498,10 @@ test("reap captures the diff before the destroy attempt (local destroyByRef refu
       dataDir: t.dataDir,
       tenantId: "owner-tenant",
       vaultEnv: t.vaultEnv,
+      // This test owns the manual reap; disable the automatic boot
+      // sweep so it cannot race the manual capture/destroy attempt.
+      // The sweep itself is covered by the dashboard-management tests.
+      spriteReaper: { enabled: false },
     });
     daemon2.start();
     try {

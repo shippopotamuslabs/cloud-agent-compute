@@ -125,13 +125,22 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
 
     const reconcilerRes = await fetch(h.base + "/api/admin/reconciler", { headers: h.asOwner });
     assert.equal(reconcilerRes.status, 200);
-    assert.deepEqual(await reconcilerRes.json(), {
-      last_run_at: null,
-      last_reaped: 0,
-      inflight: false,
-      candidates: 0,
-      recent_reaps: [],
-    });
+    const reconcilerBody = (await reconcilerRes.json()) as any;
+    // The ENC-999 boot tick runs at daemon.start(), so last_run_at is
+    // already stamped by the time the harness answers.
+    assert.equal(typeof reconcilerBody.last_run_at, "string", "boot tick stamps last_run_at");
+    assert.deepEqual(
+      { ...reconcilerBody, last_run_at: null },
+      {
+        last_run_at: null,
+        last_reaped: 0,
+        inflight: false,
+        candidates: 0,
+        recent_reaps: [],
+        zombie_sessions_reaped: 0,
+        recent_zombie_reaps: [],
+      },
+    );
 
     const setBudget = await fetch(h.base + "/api/admin/budget", {
       method: "POST",

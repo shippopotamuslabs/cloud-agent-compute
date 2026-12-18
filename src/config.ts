@@ -37,6 +37,7 @@ export interface CacConfigFile {
       reaperIntervalMs?: number;
       reaperGraceMs?: number;
       reaperEnabled?: boolean;
+      zombieStaleMs?: number;
     };
     flyMachines?: {
       token?: string;
@@ -121,6 +122,8 @@ export interface CacConfig {
       reaperIntervalMs: number;
       reaperGraceMs: number;
       reaperEnabled: boolean;
+      /** Zombie session staleness threshold (ENC-999, default 24h); non-secret. */
+      zombieStaleMs: number;
     };
     flyMachines: {
       token?: string;
@@ -310,6 +313,10 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
             ? parseTimeoutMs(sp.reaperGraceMs, "providers.sprites.reaperGraceMs")
             : undefined,
         reaperEnabled: optionalBoolean(sp, "reaperEnabled", "providers.sprites"),
+        zombieStaleMs:
+          sp.zombieStaleMs !== undefined
+            ? parseTimeoutMs(sp.zombieStaleMs, "providers.sprites.zombieStaleMs")
+            : undefined,
       };
     }
     let flyMachines: NonNullable<CacConfigFile["providers"]>["flyMachines"];
@@ -648,6 +655,11 @@ export function loadConfig(opts?: {
       ? env.CAC_SPRITE_REAPER_ENABLED !== "0"
       : (file.providers?.sprites?.reaperEnabled ?? true);
 
+  const zombieStaleMs =
+    env.CAC_SPRITE_ZOMBIE_STALE_MS !== undefined && env.CAC_SPRITE_ZOMBIE_STALE_MS !== ""
+      ? parseTimeoutMs(env.CAC_SPRITE_ZOMBIE_STALE_MS, "CAC_SPRITE_ZOMBIE_STALE_MS")
+      : (file.providers?.sprites?.zombieStaleMs ?? 24 * 60 * 60 * 1000);
+
   const firebaseProjectId = nonEmpty(env.CAC_FIREBASE_PROJECT_ID) ?? file.firebase?.projectId ?? "enclave-497101";
 
   const gcpKeyFile = nonEmpty(env.CAC_GCP_SERVICE_ACCOUNT_KEY_FILE) ?? file.gcp?.serviceAccountKeyFile;
@@ -747,6 +759,7 @@ export function loadConfig(opts?: {
         reaperIntervalMs: spriteReaperIntervalMs,
         reaperGraceMs: spriteReaperGraceMs,
         reaperEnabled: spriteReaperEnabled,
+        zombieStaleMs,
       },
       flyMachines: {
         token: flyToken,
@@ -835,6 +848,7 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
         reaperIntervalMs: cfg.providers.sprites.reaperIntervalMs,
         reaperGraceMs: cfg.providers.sprites.reaperGraceMs,
         reaperEnabled: cfg.providers.sprites.reaperEnabled,
+        zombieStaleMs: cfg.providers.sprites.zombieStaleMs,
       },
       flyMachines: {
         token: maskSecret(cfg.providers.flyMachines.token),

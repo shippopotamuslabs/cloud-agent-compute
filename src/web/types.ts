@@ -232,12 +232,24 @@ export interface AdminRecentReap {
   reaped_at: string;
 }
 
+export interface AdminRecentZombieReap {
+  tenant_id: string | null;
+  session_id: string;
+  sprite_name: string | null;
+  age_ms: number;
+  reaped_at: string;
+}
+
 export interface AdminReconcilerStatus {
   last_run_at: string | null;
   last_reaped: number;
   inflight: boolean;
   candidates: number;
   recent_reaps: AdminRecentReap[];
+  // Optional: a production daemon predating the ENC-999 deploy omits
+  // these, and the panel renders unchanged without them.
+  zombie_sessions_reaped?: number;
+  recent_zombie_reaps?: AdminRecentZombieReap[];
 }
 
 export type ThemePref = "auto" | "dark" | "light";

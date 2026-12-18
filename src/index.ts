@@ -100,6 +100,7 @@ const daemon = new Daemon({
     intervalMs: cfg.providers.sprites.reaperIntervalMs,
     graceMs: cfg.providers.sprites.reaperGraceMs,
     enabled: cfg.providers.sprites.reaperEnabled,
+    zombieStaleMs: cfg.providers.sprites.zombieStaleMs,
   },
   flyMachines: {
     token: cfg.providers.flyMachines.token,

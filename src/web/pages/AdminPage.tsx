@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { formatBytes, formatCostMicros, formatMinutes, shortId } from "../../dashboard-format.js";
+import { formatBytes, formatCostMicros, formatDuration, formatMinutes, shortId } from "../../dashboard-format.js";
 import { api } from "../api.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
@@ -12,6 +12,12 @@ import type {
   SystemDlqItem,
   SystemPayload,
 } from "../types.js";
+
+function formatAgeMs(ageMs: number): string {
+  if (ageMs >= 60 * 60 * 1000) return `${Math.round(ageMs / (60 * 60 * 1000))}h`;
+  return formatDuration(ageMs);
+}
+
 
 function PanelError({ message }: { message: string }) {
   return <p className="muted small">{`Unavailable right now (${message}).`}</p>;
@@ -353,6 +359,36 @@ function ReconcilerPanel({
                 "The reconciler has not run yet."
               )}
             </p>
+            {typeof status.zombie_sessions_reaped === "number" ? (
+              <>
+                <div className="system-row">
+                  <span className="system-row-label">Zombie sessions reaped</span>
+                  <span className="system-row-value mono">{status.zombie_sessions_reaped}</span>
+                </div>
+                {(status.recent_zombie_reaps ?? []).length === 0 ? (
+                  <p className="muted">No zombie sessions reaped yet.</p>
+                ) : (
+                  (status.recent_zombie_reaps ?? []).slice(0, 50).map((reap, idx) => (
+                    <div key={`${reap.session_id}:${reap.reaped_at}:${idx}`} className="call">
+                      <span className="tool mono">{reap.sprite_name ?? "no sprite"}</span>
+                      <span className="meta">
+                        {reap.tenant_id ? `  · tenant ${shortId(reap.tenant_id)}` : ""}
+                        {"  · session "}
+                        <a
+                          className="mono"
+                          href={`/sessions/${encodeURIComponent(reap.session_id)}`}
+                          title={reap.session_id}
+                        >
+                          {`${reap.session_id.slice(0, 8)}…`}
+                        </a>
+                        {`  · idle ${formatAgeMs(reap.age_ms)} · reaped `}
+                        <TimeDisplay iso={reap.reaped_at} includeRelative />
+                      </span>
+                    </div>
+                  ))
+                )}
+              </>
+            ) : null}
             {status.recent_reaps.length === 0 ? (
               <p className="muted">No sprites reaped yet.</p>
             ) : (

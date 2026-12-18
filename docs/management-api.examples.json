@@ -81,6 +81,15 @@
       "recent": []
     }
   },
+  "GET /api/admin/reconciler": {
+    "last_run_at": "2026-01-01T00:00:00.000Z",
+    "last_reaped": 0,
+    "inflight": false,
+    "candidates": 0,
+    "recent_reaps": [],
+    "zombie_sessions_reaped": 0,
+    "recent_zombie_reaps": []
+  },
   "GET /api/usage": {
     "tenantId": "example-tenant-id",
     "period": {

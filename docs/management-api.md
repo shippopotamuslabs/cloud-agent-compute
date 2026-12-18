@@ -568,6 +568,40 @@ comments keep the stream warm. Errors: 401; 503
 the GET endpoints above is equally supported; clients pick either
 pattern.
 
+### Operator reconciler status
+
+#### GET /api/admin/reconciler
+
+Operator-only (a tenant caller receives the standard 404 body). This
+surface sits outside the v1 client contract above; its shape is
+recorded here and in `docs/management-api.examples.json` because the
+contract test holds it. Answers 200:
+
+```json
+{
+  "last_run_at": "2026-01-01T00:00:00.000Z",
+  "last_reaped": 0,
+  "inflight": false,
+  "candidates": 0,
+  "recent_reaps": [],
+  "zombie_sessions_reaped": 0,
+  "recent_zombie_reaps": []
+}
+```
+
+`last_run_at` is the last tick time (or null before the first tick),
+`last_reaped` counts sprites reaped by that tick, `inflight` reports
+a running tick, and `candidates` counts sprites inside their grace
+window. `recent_reaps` lists recent sprite reaps, newest first, as
+`{"name", "tenant_id", "session_id", "reaped_at"}` entries capped at
+50. `zombie_sessions_reaped` is the lifetime count of zombie sessions
+reaped by the same reconciler (ENC-999), and `recent_zombie_reaps`
+lists recent zombie reaps, newest first and capped at 50, as
+`{"tenant_id", "session_id", "sprite_name", "age_ms", "reaped_at"}`
+entries (`sprite_name` is null when the session had no sprite to
+destroy). The Admin page renders the zombie fields only when present,
+so a daemon predating this deploy shows the panel unchanged.
+
 ## Worked boundary cases
 
 - `POST /api/sessions` answers 405 `{"error": "method not allowed on

@@ -103,6 +103,7 @@ import {
   SpriteReconciler,
   buildSessionRefMap,
   type RecentReap,
+  type RecentZombieReap,
   type DeadSessionSettledObserver,
   type SpriteReconcilerProvider,
 } from "./sprite-reconciler.js";
@@ -223,6 +224,8 @@ export interface DaemonOptions {
     graceMs?: number;
     enabled?: boolean;
     now?: () => number;
+    /** Zombie staleness threshold (ENC-999); defaults to 24h. */
+    zombieStaleMs?: number;
   };
   /**
    * GCP Secret Manager client for per-tenant vault ciphertext (ENC-807).
@@ -295,10 +298,11 @@ export class EnvDecisionValidationError extends Error {}
 export class SessionManagementConflictError extends Error {}
 
 /**
- * ENC-999 zombie threshold (shared definition: non-terminal status, no
- * live handle, last activity older than this). ENC-999 owns the periodic
- * sweep; reapSessionFromDashboard is the on-demand path and uses the
- * same 24h threshold from dashboard-format (ZOMBIE_STALE_MS).
+ * ENC-999 zombie threshold default (shared definition: non-terminal
+ * status, no live handle, last activity older than this). The periodic
+ * reconciler sweep and reapSessionFromDashboard both use the resolved
+ * zombieStaleMs field, which defaults to this value; the mirror
+ * constant in dashboard-format.ts backs the UI predicate unchanged.
  */
 const ZOMBIE_STALE_MS = 24 * 60 * 60 * 1000;
 export class EnvManagementConflictError extends Error {}
@@ -426,6 +430,7 @@ export class Daemon {
   private readonly rateCard: RateCard;
   private readonly onDeadSessionSettled?: DeadSessionSettledObserver;
   private readonly spriteReaperIntervalMs: number;
+  private readonly zombieStaleMs: number;
   private spriteReaperTimer: NodeJS.Timeout | null = null;
   /** Last sprite-quota snapshot and its expiry; see listSpriteQuota. */
   private spriteQuotaCache: { value: SpriteQuota; expiresAt: number } | null = null;
@@ -452,6 +457,12 @@ export class Daemon {
     this.rateCard = opts.rateCard ?? DEFAULT_RATE_CARD;
     this.onDeadSessionSettled = opts.onDeadSessionSettled;
     this.spriteReaperIntervalMs = opts.spriteReaper?.intervalMs ?? 60_000;
+    this.zombieStaleMs =
+      typeof opts.spriteReaper?.zombieStaleMs === "number" &&
+      Number.isFinite(opts.spriteReaper.zombieStaleMs) &&
+      opts.spriteReaper.zombieStaleMs > 0
+        ? opts.spriteReaper.zombieStaleMs
+        : ZOMBIE_STALE_MS;
     this.secretManager = opts.secretManager;
     this.secretManagerProjectId = opts.secretManagerProjectId ?? null;
     this.vaultDekTtlMs = opts.vaultDekTtlMs ?? VAULT_DEK_TTL_MS;
@@ -494,6 +505,8 @@ export class Daemon {
       graceMs: opts.spriteReaper?.graceMs ?? 600_000,
       enabled: opts.spriteReaper?.enabled ?? true,
       onSettled: this.onDeadSessionSettled,
+      listZombieCandidates: (nowMs) => this.listZombieCandidates(nowMs),
+      reapZombie: (tenantId, sessionId, nowMs) => this.reapZombieSessionCore(tenantId, sessionId, nowMs),
     });
   }
 
@@ -512,7 +525,11 @@ export class Daemon {
     if (!this.bootSweepPromise) {
       this.bootSweepPromise = this.sweepOrphanedPublishes().catch(() => ({ reapedVms: 0, failedEnvs: [] }));
     }
-    if (!this.spriteReaperTimer && this.spriteReconciler.armedProvider() && this.spriteReaperIntervalMs > 0) {
+    if (
+      !this.spriteReaperTimer &&
+      (this.spriteReconciler.armedProvider() || this.spriteReconciler.zombieEnabled) &&
+      this.spriteReaperIntervalMs > 0
+    ) {
       this.spriteReaperTimer = setInterval(() => {
         void this.reconcileSpritesOnce().catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
@@ -520,6 +537,13 @@ export class Daemon {
         });
       }, this.spriteReaperIntervalMs);
       this.spriteReaperTimer.unref();
+      // ENC-999: one immediate boot tick so handle-loss zombies sweep at
+      // boot instead of waiting a full interval. Sprite grace still
+      // protects sprites (firstSeen starts empty at boot).
+      void this.reconcileSpritesOnce().catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`[cac] sprite reconciler: tick failed: ${msg}\n`);
+      });
     }
   }
 
@@ -773,6 +797,8 @@ export class Daemon {
     inflight: boolean;
     candidates: number;
     recent_reaps: RecentReap[];
+    zombie_sessions_reaped: number;
+    recent_zombie_reaps: RecentZombieReap[];
   } {
     return this.spriteReconciler.getStatus();
   }
@@ -2191,8 +2217,8 @@ export class Daemon {
     return refs;
   }
 
-  /** One sprite-orphan reconciliation tick (ENC-809); thin delegate to SpriteReconciler. */
-  async reconcileSpritesOnce(): Promise<{ reaped: number; candidates: number }> {
+  /** One sprite-orphan reconciliation tick (ENC-809; zombie sweep ENC-999); thin delegate to SpriteReconciler. */
+  async reconcileSpritesOnce(): Promise<{ reaped: number; candidates: number; zombieReaped: number }> {
     return this.spriteReconciler.reconcileOnce();
   }
 
@@ -3179,11 +3205,8 @@ export class Daemon {
   /**
    * Reap a zombie session (ENC-999 definition, checked on demand): a
    * non-terminal session with no live handle whose last activity is
-   * older than ZOMBIE_STALE_MS. Settle-diff capture runs first
-   * (ENC-1013, best-effort through a rebuilt channel), then destroys
-   * the provider VM (when the provider has a ref row and
-   * destroyByRef); a destroy failure propagates and appends no
-   * terminal event, so the session stays reappable.
+   * older than the resolved zombie threshold. Delegates to
+   * reapZombieSessionCore, shared with the periodic reconciler sweep.
    * Live or still-young sessions are conflicts, never reaped here.
    */
   async reapSessionFromDashboard(
@@ -3204,18 +3227,60 @@ export class Daemon {
     const lastActivity = state.last_activity_at || state.created_at;
     const lastMs = Date.parse(lastActivity || "");
     const ageMs = Number.isNaN(lastMs) ? 0 : Date.now() - lastMs;
-    if (Number.isNaN(lastMs) || ageMs <= ZOMBIE_STALE_MS) {
+    if (Number.isNaN(lastMs) || ageMs <= this.zombieStaleMs) {
       throw new SessionManagementConflictError(
         `session ${sessionId} is not stale yet; wait until a day has passed since its last activity`,
       );
     }
+    const core = await this.reapZombieSessionCore(tenantId, sessionId, Date.now());
+    if (!core) {
+      // The core re-check raced the pre-checks above (for example the
+      // session became live or terminal in between); surface the same
+      // stale conflict the pre-check would have thrown.
+      throw new SessionManagementConflictError(
+        `session ${sessionId} is not stale yet; wait until a day has passed since its last activity`,
+      );
+    }
+    const ageHours = Math.round(core.ageMs / (60 * 60 * 1000));
+    process.stderr.write(
+      `[cac] dashboard reap: session ${sessionId}, idle ${ageHours}h, destroyed ${
+        core.destroyedRef ?? "no sprite"
+      }\n`,
+    );
+    return { reaped: true, destroyed_sprite: core.destroyedRef !== null, status: "stopped" };
+  }
+
+  /**
+   * Shared zombie reap core (ENC-999): the periodic reconciler sweep
+   * and reapSessionFromDashboard both land here. Re-checks at reap
+   * moment and returns null (skip, no side effects) when the session
+   * is live, missing, terminal, or not older than the threshold.
+   * Otherwise captures the settle diff (ENC-1013, best-effort),
+   * destroys the provider VM when a ref row and destroyByRef exist,
+   * appends the terminal stopped event (source reconciler), and
+   * settles metering. A destroy failure propagates (no terminal
+   * event, so the session stays reappable) except HTTP 404, which is
+   * the goal state already reached.
+   */
+  private async reapZombieSessionCore(
+    tenantId: string,
+    sessionId: string,
+    nowMs: number,
+  ): Promise<{ destroyedRef: string | null; ageMs: number } | null> {
+    if (this.live.has(tenantId, sessionId)) return null;
+    const state = this.store.foldSessionState(tenantId, sessionId);
+    if (!state) return null;
+    if (state.status === "done" || state.status === "failed" || state.status === "stopped") return null;
+    const lastMs = Date.parse(state.last_activity_at || state.created_at || "");
+    if (Number.isNaN(lastMs)) return null;
+    const ageMs = nowMs - lastMs;
+    if (ageMs <= this.zombieStaleMs) return null;
     // Capture before destroy (ENC-1013): the diff event lands while
     // the VM still exists, through a channel rebuilt from the stored
     // provider ref. Destroy before appending the terminal event
     // (boot-sweep pattern): providers without destroyByRef, or
     // sessions with no ref row, have nothing to destroy and proceed
     // straight to the event.
-    let destroyedSprite = false;
     let destroyedRef: string | null = null;
     const rec = this.store.getSessionRecord(tenantId, sessionId);
     const providerName = state.provider || rec?.provider || null;
@@ -3225,10 +3290,24 @@ export class Daemon {
         .find((r) => r.tenant_id === tenantId && r.session_id === sessionId);
       const provider = this.providers.get(providerName);
       const channel = row ? provider?.channelForRef?.(row.provider_ref, rec?.workdir ?? null) : undefined;
-      if (channel) await this.captureSessionDiffNow(tenantId, sessionId, channel);
+      // Skip capture when a prior reap attempt already landed the diff
+      // event (its destroy may have failed, leaving the session
+      // reappable): exactly one diff_captured per session. A prior
+      // failed capture leaves no event, so it still retries here.
+      const alreadyCaptured = this.store
+        .getEvents(tenantId, sessionId)
+        .some((e) => e.type === "session.diff_captured");
+      if (channel && !alreadyCaptured) await this.captureSessionDiffNow(tenantId, sessionId, channel);
       if (row && provider?.destroyByRef) {
-        await provider.destroyByRef(row.provider_ref);
-        destroyedSprite = true;
+        try {
+          await provider.destroyByRef(row.provider_ref);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes("HTTP 404")) throw err;
+          process.stderr.write(
+            `[cac] zombie reap: sprite ${row.provider_ref} already gone (HTTP 404) for session ${sessionId}\n`,
+          );
+        }
         destroyedRef = row.provider_ref;
       }
     }
@@ -3238,7 +3317,7 @@ export class Daemon {
       session_id: sessionId,
       seq: this.store.lastSeq(tenantId, sessionId) + 1,
       type: "session.state_changed",
-      ts: new Date().toISOString(),
+      ts: new Date(nowMs).toISOString(),
       payload: { status: "stopped", source: "reconciler", reason: "reaped zombie session" },
     };
     await this.broker.publish(ev);
@@ -3248,13 +3327,31 @@ export class Daemon {
       .some((e) => e.seq === ev.seq && e.type === "session.state_changed");
     if (!persisted) throw new Error("reap event was not persisted (broker delivery failed)");
     this.settleSession(tenantId, sessionId, ev.ts, "reconcile");
-    const ageHours = Math.round(ageMs / (60 * 60 * 1000));
-    process.stderr.write(
-      `[cac] dashboard reap: session ${sessionId}, idle ${ageHours}h, destroyed ${
-        destroyedRef ?? "no sprite"
-      }\n`,
-    );
-    return { reaped: true, destroyed_sprite: destroyedSprite, status: "stopped" };
+    return { destroyedRef, ageMs };
+  }
+
+  /**
+   * ENC-999 zombie candidates across every tenant: no live handle,
+   * folded status non-terminal, last activity older than the resolved
+   * threshold. Both run and setup kinds are in scope. Folds through
+   * the store directly (no per-session principal needed).
+   */
+  private listZombieCandidates(nowMs: number): Array<{ tenantId: string; sessionId: string; ageMs: number }> {
+    const out: Array<{ tenantId: string; sessionId: string; ageMs: number }> = [];
+    for (const tenantId of this.store.listTenants()) {
+      for (const sessionId of this.store.listSessions(tenantId)) {
+        if (this.live.has(tenantId, sessionId)) continue;
+        const state = this.store.foldSessionState(tenantId, sessionId);
+        if (!state) continue;
+        if (state.status === "done" || state.status === "failed" || state.status === "stopped") continue;
+        const lastMs = Date.parse(state.last_activity_at || state.created_at || "");
+        if (Number.isNaN(lastMs)) continue;
+        const ageMs = nowMs - lastMs;
+        if (ageMs <= this.zombieStaleMs) continue;
+        out.push({ tenantId, sessionId, ageMs });
+      }
+    }
+    return out;
   }
 
   /** Archive or unarchive a terminal session via an append-only event. */

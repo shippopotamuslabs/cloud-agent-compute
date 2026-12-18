@@ -457,6 +457,13 @@ test("management contract805: documented GETs match the fixture; account carries
     assert.equal(usage.body.tenantId, TENANT_A);
     assert.equal(usage.body.totals.sessions, 1);
 
+    // Operator reconciler status (ENC-999 zombie fields additive):
+    // fixture and doc carry the full key set including
+    // recent_zombie_reaps; live rings are empty in this harness.
+    const reconciler = await call(h, "GET", "/api/admin/reconciler", { headers: h.asOwner });
+    assert.equal(reconciler.status, 200);
+    assertStructural(fixture["GET /api/admin/reconciler"], reconciler.body, "GET /api/admin/reconciler");
+
     // 405: session creation through this API has no surface.
     const createAttempt = await call(h, "POST", "/api/sessions", { headers: json, body: { environment: "default" } });
     assert.equal(createAttempt.status, 405);

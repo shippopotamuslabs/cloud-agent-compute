@@ -2156,6 +2156,11 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
             recent_reaps: [
               { name: "cac-sean-aaa", tenant_id: "tenant-alpha-12345", session_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", reaped_at: "2026-12-06T11:50:00Z" },
             ],
+            zombie_sessions_reaped: 2,
+            recent_zombie_reaps: [
+              { tenant_id: "tenant-alpha-12345", session_id: "eeeeeeee-1111-4222-8333-444444444444", sprite_name: "cac-sean-zombie", age_ms: 172800000, reaped_at: "2026-12-06T11:45:00Z" },
+              { tenant_id: null, session_id: "ffffffff-1111-4222-8333-444444444444", sprite_name: null, age_ms: 90000000, reaped_at: "2026-12-06T11:40:00Z" },
+            ],
           }),
         };
       }
@@ -2207,6 +2212,15 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     assert.ok(mainText.includes("attempts 3"), "DLQ panel renders attempts");
     assert.ok(mainText.includes("example validation failure"), "DLQ panel renders the error");
     assert.ok(mainText.includes("cac-sean-aaa"), "reconciler reap name listed");
+    assert.ok(mainText.includes("Zombie sessions reaped"), "zombie reap count row shown when fields present");
+    const zombieRow = Array.from(view.container.querySelectorAll(".system-row")).find((el) =>
+      (el.textContent || "").includes("Zombie sessions reaped"),
+    );
+    assert.ok(zombieRow, "zombie count row element present");
+    assert.ok((zombieRow!.textContent || "").includes("2"), "zombie count value rendered");
+    assert.ok(mainText.includes("cac-sean-zombie"), "recent zombie reap sprite listed");
+    assert.ok(mainText.includes("no sprite"), "zombie reap without a sprite says no sprite");
+    assert.ok(mainText.includes("48h"), "zombie age humanized in hours");
     assert.ok(mainText.includes("2 candidates"), "reconciler candidates shown");
     assert.ok(view.container.querySelector('a[href="/sessions/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"]'), "reap with a session links to it");
 
@@ -2274,6 +2288,7 @@ test("admin page: vault waiting state, DLQ empty state, and reconciler empty sta
     assert.ok(text.includes("Dead-letter queue is empty. Every published event landed in the log."), "DLQ empty state");
     assert.ok(text.includes("No sprites reaped yet."), "reconciler empty state");
     assert.ok(text.includes("The reconciler has not run yet."), "reconciler never-run line");
+    assert.equal(text.includes("Zombie sessions reaped"), false, "zombie section absent when the daemon omits the fields");
   } finally {
     await dom.cleanup();
   }
