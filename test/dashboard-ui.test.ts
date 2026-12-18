@@ -376,15 +376,20 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     const envCards = Array.from(view.container.querySelectorAll(".env-card"));
     assert.equal(envCards.length, 3, "three unique environments rendered once each");
     assert.deepEqual(
-      envCards.map((c) => c.querySelector(".env-card-title a.tool")?.textContent),
+      envCards.map((c) => c.querySelector(".env-card-title a.env-card-name")?.textContent),
       ["default", "android", "verifying-env"],
     );
     assert.ok((envCards[1].textContent || "").includes("v1 published"), "dedupe picks higher version");
     const pubCardText = envCards[2].textContent || "";
     assert.ok(pubCardText.includes("publishing"), "renders publishing status badge");
-    assert.ok(pubCardText.includes("Clean-room verification running"), "renders publishing banner");
-    assert.ok(pubCardText.includes("Verifying script"), "renders verifying script label");
-    assert.equal(pubCardText.includes("Approve"), false, "no Approve button while publishing");
+    assert.ok(pubCardText.includes("Publish (verify)"), "renders the publish stepper with Publish (verify) current");
+    assert.equal(pubCardText.includes("Clean-room verification running"), false, "stepper replaces the publishing banner");
+    assert.equal(pubCardText.includes("Verifying script"), false, "no script rendering on list rows (ENC-1003)");
+    assert.equal(
+      Array.from(envCards[2].querySelectorAll("button")).some((b) => (b.textContent || "").trim() === "Approve"),
+      false,
+      "no Approve button while publishing (stepper step label is not a button)",
+    );
 
     // 3. Click "System" nav link -> client-side route to /system, renders ONLY System
     fetchedPaths.length = 0;
@@ -971,6 +976,197 @@ test("dashboard environments management, detail page history, and system overvie
     assert.ok(sysText.includes("sprites") && sysText.includes("disabled in service mode"));
     assert.ok(sysText.includes("session.waiting"));
     assert.ok(sysText.includes("Dead-letter queue is empty. Every published event landed in the log."));
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("environments list partitions curated defaults, hides script bodies, shows steppers, and keeps approve/publish flows (ENC-1003)", { timeout: 30_000 }, async () => {
+  const posts: Array<{ url: string; body: unknown }> = [];
+  const curatedEnv = {
+    name: "python-documents-data",
+    provider: "sprites",
+    status: "published",
+    archived: false,
+    curated: false,
+    curated_default: true,
+    display_name: "Python (documents & data)",
+    version: 2,
+    published_script: "echo CURATED_BODY_MARKER",
+    published_script_revision: 1,
+    published_script_sha256: "c".repeat(64),
+    published_verification_duration_ms: 42_000,
+    current_script: "echo CURATED_BODY_MARKER",
+    script_revision: 1,
+    script_sha256: "c".repeat(64),
+    session_count: 3,
+    live_session_count: 0,
+    script_history: [
+      { script_revision: 1, script: "echo CURATED_BODY_MARKER", script_sha256: "c".repeat(64), ts: "2026-12-06T01:00:00Z", published_as_version: 2 },
+    ],
+    created_at: "2026-12-06T01:00:00Z",
+    updated_at: "2026-12-06T01:05:00Z",
+  };
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/environments",
+    fetchImpl: async (url: string, opts?: RequestInit) => {
+      if (opts?.method === "POST") {
+        posts.push({ url, body: opts.body ? JSON.parse(String(opts.body)) : null });
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+      if (url === "/api/environments") {
+        return {
+          ok: true,
+          json: async () => [
+            {
+              name: "enclave",
+              provider: "sprites",
+              status: "pending_approval",
+              archived: false,
+              curated: false,
+              curated_default: false,
+              display_name: null,
+              version: 0,
+              current_script: "echo ENCLAVE_BODY_MARKER",
+              script_revision: 5,
+              script_sha256: "f".repeat(64),
+              pending_script_revision: 5,
+              pending_script_sha256: "f".repeat(64),
+              setup_session_id: "setup-3333",
+              setup_session_live: false,
+              session_count: 0,
+              live_session_count: 0,
+              script_history: [
+                { script_revision: 5, script: "echo ENCLAVE_BODY_MARKER", script_sha256: "f".repeat(64), ts: "2026-12-06T01:00:00Z", published_as_version: null },
+              ],
+              created_at: "2026-12-06T01:00:00Z",
+              updated_at: "2026-12-06T01:05:00Z",
+            },
+            curatedEnv,
+            {
+              name: "quota-env",
+              provider: "sprites",
+              status: "approved",
+              archived: false,
+              curated_default: false,
+              version: 0,
+              current_script: "echo QUOTA_BODY_MARKER",
+              script_revision: 1,
+              script_sha256: "a".repeat(64),
+              approved_script_revision: 1,
+              approved_script_sha256: "a".repeat(64),
+              last_publish_error: {
+                message: '{"status":402,"code":"free_plan_limit","error":"sprite quota exceeded"}',
+                script_revision: 1,
+                script_sha256: "a".repeat(64),
+                exit_code: null,
+                duration_ms: 1000,
+                at: "2026-12-06T02:00:00Z",
+              },
+              session_count: 0,
+              live_session_count: 0,
+              script_history: [
+                { script_revision: 1, script: "echo QUOTA_BODY_MARKER", script_sha256: "a".repeat(64), ts: "2026-12-06T01:00:00Z", published_as_version: null },
+              ],
+              created_at: "2026-12-06T01:00:00Z",
+              updated_at: "2026-12-06T02:00:00Z",
+            },
+            {
+              name: "stratum",
+              provider: "local",
+              status: "draft",
+              archived: false,
+              curated_default: false,
+              version: 0,
+              current_script: null,
+              script_revision: 0,
+              script_sha256: null,
+              session_count: 0,
+              live_session_count: 0,
+              script_history: [],
+              created_at: "2026-12-06T01:00:00Z",
+              updated_at: "2026-12-06T01:00:00Z",
+            },
+          ],
+        };
+      }
+      if (url === "/api/environments/python-documents-data") {
+        return { ok: true, json: async () => curatedEnv };
+      }
+      if (url === "/api/sessions") {
+        return { ok: true, json: async () => [] };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+
+  try {
+    const view = dom.render(React.createElement(App, { hashMode: false }));
+    await dom.flush(30);
+    const mainEl = view.container.querySelector("main")!;
+    const listText = mainEl.textContent || "";
+
+    // Two sections, curated first, operator-private envs never curated.
+    assert.ok(listText.includes("Curated defaults"), "list shows Curated defaults heading");
+    assert.ok(listText.includes("Your environments"), "list shows Your environments heading");
+    assert.ok(listText.indexOf("Curated defaults") < listText.indexOf("Python (documents & data)"), "curated env sits under Curated defaults");
+    assert.ok(listText.indexOf("Python (documents & data)") < listText.indexOf("Your environments"), "Your environments follows the curated section");
+    assert.ok(listText.indexOf("Your environments") < listText.indexOf("enclave"), "enclave sits under Your environments");
+    assert.ok(listText.includes("v2 published"), "published version rendered");
+    assert.ok(listText.includes("verified in 42s"), "verified duration rendered");
+    assert.ok(listText.includes("3 sessions"), "session count rendered");
+    const tagTexts = Array.from(view.container.querySelectorAll(".env-card .tag")).map((el) => (el.textContent || "").trim());
+    assert.deepEqual(tagTexts.filter((t) => t === "Curated").length, 1, "exactly the curated env carries the Curated badge");
+
+    // No script bodies or copy controls on the list.
+    assert.equal(listText.includes("CURATED_BODY_MARKER"), false, "curated script body absent from list");
+    assert.equal(listText.includes("ENCLAVE_BODY_MARKER"), false, "enclave script body absent from list");
+    assert.equal(listText.includes("QUOTA_BODY_MARKER"), false, "quota env script body absent from list");
+    assert.equal(listText.includes("Copy script"), false, "no Copy script on list rows");
+    assert.ok(listText.includes("Details"), "Details links remain on list rows");
+
+    // Publish failure reads as plain quota copy, never raw JSON.
+    assert.ok(listText.includes("Sprite quota reached. Free a sprite or wait for one to finish."), "quota failure shows plain quota sentence");
+    assert.equal(listText.includes("free_plan_limit"), false, "raw quota code never rendered");
+
+    // Compact stepper on every row with the right current step.
+    const cards = Array.from(view.container.querySelectorAll(".env-card"));
+    assert.equal(cards.length, 4, "four env cards rendered");
+    assert.equal(view.container.querySelectorAll(".env-stepper").length, 4, "every row carries the stepper");
+    const enclaveCard = cards.find((c) => (c.textContent || "").includes("enclave"))!;
+    assert.equal(enclaveCard.querySelector(".env-step.is-current")?.textContent?.trim().includes("Approve"), true, "pending env current step is Approve");
+    const curatedCard = cards.find((c) => (c.textContent || "").includes("Python (documents & data)"))!;
+    assert.ok(curatedCard.querySelector(".env-step.is-current")?.textContent?.includes("Published"), "published env current step is Published");
+    assert.ok(curatedCard.querySelector(".env-step.is-done")?.textContent?.includes("Setup"), "done steps carry checkmarks");
+    assert.equal(enclaveCard.querySelector(".env-stepper-actor"), null, "list stepper stays compact without actor line");
+
+    // Draft / published chips still filter first, then partition.
+    dom.fireEvent.click(view.getByRole("button", { name: "Published (1)" }));
+    await dom.flush(30);
+    const filteredText = mainEl.textContent || "";
+    assert.ok(filteredText.includes("Curated defaults"), "curated heading survives published filter");
+    assert.equal(filteredText.includes("Your environments"), false, "empty Your section heading hidden after filtering");
+    assert.equal(filteredText.includes("enclave"), false, "non-published envs filtered out");
+    dom.fireEvent.click(view.getByRole("button", { name: "All (4)" }));
+    await dom.flush(30);
+
+    // Approve flow still binds the pending revision and SHA.
+    dom.fireEvent.click(view.getByRole("button", { name: "Approve" }));
+    await dom.flush(30);
+    assert.deepEqual(posts[0], {
+      url: "/api/environments/enclave/approve",
+      body: { script_revision: 5, script_sha256: "f".repeat(64) },
+    });
+
+    // Detail page: stepper with actor line, script behind Show script with Copy script.
+    dom.fireEvent.click(view.container.querySelector('a[href="/environments/python-documents-data"]')!);
+    await dom.flush(30);
+    const detailText = mainEl.textContent || "";
+    assert.ok(detailText.includes("Published v2."), "detail stepper actor line shows published version");
+    assert.ok(view.container.querySelector(".env-stepper .env-stepper-actor"), "detail stepper shows actor line");
+    assert.ok(view.getByRole("button", { name: "Show script" }), "detail keeps Show script toggle");
+    assert.ok(detailText.includes("Copy script"), "detail keeps Copy script");
+    assert.ok(detailText.includes("CURATED_BODY_MARKER"), "detail shows the script body");
   } finally {
     await dom.cleanup();
   }

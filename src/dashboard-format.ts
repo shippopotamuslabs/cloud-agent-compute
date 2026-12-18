@@ -531,13 +531,175 @@ export function filterToolCalls<T extends FilterableToolCall>(
 export interface DisplayableEnvironment {
   name?: string | null;
   curated?: boolean;
+  curated_default?: boolean;
   display_name?: string | null;
 }
 
 /** Display name for an environment: the curated friendly name when present, else the slug. */
 export function environmentDisplayName(env: DisplayableEnvironment | null | undefined): string {
-  if (env && env.curated && env.display_name) return env.display_name;
+  if (env && (env.curated || env.curated_default) && env.display_name) return env.display_name;
   return (env && env.name) || "";
+}
+
+/**
+ * ENC-1003: true when an environment belongs in the Curated defaults
+ * section. Tenant-projected curated views carry curated:true from the
+ * daemon projection; operator-owned curated environments carry
+ * curated:false in the fold, so the dashboard enrichment supplies
+ * curated_default from the ENC-806 slug allowlist. Either flag counts.
+ */
+export function isCuratedDefaultEnvironment(env: DisplayableEnvironment | null | undefined): boolean {
+  return Boolean(env && (env.curated_default || env.curated));
+}
+
+/** Partition environments into Curated defaults and Your environments, preserving order within each. */
+export function partitionEnvironmentsByCurated<T extends DisplayableEnvironment>(
+  envs: readonly T[],
+): { curatedDefaults: T[]; yourEnvironments: T[] } {
+  const curatedDefaults: T[] = [];
+  const yourEnvironments: T[] = [];
+  if (!Array.isArray(envs)) return { curatedDefaults, yourEnvironments };
+  for (const env of envs) {
+    if (isCuratedDefaultEnvironment(env)) curatedDefaults.push(env);
+    else yourEnvironments.push(env);
+  }
+  return { curatedDefaults, yourEnvironments };
+}
+
+export interface PublishStepEnvironment {
+  status?: string | null;
+  provider?: string | null;
+  version?: number | null;
+  current_script?: string | null;
+  script_revision?: number | null;
+  script_sha256?: string | null;
+  pending_script_revision?: number | null;
+  approved_script_revision?: number | null;
+  last_publish_error?: { message?: string | null } | null;
+}
+
+export type EnvPublishStepState = "done" | "current" | "todo";
+
+export interface EnvPublishStep {
+  label: string;
+  state: EnvPublishStepState;
+}
+
+export interface EnvPublishStepResult {
+  steps: EnvPublishStep[];
+  currentIndex: number;
+  actorText: string;
+}
+
+/**
+ * ENC-1003 publish stepper derivation from EnvironmentState.
+ * Steps: Setup, Script set, Approve, Publish (verify), Published.
+ * Mapping (status is the folded status union):
+ * - published: steps 1-4 done, step 5 current and done.
+ * - publishing: 1-3 done, 4 current (verification running), 5 todo.
+ * - approved: 1-3 done, 4 current awaiting the operator Publish click, 5 todo.
+ * - pending_approval: 1-2 done, 3 current awaiting the operator Approve click, 4-5 todo.
+ * - draft with no script yet (no current_script and no revision/SHA):
+ *   1 done, 2 current, 3-5 todo. The setup session owns this step.
+ * - draft with a script (current_script or revision/SHA present), awaiting
+ *   submission for approval: 1-2 done, 3 current, 4-5 todo. The setup
+ *   session submits; the operator cannot act until pending_approval.
+ * - any other or missing status falls back to the draft derivation.
+ */
+export function envPublishStep(env: PublishStepEnvironment | null | undefined): EnvPublishStepResult {
+  const labels = ["Setup", "Script set", "Approve", "Publish (verify)", "Published"];
+  const e = env || {};
+  const status = typeof e.status === "string" ? e.status : "";
+  const hasScript =
+    Boolean(e.current_script) ||
+    (typeof e.script_revision === "number" && e.script_revision > 0) ||
+    Boolean(e.script_sha256);
+  let currentIndex = 0;
+  let actorText = "";
+  if (status === "published") {
+    currentIndex = 4;
+    actorText =
+      typeof e.version === "number" && e.version > 0 ? `Published v${e.version}.` : "Published.";
+  } else if (status === "publishing") {
+    currentIndex = 3;
+    actorText = e.provider
+      ? `Verifying the setup on a ${e.provider === "sprites" ? "Sprites" : e.provider} VM...`
+      : "Verifying the setup on a VM...";
+  } else if (status === "approved") {
+    currentIndex = 3;
+    actorText = e.last_publish_error
+      ? "Approved. Publish again when ready."
+      : "Approved. Publish when ready.";
+  } else if (status === "pending_approval") {
+    currentIndex = 2;
+    const rev =
+      typeof e.pending_script_revision === "number"
+        ? e.pending_script_revision
+        : typeof e.script_revision === "number"
+          ? e.script_revision
+          : null;
+    actorText = rev ? `Waiting for you to approve script rev ${rev}.` : "Waiting for you to approve the setup script.";
+  } else if (hasScript) {
+    // draft (or unknown status) with a script set, awaiting submission.
+    currentIndex = 2;
+    const rev = typeof e.script_revision === "number" && e.script_revision > 0 ? e.script_revision : null;
+    actorText = rev
+      ? `Script rev ${rev} set. Waiting for the setup session to submit it for approval.`
+      : "Script set. Waiting for the setup session to submit it for approval.";
+  } else {
+    // draft (or unknown status) with no script yet.
+    currentIndex = 1;
+    actorText = "Waiting for the setup session to set a script.";
+  }
+  const steps: EnvPublishStep[] = labels.map((label, i) => ({
+    label,
+    state: i < currentIndex || (status === "published" && i <= currentIndex) ? "done" : i === currentIndex ? "current" : "todo",
+  }));
+  return { steps, currentIndex, actorText };
+}
+
+/**
+ * ENC-1003: render a raw publish failure as one plain sentence. Quota
+ * failures (free_plan_limit, quota, or a 402-shaped message) read as a
+ * sprite quota message. Other messages keep the daemon's own sentence
+ * with JSON-ish braces stripped. Empty input reads as a generic failure.
+ * Never returns raw JSON.
+ */
+export function publishErrorMessage(raw: string | null | undefined): string {
+  const generic = "Publish failed. Try again.";
+  const quotaMessage =
+    "Sprite quota reached. Free a sprite or wait for one to finish. A live sprite may be holding the free plan slot.";
+  const quotaPattern = /free[_\s-]?plan[_\s-]?limit|quota|\b402\b/i;
+  if (typeof raw !== "string") return generic;
+  let text = raw.trim();
+  if (!text) return generic;
+  if (quotaPattern.test(text)) return quotaMessage;
+  let fromJson = false;
+  if (text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text) as { error?: unknown; message?: unknown } | null;
+      const inner =
+        parsed && typeof parsed.error === "string"
+          ? parsed.error
+          : parsed && typeof parsed.message === "string"
+            ? parsed.message
+            : "";
+      if (!inner.trim()) return generic;
+      text = inner.trim();
+      fromJson = true;
+    } catch {
+      return generic;
+    }
+  }
+  if (quotaPattern.test(text)) return quotaMessage;
+  if (fromJson) return text;
+  const cleaned = text
+    .replace(/[{}]/g, " ")
+    .replace(/^\s*"(error|message)"\s*:\s*"/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return generic;
+  return cleaned;
 }
 
 export interface FilterableEnvironment {

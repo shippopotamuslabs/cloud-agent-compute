@@ -37,6 +37,8 @@ export type EnvironmentView = EnvironmentState & {
   session_count?: number;
   live_session_count?: number;
   setup_session_live?: boolean;
+  /** ENC-1003 dashboard enrichment: true for ENC-806 curated slugs (operator-owned or tenant-projected). */
+  curated_default?: boolean;
 };
 
 export interface SystemDlqItem {
