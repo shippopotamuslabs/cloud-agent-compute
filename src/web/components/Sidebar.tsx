@@ -411,9 +411,8 @@ export function Sidebar({
             id="nav-sessions"
             href="/"
             className={`sidebar-group${isSessions ? " active" : ""}`}
-            aria-label="Sessions"
-            title="Sessions"
             aria-label="Dashboard"
+            title="Dashboard"
             aria-current={isSessions ? "page" : undefined}
           >
             <ListIcon />
