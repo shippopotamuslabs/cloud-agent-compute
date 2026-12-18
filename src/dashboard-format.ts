@@ -6,6 +6,7 @@ export interface FormatTimeOptions {
   locale?: string;
   timeZone?: string;
   now?: number;
+  nowMs?: number;
   includeRelative?: boolean;
 }
 
@@ -59,6 +60,45 @@ export function formatRelativeTime(iso: string | null | undefined, nowMs?: numbe
 }
 
 /**
+ * Compact list timestamp: clock time ("5:53 PM") on the same calendar day
+ * as now, otherwise the relative hint, otherwise a short absolute date.
+ * Returns "" for empty input and the raw string for unparseable input.
+ */
+export function formatListTimestamp(
+  iso: string | null | undefined,
+  nowMs?: number,
+  opts?: { locale?: string; timeZone?: string },
+): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return String(iso);
+  const now = typeof nowMs === "number" ? nowMs : Date.now();
+  const locale = opts && opts.locale ? opts.locale : undefined;
+  const timeZone = opts && opts.timeZone ? opts.timeZone : undefined;
+  const sameDay = (a: number, b: number): boolean => {
+    const da = new Date(a);
+    const db = new Date(b);
+    if (timeZone) {
+      const parts = (d: Date) =>
+        new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "numeric", day: "numeric" })
+          .format(d);
+      return parts(da) === parts(db);
+    }
+    return da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate();
+  };
+  if (sameDay(ms, now)) {
+    const clockOpts: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" };
+    if (timeZone) clockOpts.timeZone = timeZone;
+    return new Intl.DateTimeFormat(locale, clockOpts).format(new Date(ms)).replace(/\u202f/g, " ");
+  }
+  const relative = formatRelativeTime(iso, now);
+  if (relative) return relative;
+  const dateOpts: Intl.DateTimeFormatOptions = { month: "short", day: "numeric", year: "numeric" };
+  if (timeZone) dateOpts.timeZone = timeZone;
+  return new Intl.DateTimeFormat(locale, dateOpts).format(new Date(ms)).replace(/\u202f/g, " ");
+}
+
+/**
  * Format a timestamp for display: keeps the absolute local time visible,
  * preserves the exact ISO string in title for hover inspection, and appends
  * a relative hint when includeRelative is true.
@@ -66,7 +106,7 @@ export function formatRelativeTime(iso: string | null | undefined, nowMs?: numbe
 export function formatTimestamp(iso: string | null | undefined, opts?: FormatTimeOptions): FormattedTimestamp {
   if (!iso) return { absolute: "", relative: null, text: "", title: "" };
   const absolute = formatLocalTime(iso, opts);
-  const relative = opts && opts.includeRelative ? formatRelativeTime(iso, opts.now) : null;
+  const relative = opts && opts.includeRelative ? formatRelativeTime(iso, opts.now ?? opts.nowMs) : null;
   const text = relative ? `${absolute} (${relative})` : absolute;
   return { absolute, relative, text, title: String(iso) };
 }
@@ -679,6 +719,295 @@ export function filterToolCalls<T extends FilterableToolCall>(
   return o.newestFirst ? [...out].reverse() : out;
 }
 
+export interface FilterableEvent {
+  type?: string;
+  payload?: unknown;
+}
+
+/**
+ * Filter events by query text, event type, and display order. The query
+ * matches case-insensitively against the event type and its compact
+ * payload JSON. A string type of "all", "" or undefined means
+ * unfiltered; any array type restricts to exactly the listed types
+ * (an empty array matches no events). Pure and non-mutating.
+ */
+export function filterEvents<T extends FilterableEvent>(
+  rows: readonly T[],
+  opts?: { query?: string; type?: string | readonly string[]; newestFirst?: boolean },
+): T[] {
+  if (!Array.isArray(rows)) return [];
+  const o = opts || {};
+  const typeFilter: ReadonlySet<string> | null = Array.isArray(o.type)
+    ? new Set(o.type)
+    : typeof o.type === "string" && o.type !== "" && o.type !== "all"
+      ? new Set([o.type])
+      : null;
+  const q = typeof o.query === "string" ? o.query.trim().toLowerCase() : "";
+
+  const out = rows.filter((ev) => {
+    if (!ev) return false;
+    if (typeFilter && !typeFilter.has(typeof ev.type === "string" ? ev.type : "")) return false;
+    if (q) {
+      let payloadText = "";
+      try {
+        payloadText = JSON.stringify(ev.payload) ?? "";
+      } catch {
+        payloadText = "";
+      }
+      const hay = [typeof ev.type === "string" ? ev.type : "", payloadText].join("\n").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  return o.newestFirst ? [...out].reverse() : out;
+}
+
+export interface FilterableMessage {
+  text?: string;
+}
+
+/**
+ * Filter messages by query text and display order. The query matches
+ * case-insensitively against the message text.
+ */
+export function filterMessages<T extends FilterableMessage>(
+  messages: readonly T[],
+  opts?: { query?: string; newestFirst?: boolean },
+): T[] {
+  if (!Array.isArray(messages)) return [];
+  const o = opts || {};
+  const q = typeof o.query === "string" ? o.query.trim().toLowerCase() : "";
+
+  const out = messages.filter((m) => {
+    if (!m) return false;
+    if (q) {
+      const hay = (typeof m.text === "string" ? m.text : "").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  return o.newestFirst ? [...out].reverse() : out;
+}
+
+export interface FilterableFile {
+  path?: string;
+}
+
+/**
+ * Filter file rows by query text. The query is trimmed and matched
+ * case-insensitively as a substring of the full path (which includes
+ * the basename). Pure and non-mutating; non-array input returns [].
+ */
+export function filterFiles<T extends FilterableFile>(
+  rows: readonly T[],
+  opts?: { query?: string },
+): T[] {
+  if (!Array.isArray(rows)) return [];
+  const q = typeof opts?.query === "string" ? opts.query.trim().toLowerCase() : "";
+  return rows.filter((r) => {
+    if (!r) return false;
+    if (!q) return true;
+    const hay = (typeof r.path === "string" ? r.path : "").toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+/**
+ * Split a path into its directory portion and basename. The name is
+ * the segment after the last "/"; the dir is everything before it (""
+ * when there is no slash). A trailing slash is trimmed first, so
+ * "a/b/" splits as dir "a", name "b". Non-string or empty input
+ * returns two empty strings. Pure.
+ */
+export function splitFilePath(path: string | null | undefined): { dir: string; name: string } {
+  if (typeof path !== "string") return { dir: "", name: "" };
+  const trimmed = path.replace(/\/+$/, "");
+  if (!trimmed) return { dir: "", name: "" };
+  const idx = trimmed.lastIndexOf("/");
+  if (idx < 0) return { dir: "", name: trimmed };
+  return { dir: trimmed.slice(0, idx), name: trimmed.slice(idx + 1) };
+}
+
+export type FileCategory = "test" | "source" | "config" | "resource" | "other";
+
+/**
+ * Coarse category for a file path, by ordered rules: "test" when the
+ * basename matches /Test\./ or /(Test|Tests)\.[^.]+$/ or any path
+ * segment is test, tests, or __tests__; "config" when the extension
+ * is .kts, .toml, .gradle, .properties, .json, .yaml, or .yml, or the
+ * basename is build.gradle, build.gradle.kts, settings.gradle,
+ * settings.gradle.kts, or gradle.properties; "resource" for .xml;
+ * "source" for common code and style extensions (.kt, .java, .ts,
+ * .tsx, .js, .jsx, .mjs, .cjs, .py, .rs, .go, .swift, .c, .cpp, .cc,
+ * .h, .hpp, .css, .scss, .html, .vue, .svelte); otherwise "other".
+ * Extension matching is case-insensitive. Pure.
+ */
+export function fileCategory(path: string | null | undefined): FileCategory {
+  if (typeof path !== "string" || !path) return "other";
+  const { name } = splitFilePath(path);
+  const segments = path.replace(/\/+$/, "").split("/");
+  const isTestSegment = segments.some((s) => s === "test" || s === "tests" || s === "__tests__");
+  if (isTestSegment || /Test\./.test(name) || /(Test|Tests)\.[^.]+$/.test(name)) return "test";
+  const dotIdx = name.lastIndexOf(".");
+  const ext = dotIdx >= 0 ? name.slice(dotIdx).toLowerCase() : "";
+  const configNames = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties"];
+  if (configNames.includes(name) || [".kts", ".toml", ".gradle", ".properties", ".json", ".yaml", ".yml"].includes(ext)) {
+    return "config";
+  }
+  if (ext === ".xml") return "resource";
+  const sourceExts = [
+    ".kt", ".java", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rs", ".go", ".swift",
+    ".c", ".cpp", ".cc", ".h", ".hpp", ".css", ".scss", ".html", ".vue", ".svelte",
+  ];
+  if (sourceExts.includes(ext)) return "source";
+  return "other";
+}
+
+/**
+ * Shared leading path segments across all paths (split on "/"). The
+ * prefix never consumes the filename segment of the shortest path, so
+ * a bare filename anywhere yields []. Non-array or empty input
+ * returns []; non-string entries are ignored. Pure and non-mutating.
+ */
+export function commonStripPrefix(paths: readonly string[]): string[] {
+  if (!Array.isArray(paths)) return [];
+  const lists: string[][] = [];
+  for (const p of paths) {
+    if (typeof p !== "string" || !p) continue;
+    lists.push(p.replace(/\/+$/, "").split("/"));
+  }
+  if (!lists.length) return [];
+  const maxLen = Math.min(...lists.map((segs) => Math.max(0, segs.length - 1)));
+  const prefix: string[] = [];
+  for (let i = 0; i < maxLen; i += 1) {
+    const seg = lists[0][i];
+    if (!lists.every((segs) => segs[i] === seg)) break;
+    prefix.push(seg);
+  }
+  return prefix;
+}
+
+/**
+ * Directory portion of a path after stripping a common prefix (see
+ * commonStripPrefix). Returns "" when the file sits at the stripped
+ * root; a non-matching prefix leaves the full directory intact. Pure.
+ */
+export function displayDirFor(path: string, prefix: readonly string[]): string {
+  const pfx = Array.isArray(prefix) ? prefix : [];
+  const segs = typeof path === "string" ? path.replace(/\/+$/, "").split("/") : [];
+  const remaining = pfx.every((seg, i) => segs[i] === seg) ? segs.slice(pfx.length) : segs;
+  return remaining.slice(0, -1).join("/");
+}
+
+/**
+ * Group key for a path under a common prefix: the first remaining
+ * segment, or "(root)" when the stripped path is a bare filename.
+ * Pure.
+ */
+export function fileGroupKey(path: string, prefix: readonly string[]): string {
+  const pfx = Array.isArray(prefix) ? prefix : [];
+  const segs = typeof path === "string" ? path.replace(/\/+$/, "").split("/") : [];
+  const remaining = pfx.every((seg, i) => segs[i] === seg) ? segs.slice(pfx.length) : segs;
+  return remaining.length > 1 ? remaining[0] : "(root)";
+}
+
+export interface FilterableProcess {
+  command?: string;
+  pid?: number;
+  started_at?: string;
+  exited_at?: string;
+  exit_code?: number | null;
+}
+
+export type ProcessStatusKind = "running" | "failed" | "ok" | "exited";
+
+/**
+ * Status bucket for a background process: "running" when there is no
+ * exited_at; otherwise "failed" when exit_code is a nonzero number,
+ * "ok" when exit_code is 0, and "exited" when no exit code was
+ * recorded. A missing process record is "exited". Pure.
+ */
+export function processStatusKind(p: FilterableProcess | null | undefined): ProcessStatusKind {
+  if (!p || typeof p !== "object") return "exited";
+  if (!p.exited_at) return "running";
+  if (p.exit_code != null && p.exit_code !== 0) return "failed";
+  if (p.exit_code === 0) return "ok";
+  return "exited";
+}
+
+/**
+ * Wall-clock runtime of a process in milliseconds: exited_at (or nowMs,
+ * defaulting to Date.now()) minus started_at. Returns null when either
+ * timestamp is unparseable or the result is negative. Pure.
+ */
+export function processDurationMs(
+  p: FilterableProcess | null | undefined,
+  nowMs?: number,
+): number | null {
+  if (!p || typeof p !== "object") return null;
+  const start = Date.parse(typeof p.started_at === "string" ? p.started_at : "");
+  if (Number.isNaN(start)) return null;
+  const endRaw = p.exited_at ?? null;
+  const end = endRaw ? Date.parse(endRaw) : typeof nowMs === "number" ? nowMs : Date.now();
+  if (typeof end !== "number" || Number.isNaN(end)) return null;
+  const diff = end - start;
+  return diff < 0 ? null : diff;
+}
+
+/**
+ * Display form of a shell command with leading "cd <dir> &&" segments
+ * stripped. Only a "cd" at the very start of the command (word
+ * boundary, followed by its directory and "&&") is removed, repeatedly
+ * for consecutive cd segments; a "cd" later in the command is left
+ * alone. When stripping would leave nothing, the original trimmed
+ * command is returned. Non-string or empty input returns "". Pure.
+ */
+export function displayProcessCommand(command: string | null | undefined): string {
+  if (typeof command !== "string") return "";
+  const original = command.trim();
+  if (!original) return "";
+  let rest = original;
+  const cdPattern = /^cd\s+[^\s&]+\s*&&\s*/;
+  let match = cdPattern.exec(rest);
+  while (match) {
+    rest = rest.slice(match[0].length);
+    match = cdPattern.exec(rest);
+  }
+  return rest ? rest : original;
+}
+
+/**
+ * Filter background processes by status bucket and query text. Status
+ * "all" (the default) matches every process; "running", "failed",
+ * and "exited" match processStatusKind buckets, where the exited
+ * bucket covers both "ok" and "exited" kinds. The query is trimmed
+ * and matched case-insensitively as a substring of the full command
+ * or String(pid ?? ""). Order is preserved (never reversed). Pure and
+ * non-mutating; non-array input returns [].
+ */
+export function filterProcesses<T extends FilterableProcess>(
+  list: readonly T[],
+  opts?: { query?: string; status?: string },
+): T[] {
+  if (!Array.isArray(list)) return [];
+  const status = typeof opts?.status === "string" && opts.status ? opts.status : "all";
+  const q = typeof opts?.query === "string" ? opts.query.trim().toLowerCase() : "";
+  return list.filter((p) => {
+    if (!p) return false;
+    if (status !== "all") {
+      const kind = processStatusKind(p);
+      if (status === "running" && kind !== "running") return false;
+      if (status === "failed" && kind !== "failed") return false;
+      if (status === "exited" && kind !== "ok" && kind !== "exited") return false;
+    }
+    if (q) {
+      const hay = `${typeof p.command === "string" ? p.command : ""}\n${String(p.pid ?? "")}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
 export interface DisplayableEnvironment {
   name?: string | null;
   curated?: boolean;
@@ -1135,4 +1464,65 @@ export function computeEnvironmentCounts(envs: readonly FilterableEnvironment[])
     else if (e.status === "draft") counts.draft += 1;
   }
   return counts;
+}
+
+/** Internal session-detail tab ids. */
+export type SessionViewTab = "toolcalls" | "events" | "messages" | "files" | "processes" | "notes";
+
+/** Parsed session-detail view params; only present params are set. */
+export interface ParsedSessionView {
+  tab?: SessionViewTab;
+  q?: string;
+  status?: string;
+  type?: string;
+  focus?: string;
+}
+
+/** Session-detail view to serialize into the URL search string. */
+export interface SessionViewToSerialize {
+  tab: SessionViewTab;
+  q?: string;
+  status?: string;
+  type?: string;
+  focus?: string;
+}
+
+/**
+ * Parse a session-detail search string into tab and per-tab filter params.
+ * The toolcalls tab uses the URL form "tool-calls"; an unknown tab value is
+ * dropped (tab stays undefined). q/status/type/focus are present only when
+ * the param exists, so an explicit empty type ("type=") survives as "".
+ * Pure.
+ */
+export function parseSessionViewFromSearch(search: string): ParsedSessionView {
+  const params = new URLSearchParams(typeof search === "string" ? search : "");
+  const out: ParsedSessionView = {};
+  const rawTab = params.get("tab");
+  if (rawTab === "tool-calls") out.tab = "toolcalls";
+  else if (rawTab === "events" || rawTab === "messages" || rawTab === "files" || rawTab === "processes" || rawTab === "notes") {
+    out.tab = rawTab;
+  }
+  if (params.has("q")) out.q = params.get("q") ?? "";
+  if (params.has("status")) out.status = params.get("status") ?? "";
+  if (params.has("type")) out.type = params.get("type") ?? "";
+  if (params.has("focus")) out.focus = params.get("focus") ?? "";
+  return out;
+}
+
+/**
+ * Serialize a session-detail view into a search string ("?tab=...").
+ * The tab is always set (toolcalls uses the URL form "tool-calls");
+ * q/status/type/focus are set only when provided (not undefined), so an
+ * explicit empty type is preserved as "type=". Returns "" only if the
+ * params end up empty, which cannot happen while tab is always set. Pure.
+ */
+export function buildSessionViewSearch(view: SessionViewToSerialize): string {
+  const params = new URLSearchParams();
+  params.set("tab", view.tab === "toolcalls" ? "tool-calls" : view.tab);
+  if (view.q !== undefined) params.set("q", view.q);
+  if (view.status !== undefined) params.set("status", view.status);
+  if (view.type !== undefined) params.set("type", view.type);
+  if (view.focus !== undefined) params.set("focus", view.focus);
+  const text = params.toString();
+  return text ? `?${text}` : "";
 }

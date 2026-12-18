@@ -730,3 +730,35 @@ test("EventStore rejects a 0 budget instead of treating it as unlimited", () => 
   assert.throws(() => new EventStore(":memory:", { tenantEventBudgetBytes: 0 }), /positive integer/);
   assert.throws(() => new EventStore(":memory:", { maxEventBytes: 0 }), /positive integer/);
 });
+
+test("tool_call.finished folds process_id onto the record only when present (ENC-1015)", () => {
+  const store = new EventStore(":memory:");
+  try {
+    reg(store, T, "s-proc-fold");
+    const append = (seq: number, type: string, payload: Record<string, unknown>) =>
+      store.appendEvent(ev(T, "s-proc-fold", seq, type, payload));
+    append(1, "session.created", { environment: "default", project: "p", provider: "local" });
+    append(2, "tool_call.started", { call_id: "bg1", tool: "session.exec", target: "sleep 9" });
+    append(3, "tool_call.started", { call_id: "fg1", tool: "session.exec", target: "ls" });
+    append(4, "tool_call.started", { call_id: "running1", tool: "session.exec", target: "sleep 99" });
+    let state = store.foldSessionState(T, "s-proc-fold")!;
+    assert.equal(
+      state.tool_calls.find((c) => c.call_id === "running1")!.process_id,
+      undefined,
+      "started-only record has no process_id",
+    );
+    append(5, "tool_call.finished", { call_id: "bg1", tool: "session.exec", duration_ms: 3, exit_status: 0, process_id: "proc-1" });
+    append(6, "tool_call.finished", { call_id: "fg1", tool: "session.exec", duration_ms: 4, exit_status: 0 });
+    append(7, "tool_call.finished", { call_id: "bg2", tool: "session.exec", duration_ms: 1, exit_status: 0, process_id: "" });
+    state = store.foldSessionState(T, "s-proc-fold")!;
+    assert.equal(state.tool_calls.find((c) => c.call_id === "bg1")!.process_id, "proc-1");
+    assert.equal(state.tool_calls.find((c) => c.call_id === "fg1")!.process_id, undefined);
+    assert.equal(
+      state.tool_calls.find((c) => c.call_id === "bg2")!.process_id,
+      undefined,
+      "empty process_id is not folded",
+    );
+  } finally {
+    store.close();
+  }
+});
