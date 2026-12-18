@@ -2346,7 +2346,10 @@ test("sidebar session tree renders nothing on fetch failure while nav stays inta
 });
 
 test("sidebar is the only tree scroller and resizes by drag, keyboard, and double-click (ENC-1007)", { timeout: 30_000 }, async () => {
-  assert.match(DASHBOARD_CSS, /\.sidebar\s*\{[^}]*overflow-y:\s*hidden/, "sidebar itself does not scroll vertically");
+  assert.match(DASHBOARD_CSS, /\.sidebar\s*\{[^}]*overflow-y:\s*hidden/, "sidebar itself does not scroll vertically at normal heights");
+  assert.match(DASHBOARD_CSS, /\.sidebar-nav\s*\{[^}]*overflow:\s*visible/, "nav does not clip the picker menu");
+  assert.ok(DASHBOARD_CSS.includes("@media (max-height: 520px)"), "short viewports get a fallback scroll path");
+  assert.ok(DASHBOARD_CSS.includes(".sidebar { overflow-y: auto; }"), "short viewports scroll the whole sidebar instead of clipping fixed chrome");
   assert.equal(DASHBOARD_CSS.includes("max-height: 44vh"), false, "tree scroll no longer capped at 44vh");
   assert.match(DASHBOARD_CSS, /\.sidebar-tree-scroll::-webkit-scrollbar\s*\{\s*width:\s*8px/, "themed tree scrollbar width");
   assert.ok(DASHBOARD_CSS.includes("scrollbar-color: var(--border-strong) transparent"), "Firefox tree scrollbar uses theme tokens");
@@ -2399,7 +2402,7 @@ test("sidebar is the only tree scroller and resizes by drag, keyboard, and doubl
     assert.equal(aside.style.getPropertyValue("--sidebar-width"), "280px");
 
     const widthVar = () => aside.style.getPropertyValue("--sidebar-width");
-    const dispatchWindowPointer = (type: "pointermove" | "pointerup", clientX: number) => {
+    const dispatchWindowPointer = (type: "pointermove" | "pointerup" | "pointercancel", clientX: number) => {
       dom.act(() => {
         dom.win.dispatchEvent(new dom.win.MouseEvent(type, { clientX, bubbles: true, cancelable: true }));
       });
@@ -2456,6 +2459,20 @@ test("sidebar is the only tree scroller and resizes by drag, keyboard, and doubl
     await dom.flush(15);
     assert.equal(aside.getAttribute("data-collapsed"), "true");
     assert.equal(widthVar(), "240px", "inline width var coexists with collapsed CSS width");
+
+    // Pointercancel mid-drag runs the same cleanup as pointerup (no stuck
+    // resizing class, no live dragging handle, width persisted).
+    view.rerender(React.createElement(Sidebar, { ...sidebarProps, collapsed: false }));
+    await dom.flush(15);
+    dom.fireEvent.pointerDown(handle, { clientX: 240, button: 0 });
+    dispatchWindowPointer("pointermove", 300);
+    await dom.flush(15);
+    assert.equal(widthVar(), "300px", "drag before cancel grows the width live");
+    dispatchWindowPointer("pointercancel", 300);
+    await dom.flush(15);
+    assert.equal(dom.win.document.body.classList.contains("sidebar-resizing"), false, "pointercancel removes the resizing class");
+    assert.equal(handle.classList.contains("is-dragging"), false, "pointercancel clears the dragging handle");
+    assert.equal(dom.win.localStorage.getItem("cac_sidebar_width"), "300", "pointercancel cleanup persists the last width");
   } finally {
     await dom.cleanup();
   }
@@ -2550,6 +2567,16 @@ test("sidebar group icons lead headers, tree picker labels its grouping, and sec
     await dom.flush(15);
     assert.equal(toggleFor("system").getAttribute("aria-expanded"), "true", "active route auto-expands its section");
     assert.ok(view.container.querySelector("#nav-system-hooks"), "Hooks subgroup visible under auto-expand");
+
+    // Manual wins on the active route: the System chevron on the Hooks route
+    // collapses the section instead of being overridden by auto-expand.
+    dom.fireEvent.click(toggleFor("system"));
+    await dom.flush(15);
+    assert.equal(toggleFor("system").getAttribute("aria-expanded"), "false", "manual toggle collapses the active-route section");
+    assert.equal(view.container.querySelector("#nav-system-hooks"), null, "manual collapse hides subgroups on the active route");
+    dom.fireEvent.click(toggleFor("system"));
+    await dom.flush(15);
+    assert.equal(toggleFor("system").getAttribute("aria-expanded"), "true", "manual toggle re-expands the active-route section");
 
     // Collapsing Sessions (off its route) hides the tree but keeps the nav link.
     dom.fireEvent.click(toggleFor("sessions"));

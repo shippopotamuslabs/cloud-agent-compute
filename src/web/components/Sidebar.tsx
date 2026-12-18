@@ -125,11 +125,19 @@ export function Sidebar({
     liveState === "on" ? "live on" : liveState === "off" ? "live off" : "live";
 
   const [collapsedSections, setCollapsedSections] = useState<string[]>(() => readCollapsedSections());
+  // Sections the user collapsed/expanded by hand while on their route this
+  // session: that manual choice wins over route auto-expand, so the chevron
+  // is never a no-op on the active route. Toggles made off-route and
+  // persisted collapses from earlier sessions still auto-expand on arrival.
+  const [manualSections, setManualSections] = useState<string[]>([]);
 
   const sectionExpanded = (id: string, belongsToRoute: boolean) =>
-    belongsToRoute || !collapsedSections.includes(id);
+    manualSections.includes(id)
+      ? !collapsedSections.includes(id)
+      : belongsToRoute || !collapsedSections.includes(id);
 
   const toggleSection = (id: string, belongsToRoute: boolean) => {
+    if (belongsToRoute && !manualSections.includes(id)) setManualSections((prev) => [...prev, id]);
     const expanded = sectionExpanded(id, belongsToRoute);
     setCollapsedSections((prev) => {
       const next = expanded
@@ -193,6 +201,7 @@ export function Sidebar({
     const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
       document.body.classList.remove("sidebar-resizing");
       setIsDragging(false);
       if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
@@ -204,6 +213,7 @@ export function Sidebar({
     dragCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   };
 
   const onResizeKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {

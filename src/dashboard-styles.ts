@@ -342,7 +342,7 @@ export const DASHBOARD_CSS = `
   }
   .sidebar .sub { color: var(--text-tertiary); font-size: 12px; white-space: nowrap; }
   .sidebar-toggle { flex-shrink: 0; padding: 4px 8px; border-radius: 6px; }
-  .sidebar-nav { display: flex; flex-direction: column; gap: 4px; flex: 1 1 auto; min-height: 0; overflow: hidden; }
+  .sidebar-nav { display: flex; flex-direction: column; gap: 4px; flex: 1 1 auto; min-height: 0; overflow: visible; }
   .sidebar-group-item { display: grid; gap: 2px; flex: 0 0 auto; }
   .sidebar-group-item-sessions { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; }
   .sidebar-head, .sidebar-footer { flex-shrink: 0; }
@@ -422,6 +422,18 @@ export const DASHBOARD_CSS = `
   .sidebar-tree-scroll::-webkit-scrollbar-track { background: transparent; }
   .sidebar-tree-scroll::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
   .sidebar-tree-scroll::-webkit-scrollbar-thumb:hover { background: var(--text-tertiary); }
+  /* Short viewports: the fixed head, nav groups, and footer can exceed the
+     height even with the tree scroller shrunk, so the whole sidebar becomes
+     the fallback scroller (tree height capped) instead of clipping chrome.
+     The picker menu still anchors outside the tree scroller, and the nav
+     stays overflow-visible so the menu is never clipped by it. */
+  @media (max-height: 520px) {
+    .sidebar { overflow-y: auto; }
+    .sidebar-nav { flex: 0 0 auto; min-height: min-content; overflow: visible; }
+    .sidebar-group-item-sessions { flex: 0 0 auto; }
+    .sidebar-tree { flex: 0 0 auto; }
+    .sidebar-tree-scroll { flex: 0 0 auto; max-height: 38vh; }
+  }
   .sidebar-resize-handle {
     position: absolute; right: 0; top: 0; bottom: 0; width: 12px; margin-right: -6px;
     cursor: col-resize; z-index: 30; touch-action: none;
