@@ -91,8 +91,38 @@ setting, cac-hook `CAC_DASHBOARD_URL`) repoint to the new name.
 
 ## Later updates
 
-Code changes redeploy with the same `fly deploy` from an updated bundle.
-Secrets rotate with `fly secrets set` (takes effect on the next deploy or
+Production deploys itself. The Deploy to Fly workflow
+(`.github/workflows/deploy.yml`) runs on every push to main: the full
+build and test suite runs first, and only a green run builds the
+container image, publishes it to GHCR under the commit SHA, and runs
+`fly deploy --image` for that exact image against
+`browntown-cac-daemon`. A red run never reaches production. The same
+workflow can be run by hand from the Actions tab (workflow_dispatch);
+running it from an older commit's ref is the rollback path.
+
+One-time CD setup (owner, from a laptop with flyctl signed in):
+
+```sh
+fly tokens create deploy -a browntown-cac-daemon -x 8760h
+```
+
+Copy the whole token, including the `FlyV1 ` prefix, into a GitHub
+secret named `FLY_API_TOKEN` on the `production` environment (repo
+Settings, Environments, production, Environment secrets). The token is
+scoped to this one app. Rotate it before it expires and revoke it from
+the Fly dashboard if it ever leaks. Without this secret the deploy job
+fails with a message naming the missing setup, and production stays on
+the previous release.
+
+The GHCR `cloud-agent-compute` package must be Public before the first
+automated deploy, the same one-time flip as section 3: Fly's hosts pull
+the image independently of the GitHub runner's registry login, so a
+private package fails the deploy at the pull step.
+
+The manual `fly deploy` commands in section 3 stay valid as a fallback
+when GitHub Actions is unavailable.
+
+App secrets rotate with `fly secrets set` (takes effect on the next deploy or
 machine restart) and revoke instantly at sprites.dev/account for the
 Sprites token.
 
