@@ -97,15 +97,6 @@ function normalizeBudgetOption(value: number | undefined, name: string): number 
   return value;
 }
 
-/**
- * Whether a value is a usable per-tenant event budget: null (unlimited)
- * or a positive integer byte count. Owned here where the field lives:
- * the store setter throws on a violation and the daemon setter validates
- * through this predicate before delegating.
- */
-export function isValidTenantEventBudgetBytes(bytes: unknown): boolean {
-  return bytes === null || (typeof bytes === "number" && Number.isInteger(bytes) && bytes >= 1);
-}
 
 export interface StorageStats {
   tenants: { tenantId: string; events: number; payloadBytes: number }[];
