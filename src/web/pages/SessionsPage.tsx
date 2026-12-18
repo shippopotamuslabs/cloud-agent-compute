@@ -3,6 +3,7 @@ import {
   SESSION_STATUS_CATEGORIES,
   filterSessions,
   isZombieSession,
+  sessionDisplayName,
   sessionStatusCategory,
   sortSessions,
   sortSessionsByActivity,
@@ -845,7 +846,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange }: S
                               href={`/sessions/${encodeURIComponent(sess.session_id)}`}
                               title={sess.session_id}
                             >
-                              {sess.title ? sess.title : `${shortId}…`}
+                              {sessionDisplayName(sess)}
                             </a>
                           </td>
                           <td data-label="Last activity" className="muted small col-activity">

@@ -32,6 +32,21 @@ test("normalizeSessionTitle: control chars become spaces and whitespace collapse
   assert.equal(normalizeSessionTitle("one\u0000two"), "one two");
 });
 
+test("normalizeSessionTitle: strips bidi, format, C1, and BOM characters", () => {
+  assert.equal(normalizeSessionTitle("fix\u202Ethe login"), "fix the login");
+  assert.equal(normalizeSessionTitle("a\u200Bb"), "a b");
+  assert.equal(normalizeSessionTitle("\uFEFFhello"), "hello");
+  assert.equal(normalizeSessionTitle("a\u0085b"), "a b");
+  assert.equal(normalizeSessionTitle("a\u2060b\u200Fc"), "a b c");
+});
+
+test("normalizeSessionTitle: truncates by code point, not UTF-16 unit", () => {
+  const astralAtBoundary = `${"a".repeat(79)}\u{1F600}${"b".repeat(10)}`;
+  const out = normalizeSessionTitle(astralAtBoundary);
+  assert.equal(out, `${"a".repeat(79)}\u{1F600}`);
+  assert.equal(Array.from(out!).length, SESSION_TITLE_MAX_LENGTH);
+});
+
 test("normalizeSessionTitle: truncates to 80 chars and trims again", () => {
   const long = "x".repeat(120);
   const out = normalizeSessionTitle(long);
@@ -81,7 +96,7 @@ test("store migration: pre-title sessions table gains a nullable title column, o
       assert.ok(folded);
       assert.equal(folded!.title, null, "folded state reads title null");
 
-      store.registerSession({
+      const storedTitle = store.registerSession({
         tenant_id: "t1",
         session_id: "new-session-1",
         environment: "default",
@@ -92,6 +107,7 @@ test("store migration: pre-title sessions table gains a nullable title column, o
         kind: "run",
         title: "  Named   at   creation  ",
       });
+      assert.equal(storedTitle, "Named at creation", "registerSession returns the stored normalized title");
       assert.equal(store.getSessionRecord("t1", "new-session-1")!.title, "Named at creation");
       assert.equal(store.foldSessionState("t1", "new-session-1")!.title, "Named at creation");
     } finally {
@@ -124,12 +140,13 @@ test("MCP session.create title flows to create result, list summary, detail, and
     const unnamed = parse(
       await mcp.callTool("session.create", { environment: "default", project: "beta" }),
     );
-    assert.equal("title" in unnamed, false, "create result omits title when unnamed");
+    assert.equal("title" in unnamed, true, "create result carries title when unnamed");
+    assert.equal(unnamed.title, null, "create result reads null when unnamed");
 
     const blank = parse(
       await mcp.callTool("session.create", { environment: "default", project: "gamma", title: "   " }),
     );
-    assert.equal("title" in blank, false, "blank title normalizes to unnamed and is omitted");
+    assert.equal(blank.title, null, "blank title normalizes to unnamed and reads null");
 
     // API list summary (null-when-unnamed convention).
     const listRes = await fetch(`${h.base}/api/sessions`, { headers: h.asOwner });

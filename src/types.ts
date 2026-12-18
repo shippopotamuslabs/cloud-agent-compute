@@ -181,7 +181,11 @@ export interface WakeRecord {
   delivered_at: string | null;
 }
 
-/** Session state derived purely by folding the append-only event log. */
+/**
+ * Session state derived by folding the append-only event log, except
+ * for the registry-seeded fields (environment, project, provider, and
+ * title), which are read from the sessions row and never folded.
+ */
 export interface SessionState {
   tenant_id: string;
   session_id: string;

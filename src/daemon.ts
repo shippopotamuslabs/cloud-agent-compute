@@ -1125,8 +1125,8 @@ export class Daemon {
     status: "provisioning" | "running";
     /** Guest path of the vault bootstrap token file (path only, never the token), or null when delivery failed. */
     vault_bootstrap_file: string | null;
-    /** Normalized agent-supplied name (ENC-1011), present only when the session was named. */
-    title?: string;
+    /** Normalized agent-supplied name (ENC-1011) as stored, or null when unnamed. */
+    title: string | null;
   }> {
     // Entitlement gate first, before any VM or provider work. Every
     // tenant below comes from the acting principal (ENC-801); no tenant
@@ -1137,7 +1137,6 @@ export class Daemon {
 
     const environment = args.environment ?? "default";
     const project = args.project ?? "default";
-    const title = normalizeSessionTitle(args.title);
 
     // Named environments use Clean-Room Verified Script Replay: validate the
     // published script, hash, and provider BEFORE creating any VM, provision
@@ -1180,8 +1179,9 @@ export class Daemon {
     });
 
     const isAsyncBootstrap = publishedScript !== null && publishedSha !== null && bootstrapFile !== null;
+    let title: string | null = null;
     try {
-      this.store.registerSession({
+      title = this.store.registerSession({
         tenant_id: tenantId,
         session_id,
         environment,
@@ -1190,7 +1190,7 @@ export class Daemon {
         provider_ref: providerSession.provider_ref,
         workdir: providerSession.channel.workdir,
         kind: "run",
-        title,
+        title: args.title,
       });
     } catch (err) {
       await provider.destroySession(providerSession).catch(() => undefined);
@@ -1262,7 +1262,7 @@ export class Daemon {
       workdir: providerSession.channel.workdir,
       status: isAsyncBootstrap ? "provisioning" : "running",
       vault_bootstrap_file: vaultBootstrapFile,
-      ...(title !== null ? { title } : {}),
+      title,
     };
   }
 

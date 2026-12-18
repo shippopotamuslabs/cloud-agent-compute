@@ -127,6 +127,14 @@ export class EventStore {
     return () => this.appendListeners.delete(fn);
   }
 
+  /** Add a sessions column when missing, re-reading PRAGMA table_info per column. */
+  private ensureSessionColumn(name: string, ddl: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(sessions)`).all() as unknown as { name: string }[];
+    if (!cols.some((c) => c.name === name)) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN ${ddl}`);
+    }
+  }
+
   constructor(path: string, opts: EventStoreOptions = {}) {
     this.dbPath = path;
     this.tenantEventBudgetBytes = normalizeBudgetOption(opts.tenantEventBudgetBytes, "tenantEventBudgetBytes");
@@ -227,17 +235,12 @@ export class EventStore {
     this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_tokens_digest ON mcp_tokens (digest);`);
     // Migration for stores created before Phase 3: sessions gain a kind
     // column ('run' | 'setup'). Fresh databases already have it above.
-    const cols = this.db.prepare(`PRAGMA table_info(sessions)`).all() as unknown as { name: string }[];
-    if (!cols.some((c) => c.name === "kind")) {
-      this.db.exec(`ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'run'`);
-    }
+    this.ensureSessionColumn("kind", `kind TEXT NOT NULL DEFAULT 'run'`);
     // Migration for stores created before ENC-1011: sessions gain a
     // nullable title column (the agent-supplied plain-language name).
     // Existing rows stay NULL (unnamed); there is no backfill. Fresh
     // databases already have the column above.
-    if (!cols.some((c) => c.name === "title")) {
-      this.db.exec(`ALTER TABLE sessions ADD COLUMN title TEXT`);
-    }
+    this.ensureSessionColumn("title", `title TEXT`);
     // Seed usage counters now, at construction/boot — after the DDL
     // above guarantees the events table exists, and before the daemon
     // serves requests or appends — so the one-time grouped scan never
@@ -327,7 +330,8 @@ export class EventStore {
     kind?: "run" | "setup";
     /** Agent-supplied plain-language name (ENC-1011); normalized here, null when unnamed. */
     title?: string | null;
-  }): void {
+  }): string | null {
+    const title = normalizeSessionTitle(row.title);
     this.db
       .prepare(
         `INSERT INTO sessions (tenant_id, session_id, environment, project, provider, provider_ref, workdir, kind, title, created_at)
@@ -342,9 +346,10 @@ export class EventStore {
         row.provider_ref,
         row.workdir,
         row.kind ?? "run",
-        normalizeSessionTitle(row.title),
+        title,
         new Date().toISOString(),
       );
+    return title;
   }
 
   sessionExists(tenantId: string, sessionId: string): boolean {
@@ -1156,8 +1161,8 @@ export class EventStore {
       environment: reg.environment,
       project: reg.project,
       provider: reg.provider,
-      // Title is registry metadata seeded from the sessions row (like
-      // environment/project/provider above), never folded from events.
+      // environment, project, provider, and title are registry-seeded
+      // from the sessions row, never folded from events.
       // The fold cache stores this accumulator, so cached folds carry
       // the title too; it never changes after creation.
       title: reg.title ?? null,

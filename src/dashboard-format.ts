@@ -712,6 +712,17 @@ export function filterToolCalls<T extends FilterableToolCall>(
   return o.newestFirst ? [...out].reverse() : out;
 }
 
+export interface DisplayableSession {
+  session_id: string;
+  title?: string | null;
+}
+
+/** Display name for a session: the agent-supplied title when present, else the short id with an ellipsis. */
+export function sessionDisplayName(sess: DisplayableSession): string {
+  if (sess.title && sess.title.trim()) return sess.title;
+  return `${sess.session_id.slice(0, 8)}…`;
+}
+
 export interface DisplayableEnvironment {
   name?: string | null;
   curated?: boolean;

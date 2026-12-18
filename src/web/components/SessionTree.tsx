@@ -3,6 +3,7 @@ import {
   formatRelativeTime,
   groupSessionsForTree,
   isZombieSession,
+  sessionDisplayName,
   type DashboardRoute,
   type SessionTreeGroupBy,
 } from "../../dashboard-format.js";
@@ -173,8 +174,7 @@ export function SessionTree({ route, refreshTick }: SessionTreeProps) {
     const zombie = isZombieSession(sess, nowMs);
     const isActive =
       route.page === "session_detail" && route.sessionId === sess.session_id;
-    const shortId = `${sess.session_id.slice(0, 8)}…`;
-    const label = sess.title ? sess.title : shortId;
+    const label = sessionDisplayName(sess);
     const tooltipBase = zombie ? `${sess.status}: No live VM` : sess.status;
     const tooltip = sess.title ? `${tooltipBase} (${sess.session_id})` : tooltipBase;
     const relativeTime = formatRelativeTime(sess.last_activity_at || sess.created_at, nowMs);

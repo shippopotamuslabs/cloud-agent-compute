@@ -34,6 +34,7 @@ import {
   publishErrorMessage,
   shortId,
   resolveDashboardRoute,
+  sessionDisplayName,
   sessionFilterCategory,
   sessionStatusCategory,
   sortSessions,
@@ -645,6 +646,14 @@ test("isCuratedDefaultEnvironment and partitionEnvironmentsByCurated split curat
     environmentDisplayName({ name: "python-documents-data", curated: false, curated_default: true, display_name: "Python (documents & data)" }),
     "Python (documents & data)",
   );
+});
+
+test("sessionDisplayName prefers the title and falls back to the short id", () => {
+  assert.equal(sessionDisplayName({ session_id: "abcd1234efgh", title: "Fix the login" }), "Fix the login");
+  assert.equal(sessionDisplayName({ session_id: "abcd1234efgh", title: null }), "abcd1234…");
+  assert.equal(sessionDisplayName({ session_id: "abcd1234efgh" }), "abcd1234…");
+  assert.equal(sessionDisplayName({ session_id: "abcd1234efgh", title: "" }), "abcd1234…");
+  assert.equal(sessionDisplayName({ session_id: "abcd1234efgh", title: "   " }), "abcd1234…");
 });
 
 test("environmentDisplayName prefers the curated display name and falls back to the slug", () => {
