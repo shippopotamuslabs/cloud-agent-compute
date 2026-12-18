@@ -71,4 +71,15 @@ export interface ComputeProvider {
   listVerificationVms?(tenantId: string): Promise<ProviderVmRef[]>;
   /** Destroy a verification VM directly by its provider_ref (used by boot-time orphan reaping). */
   destroyByRef?(providerRef: string): Promise<void>;
+  /**
+   * Rebuild an exec channel for a stored provider_ref without creating
+   * a VM (ENC-1013 settle capture on non-live sessions: reap and
+   * restart-reconcile capture a diff through this channel before the
+   * VM is destroyed). Returns null when the provider cannot rebuild.
+   * `workdir` is the session's stored workdir and is only meaningful
+   * for filesystem-backed providers (LocalProvider rebuilds its exec
+   * channel at that path); remote providers identify the VM by
+   * providerRef alone and ignore it.
+   */
+  channelForRef?(providerRef: string, workdir: string | null): ExecChannel | null;
 }

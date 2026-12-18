@@ -27,6 +27,7 @@ test("loadConfig without file preserves defaults and env-only behavior", () => {
     assert.equal(cfg.providers.sprites.reaperIntervalMs, 60_000);
     assert.equal(cfg.providers.sprites.reaperGraceMs, 600_000);
     assert.equal(cfg.providers.sprites.reaperEnabled, true);
+    assert.equal(cfg.providers.sprites.zombieStaleMs, 24 * 60 * 60 * 1000);
     assert.equal(cfg.http.port, 8734);
     assert.equal(cfg.http.host, undefined);
     assert.equal(cfg.http.dashboardPassword, undefined);
@@ -241,7 +242,7 @@ test("sprite reaper config: file form, env overrides, validation, and redacted p
       join(cwd, "cac.json"),
       JSON.stringify({
         providers: {
-          sprites: { reaperIntervalMs: 1234, reaperGraceMs: 5678, reaperEnabled: false },
+          sprites: { reaperIntervalMs: 1234, reaperGraceMs: 5678, reaperEnabled: false, zombieStaleMs: 43_200_000 },
         },
       }),
     );
@@ -249,6 +250,7 @@ test("sprite reaper config: file form, env overrides, validation, and redacted p
     assert.equal(fromFile.providers.sprites.reaperIntervalMs, 1234);
     assert.equal(fromFile.providers.sprites.reaperGraceMs, 5678);
     assert.equal(fromFile.providers.sprites.reaperEnabled, false);
+    assert.equal(fromFile.providers.sprites.zombieStaleMs, 43_200_000);
 
     const overridden = loadConfig({
       cwd,
@@ -256,11 +258,13 @@ test("sprite reaper config: file form, env overrides, validation, and redacted p
         CAC_SPRITE_REAPER_INTERVAL_MS: "2222",
         CAC_SPRITE_REAPER_GRACE_MS: "3333",
         CAC_SPRITE_REAPER_ENABLED: "1",
+        CAC_SPRITE_ZOMBIE_STALE_MS: "7777",
       },
     });
     assert.equal(overridden.providers.sprites.reaperIntervalMs, 2222);
     assert.equal(overridden.providers.sprites.reaperGraceMs, 3333);
     assert.equal(overridden.providers.sprites.reaperEnabled, true);
+    assert.equal(overridden.providers.sprites.zombieStaleMs, 7777);
 
     const disabled = loadConfig({ cwd, env: { CAC_SPRITE_REAPER_ENABLED: "0" } });
     assert.equal(disabled.providers.sprites.reaperEnabled, false);
@@ -269,6 +273,7 @@ test("sprite reaper config: file form, env overrides, validation, and redacted p
     assert.equal(redacted.providers.sprites.reaperIntervalMs, 2222);
     assert.equal(redacted.providers.sprites.reaperGraceMs, 3333);
     assert.equal(redacted.providers.sprites.reaperEnabled, true);
+    assert.equal(redacted.providers.sprites.zombieStaleMs, 7777);
 
     // Config-layer floor goes through the shared timeout parser (>= 1ms).
     assert.throws(
@@ -279,11 +284,20 @@ test("sprite reaper config: file form, env overrides, validation, and redacted p
       () => loadConfig({ cwd, env: { CAC_SPRITE_REAPER_GRACE_MS: "0" } }),
       /config error: CAC_SPRITE_REAPER_GRACE_MS/,
     );
+    assert.throws(
+      () => loadConfig({ cwd, env: { CAC_SPRITE_ZOMBIE_STALE_MS: "0" } }),
+      /config error: CAC_SPRITE_ZOMBIE_STALE_MS/,
+    );
     writeFileSync(
       join(cwd, "cac.json"),
       JSON.stringify({ providers: { sprites: { reaperGraceMs: 0 } } }),
     );
     assert.throws(() => loadConfig({ cwd, env: {} }), /config error: providers\.sprites\.reaperGraceMs/);
+    writeFileSync(
+      join(cwd, "cac.json"),
+      JSON.stringify({ providers: { sprites: { zombieStaleMs: 0 } } }),
+    );
+    assert.throws(() => loadConfig({ cwd, env: {} }), /config error: providers\.sprites\.zombieStaleMs/);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

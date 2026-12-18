@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createServer, type Server } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +9,7 @@ import { ownerBreakglassPrincipal } from "../src/principal.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { hashPassword } from "../src/password.js";
+import { spriteNameFor } from "../src/providers/sprites.js";
 
 function parseTool(result: any): any {
   const text = result.content?.[0]?.text ?? "";
@@ -64,6 +66,7 @@ test("dashboard management API: session stop, reconcile, archive/unarchive, even
     for (const [method, path] of [
       ["GET", `/api/sessions/${s1.session_id}/events`],
       ["POST", `/api/sessions/${s1.session_id}/stop`],
+      ["POST", `/api/sessions/${s1.session_id}/reap`],
       ["POST", `/api/sessions/${s1.session_id}/archive`],
       ["POST", `/api/sessions/${s1.session_id}/unarchive`],
       ["POST", "/api/environments/default/archive"],
@@ -178,6 +181,16 @@ test("dashboard management API: session stop, reconcile, archive/unarchive, even
     assert.equal(sys.counts.sessions_total, 2);
     assert.equal(sys.counts.sessions_live, 0);
     assert.ok(sys.wakes && typeof sys.wakes.total === "number" && Array.isArray(sys.wakes.recent));
+    // ENC-1004 enrichments: sprite quota, webhook status, storage budget.
+    assert.equal(sys.sprites_quota.limit, 3);
+    assert.equal(typeof sys.sprites_quota.in_use, "number");
+    assert.ok(Array.isArray(sys.sprites_quota.holders));
+    for (const holder of sys.sprites_quota.holders) {
+      assert.equal(typeof holder.name, "string");
+      assert.ok(holder.session_id === null || typeof holder.session_id === "string");
+    }
+    assert.deepEqual(sys.webhook, { configured: false });
+    assert.equal(sys.storage.tenant_event_budget_bytes, null);
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();
@@ -297,6 +310,521 @@ test("dashboard management API: environment publish, archive/unarchive, and crea
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("dashboard environment enrichment derives curated_default from the ENC-806 slug allowlist (ENC-1003)", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-mgmt-curated-"));
+  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
+  daemon.start();
+  const mcp = new McpServer(daemon);
+  let dash: RunningDashboard | null = null;
+  try {
+    dash = await startDashboard(daemon, { token: "env-curated-tok", port: 0 });
+    const base = `http://127.0.0.1:${dash.port}`;
+    const authed = { authorization: "Bearer env-curated-tok", "content-type": "application/json" };
+
+    // Operator-owned curated slug and an operator-private env, both own folds.
+    parseTool(await mcp.callTool("env.setup_start", { environment: "python-documents-data" }));
+    parseTool(await mcp.callTool("env.setup_start", { environment: "enclave" }));
+
+    const list = (await (await fetch(`${base}/api/environments`, { headers: authed })).json()) as any[];
+    const curated = list.find((e) => e.name === "python-documents-data");
+    const own = list.find((e) => e.name === "enclave");
+    assert.ok(curated, "operator-owned curated slug listed");
+    assert.equal(curated.curated_default, true, "curated slug derives curated_default");
+    assert.equal(curated.curated, false, "fold curated flag stays false for the owner");
+    assert.equal(curated.display_name, "Python (documents & data)", "curated display name enriched");
+    assert.ok(own, "operator-private env listed");
+    assert.equal(own.curated_default, false, "operator-private env is never a curated default");
+    assert.equal(own.display_name, null, "operator-private env keeps a null display name");
+
+    const detail = (await (await fetch(`${base}/api/environments/node-typescript`, { headers: authed })).json()) as any;
+    // node-typescript was never set up here, so the detail route 404s; the
+    // list assertion above is the enrichment contract.
+    assert.equal(detail.error, "unknown environment");
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("dashboard reap: zombie reaped with sprite destroy, live/young/terminal/unknown rejected", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-reap-"));
+  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
+  daemon.start();
+  let dash: RunningDashboard | null = null;
+  try {
+    const pass = "dash-reap-password";
+    dash = await startDashboard(daemon, {
+      passwordHash: await hashPassword(pass),
+      port: 0,
+      brokerLabel: "local",
+      version: "0.9.9-test",
+    });
+    const base = `http://127.0.0.1:${dash.port}`;
+    const authed = { authorization: `Bearer ${pass}`, "content-type": "application/json" };
+    const owner = ownerBreakglassPrincipal(daemon.tenantId);
+
+    const destroyed: string[] = [];
+    let failDestroy = false;
+    const local = (daemon as any).providers.get("local");
+    local.destroyByRef = async (ref: string) => {
+      if (failDestroy) throw new Error("destroy boom");
+      destroyed.push(ref);
+    };
+
+    const registerStale = (sessionId: string, tsIso: string, providerRef: string) => {
+      daemon.store.registerSession({
+        tenant_id: "test-tenant",
+        session_id: sessionId,
+        environment: "default",
+        project: "reap-proj",
+        provider: "local",
+        provider_ref: providerRef,
+        workdir: "/tmp/nonexistent",
+        kind: "run",
+      });
+      daemon.store.appendEvent({
+        tenant_id: "test-tenant",
+        session_id: sessionId,
+        seq: 1,
+        type: "session.created",
+        ts: tsIso,
+        payload: { environment: "default", project: "reap-proj", provider: "local" },
+      });
+    };
+    const reap = (id: string) => fetch(`${base}/api/sessions/${id}/reap`, { method: "POST", headers: authed });
+    const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+
+    // Live session: reap is a conflict, no destroy, no event appended.
+    const live = await daemon.createSession({ principal: owner, environment: "default", project: "live-proj" });
+    const liveEventsBefore = daemon.getSessionEvents(live.session_id, owner)!.length;
+    const liveReap = await reap(live.session_id);
+    assert.equal(liveReap.status, 409);
+    await liveReap.text();
+    assert.deepEqual(destroyed, [], "live session VM must not be destroyed by reap");
+    assert.equal(daemon.getSessionEvents(live.session_id, owner)!.length, liveEventsBefore, "no event appended for live reap");
+    assert.equal(daemon.isSessionLive(live.session_id, owner), true);
+
+    // Young handle-less session: conflict, no event, no destroy.
+    registerStale("young-orphan", new Date().toISOString(), "/tmp/young-ref");
+    const youngReap = await reap("young-orphan");
+    assert.equal(youngReap.status, 409);
+    await youngReap.text();
+    assert.equal(daemon.getSessionEvents("young-orphan", owner)!.length, 1);
+    assert.deepEqual(destroyed, []);
+
+    // Destroy failure: error propagates, nothing appended, still reappable.
+    registerStale("flaky-zombie", twoDaysAgo, "/tmp/flaky-ref");
+    failDestroy = true;
+    const flakyReap = await reap("flaky-zombie");
+    assert.equal(flakyReap.status, 400);
+    const flakyBody = (await flakyReap.json()) as any;
+    assert.match(flakyBody.error, /destroy boom/);
+    assert.equal(daemon.getSessionEvents("flaky-zombie", owner)!.length, 1, "destroy failure appends nothing");
+    assert.notEqual(daemon.getState("flaky-zombie", owner)?.status, "stopped");
+
+    failDestroy = false;
+    const flakyRetry = await reap("flaky-zombie");
+    assert.equal(flakyRetry.status, 200);
+    await flakyRetry.text();
+    assert.deepEqual(destroyed, ["/tmp/flaky-ref"]);
+
+    // Zombie: reaped, sprite destroyed first, terminal event appended, metering settled.
+    destroyed.length = 0;
+    registerStale("zombie-sess", twoDaysAgo, "/tmp/zombie-ref");
+    const zombieReap = await reap("zombie-sess");
+    assert.equal(zombieReap.status, 200);
+    const zombieBody = (await zombieReap.json()) as any;
+    assert.equal(zombieBody.ok, true);
+    assert.equal(zombieBody.session_id, "zombie-sess");
+    assert.equal(zombieBody.reaped, true);
+    assert.equal(zombieBody.destroyed_sprite, true);
+    assert.equal(zombieBody.status, "stopped");
+    assert.deepEqual(destroyed, ["/tmp/zombie-ref"], "provider destroy ran for the zombie VM ref");
+    const zombieEvents = daemon.getSessionEvents("zombie-sess", owner)!;
+    const terminal = zombieEvents[zombieEvents.length - 1];
+    assert.equal(terminal.type, "session.state_changed");
+    assert.equal(terminal.payload.status, "stopped");
+    assert.equal(terminal.payload.source, "reconciler");
+    assert.equal(terminal.payload.reason, "reaped zombie session");
+    assert.equal(daemon.getState("zombie-sess", owner)?.status, "stopped");
+    const settled = daemon.store.listMeteringRecords("test-tenant").filter((r) => r.sessionId === "zombie-sess");
+    assert.equal(settled.length, 1, "reap settles metering exactly once");
+    assert.equal(settled[0]?.source, "reconcile");
+
+    // Terminal session: reap again is a conflict with no further event.
+    const againReap = await reap("zombie-sess");
+    assert.equal(againReap.status, 409);
+    await againReap.text();
+    assert.equal(daemon.getSessionEvents("zombie-sess", owner)!.length, zombieEvents.length);
+
+    // Unknown session: 404.
+    const missingReap = await reap("does-not-exist");
+    assert.equal(missingReap.status, 404);
+    await missingReap.text();
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("dashboard reap: overlapping reaps join one capture/destroy/terminal event (ENC-999)", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-reap-conc-"));
+  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
+  daemon.start();
+  try {
+    const owner = ownerBreakglassPrincipal(daemon.tenantId);
+    const destroyed: string[] = [];
+    const local = (daemon as any).providers.get("local");
+    local.destroyByRef = async (ref: string) => {
+      destroyed.push(ref);
+      await new Promise((resolve) => setTimeout(resolve, 75));
+    };
+    const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+    daemon.store.registerSession({
+      tenant_id: "test-tenant",
+      session_id: "conc-zombie",
+      environment: "default",
+      project: "reap-proj",
+      provider: "local",
+      provider_ref: "/tmp/conc-ref",
+      workdir: "/tmp/nonexistent",
+      kind: "run",
+    });
+    daemon.store.appendEvent({
+      tenant_id: "test-tenant",
+      session_id: "conc-zombie",
+      seq: 1,
+      type: "session.created",
+      ts: twoDaysAgo,
+      payload: { environment: "default", project: "reap-proj", provider: "local" },
+    });
+
+    const [first, second] = await Promise.all([
+      daemon.reapSessionFromDashboard("conc-zombie", owner),
+      daemon.reapSessionFromDashboard("conc-zombie", owner),
+    ]);
+    assert.equal(first.reaped, true, "first overlapping reap succeeds");
+    assert.equal(second.reaped, true, "second overlapping reap joins the shared result");
+    assert.deepEqual(destroyed, ["/tmp/conc-ref"], "destroy ran exactly once for two overlapping reaps");
+    const events = daemon.getSessionEvents("conc-zombie", owner)!;
+    const stopped = events.filter((e) => e.type === "session.state_changed" && e.payload.status === "stopped");
+    assert.equal(stopped.length, 1, "exactly one terminal stopped event appended");
+    assert.equal(events.filter((e) => e.type === "session.diff_captured").length, 0, "no duplicate diff capture events");
+    const settled = daemon.store.listMeteringRecords("test-tenant").filter((r) => r.sessionId === "conc-zombie");
+    assert.equal(settled.length, 1, "metering settled exactly once");
+
+    // Sequential reap after settlement is a normal already-stopped conflict.
+    await assert.rejects(() => daemon.reapSessionFromDashboard("conc-zombie", owner), /already stopped/);
+  } finally {
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("dashboard reap: configured zombie threshold drives the conflict message and /api/system (ENC-999)", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-reap-threshold-"));
+  const fortyEightHours = 48 * 60 * 60 * 1000;
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "test-tenant",
+    spriteReaper: { zombieStaleMs: fortyEightHours },
+  });
+  daemon.start();
+  let dash: RunningDashboard | null = null;
+  try {
+    const pass = "dash-threshold-password";
+    dash = await startDashboard(daemon, {
+      passwordHash: await hashPassword(pass),
+      port: 0,
+      brokerLabel: "local",
+      version: "0.9.9-test",
+    });
+    const authed = { authorization: `Bearer ${pass}` };
+    const sysRes = await fetch(`http://127.0.0.1:${dash.port}/api/system`, { headers: authed });
+    assert.equal(sysRes.status, 200);
+    const sys = (await sysRes.json()) as any;
+    assert.equal(sys.zombie_stale_ms, fortyEightHours, "system payload carries the configured threshold");
+
+    const owner = ownerBreakglassPrincipal(daemon.tenantId);
+    (daemon as any).providers.get("local").destroyByRef = async () => {};
+    const registerStale = (sessionId: string, tsIso: string) => {
+      daemon.store.registerSession({
+        tenant_id: "test-tenant",
+        session_id: sessionId,
+        environment: "default",
+        project: "reap-proj",
+        provider: "local",
+        provider_ref: `/tmp/${sessionId}-ref`,
+        workdir: "/tmp/nonexistent",
+        kind: "run",
+      });
+      daemon.store.appendEvent({
+        tenant_id: "test-tenant",
+        session_id: sessionId,
+        seq: 1,
+        type: "session.created",
+        ts: tsIso,
+        payload: { environment: "default", project: "reap-proj", provider: "local" },
+      });
+    };
+    // 25h old: stale at the 24h default, young at the configured 48h.
+    registerStale("young-at-48h", new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString());
+    await assert.rejects(
+      () => daemon.reapSessionFromDashboard("young-at-48h", owner),
+      /not stale yet \(reapable after 2 days of inactivity\)/,
+      "conflict message reflects the configured threshold, not a hardcoded day",
+    );
+    registerStale("old-at-48h", new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString());
+    const reaped = await daemon.reapSessionFromDashboard("old-at-48h", owner);
+    assert.equal(reaped.reaped, true, "session older than the configured threshold reaps");
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("ENC-999 reconciler sweep reaps a stale handle-less zombie and spares live and young sessions", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-zombie-sweep-"));
+  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
+  daemon.start();
+  try {
+    // Settle the ENC-999 boot tick (empty store) so the sweep below is
+    // a fresh tick, not a join of the boot run.
+    await daemon.reconcileSpritesOnce();
+    const owner = ownerBreakglassPrincipal(daemon.tenantId);
+    const destroyed: string[] = [];
+    const local = (daemon as any).providers.get("local");
+    local.destroyByRef = async (ref: string) => {
+      destroyed.push(ref);
+    };
+    const registerStale = (sessionId: string, tsIso: string, providerRef: string, kind: "run" | "setup" = "run") => {
+      daemon.store.registerSession({
+        tenant_id: "test-tenant",
+        session_id: sessionId,
+        environment: "default",
+        project: "sweep-proj",
+        provider: "local",
+        provider_ref: providerRef,
+        workdir: "/tmp/nonexistent",
+        kind,
+      });
+      daemon.store.appendEvent({
+        tenant_id: "test-tenant",
+        session_id: sessionId,
+        seq: 1,
+        type: "session.created",
+        ts: tsIso,
+        payload: { environment: "default", project: "sweep-proj", provider: "local", kind },
+      });
+    };
+    const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+
+    registerStale("sweep-zombie", twoDaysAgo, "/tmp/sweep-ref");
+    registerStale("sweep-setup-zombie", twoDaysAgo, "/tmp/sweep-setup-ref", "setup");
+    registerStale("sweep-live", twoDaysAgo, "/tmp/live-ref");
+    (daemon as any).live.set("test-tenant", "sweep-live", {
+      tenantId: "test-tenant",
+      provider: { name: "local" },
+      providerSession: { provider_ref: "/tmp/live-ref", channel: {} },
+      agent: { close: async () => {} },
+      kind: "run",
+      environment: "default",
+    });
+    registerStale("sweep-young", new Date().toISOString(), "/tmp/young-ref");
+
+    // The boot tick already ran at start() before seeding; this direct
+    // tick is the periodic sweep under test.
+    const r = await daemon.reconcileSpritesOnce();
+    assert.equal(r.zombieReaped, 2, "run and setup zombies both reaped");
+    assert.equal(r.reaped, 0, "no sprite-orphan reap on the local provider");
+    assert.deepEqual([...destroyed].sort(), ["/tmp/sweep-ref", "/tmp/sweep-setup-ref"]);
+
+    for (const [sessionId, ref] of [
+      ["sweep-zombie", "/tmp/sweep-ref"],
+      ["sweep-setup-zombie", "/tmp/sweep-setup-ref"],
+    ] as const) {
+      const events = daemon.getSessionEvents(sessionId, owner)!;
+      const terminal = events[events.length - 1];
+      assert.equal(terminal.type, "session.state_changed", `${sessionId} terminal event appended`);
+      assert.equal(terminal.payload.status, "stopped");
+      assert.equal(terminal.payload.source, "reconciler");
+      assert.equal(terminal.payload.reason, "reaped zombie session");
+      assert.equal(daemon.getState(sessionId, owner)?.status, "stopped");
+      const settled = daemon.store.listMeteringRecords("test-tenant").filter((rec) => rec.sessionId === sessionId);
+      assert.equal(settled.length, 1, `${sessionId} metering settled exactly once`);
+      assert.equal(settled[0]?.source, "reconcile");
+      assert.ok(ref, sessionId);
+    }
+
+    // (a) Stale but live: never touched however old.
+    assert.equal(daemon.getSessionEvents("sweep-live", owner)!.length, 1, "live stale session gets no event");
+    assert.equal(daemon.isSessionLive("sweep-live", owner), true);
+    assert.equal(destroyed.includes("/tmp/live-ref"), false, "live sprite never destroyed");
+
+    // (b) Handle-less but young: never touched however handle-less.
+    assert.equal(daemon.getSessionEvents("sweep-young", owner)!.length, 1, "young session gets no event");
+    assert.equal(daemon.getState("sweep-young", owner)?.status, "running");
+    assert.equal(destroyed.includes("/tmp/young-ref"), false);
+
+    const status = daemon.getReconcilerStatus();
+    assert.equal(status.zombie_sessions_reaped, 2);
+    assert.equal(status.recent_zombie_reaps.length, 2);
+    assert.deepEqual(
+      new Set(status.recent_zombie_reaps.map((e) => e.session_id)),
+      new Set(["sweep-zombie", "sweep-setup-zombie"]),
+    );
+    const zombieEntry = status.recent_zombie_reaps.find((e) => e.session_id === "sweep-zombie")!;
+    assert.equal(zombieEntry.tenant_id, "test-tenant");
+    assert.equal(zombieEntry.sprite_name, "/tmp/sweep-ref");
+    assert.ok(zombieEntry.age_ms > 24 * 60 * 60 * 1000, "age_ms recorded");
+    assert.ok(Date.parse(zombieEntry.reaped_at) > Date.now() - 60_000, "reaped_at is the tick time");
+  } finally {
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("ENC-999 custom zombieStaleMs reaps a session older than the custom threshold but younger than 24h", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-zombie-custom-"));
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "test-tenant",
+    spriteReaper: { zombieStaleMs: 60 * 60 * 1000 },
+  });
+  daemon.start();
+  try {
+    await daemon.reconcileSpritesOnce();
+    const owner = ownerBreakglassPrincipal(daemon.tenantId);
+    const destroyed: string[] = [];
+    (daemon as any).providers.get("local").destroyByRef = async (ref: string) => {
+      destroyed.push(ref);
+    };
+    daemon.store.registerSession({
+      tenant_id: "test-tenant",
+      session_id: "custom-zombie",
+      environment: "default",
+      project: "custom-proj",
+      provider: "local",
+      provider_ref: "/tmp/custom-ref",
+      workdir: "/tmp/nonexistent",
+      kind: "run",
+    });
+    daemon.store.appendEvent({
+      tenant_id: "test-tenant",
+      session_id: "custom-zombie",
+      seq: 1,
+      type: "session.created",
+      ts: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+      payload: { environment: "default", project: "custom-proj", provider: "local", kind: "run" },
+    });
+    const r = await daemon.reconcileSpritesOnce();
+    assert.equal(r.zombieReaped, 1, "2h-old zombie reaps under a 1h custom threshold");
+    assert.deepEqual(destroyed, ["/tmp/custom-ref"]);
+    assert.equal(daemon.getState("custom-zombie", owner)?.status, "stopped");
+    assert.equal(daemon.getReconcilerStatus().zombie_sessions_reaped, 1);
+  } finally {
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("dashboard management API: /api/system enrichments carry sprite quota holders, webhook flag, and storage budget", { timeout: 60_000 }, async () => {
+  const registeredSessionId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const orphanSessionId = "ffffffff-1111-4222-8333-444444444444";
+  const registeredName = spriteNameFor({
+    tenant_id: "test-tenant",
+    session_id: registeredSessionId,
+    environment: "default",
+    project: "quota",
+  });
+  const orphanName = spriteNameFor({
+    tenant_id: "test-tenant",
+    session_id: orphanSessionId,
+    environment: "default",
+    project: "quota",
+  });
+  let spriteListings = 0;
+  const spritesServer: Server = createServer((req, res) => {
+    const url = new URL(req.url!, "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname === "/v1/sprites") {
+      spriteListings += 1;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({
+        sprites: [
+          { id: "spr-a", name: registeredName },
+          { id: "spr-b", name: orphanName },
+          { id: "spr-c", name: "unrelated-sprite" },
+        ],
+        org: { name: "test-org" },
+      }));
+      return;
+    }
+    res.statusCode = 204;
+    res.end();
+  });
+  await new Promise<void>((r) => spritesServer.listen(0, "127.0.0.1", r));
+  const spritesPort = (spritesServer.address() as { port: number }).port;
+
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-mgmt-quota-"));
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "test-tenant",
+    sprites: { token: "fake-sprites-token", baseUrl: `http://127.0.0.1:${spritesPort}` },
+    wakeWebhook: { url: "https://hooks.example.invalid/wake?token=do-not-leak" },
+    storage: { tenantEventBudgetBytes: 12345 },
+  });
+  daemon.start();
+  let dash: RunningDashboard | null = null;
+  try {
+    daemon.store.registerSession({
+      tenant_id: "test-tenant",
+      session_id: registeredSessionId,
+      environment: "default",
+      project: "quota",
+      provider: "sprites",
+      provider_ref: registeredName,
+      workdir: "/tmp/quota-workdir",
+    });
+    dash = await startDashboard(daemon, { token: "quota-tok", port: 0 });
+    const base = `http://127.0.0.1:${dash.port}`;
+    const authed = { authorization: "Bearer quota-tok" };
+
+    const sysRes = await fetch(`${base}/api/system`, { headers: authed });
+    assert.equal(sysRes.status, 200);
+    const rawText = await sysRes.text();
+    const sys = JSON.parse(rawText) as any;
+    assert.deepEqual(sys.sprites_quota, {
+      limit: 3,
+      in_use: 2,
+      holders: [
+        { name: registeredName, session_id: registeredSessionId },
+        { name: orphanName, session_id: null },
+      ],
+    });
+    assert.deepEqual(sys.webhook, { configured: true });
+    assert.equal(rawText.includes("hooks.example.invalid"), false, "webhook URL never reaches the payload");
+    assert.equal(rawText.includes("do-not-leak"), false, "webhook URL query never reaches the payload");
+    assert.equal(sys.storage.tenant_event_budget_bytes, 12345);
+
+    // The quota snapshot is cached: a second /api/system poll within
+    // the TTL serves the same holders without relisting Sprites.
+    const listingsAfterFirst = spriteListings;
+    const sysRes2 = await fetch(`${base}/api/system`, { headers: authed });
+    assert.equal(sysRes2.status, 200);
+    const sys2 = (await sysRes2.json()) as any;
+    assert.deepEqual(sys2.sprites_quota, sys.sprites_quota);
+    assert.equal(spriteListings, listingsAfterFirst, "second poll does not relist Sprites");
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    spritesServer.close();
     rmSync(dataDir, { recursive: true, force: true });
   }
 });

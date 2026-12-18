@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { LocalBroker } from "../src/broker.js";
 import { EventPump } from "../src/pump.js";
 import { formatRedactedConfig, loadConfig } from "../src/config.js";
-import { EventStore, EventBudgetExceededError } from "../src/store.js";
+import { EventStore, EventBudgetExceededError, isValidTenantEventBudgetBytes } from "../src/store.js";
 import { tenantPrincipal } from "../src/principal.js";
 import type { SessionEvent } from "../src/types.js";
 import {
@@ -729,4 +729,103 @@ test("usage counters are seeded at construction, not lazily on first stats/appen
 test("EventStore rejects a 0 budget instead of treating it as unlimited", () => {
   assert.throws(() => new EventStore(":memory:", { tenantEventBudgetBytes: 0 }), /positive integer/);
   assert.throws(() => new EventStore(":memory:", { maxEventBytes: 0 }), /positive integer/);
+});
+
+test("EventStore owns the tenant event budget: get/set, validation predicate, and error message", () => {
+  assert.equal(isValidTenantEventBudgetBytes(null), true);
+  assert.equal(isValidTenantEventBudgetBytes(5), true);
+  assert.equal(isValidTenantEventBudgetBytes(0), false);
+  assert.equal(isValidTenantEventBudgetBytes(-1), false);
+  assert.equal(isValidTenantEventBudgetBytes(1.5), false);
+  assert.equal(isValidTenantEventBudgetBytes("5"), false);
+  assert.equal(isValidTenantEventBudgetBytes(undefined), false);
+
+  const store = new EventStore(":memory:", { tenantEventBudgetBytes: 1000 });
+  try {
+    assert.equal(store.getTenantEventBudgetBytes(), 1000);
+    assert.equal(store.setTenantEventBudgetBytes(2000), 2000);
+    assert.equal(store.getTenantEventBudgetBytes(), 2000);
+    assert.throws(
+      () => store.setTenantEventBudgetBytes(0),
+      /tenant event budget bytes must be a positive integer or null/,
+    );
+    assert.throws(
+      () => store.setTenantEventBudgetBytes(1.5),
+      /tenant event budget bytes must be a positive integer or null/,
+    );
+    assert.equal(store.getTenantEventBudgetBytes(), 2000, "failed set leaves the budget unchanged");
+    assert.equal(store.setTenantEventBudgetBytes(null), null);
+    assert.equal(store.getTenantEventBudgetBytes(), null);
+  } finally {
+    store.close();
+  }
+});
+
+test("hasEventType answers existence by type without loading the log (ENC-1013)", () => {
+  const store = new EventStore(":memory:");
+  try {
+    reg(store, T, "s1");
+    reg(store, T, "s2");
+    assert.equal(store.hasEventType(T, "s1", "session.diff_captured"), false, "empty log has no event");
+    store.appendEvent(ev(T, "s1", 1, "session.created"));
+    store.appendEvent(ev(T, "s1", 2, "session.diff_captured", { base: "abc", diff: "d", truncated: false }));
+    store.appendEvent(ev(T, "s2", 1, "session.created"));
+    assert.equal(store.hasEventType(T, "s1", "session.diff_captured"), true);
+    assert.equal(store.hasEventType(T, "s1", "session.created"), true);
+    assert.equal(store.hasEventType(T, "s2", "session.diff_captured"), false, "other session unaffected");
+    assert.equal(store.hasEventType(T, "s1", "session.failed"), false, "absent type");
+    assert.equal(store.hasEventType("tenant-b", "s1", "session.diff_captured"), false, "other tenant unaffected");
+  } finally {
+    store.close();
+  }
+});
+
+test("tool_call.finished folds process_id onto the record only when present (ENC-1015)", () => {
+  const store = new EventStore(":memory:");
+  try {
+    reg(store, T, "s-proc-fold");
+    const append = (seq: number, type: string, payload: Record<string, unknown>) =>
+      store.appendEvent(ev(T, "s-proc-fold", seq, type, payload));
+    append(1, "session.created", { environment: "default", project: "p", provider: "local" });
+    append(2, "tool_call.started", { call_id: "bg1", tool: "session.exec", target: "sleep 9" });
+    append(3, "tool_call.started", { call_id: "fg1", tool: "session.exec", target: "ls" });
+    append(4, "tool_call.started", { call_id: "running1", tool: "session.exec", target: "sleep 99" });
+    let state = store.foldSessionState(T, "s-proc-fold")!;
+    assert.equal(
+      state.tool_calls.find((c) => c.call_id === "running1")!.process_id,
+      undefined,
+      "started-only record has no process_id",
+    );
+    append(5, "tool_call.finished", { call_id: "bg1", tool: "session.exec", duration_ms: 3, exit_status: 0, process_id: "proc-1" });
+    append(6, "tool_call.finished", { call_id: "fg1", tool: "session.exec", duration_ms: 4, exit_status: 0 });
+    append(7, "tool_call.finished", { call_id: "bg2", tool: "session.exec", duration_ms: 1, exit_status: 0, process_id: "" });
+    state = store.foldSessionState(T, "s-proc-fold")!;
+    assert.equal(state.tool_calls.find((c) => c.call_id === "bg1")!.process_id, "proc-1");
+    assert.equal(state.tool_calls.find((c) => c.call_id === "fg1")!.process_id, undefined);
+    assert.equal(
+      state.tool_calls.find((c) => c.call_id === "bg2")!.process_id,
+      undefined,
+      "empty process_id is not folded",
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test("Daemon tenant budget delegates to the EventStore (get and set)", { timeout: 60_000 }, async () => {
+  const h = await makeTestHarness({ dataDirPrefix: "cac-growth-budget-delegate-" });
+  try {
+    assert.equal(h.daemon.getTenantEventBudgetBytes(), null);
+    assert.equal(h.daemon.setTenantEventBudgetBytes(4096), 4096);
+    assert.equal(h.daemon.getTenantEventBudgetBytes(), 4096);
+    assert.equal(h.daemon.store.getTenantEventBudgetBytes(), 4096, "store owns the delegated value");
+    assert.throws(
+      () => h.daemon.setTenantEventBudgetBytes(0),
+      /tenant event budget bytes must be a positive integer or null/,
+    );
+    assert.equal(h.daemon.setTenantEventBudgetBytes(null), null);
+    assert.equal(h.daemon.store.getTenantEventBudgetBytes(), null);
+  } finally {
+    await cleanupTestHarness(h);
+  }
 });

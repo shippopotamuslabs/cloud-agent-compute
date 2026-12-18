@@ -76,6 +76,13 @@ export function normalizeTodo(raw: unknown): TodoItem {
  * so the two paths cannot drift (ENC-812 fold-cache identity).
  */
 export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
+  // ENC-1005: admin.audit is the operator audit stream, never session
+  // activity. Ignore it entirely (no last_seq / event_count /
+  // last_activity_at movement) so an audit event landing on a real
+  // session's log cannot fold into that session's state. The fold
+  // cache still advances its contiguity bookkeeping for the seq (see
+  // noteAppendedEvent), so the next real event folds normally.
+  if (ev.type === "admin.audit") return;
   const state = acc.state;
   state.last_seq = ev.seq;
   state.event_count += 1;
@@ -125,6 +132,14 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
       state.waiting = null;
       state.failure = { error: typeof p.error === "string" ? p.error : null, at: ev.ts };
       break;
+    case "session.diff_captured":
+      // ENC-1013 settle capture: a malformed payload folds no diff
+      // rather than a partial one; the daemon only appends complete
+      // {base, diff, truncated} payloads, once per session.
+      if (typeof p.base === "string" && typeof p.diff === "string") {
+        state.diff = { base: p.base, diff: p.diff, truncated: p.truncated === true };
+      }
+      break;
     case "todos.updated":
       if (Array.isArray(p.todos)) state.todos = p.todos.map(normalizeTodo);
       break;
@@ -152,6 +167,7 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
         if (typeof p.duration_ms === "number") rec.duration_ms = p.duration_ms;
         if (typeof p.exit_status === "number" || typeof p.exit_status === "string") rec.exit_status = p.exit_status;
         if (typeof p.error === "string") rec.error = p.error;
+        if (typeof p.process_id === "string" && p.process_id) rec.process_id = p.process_id;
         acc.toolCalls.set(p.call_id, rec);
       }
       break;

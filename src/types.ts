@@ -29,6 +29,10 @@ export const EVENT_TYPES = [
   "session.failed",
   "session.archived",
   "session.unarchived",
+  // ENC-1013: settle-time git diff capture for repository-bound
+  // environment sessions. Payload {base, diff, truncated}; appended
+  // once per session by the daemon before teardown destroys the VM.
+  "session.diff_captured",
   // Phase 3: environment setup lifecycle. These events are carried by the
   // environment's setup session (same broker/store pipeline, same tenant),
   // and environment state is folded from them — see store.foldEnvironmentState.
@@ -47,7 +51,21 @@ export const EVENT_TYPES = [
   // payload carries the name only; values never enter the event log.
   "env.secret_bound",
   "env.secret_unbound",
+  // ENC-1005: durable operator audit record (e.g. a tenant event-budget
+  // change). Carried only by the audit stream (ADMIN_AUDIT_SESSION_ID
+  // below), never inserted through the agent/broker path as session
+  // activity; the session fold ignores it. See EventStore.appendAuditEvent.
+  "admin.audit",
 ] as const;
+
+/**
+ * Well-known event-stream key for the operator audit log (ENC-1005).
+ * It is an events.session_id only: no sessions-table row is ever created
+ * for it, so it cannot surface in session lists (listSessions reads the
+ * sessions table) or fold into a session state. Reserved: registering a
+ * real session under this id is refused by the audit append path.
+ */
+export const ADMIN_AUDIT_SESSION_ID = "admin-audit";
 
 export type EventType = (typeof EVENT_TYPES)[number];
 
@@ -73,6 +91,7 @@ export interface ToolCallRecord {
   call_id: string;
   tool: string;
   target?: string;
+  process_id?: string;
   started_at: string;
   finished_at?: string;
   duration_ms?: number;
@@ -121,6 +140,16 @@ export interface CompletionInfo {
   at: string;
 }
 
+/** Settle-time diff capture for a repository-bound session (session.diff_captured, ENC-1013). */
+export interface SessionDiffInfo {
+  /** Baseline HEAD commit the diff starts from. */
+  base: string;
+  /** Redacted diff text against the baseline, capped at capture time. */
+  diff: string;
+  /** True when the full diff exceeded the capture cap and was truncated. */
+  truncated: boolean;
+}
+
 /** Terminal outcome of a failed session (session.failed). */
 export interface FailureInfo {
   error: string | null;
@@ -167,7 +196,11 @@ export interface WakeRecord {
   delivered_at: string | null;
 }
 
-/** Session state derived purely by folding the append-only event log. */
+/**
+ * Session state derived by folding the append-only event log, except
+ * for the registry-seeded fields (environment, project, provider, and
+ * title), which are read from the sessions row and never folded.
+ */
 export interface SessionState {
   tenant_id: string;
   session_id: string;
@@ -177,6 +210,8 @@ export interface SessionState {
   environment: string | null;
   project: string | null;
   provider: string | null;
+  /** Agent-supplied plain-language name from creation (ENC-1011); null when unnamed. Registry metadata from the sessions row, never folded from events. */
+  title: string | null;
   created_at: string | null;
   /** Timestamp of the most recent event in the log (null if no events yet). */
   last_activity_at: string | null;
@@ -191,6 +226,8 @@ export interface SessionState {
   completion: CompletionInfo | null;
   /** Set by session.failed; survives a later teardown stop. */
   failure: FailureInfo | null;
+  /** Set by session.diff_captured (ENC-1013); null for non-repo sessions and sessions that never settled with a live VM. Exposed on detail reads only; list summaries omit the diff text. */
+  diff: SessionDiffInfo | null;
   archived: boolean;
   archived_at: string | null;
   last_seq: number;
@@ -307,6 +344,8 @@ export interface EnvironmentState {
   display_name: string | null;
   /** Tenant that owns and publishes this environment (the acting tenant for own environments). */
   owner_tenant_id: string;
+  /** GitHub repo slug ("owner/name") cloned into sessions of this environment (ENC-1013); null when unbound. Registry metadata seeded from the environments row. */
+  repo: string | null;
   archived: boolean;
   archived_at: string | null;
   created_at: string;

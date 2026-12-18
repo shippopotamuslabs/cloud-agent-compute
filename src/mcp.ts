@@ -22,13 +22,14 @@ const TOOLS = [
   {
     name: "session.create",
     description:
-      "Start a session on a named environment, in a named project. Returns the session_id and initial status ('running' for default, 'provisioning' while a named environment script replays asynchronously).",
+      "Start a session on a named environment, in a named project. Returns the session_id and initial status ('running' for default, 'provisioning' while a named environment script replays asynchronously). Pass title with a short plain-language name for the work (shown in the dashboard instead of the raw session id).",
     inputSchema: {
       type: "object",
       properties: {
         environment: { type: "string", description: "Environment name (default: 'default')" },
         project: { type: "string", description: "Project name (default: 'default')" },
         provider: { type: "string", description: "Provider override: 'local' or 'sprites'" },
+        title: { type: "string", description: "Short plain-language name for the work (default: unnamed)" },
       },
     },
   },
@@ -180,6 +181,11 @@ const TOOLS = [
       properties: {
         environment: { type: "string", description: "Name of the environment to build" },
         provider: { type: "string", description: "Provider override: 'local' or 'sprites'" },
+        repo: {
+          type: "string",
+          description:
+            "Optional GitHub repo slug like owner/name to bind at creation. Requires a connected GitHub App installation for the acting tenant (Account page GitHub section); the repo clones into each session workdir and settle diffs capture against its HEAD.",
+        },
       },
       required: ["environment"],
     },
@@ -265,6 +271,7 @@ export class McpServer {
             environment: args.environment as string | undefined,
             project: args.project as string | undefined,
             provider: args.provider as string | undefined,
+            title: args.title as string | undefined,
             principal: acting,
           });
           return textResult(r);
@@ -348,6 +355,7 @@ export class McpServer {
             environment: s.environment,
             project: s.project,
             provider: s.provider,
+            title: s.title ?? null,
             created_at: s.created_at,
             last_activity_at: s.last_activity_at,
             event_count: s.event_count,
@@ -362,6 +370,7 @@ export class McpServer {
           const r = await d.startSetupSession({
             environment: String(args.environment ?? ""),
             provider: args.provider as string | undefined,
+            repo: args.repo,
             principal: acting,
           });
           return textResult(r);
@@ -392,6 +401,7 @@ export class McpServer {
             publishing: e.publishing,
             last_publish_error: e.last_publish_error,
             setup_session_id: e.setup_session_id,
+            repo: e.repo,
             curated: e.curated,
             display_name: e.display_name,
             owner_tenant_id: e.owner_tenant_id,

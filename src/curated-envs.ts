@@ -71,6 +71,9 @@ export function projectCuratedEnvironment(operatorState: PublishedEnvironmentSna
     curated: true,
     display_name: curatedDisplayName(operatorState.name) ?? null,
     owner_tenant_id: operatorState.tenant_id,
+    // The operator repo binding never crosses to tenants (ENC-1013):
+    // tenant curated sessions clone nothing and capture no baseline.
+    repo: null,
     archived: false,
     archived_at: null,
     created_at: operatorState.created_at,
