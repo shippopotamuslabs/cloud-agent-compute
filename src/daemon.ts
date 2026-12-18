@@ -304,6 +304,20 @@ export class EnvManagementConflictError extends Error {}
 export class EnvManagementValidationError extends Error {}
 
 /**
+ * Shared installation-token minting preamble failure (ENC-808/ENC-1013):
+ * minting is unconfigured, or no installation is registered for the
+ * tenant. Internal to the daemon: callers map `kind` to their own failure
+ * policy (vault-pull unavailable reasons vs plain validation errors).
+ */
+class GitHubMintingUnavailableError extends Error {
+  readonly kind: "unconfigured" | "no-installation";
+  constructor(kind: "unconfigured" | "no-installation", message: string) {
+    super(message);
+    this.kind = kind;
+  }
+}
+
+/**
  * Tenant-partitioned map: an entry is addressed by (tenantId, id), so no
  * composite string key is ever built and one tenant's entries can be
  * iterated without scanning other tenants'. Deleting a tenant's last
@@ -400,7 +414,7 @@ export class Daemon {
   private publishingEnvs = new TenantScopedMap<ActivePublish>();
   private wakeByTenant = new Map<string, WakeEngine>();
   private wakeWebhookOpts?: WakeWebhookOptions;
-  private envEventChains = new TenantScopedMap<Promise<void>>();
+  private sessionEventChains = new TenantScopedMap<Promise<void>>();
   private bootSweepPromise: Promise<{ reapedVms: number; failedEnvs: string[] }> | null = null;
   private bootstrapTimeoutMs?: number;
   private bootstrapPollIntervalMs?: number;
@@ -1344,17 +1358,13 @@ export class Daemon {
       // Repository-bound environments clone before the setup script
       // replays (ENC-1013), so the script builds on the repo checkout.
       // A clone failure fails the bootstrap like a script failure.
-      const boundRepo = this.store.getEnvironment(live.tenantId, environment)?.repo ?? null;
-      let cloneError: string | null = null;
-      if (boundRepo) {
-        try {
-          await this.cloneBoundRepoInto(live.providerSession.channel, live.tenantId, boundRepo);
-        } catch (err) {
-          cloneError = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
-        }
-        if (!cloneError) {
-          await this.captureRepoBaseline(live.tenantId, sessionId, live.providerSession.channel);
-        }
+      const { repository: boundRepo, cloneError } = await this.cloneBoundEnvironmentRepo(
+        live.providerSession.channel,
+        live.tenantId,
+        environment,
+      );
+      if (boundRepo && !cloneError) {
+        await this.captureRepoBaseline(live.tenantId, sessionId, live.providerSession.channel);
       }
       const result = cloneError
         ? null
@@ -1504,17 +1514,19 @@ export class Daemon {
   }
 
   /**
-   * Emit one env.* lifecycle event onto a setup session, serialized per
-   * sessionId so background verification and boot sweeps never collide on seq.
+   * Emit one event onto a session, serialized per sessionId so background
+   * verification, boot sweeps, and settle capture never collide on seq.
+   * Carries env.* lifecycle events on setup sessions and session.*
+   * events (session.diff_captured) on run sessions alike.
    */
-  private emitEnvEvent(
+  private emitSerializedSessionEvent(
     tenantId: string,
     sessionId: string,
     type: EventType,
     payload: Record<string, unknown>,
     notPersistedMessage?: string,
   ): Promise<SessionEvent> {
-    const prev = this.envEventChains.get(tenantId, sessionId) ?? Promise.resolve();
+    const prev = this.sessionEventChains.get(tenantId, sessionId) ?? Promise.resolve();
     const run = prev.catch(() => undefined).then(async () => {
       let ev: SessionEvent;
       const live = this.live.get(tenantId, sessionId);
@@ -1545,9 +1557,9 @@ export class Daemon {
       () => undefined,
       () => undefined,
     );
-    this.envEventChains.set(tenantId, sessionId, tail);
+    this.sessionEventChains.set(tenantId, sessionId, tail);
     void tail.then(() => {
-      if (this.envEventChains.get(tenantId, sessionId) === tail) this.envEventChains.delete(tenantId, sessionId);
+      if (this.sessionEventChains.get(tenantId, sessionId) === tail) this.sessionEventChains.delete(tenantId, sessionId);
     });
     return run;
   }
@@ -1667,9 +1679,8 @@ export class Daemon {
       // script replays build on the repo. A clone failure fails the
       // setup start below (the catch destroys the VM): a bound repo
       // that cannot clone is a broken environment build.
-      if (effectiveRepo) {
-        await this.cloneBoundRepoInto(providerSession.channel, tenantId, effectiveRepo);
-      }
+      const { cloneError } = await this.cloneBoundEnvironmentRepo(providerSession.channel, tenantId, name);
+      if (cloneError) throw new Error(cloneError);
       return { session_id, environment: name, provider: providerName, repo: effectiveRepo };
     } catch (err) {
       this.live.delete(tenantId, session_id);
@@ -1829,7 +1840,7 @@ export class Daemon {
     this.publishingEnvs.set(tenantId, name, activePublish);
 
     try {
-      await this.emitEnvEvent(tenantId, sessionId, "env.publish_started", {
+      await this.emitSerializedSessionEvent(tenantId, sessionId, "env.publish_started", {
         environment: name,
         provider: envState.provider,
         target_version: targetVersion,
@@ -1948,7 +1959,7 @@ export class Daemon {
       await destroyVerifySessionOnce();
       settleVerifyAtDestroy();
       releaseLock();
-      await this.emitEnvEvent(tenantId, setupSessionId, "env.publish_failed", {
+      await this.emitSerializedSessionEvent(tenantId, setupSessionId, "env.publish_failed", {
         environment: name,
         provider: providerName,
         script_revision: scriptRevision,
@@ -1997,15 +2008,7 @@ export class Daemon {
       // Repository-bound environments clone into the clean-room VM
       // before the script replays (ENC-1013), exactly as run sessions
       // do; a clone failure fails verification with the git error.
-      const boundRepo = this.store.getEnvironment(tenantId, name)?.repo ?? null;
-      let cloneError: string | null = null;
-      if (boundRepo && !signal.aborted) {
-        try {
-          await this.cloneBoundRepoInto(verifySession.channel, tenantId, boundRepo);
-        } catch (err) {
-          cloneError = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
-        }
-      }
+      const { cloneError } = await this.cloneBoundEnvironmentRepo(verifySession.channel, tenantId, name, signal);
       if (cloneError) {
         await emitFailureOnce({ error: cloneError, exitCode: null, durationMs: null, timedOut: false });
         return;
@@ -2049,7 +2052,7 @@ export class Daemon {
       await destroyVerifySessionOnce();
       settleVerifyAtDestroy();
       releaseLock();
-      await this.emitEnvEvent(tenantId, setupSessionId, "env.published", {
+      await this.emitSerializedSessionEvent(tenantId, setupSessionId, "env.published", {
         environment: name,
         version: targetVersion,
         script,
@@ -2129,7 +2132,7 @@ export class Daemon {
         if (this.publishingEnvs.has(tenantId, envState.name)) continue;
         if (!envState.setup_session_id) continue;
         try {
-          const failedEv = await this.emitEnvEvent(tenantId, envState.setup_session_id, "env.publish_failed", {
+          const failedEv = await this.emitSerializedSessionEvent(tenantId, envState.setup_session_id, "env.publish_failed", {
             environment: envState.name,
             provider: envState.publishing?.provider ?? envState.provider,
             script_revision:
@@ -2284,7 +2287,7 @@ export class Daemon {
       ...(decisionRev !== null ? { script_revision: decisionRev } : {}),
       ...(decisionSha !== null ? { script_sha256: decisionSha } : {}),
     };
-    return this.emitEnvEvent(
+    return this.emitSerializedSessionEvent(
       tenantId,
       setupSessionId,
       type,
@@ -2574,8 +2577,8 @@ export class Daemon {
 
   /**
    * Append one env.* event through the environment's setup-session log
-   * via emitEnvEvent (serialized per setup session, verified persisted
-   * before returning).
+   * via emitSerializedSessionEvent (serialized per setup session, verified
+   * persisted before returning).
    */
   private appendEnvCarrierEvent(
     tenantId: string,
@@ -2583,7 +2586,7 @@ export class Daemon {
     type: EventType,
     payload: Record<string, unknown>,
   ): Promise<SessionEvent> {
-    return this.emitEnvEvent(
+    return this.emitSerializedSessionEvent(
       tenantId,
       setupSessionId,
       type,
@@ -2811,31 +2814,52 @@ export class Daemon {
     return this.store.getGitHubInstallation(tenantId)?.installationId;
   }
 
+  /**
+   * Shared installation-token minting preamble (ENC-808/ENC-1013): read
+   * the minting config and vault app key, then construct the minter for
+   * the tenant's installation. Throws GitHubMintingUnavailableError when
+   * minting is unconfigured or no installation is registered; callers map
+   * that to their own failure policy and keep their own mint error handling.
+   */
+  private installationMinterFor(tenantId: string): GitHubAppMinter {
+    const { appId, apiUrl, fetchFn } = this.githubOpts;
+    const key = this.vaultEnv[GITHUB_APP_KEY_SECRET];
+    if (!appId || typeof key !== "string" || key === "") {
+      throw new GitHubMintingUnavailableError(
+        "unconfigured",
+        "github app minting is not configured on the daemon",
+      );
+    }
+    const installationId = this.resolveGitHubInstallationId(tenantId);
+    if (!installationId) {
+      throw new GitHubMintingUnavailableError(
+        "no-installation",
+        tenantId === this.tenantId
+          ? "github app minting is not configured on the daemon"
+          : "no github app installation is registered for this tenant",
+      );
+    }
+    return new GitHubAppMinter({ appId, installationId, privateKeyPem: key, apiUrl, fetchFn });
+  }
+
   private async mintGitHubTokenFor(
     environment: string,
     project: string | null,
     result: VaultPullResult,
     tenantId: string,
   ): Promise<VaultPullResult["github_installation_token"]> {
-    const { appId, apiUrl, fetchFn } = this.githubOpts;
-    const key = this.vaultEnv[GITHUB_APP_KEY_SECRET];
-    if (!appId || typeof key !== "string" || key === "") {
-      result.unavailable.push({
-        name: GITHUB_APP_KEY_SECRET,
-        reason: "github app minting is not configured on the daemon",
-      });
-      return null;
-    }
-    const installationId = this.resolveGitHubInstallationId(tenantId);
-    if (!installationId) {
-      result.unavailable.push({
-        name: GITHUB_APP_KEY_SECRET,
-        reason:
-          tenantId === this.tenantId
-            ? "github app minting is not configured on the daemon"
-            : "no github app installation is registered for this tenant",
-      });
-      return null;
+    let minter: GitHubAppMinter;
+    try {
+      minter = this.installationMinterFor(tenantId);
+    } catch (err) {
+      if (err instanceof GitHubMintingUnavailableError) {
+        result.unavailable.push({
+          name: GITHUB_APP_KEY_SECRET,
+          reason: err.message,
+        });
+        return null;
+      }
+      throw err;
     }
     const repository = this.resolveVaultRepository(environment, project, tenantId === this.tenantId);
     if (!repository) {
@@ -2849,7 +2873,6 @@ export class Daemon {
     // operator and tenant paths): the pull still delivers every
     // other bound secret instead of failing whole.
     try {
-      const minter = new GitHubAppMinter({ appId, installationId, privateKeyPem: key, apiUrl, fetchFn });
       return await minter.mintRepoToken(repository);
     } catch {
       result.unavailable.push({
@@ -2870,25 +2893,54 @@ export class Daemon {
    * token itself never enters logs or events.
    */
   private async mintRepoTokenForTenant(tenantId: string, repository: string): Promise<string> {
-    const { appId, apiUrl, fetchFn } = this.githubOpts;
-    const key = this.vaultEnv[GITHUB_APP_KEY_SECRET];
-    if (!appId || typeof key !== "string" || key === "") {
-      throw new RepoBindingValidationError("github app minting is not configured on the daemon");
-    }
-    const installationId = this.resolveGitHubInstallationId(tenantId);
-    if (!installationId) {
-      throw new RepoBindingValidationError(
-        "Connect GitHub on the Account page before binding a repository to an environment",
-      );
+    let minter: GitHubAppMinter;
+    try {
+      minter = this.installationMinterFor(tenantId);
+    } catch (err) {
+      if (err instanceof GitHubMintingUnavailableError) {
+        throw new RepoBindingValidationError(
+          err.kind === "unconfigured"
+            ? "github app minting is not configured on the daemon"
+            : "Connect GitHub on the Account page before binding a repository to an environment",
+        );
+      }
+      throw err;
     }
     try {
-      const minter = new GitHubAppMinter({ appId, installationId, privateKeyPem: key, apiUrl, fetchFn });
       return (await minter.mintRepoToken(repository)).token;
     } catch (err) {
       if (err instanceof RepoBindingValidationError || err instanceof VaultValidationError) throw err;
       throw new RepoBindingValidationError(
         `repository ${repository} is not accessible with the connected GitHub App installation`,
       );
+    }
+  }
+
+  /**
+   * Read an environment's bound repository and clone it into a channel
+   * (setup, verify, and run bootstraps share this, ENC-1013). Returns the
+   * bound repository (null when unbound) and the redacted clone error, or
+   * null on success; never throws clone failures, so each caller keeps its
+   * own failure policy (bootstrap and verify surface the string, setup
+   * rethrows it). An aborted signal skips the clone (publish-verification
+   * shutdown). Baseline capture stays with the bootstrap callers.
+   */
+  private async cloneBoundEnvironmentRepo(
+    channel: ExecChannel,
+    tenantId: string,
+    environment: string,
+    signal?: AbortSignal,
+  ): Promise<{ repository: string | null; cloneError: string | null }> {
+    const repository = this.store.getEnvironment(tenantId, environment)?.repo ?? null;
+    if (!repository || signal?.aborted) return { repository, cloneError: null };
+    try {
+      await this.cloneBoundRepoInto(channel, tenantId, repository);
+      return { repository, cloneError: null };
+    } catch (err) {
+      return {
+        repository,
+        cloneError: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096),
+      };
     }
   }
 
@@ -2929,12 +2981,9 @@ export class Daemon {
     try {
       const reg = this.store.getSessionRecord(tenantId, sessionId);
       if (!reg || reg.kind !== "run" || !reg.diff_base) return;
-      const already = this.store
-        .getEvents(tenantId, sessionId)
-        .some((e) => e.type === "session.diff_captured");
-      if (already) return;
+      if (this.store.hasEventType(tenantId, sessionId, "session.diff_captured")) return;
       const captured = await captureGitDiff(channel, reg.diff_base);
-      await this.emitEnvEvent(tenantId, sessionId, "session.diff_captured", {
+      await this.emitSerializedSessionEvent(tenantId, sessionId, "session.diff_captured", {
         base: captured.base,
         diff: captured.diff,
         truncated: captured.truncated,
@@ -3058,7 +3107,7 @@ export class Daemon {
     if (!envState.setup_session_id) {
       throw new EnvManagementValidationError(`environment ${name} has no setup session to record archive state`);
     }
-    return await this.emitEnvEvent(tenantId, envState.setup_session_id, archived ? "env.archived" : "env.unarchived", {
+    return await this.emitSerializedSessionEvent(tenantId, envState.setup_session_id, archived ? "env.archived" : "env.unarchived", {
       environment: name,
       source: "dashboard",
     });

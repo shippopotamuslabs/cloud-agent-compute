@@ -133,12 +133,14 @@ function GitHubPanel() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmingUnregister, setConfirmingUnregister] = useState(false);
 
-  async function load() {
+  async function load(isActive: () => boolean = () => true) {
     try {
       const res = await api<GitHubInstallationView>("/api/account/github-installation");
+      if (!isActive()) return;
       setStatus(res);
       setLoadError(null);
     } catch (e) {
+      if (!isActive()) return;
       setStatus(null);
       setLoadError(e instanceof Error ? e.message : String(e));
     }
@@ -146,16 +148,7 @@ function GitHubPanel() {
 
   useEffect(() => {
     let active = true;
-    void api<GitHubInstallationView>("/api/account/github-installation")
-      .then((res) => {
-        if (!active) return;
-        setStatus(res);
-        setLoadError(null);
-      })
-      .catch((e) => {
-        if (!active) return;
-        setLoadError(e instanceof Error ? e.message : String(e));
-      });
+    void load(() => active);
     return () => {
       active = false;
     };

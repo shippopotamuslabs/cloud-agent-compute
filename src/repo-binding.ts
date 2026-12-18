@@ -7,6 +7,7 @@
 // daemon mints tokens (see vault.ts GitHubAppMinter); this module only
 // shapes shell commands and sanitizes anything that comes back.
 
+import { shq } from "./agent.js";
 import type { ExecChannel } from "./channel.js";
 import { redactSecrets } from "./script-safety.js";
 
@@ -59,10 +60,6 @@ export function validateRepoSlug(slug: string): string {
     );
   }
   return slug;
-}
-
-function shq(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 /** The clean remote URL a cloned workdir keeps after the token scrub. */

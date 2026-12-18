@@ -336,7 +336,7 @@ export class FlyMachinesProvider implements ComputeProvider {
     await this.api.deleteMachine(providerRef);
   }
 
-  channelForRef(providerRef: string): FlyMachinesExecChannel | null {
+  channelForRef(providerRef: string, _workdir: string | null): FlyMachinesExecChannel | null {
     if (!this.api) return null;
     return new FlyMachinesExecChannel(providerRef, this.api);
   }

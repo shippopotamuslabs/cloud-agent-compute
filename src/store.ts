@@ -1178,6 +1178,14 @@ export class EventStore {
     return Number(row.n);
   }
 
+  /** Whether any persisted event of one type exists for a session, without loading the log. */
+  hasEventType(tenantId: string, sessionId: string, type: string): boolean {
+    const row = this.db
+      .prepare(`SELECT 1 AS present FROM events WHERE tenant_id = ? AND session_id = ? AND type = ? LIMIT 1`)
+      .get(tenantId, sessionId, type) as { present: number } | undefined;
+    return row !== undefined;
+  }
+
   /**
    * Derive current session state by folding the append-only log in seq
    * order. The accumulator is cached in memory and updated incrementally

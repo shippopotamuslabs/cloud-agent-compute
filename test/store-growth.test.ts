@@ -761,6 +761,25 @@ test("EventStore owns the tenant event budget: get/set, validation predicate, an
   }
 });
 
+test("hasEventType answers existence by type without loading the log (ENC-1013)", () => {
+  const store = new EventStore(":memory:");
+  try {
+    reg(store, T, "s1");
+    reg(store, T, "s2");
+    assert.equal(store.hasEventType(T, "s1", "session.diff_captured"), false, "empty log has no event");
+    store.appendEvent(ev(T, "s1", 1, "session.created"));
+    store.appendEvent(ev(T, "s1", 2, "session.diff_captured", { base: "abc", diff: "d", truncated: false }));
+    store.appendEvent(ev(T, "s2", 1, "session.created"));
+    assert.equal(store.hasEventType(T, "s1", "session.diff_captured"), true);
+    assert.equal(store.hasEventType(T, "s1", "session.created"), true);
+    assert.equal(store.hasEventType(T, "s2", "session.diff_captured"), false, "other session unaffected");
+    assert.equal(store.hasEventType(T, "s1", "session.failed"), false, "absent type");
+    assert.equal(store.hasEventType("tenant-b", "s1", "session.diff_captured"), false, "other tenant unaffected");
+  } finally {
+    store.close();
+  }
+});
+
 test("Daemon tenant budget delegates to the EventStore (get and set)", { timeout: 60_000 }, async () => {
   const h = await makeTestHarness({ dataDirPrefix: "cac-growth-budget-delegate-" });
   try {

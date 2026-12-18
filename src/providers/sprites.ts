@@ -490,7 +490,7 @@ export class SpritesProvider implements ComputeProvider {
     await this.api.deleteSprite(providerRef);
   }
 
-  channelForRef(providerRef: string): SpritesExecChannel | null {
+  channelForRef(providerRef: string, _workdir: string | null): SpritesExecChannel | null {
     if (!this.api) return null;
     return new SpritesExecChannel(providerRef, this.api);
   }
