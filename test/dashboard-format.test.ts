@@ -524,6 +524,16 @@ test("publishErrorMessage maps quota failures to plain quota copy and never emit
   assert.equal(publishErrorMessage("Setup script exited with code 3 on the VM."), "Setup script exited with code 3 on the VM.");
   assert.equal(publishErrorMessage('{"error":"Setup script exited with code 3."}'), "Setup script exited with code 3.");
   assert.equal(publishErrorMessage("Verification {failed} badly"), "Verification failed badly");
+  // Nested, non-string, and malformed JSON payloads never leak raw fragments.
+  assert.equal(publishErrorMessage('{"error":{"message":"boom"}}'), "Publish failed. Try again.");
+  assert.equal(publishErrorMessage('{"error":123}'), "Publish failed. Try again.");
+  assert.equal(publishErrorMessage('{"error":{"code":7}}'), "Publish failed. Try again.");
+  assert.equal(publishErrorMessage('{"message":null}'), "Publish failed. Try again.");
+  assert.equal(publishErrorMessage('{"error":"boom"'), "Publish failed. Try again.");
+  assert.equal(publishErrorMessage("{not json at all}"), "Publish failed. Try again.");
+  // A legitimately parsed message ending in a quote keeps its closing quote.
+  assert.equal(publishErrorMessage(JSON.stringify({ error: 'unexpected token "foo"' })), 'unexpected token "foo"');
+  assert.equal(publishErrorMessage('plain sentence ending in a quote "'), 'plain sentence ending in a quote "');
 
   assert.equal(publishErrorMessage(""), "Publish failed. Try again.");
   assert.equal(publishErrorMessage("   "), "Publish failed. Try again.");
