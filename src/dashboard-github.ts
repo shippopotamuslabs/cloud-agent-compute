@@ -10,9 +10,9 @@
 // status or body. The dashboard handler dispatches here with one
 // call and falls through when this handler returns false.
 
-import type { ServerResponse } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { VaultValidationError } from "./vault.js";
-import type { DashboardHandlerRequest } from "./dashboard-handler-types.js";
+import { readRawRequestBody, type DashboardHandlerRequest } from "./dashboard-handler-types.js";
 
 export type { DashboardParseJsonObject, DashboardReadRequestBody, DashboardSendJson } from "./dashboard-handler-types.js";
 export type DashboardGitHubRequest = DashboardHandlerRequest;
@@ -71,6 +71,23 @@ export async function handleDashboardGitHub(request: DashboardGitHubRequest): Pr
     });
   }
   return false;
+}
+
+/**
+ * Unauthenticated GitHub App webhook (ENC-1023 P2-B): the raw body is
+ * collected untouched so the HMAC verifies over the exact bytes
+ * GitHub sent. Generic bodies only; the status carries the outcome
+ * (200 ack incl. no-ops, 401 bad signature, 503 unconfigured).
+ */
+export async function handleGitHubWebhookRoute(daemon: DashboardGitHubRequest["daemon"], req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const reply = (status: number, body: string) => {
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(body);
+  };
+  const rawBody = await readRawRequestBody(req, 1_000_000);
+  if (rawBody === null) return reply(401, '{"error":"unauthorized"}');
+  const status = daemon.handleGitHubWebhook({ rawBody, signature: req.headers["x-hub-signature-256"], event: req.headers["x-github-event"], delivery: req.headers["x-github-delivery"] });
+  reply(status, status === 200 ? '{"ok":true}' : status === 401 ? '{"error":"unauthorized"}' : '{"error":"service unavailable"}');
 }
 
 /** Unauthenticated OAuth callback (ENC-1023): uniform static pages, no tokens/ids. */

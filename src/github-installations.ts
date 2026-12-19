@@ -14,7 +14,7 @@
 // a named follow-up.
 
 import { isTenantPrincipal, type Principal } from "./principal.js";
-import type { EventStore } from "./store.js";
+import type { EventStore, GitHubOAuthConnectionRecord } from "./store.js";
 import { VaultValidationError, verifyGitHubInstallation } from "./vault.js";
 
 /** Account-surface shape for one tenant's GitHub App installation (ENC-808). */
@@ -23,11 +23,16 @@ export interface GitHubInstallationSummary {
   accountLogin: string | null;
   accountId: string | null;
   registeredAt: string | null;
+  /** Webhook-tracked repositories for the installation, sorted (ENC-1023 P2-B). */
+  repositories: string[];
+  /** OAuth connection live (or a manual registration with no connection row). */
+  connected: boolean;
 }
 
 export type GitHubInstallationStore = Pick<
   EventStore,
-  "getGitHubInstallation" | "registerGitHubInstallation" | "unregisterGitHubInstallation" | "isGitHubInstallationTaken"
+  | "getGitHubInstallation" | "registerGitHubInstallation" | "unregisterGitHubInstallation" | "isGitHubInstallationTaken"
+  | "getGitHubOAuthConnection" | "listGitHubInstallationRepositories"
 >;
 
 /** Everything registration needs besides the store and the caller. */
@@ -44,6 +49,16 @@ export interface GitHubInstallationOptions {
 }
 
 const UNIFORM_FAILURE = "github app installation could not be verified";
+
+/**
+ * The one synchronous live-connection rule (ENC-1023 P2-B): the
+ * connection row says connected AND names the tenant's registered
+ * installation. The OAuth gate layers its async fresh-token check on
+ * top of this predicate; the account summary reads it directly.
+ */
+export function isLiveGitHubConnection(conn: GitHubOAuthConnectionRecord | null, installationId: string | null | undefined): boolean {
+  return conn !== null && conn.status === "connected" && conn.installationId === installationId;
+}
 
 /** The one tenant-only predicate for GitHub registration/connect surfaces. */
 export function isGitHubRegistrationTenant(principal: Principal, operatorTenantId: string): boolean {
@@ -86,13 +101,19 @@ export function getGitHubInstallationFor(
   const tenantId = assertGitHubRegistrationTenant(principal, opts.operatorTenantId);
   const row = store.getGitHubInstallation(tenantId);
   if (!row) {
-    return { installationId: null, accountLogin: null, accountId: null, registeredAt: null };
+    return { installationId: null, accountLogin: null, accountId: null, registeredAt: null, repositories: [], connected: false };
   }
+  // Connected follows the OAuth gate: with a connection row the live
+  // predicate decides; a manual-only registration (no row) needs no
+  // connect step, so it reports connected.
+  const conn = store.getGitHubOAuthConnection(tenantId);
   return {
     installationId: row.installationId,
     accountLogin: row.accountLogin,
     accountId: row.accountId,
     registeredAt: row.createdAt,
+    repositories: store.listGitHubInstallationRepositories(tenantId),
+    connected: conn === null ? true : isLiveGitHubConnection(conn, row.installationId),
   };
 }
 
@@ -140,12 +161,7 @@ export async function registerGitHubInstallation(
     createdAt,
   });
   if (!stored) throw new VaultValidationError(uniform);
-  return {
-    installationId: verified.installationId,
-    accountLogin: verified.accountLogin,
-    accountId: verified.accountId,
-    registeredAt: createdAt,
-  };
+  return getGitHubInstallationFor(store, opts, principal);
 }
 
 /** Remove the caller's registration. True only when a row was removed. */

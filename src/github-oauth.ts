@@ -3,7 +3,7 @@
 // encrypted in the tenant vault and exist only in memory at pull time.
 // The manual installation route (ENC-808) stays the fallback.
 import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
-import { assertGitHubRegistrationTenant, isGitHubRegistrationTenant, normalizeGitHubInstallationIdOrNull, type GitHubInstallationOptions } from "./github-installations.js";
+import { assertGitHubRegistrationTenant, isGitHubRegistrationTenant, isLiveGitHubConnection, normalizeGitHubInstallationIdOrNull, type GitHubInstallationOptions } from "./github-installations.js";
 import type { Principal } from "./principal.js";
 import type { SecretManagerLike } from "./secret-manager.js";
 import type { EventStore } from "./store.js";
@@ -145,7 +145,7 @@ async function getFreshGitHubAccessTokenInner(store: Store, secretManager: Secre
   if (!secretManager) reconnect(); const sm = secretManager, configured = opts;
   try { assertConfigured(configured); } catch { reconnect(); }
   const conn = store.getGitHubOAuthConnection(tenantId);
-  if (!conn || conn.status !== "connected" || conn.installationId !== store.getGitHubInstallation(tenantId)?.installationId) reconnect();
+  if (!isLiveGitHubConnection(conn, store.getGitHubInstallation(tenantId)?.installationId)) reconnect();
   const bundle = await loadBundle(sm, configured, tenantId).catch(() => null); if (!bundle) return reconnect();
   if (Date.parse(bundle.accessExpiresAt) - (opts.now ?? Date.now)() > REFRESH_MARGIN_MS) return bundle.accessToken;
   try {
@@ -163,7 +163,7 @@ export async function githubConnectUrlIfRequired(store: Store, secretManager: Se
   if (!isGitHubRegistrationTenant(principal, opts.operatorTenantId)) return null;
   const tenantId = principal.tenantId, conn = store.getGitHubOAuthConnection(tenantId);
   if (!conn && store.getGitHubInstallation(tenantId)) return null;
-  if (conn?.status === "connected") {
+  if (isLiveGitHubConnection(conn, store.getGitHubInstallation(tenantId)?.installationId)) {
     try { await getFreshGitHubAccessToken(store, secretManager, opts, tenantId); return null; } catch { /* fall through to a fresh URL */ }
   }
   return createGitHubConnectUrl(store, opts, principal);
