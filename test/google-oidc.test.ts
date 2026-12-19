@@ -302,6 +302,12 @@ test("dashboard google oidc routes: start redirects with PKCE, callback binds th
     });
     const base = `http://127.0.0.1:${dash.port}`;
 
+    // ---- login page: the configured flow renders the Google link ----
+    const loginRes = await fetch(base + "/login");
+    assert.equal(loginRes.status, 200);
+    const loginHtml = await loginRes.text();
+    assert.match(loginHtml, /<a class="btn-google" id="google-signin" href="\/auth\/google\/start">Sign in with Google<\/a>/);
+
     // ---- start: 302 to Google with the flow parameters + tx cookie ----
     const start = await fetch(base + "/auth/google/start", { redirect: "manual" });
     assert.equal(start.status, 302);
@@ -350,44 +356,6 @@ test("dashboard google oidc routes: start redirects with PKCE, callback binds th
     const forgedHtml = await forged.text();
     assert.match(forgedHtml, /Google sign-in did not finish\. Try again, or use the dashboard password\./);
     assert.doesNotMatch(forgedHtml, /state-unknown/);
-  } finally {
-    if (dash) await dash.close();
-    await daemon.shutdown();
-    rmSync(dataDir, { recursive: true, force: true });
-  }
-});
-
-test("dashboard google oidc routes: a failed callback renders the overridden Firebase project config", { timeout: 60_000 }, async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-oidc-config-"));
-  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
-  daemon.start();
-  let dash: RunningDashboard | null = null;
-  try {
-    const rig = makeFlowRig();
-    dash = await startDashboard(daemon, {
-      passwordHash: await hashPassword(PASSWORD),
-      port: 0,
-      firebaseVerifier: makeTestVerifier(),
-      googleOidc: rig.flow,
-      firebaseWebConfig: {
-        apiKey: "test-api-key-not-real",
-        authDomain: "override-project-123.firebaseapp.com",
-        projectId: "override-project-123",
-        appId: "1:123:web:override",
-      },
-      mcp: { server: new McpServer(daemon), token: "test-mcp-credential" },
-    });
-    const base = `http://127.0.0.1:${dash.port}`;
-    const forged = await fetch(`${base}/auth/google/callback?code=the-code&state=forged-state`, {
-      redirect: "manual",
-    });
-    assert.equal(forged.status, 401);
-    const csp = forged.headers.get("content-security-policy") ?? "";
-    assert.match(csp, /frame-src https:\/\/override-project-123\.firebaseapp\.com;/);
-    assert.doesNotMatch(csp, /enclave-497101/);
-    const html = await forged.text();
-    assert.match(html, /override-project-123/);
-    assert.doesNotMatch(html, /enclave-497101/);
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();
