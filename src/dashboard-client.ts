@@ -112,10 +112,20 @@ export function buildGoogleSignInScript(config: FirebaseWebConfig): string {
 // policy is the integrity boundary for both.
 export function loginContentSecurityPolicy(config: FirebaseWebConfig = FIREBASE_WEB_CONFIG): string {
   const scriptHash = createHash("sha256").update(buildGoogleSignInScript(config)).digest("base64");
+  // authDomain lands in a header value, so it must be a plain
+  // hostname (lowercase labels of letters, digits, hyphens, dots).
+  // The config loader already restricts the project id it derives
+  // from; this check is the sink-side guard for any other caller. A
+  // value outside the pattern omits frame-src entirely: the header
+  // stays well-formed, the auth iframe is refused, and the password
+  // login is unaffected.
+  const frameSrc = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(config.authDomain)
+    ? `frame-src https://${config.authDomain}; `
+    : "";
   return (
     `default-src 'none'; ` +
     `script-src 'self' https://apis.google.com 'sha256-${scriptHash}'; ` +
-    `frame-src https://${config.authDomain}; ` +
+    frameSrc +
     `connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; ` +
     `style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`
   );

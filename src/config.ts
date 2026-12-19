@@ -712,6 +712,16 @@ export function loadConfig(opts?: {
       : (file.providers?.sprites?.zombieStaleMs ?? 24 * 60 * 60 * 1000);
 
   const firebaseProjectId = nonEmpty(env.CAC_FIREBASE_PROJECT_ID) ?? file.firebase?.projectId ?? "enclave-497101";
+  // The project id becomes the dashboard's Firebase authDomain
+  // (`<projectId>.firebaseapp.com`), which the login page interpolates
+  // into its Content-Security-Policy header. Restrict it to the
+  // project-id charset (one lowercase label: letters, digits, hyphens)
+  // so no configured value can carry header or directive separators.
+  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(firebaseProjectId)) {
+    throw new Error(
+      "config error: firebase projectId must be lowercase letters, digits, and hyphens (CAC_FIREBASE_PROJECT_ID / firebase.projectId)",
+    );
+  }
 
   const gcpKeyFile = nonEmpty(env.CAC_GCP_SERVICE_ACCOUNT_KEY_FILE) ?? file.gcp?.serviceAccountKeyFile;
   const gcpKeyJsonRaw = nonEmpty(env.CAC_GCP_SERVICE_ACCOUNT_KEY_JSON) ?? file.gcp?.serviceAccountKeyJson;

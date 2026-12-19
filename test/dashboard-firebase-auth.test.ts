@@ -22,6 +22,8 @@ import {
   testJwk,
 } from "./helpers/firebase-auth.js";
 import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
+import { loginContentSecurityPolicy } from "../src/dashboard-client.js";
+import { FIREBASE_WEB_CONFIG } from "../src/firebase-web-config.js";
 
 const UID = "uid-tenant-1";
 const MCP_TOKEN = "test-mcp-credential";
@@ -196,6 +198,26 @@ test("dashboard login page offers Google sign-in wired to the Firebase exchange,
   } finally {
     await cleanupTestHarness(h);
   }
+});
+
+test("login CSP omits frame-src when authDomain is not a plain hostname", () => {
+  // authDomain is interpolated into a header value; a value carrying
+  // directive separators must never reach the header. The policy
+  // omits frame-src instead, which refuses the auth iframe and
+  // leaves the password login working.
+  const hostile = loginContentSecurityPolicy({
+    ...FIREBASE_WEB_CONFIG,
+    authDomain: "evil.example; script-src *",
+  });
+  assert.doesNotMatch(hostile, /frame-src/);
+  assert.doesNotMatch(hostile, /evil/);
+  assert.match(hostile, /script-src 'self' https:\/\/apis\.google\.com/);
+  const newline = loginContentSecurityPolicy({
+    ...FIREBASE_WEB_CONFIG,
+    authDomain: "enclave-497101.firebaseapp.com\r\nx-injected: 1",
+  });
+  assert.doesNotMatch(newline, /frame-src/);
+  assert.doesNotMatch(newline, /x-injected/);
 });
 
 test("dashboard firebase: credential separation holds on wake, mcp, and vault", { timeout: 60_000 }, async () => {

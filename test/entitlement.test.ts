@@ -234,6 +234,13 @@ test("entitlement config: defaults, env and cac.json loading, redacted print", (
       () => loadConfig({ cwd, env: { CAC_ENTITLEMENT_TIMEOUT_MS: "abc" } }),
       /CAC_ENTITLEMENT_TIMEOUT_MS/,
     );
+    // The project id becomes the login page's CSP frame-src host via
+    // the derived authDomain, so header separators in it are a
+    // config error, not a value to sanitize downstream.
+    assert.throws(
+      () => loadConfig({ cwd, env: { CAC_FIREBASE_PROJECT_ID: "evil; script-src *" } }),
+      /firebase projectId/,
+    );
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
