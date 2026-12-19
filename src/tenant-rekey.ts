@@ -50,6 +50,7 @@ const EXPECTED_EVENTS_TABLES = [
   "github_installations",
   "github_oauth_states",
   "github_oauth_connections",
+  "github_installation_repositories",
   "metering_records",
   "wake_records",
 ] as const;

@@ -194,8 +194,11 @@ ignored and the caller's own usage answers.
 #### GET /api/account/github-installation
 
 200 with the caller's registered GitHub App installation:
-`{"installationId": "<digits>", "accountLogin": "<login>", "accountId": "<digits>", "registeredAt": "<timestamp>"}`.
-All four fields are `null` when no installation is registered.
+`{"installationId": "<digits>", "accountLogin": "<login>", "accountId": "<digits>", "registeredAt": "<timestamp>", "repositories": ["<owner/repo>"], "connected": true}`.
+`repositories` is the webhook-tracked repository set for the installation, sorted
+(ENC-1023 P2-B); `connected` is false when the OAuth connection is disconnected.
+The four id fields are `null` (with `repositories: []` and `connected: false`) when
+no installation is registered.
 Tenant principals only; the operator answers 400
 `{"error": "github installation registration is tenant-only"}` because
 the operator installation stays config-managed. Errors: 401.

@@ -225,6 +225,12 @@ export class EventStore {
         status      TEXT NOT NULL,
         updated_at  TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS github_installation_repositories (
+        tenant_id       TEXT NOT NULL,
+        installation_id TEXT NOT NULL,
+        full_name       TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, full_name)
+      );
       CREATE TABLE IF NOT EXISTS metering_records (
         tenant_id   TEXT NOT NULL,
         session_id  TEXT NOT NULL,
@@ -901,6 +907,42 @@ export class EventStore {
 
   setGitHubOAuthConnectionStatus(tenantId: string, status: "connected" | "disconnected", updatedAt: string): void {
     this.db.prepare(`UPDATE github_oauth_connections SET status = ?, updated_at = ? WHERE tenant_id = ?`).run(status, updatedAt, tenantId);
+  }
+
+  // ---- GitHub installation webhook state (ENC-1023 P2-B): the tenant
+  // bound to an installation id, account refresh on re-create, and the
+  // per-installation repository set the webhook keeps current. All
+  // writes are set-based so GitHub redelivery is idempotent.
+
+  /** The tenant bound to this installation id (github_installations is UNIQUE), or null. */
+  getTenantIdByGitHubInstallationId(installationId: string): string | null {
+    const row = this.db.prepare(`SELECT tenant_id FROM github_installations WHERE installation_id = ?`).get(installationId) as { tenant_id: string } | undefined;
+    return row?.tenant_id ?? null;
+  }
+
+  /** Refresh the verified account shape a bound installation row carries. */
+  updateGitHubInstallationAccount(tenantId: string, accountLogin: string | null, accountId: string): void {
+    this.db.prepare(`UPDATE github_installations SET account_login = ?, account_id = ? WHERE tenant_id = ?`).run(accountLogin, accountId, tenantId);
+  }
+
+  addGitHubInstallationRepositories(tenantId: string, installationId: string, fullNames: string[]): void {
+    const stmt = this.db.prepare(`INSERT OR IGNORE INTO github_installation_repositories (tenant_id, installation_id, full_name) VALUES (?, ?, ?)`);
+    for (const fullName of fullNames) stmt.run(tenantId, installationId, fullName);
+  }
+
+  removeGitHubInstallationRepositories(tenantId: string, fullNames: string[]): void {
+    const stmt = this.db.prepare(`DELETE FROM github_installation_repositories WHERE tenant_id = ? AND full_name = ?`);
+    for (const fullName of fullNames) stmt.run(tenantId, fullName);
+  }
+
+  clearGitHubInstallationRepositories(tenantId: string): void {
+    this.db.prepare(`DELETE FROM github_installation_repositories WHERE tenant_id = ?`).run(tenantId);
+  }
+
+  /** The tenant's webhook-tracked repository full names, sorted. */
+  listGitHubInstallationRepositories(tenantId: string): string[] {
+    const rows = this.db.prepare(`SELECT full_name FROM github_installation_repositories WHERE tenant_id = ? ORDER BY full_name`).all(tenantId) as { full_name: string }[];
+    return rows.map((r) => r.full_name);
   }
 
   /** True when any tenant already owns this installation id. */
