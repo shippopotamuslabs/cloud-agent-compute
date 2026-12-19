@@ -62,6 +62,7 @@ import {
   GITHUB_OAUTH_TOKENS_SECRET,
   type GitHubOAuthOptions,
 } from "./github-oauth.js";
+import { handleGitHubWebhook, type GitHubWebhookStatus } from "./github-webhook.js";
 import { isLabelSafeAlias, type SecretManagerLike, type TenantCiphertext } from "./secret-manager.js";
 import type { ExecChannel } from "./channel.js";
 import {
@@ -188,6 +189,8 @@ export interface DaemonOptions {
     oauthClientId?: string;
     oauthClientSecret?: string;
     oauthStateSecret?: string;
+    /** GitHub App webhook HMAC secret (ENC-1023 P2-B); secret, never logged. */
+    webhookSecret?: string;
     oauthCallbackOrigin?: string;
     oauthAuthorizeUrl?: string;
     oauthTokenUrl?: string;
@@ -3132,6 +3135,11 @@ export class Daemon {
   /** Fresh user access token for a tenant (refresh persists rotation; failure flips state). */
   async getFreshGitHubAccessToken(tenantId: string): Promise<string> {
     return getFreshGitHubAccessToken(this.store, this.secretManager, this.githubOAuthOpts(), tenantId);
+  }
+
+  /** One GitHub App webhook delivery (ENC-1023 P2-B): signature verified over raw bytes inside. */
+  handleGitHubWebhook(input: { rawBody: Buffer; signature: unknown; event: unknown; delivery?: unknown }): GitHubWebhookStatus {
+    return handleGitHubWebhook(this.store, { webhookSecret: this.githubOpts.webhookSecret }, input.rawBody, input.signature, input.event, input.delivery);
   }
 
   /** Connect URL when the acting tenant must (re)connect for a GitHub-bound create, else null. */
