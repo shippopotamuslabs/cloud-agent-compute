@@ -75,7 +75,7 @@ import {
 import { isOwnerBreakglass, isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
 import type { GoogleOidcFlowLike } from "./google-oidc.js";
 import { handleDashboardGoogleOidc } from "./dashboard-google-oidc.js";
-import { cookieValue as readCookieValue } from "./cookies.js";
+import { cookieValue } from "./cookies.js";
 import {
   createTenantAssertionVerifier,
   type AssertionKeyring,
@@ -88,7 +88,7 @@ import { handleDashboardEnvironments } from "./dashboard-environments.js";
 import { handleDashboardSessions } from "./dashboard-sessions.js";
 import { handleDashboardWake } from "./dashboard-wake.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
-import { buildDashboardPage, buildLoginPage, getDashboardBundle, loginContentSecurityPolicy } from "./dashboard-client.js";
+import { buildDashboardPage, getDashboardBundle, sendLoginPage } from "./dashboard-client.js";
 import type { FirebaseWebConfig } from "./firebase-web-config.js";
 import { FIREBASE_SDK_ASSET_BASE, type FirebaseSdkStore } from "./firebase-sdk.js";
 import { curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
@@ -275,9 +275,6 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
    */
   const loginSessions = new Map<string, DashboardSession>();
 
-  const cookieValue = (req: IncomingMessage, name: string = COOKIE_NAME): string | null =>
-    readCookieValue(req, name);
-
   /**
    * Bind a principal to a fresh login session; returns the session
    * id. The one construction site for cookie sessions: password login
@@ -315,7 +312,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     req: IncomingMessage,
     url: URL,
   ): Promise<Principal | null> => {
-    const sid = cookieValue(req);
+    const sid = cookieValue(req, COOKIE_NAME);
     if (sid) {
       const session = loginSessions.get(sid);
       if (session && session.expiresAt > Date.now()) return session.principal;
@@ -356,7 +353,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         // Break-glass: dashboard legacy token (?token=) success.
         return ownerBreakglassPrincipal(daemon.tenantId);
       }
-      const cookie = cookieValue(req);
+      const cookie = cookieValue(req, COOKIE_NAME);
       if (cookie && tokenMatches(cookie, opts.token!)) {
         // Break-glass: dashboard legacy token (cookie) success.
         return ownerBreakglassPrincipal(daemon.tenantId);
@@ -489,12 +486,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           res.end();
           return;
         }
-        res.writeHead(200, {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": "no-store",
-          "content-security-policy": loginContentSecurityPolicy(opts.firebaseWebConfig),
-        });
-        res.end(buildLoginPage({ firebaseWebConfig: opts.firebaseWebConfig }));
+        sendLoginPage(res, { firebaseWebConfig: opts.firebaseWebConfig });
         return;
       }
       // ---- Firebase SDK modules for the login page: pinned upstream
@@ -548,16 +540,15 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
         await sleep(throttle.recordFailure(clientKey(req, "login")));
-        res.writeHead(401, {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": "no-store",
-          "content-security-policy": loginContentSecurityPolicy(opts.firebaseWebConfig),
+        sendLoginPage(res, {
+          status: 401,
+          error: "Wrong password. Try again.",
+          firebaseWebConfig: opts.firebaseWebConfig,
         });
-        res.end(buildLoginPage({ error: "Wrong password. Try again.", firebaseWebConfig: opts.firebaseWebConfig }));
         return;
       }
       if (hashMode && path === "/logout" && req.method === "POST") {
-        const sid = cookieValue(req);
+        const sid = cookieValue(req, COOKIE_NAME);
         if (sid) loginSessions.delete(sid);
         res.writeHead(302, {
           "set-cookie": `${COOKIE_NAME}=; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=0`,
