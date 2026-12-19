@@ -265,6 +265,26 @@ export const THEME_CSS = `
     color: var(--text-primary);
   }
   .login-form { display: grid; gap: 16px; }
+  .btn-google {
+    min-height: 44px;
+    background: var(--surface-2);
+    color: var(--text-primary);
+    border: 1px solid var(--border-default);
+    width: 100%;
+  }
+  .btn-google:hover:not(:disabled) { border-color: var(--border-strong); }
+  .login-divider {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    color: var(--text-secondary);
+    font-size: 12px;
+  }
+  .login-divider::before, .login-divider::after {
+    content: "";
+    flex: 1;
+    border-top: 1px solid var(--border-default);
+  }
   .login-field { display: grid; gap: 6px; font-size: 14px; font-weight: 500; color: var(--text-secondary); }
   .login-error {
     margin: 0;

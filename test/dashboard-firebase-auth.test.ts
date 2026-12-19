@@ -147,6 +147,42 @@ test("dashboard firebase: exchange binds a tenant cookie session; bearer and pas
   }
 });
 
+test("dashboard login page offers Google sign-in wired to the Firebase exchange, password form intact", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-login-sso-"));
+  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
+  daemon.start();
+  let dash: RunningDashboard | null = null;
+  try {
+    dash = await startDashboard(daemon, {
+      passwordHash: await hashPassword(PASSWORD),
+      wakeToken: WAKE_TOKEN,
+      port: 0,
+      firebaseVerifier: makeTestVerifier(),
+      mcp: { server: new McpServer(daemon), token: MCP_TOKEN },
+    });
+    const base = `http://127.0.0.1:${dash.port}`;
+    const res = await fetch(base + "/login");
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    // Google sign-in: button, Firebase web SDK from Google's CDN, the
+    // project config, and the exchange call that binds the session.
+    assert.match(html, /id="google-signin"/);
+    assert.match(html, /Sign in with Google/);
+    assert.match(html, /firebasejs\/[\d.]+\/firebase-app\.js/);
+    assert.match(html, /firebasejs\/[\d.]+\/firebase-auth\.js/);
+    assert.match(html, /signInWithPopup/);
+    assert.match(html, /"projectId":"enclave-497101"/);
+    assert.match(html, /fetch\("\/api\/auth\/firebase"/);
+    // The password fallback stays on the same page.
+    assert.match(html, /<form method="post" action="\/login"/);
+    assert.match(html, /name="password"/);
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("dashboard firebase: credential separation holds on wake, mcp, and vault", { timeout: 60_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-firebase-sep-"));
   const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
