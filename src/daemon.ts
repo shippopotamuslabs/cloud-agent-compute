@@ -3138,8 +3138,8 @@ export class Daemon {
   }
 
   /** One GitHub App webhook delivery (ENC-1023 P2-B): signature verified over raw bytes inside. */
-  handleGitHubWebhook(input: { rawBody: Buffer; signature: unknown; event: unknown }): GitHubWebhookStatus {
-    return handleGitHubWebhook(this.store, { webhookSecret: this.githubOpts.webhookSecret }, input.rawBody, input.signature, input.event);
+  handleGitHubWebhook(input: { rawBody: Buffer; signature: unknown; event: unknown; delivery?: unknown }): GitHubWebhookStatus {
+    return handleGitHubWebhook(this.store, { webhookSecret: this.githubOpts.webhookSecret }, input.rawBody, input.signature, input.event, input.delivery);
   }
 
   /** Connect URL when the acting tenant must (re)connect for a GitHub-bound create, else null. */

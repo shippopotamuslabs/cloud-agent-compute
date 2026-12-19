@@ -29,8 +29,8 @@ async function makeHarness(webhookSecret: string | null = WEBHOOK_SECRET) {
   return { h, sm };
 }
 
-const post = (h: Awaited<ReturnType<typeof makeHarness>>["h"], raw: string, event: string, sig?: string) =>
-  fetch(h.base + "/auth/github/webhook", { method: "POST", headers: { "content-type": "application/json", "x-github-event": event, ...(sig === undefined ? {} : { "x-hub-signature-256": sig }) }, body: raw });
+const post = (h: Awaited<ReturnType<typeof makeHarness>>["h"], raw: string, event: string, sig?: string, delivery?: string) =>
+  fetch(h.base + "/auth/github/webhook", { method: "POST", headers: { "content-type": "application/json", "x-github-event": event, ...(sig === undefined ? {} : { "x-hub-signature-256": sig }), ...(delivery === undefined ? {} : { "x-github-delivery": delivery }) }, body: raw });
 const snapshot = (h: Awaited<ReturnType<typeof makeHarness>>["h"]) => ({
   installation: h.daemon.store.getGitHubInstallation("tenant-a"),
   connection: h.daemon.store.getGitHubOAuthConnection("tenant-a"),
@@ -104,6 +104,42 @@ test("webhook: bound lifecycle flips status, tracks the repo set, deleted drops 
     assert.equal(res.status, 200);
     assert.deepEqual(d.getGitHubInstallationFor(a).repositories, []);
     assert.equal(d.store.getGitHubOAuthConnection("tenant-a")?.status, "disconnected", "redelivery stays disconnected");
+  } finally { await cleanupTestHarness(h); }
+});
+
+test("webhook: delivery dedupe, created seeds repos, manual-tenant disconnect recorded, unregister clears repos", { timeout: 120_000 }, async () => {
+  const { h } = await makeHarness();
+  const d = h.daemon, a = tenantPrincipal("tenant-a"), b = tenantPrincipal("tenant-b");
+  try {
+    const added = payload("added", 555, { repositories: [{ full_name: "tenant-a-org/x" }] });
+    let res = await post(h, added, "installation_repositories", sign(added), "d-1"); assert.equal(res.status, 200);
+    const removed = payload("removed", 555, { repositories: [{ full_name: "tenant-a-org/x" }] });
+    res = await post(h, removed, "installation_repositories", sign(removed), "d-2"); assert.equal(res.status, 200);
+    res = await post(h, added, "installation_repositories", sign(added), "d-1"); // stale redelivery
+    assert.equal(res.status, 200);
+    assert.deepEqual(d.store.listGitHubInstallationRepositories("tenant-a"), [], "recorded delivery replay applies nothing");
+
+    assert.equal(d.unregisterGitHubInstallation(a), true);
+    const added2 = payload("added", 555, { repositories: [{ full_name: "tenant-a-org/y" }] });
+    assert.equal(d.store.getGitHubInstallation("tenant-a"), null);
+    assert.equal(d.store.registerGitHubInstallation("tenant-a", { installationId: "555", accountLogin: "tenant-a-org", accountId: "777", createdAt: new Date().toISOString() }), true);
+    res = await post(h, added2, "installation_repositories", sign(added2), "d-3"); assert.equal(res.status, 200);
+    assert.deepEqual(d.store.listGitHubInstallationRepositories("tenant-a"), ["tenant-a-org/y"]);
+    assert.equal(d.unregisterGitHubInstallation(a), true);
+    assert.deepEqual(d.store.listGitHubInstallationRepositories("tenant-a"), [], "unregister clears the tracked repo set");
+
+    // Manual-only tenant (registered, no connection row): a suspension
+    // must still be recorded, and a created payload seeds repositories.
+    assert.equal(d.store.registerGitHubInstallation("tenant-b", { installationId: "666", accountLogin: "tenant-b-org", accountId: "999", createdAt: new Date().toISOString() }), true);
+    assert.equal(d.store.getGitHubOAuthConnection("tenant-b"), null);
+    assert.equal(d.getGitHubInstallationFor(b).connected, true, "manual registration reports connected");
+    const createdB = JSON.stringify({ action: "created", installation: { id: 666, account: { login: "tenant-b-org", id: 999 } }, repositories: [{ full_name: "tenant-b-org/seed" }] });
+    res = await post(h, createdB, "installation", sign(createdB), "d-4"); assert.equal(res.status, 200);
+    assert.deepEqual(d.getGitHubInstallationFor(b).repositories, ["tenant-b-org/seed"], "created seeds the install-time repo set");
+    const suspendedB = JSON.stringify({ action: "suspended", installation: { id: 666, account: { login: "tenant-b-org", id: 999 } } });
+    res = await post(h, suspendedB, "installation", sign(suspendedB), "d-5"); assert.equal(res.status, 200);
+    assert.equal(d.store.getGitHubOAuthConnection("tenant-b")?.status, "disconnected", "manual tenant disconnect upserted");
+    assert.equal(d.getGitHubInstallationFor(b).connected, false);
   } finally { await cleanupTestHarness(h); }
 });
 

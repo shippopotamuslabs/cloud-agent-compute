@@ -14,7 +14,7 @@
 // a named follow-up.
 
 import { isTenantPrincipal, type Principal } from "./principal.js";
-import type { EventStore } from "./store.js";
+import type { EventStore, GitHubOAuthConnectionRecord } from "./store.js";
 import { VaultValidationError, verifyGitHubInstallation } from "./vault.js";
 
 /** Account-surface shape for one tenant's GitHub App installation (ENC-808). */
@@ -49,6 +49,16 @@ export interface GitHubInstallationOptions {
 }
 
 const UNIFORM_FAILURE = "github app installation could not be verified";
+
+/**
+ * The one synchronous live-connection rule (ENC-1023 P2-B): the
+ * connection row says connected AND names the tenant's registered
+ * installation. The OAuth gate layers its async fresh-token check on
+ * top of this predicate; the account summary reads it directly.
+ */
+export function isLiveGitHubConnection(conn: GitHubOAuthConnectionRecord | null, installationId: string | null | undefined): boolean {
+  return conn !== null && conn.status === "connected" && conn.installationId === installationId;
+}
 
 /** The one tenant-only predicate for GitHub registration/connect surfaces. */
 export function isGitHubRegistrationTenant(principal: Principal, operatorTenantId: string): boolean {
@@ -93,8 +103,9 @@ export function getGitHubInstallationFor(
   if (!row) {
     return { installationId: null, accountLogin: null, accountId: null, registeredAt: null, repositories: [], connected: false };
   }
-  // Connected follows the OAuth gate: a connection row decides by its
-  // status; a manual-only registration (no row) needs no connect step.
+  // Connected follows the OAuth gate: with a connection row the live
+  // predicate decides; a manual-only registration (no row) needs no
+  // connect step, so it reports connected.
   const conn = store.getGitHubOAuthConnection(tenantId);
   return {
     installationId: row.installationId,
@@ -102,7 +113,7 @@ export function getGitHubInstallationFor(
     accountId: row.accountId,
     registeredAt: row.createdAt,
     repositories: store.listGitHubInstallationRepositories(tenantId),
-    connected: conn ? conn.status === "connected" : true,
+    connected: conn === null ? true : isLiveGitHubConnection(conn, row.installationId),
   };
 }
 

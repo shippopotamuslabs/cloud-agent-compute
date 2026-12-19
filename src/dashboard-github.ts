@@ -12,7 +12,7 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { VaultValidationError } from "./vault.js";
-import type { DashboardHandlerRequest } from "./dashboard-handler-types.js";
+import { readRawRequestBody, type DashboardHandlerRequest } from "./dashboard-handler-types.js";
 
 export type { DashboardParseJsonObject, DashboardReadRequestBody, DashboardSendJson } from "./dashboard-handler-types.js";
 export type DashboardGitHubRequest = DashboardHandlerRequest;
@@ -80,20 +80,13 @@ export async function handleDashboardGitHub(request: DashboardGitHubRequest): Pr
  * (200 ack incl. no-ops, 401 bad signature, 503 unconfigured).
  */
 export async function handleGitHubWebhookRoute(daemon: DashboardGitHubRequest["daemon"], req: IncomingMessage, res: ServerResponse): Promise<void> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    size += buf.length;
-    if (size > 1_000_000) break;
-    chunks.push(buf);
-  }
   const reply = (status: number, body: string) => {
     res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(body);
   };
-  if (size > 1_000_000) return reply(401, '{"error":"unauthorized"}');
-  const status = daemon.handleGitHubWebhook({ rawBody: Buffer.concat(chunks), signature: req.headers["x-hub-signature-256"], event: req.headers["x-github-event"] });
+  const rawBody = await readRawRequestBody(req, 1_000_000);
+  if (rawBody === null) return reply(401, '{"error":"unauthorized"}');
+  const status = daemon.handleGitHubWebhook({ rawBody, signature: req.headers["x-hub-signature-256"], event: req.headers["x-github-event"], delivery: req.headers["x-github-delivery"] });
   reply(status, status === 200 ? '{"ok":true}' : status === 401 ? '{"error":"unauthorized"}' : '{"error":"service unavailable"}');
 }
 

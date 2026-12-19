@@ -226,10 +226,13 @@ export class EventStore {
         updated_at  TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS github_installation_repositories (
-        tenant_id       TEXT NOT NULL,
-        installation_id TEXT NOT NULL,
-        full_name       TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        full_name TEXT NOT NULL,
         PRIMARY KEY (tenant_id, full_name)
+      );
+      CREATE TABLE IF NOT EXISTS github_webhook_deliveries (
+        delivery_id TEXT PRIMARY KEY,
+        received_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS metering_records (
         tenant_id   TEXT NOT NULL,
@@ -875,6 +878,9 @@ export class EventStore {
     const res = this.db
       .prepare(`DELETE FROM github_installations WHERE tenant_id = ?`)
       .run(tenantId);
+    // The tracked repo set belongs to the registration: drop it with the
+    // row so a later re-registration cannot resurrect the old set.
+    this.db.prepare(`DELETE FROM github_installation_repositories WHERE tenant_id = ?`).run(tenantId);
     return Number(res.changes) === 1;
   }
 
@@ -925,9 +931,20 @@ export class EventStore {
     this.db.prepare(`UPDATE github_installations SET account_login = ?, account_id = ? WHERE tenant_id = ?`).run(accountLogin, accountId, tenantId);
   }
 
-  addGitHubInstallationRepositories(tenantId: string, installationId: string, fullNames: string[]): void {
-    const stmt = this.db.prepare(`INSERT OR IGNORE INTO github_installation_repositories (tenant_id, installation_id, full_name) VALUES (?, ?, ?)`);
-    for (const fullName of fullNames) stmt.run(tenantId, installationId, fullName);
+  addGitHubInstallationRepositories(tenantId: string, fullNames: string[]): void {
+    const stmt = this.db.prepare(`INSERT OR IGNORE INTO github_installation_repositories (tenant_id, full_name) VALUES (?, ?)`);
+    for (const fullName of fullNames) stmt.run(tenantId, fullName);
+  }
+
+  /** True when this webhook delivery id was already processed (any tenant). */
+  hasGitHubWebhookDelivery(deliveryId: string): boolean {
+    return this.db.prepare(`SELECT 1 AS x FROM github_webhook_deliveries WHERE delivery_id = ?`).get(deliveryId) !== undefined;
+  }
+
+  /** Record a processed delivery id, pruning ids older than the cutoff. */
+  recordGitHubWebhookDelivery(deliveryId: string, nowIso: string, pruneBeforeIso: string): void {
+    this.db.prepare(`DELETE FROM github_webhook_deliveries WHERE received_at < ?`).run(pruneBeforeIso);
+    this.db.prepare(`INSERT OR IGNORE INTO github_webhook_deliveries (delivery_id, received_at) VALUES (?, ?)`).run(deliveryId, nowIso);
   }
 
   removeGitHubInstallationRepositories(tenantId: string, fullNames: string[]): void {
