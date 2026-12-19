@@ -230,6 +230,48 @@ test("google oidc flow: upstream failures refuse with shape-only reasons", async
   );
 });
 
+test("google oidc flow: the transaction store is bounded and begin reports the transaction TTL", async () => {
+  let mintedNonce = "";
+  const capped = new GoogleOidcFlow({
+    clientId: CLIENT_ID,
+    clientSecret: CLIENT_SECRET,
+    redirectUri: REDIRECT_URI,
+    googleVerifier: new GoogleIdTokenVerifier({
+      clientId: CLIENT_ID,
+      fetchJwks: async () => ({ keys: [testJwk] }),
+    }),
+    exchanger: { exchangeGoogleIdToken: async () => makeToken(UID) },
+    firebaseVerifier: makeTestVerifier(),
+    maxTransactions: 2,
+    transactionTtlMs: 42_000,
+    fetchFn: async () =>
+      new Response(JSON.stringify({ id_token: mintGoogleToken({ nonce: mintedNonce }) }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+  });
+  const first = capped.begin();
+  assert.equal(first.transactionTtlMs, 42_000);
+  capped.begin();
+  assert.throws(
+    () => capped.begin(),
+    (err: unknown) => err instanceof GoogleOidcError && err.reason === "transaction-store-full",
+  );
+  // Consuming one transaction frees its slot for the next begin().
+  const firstUrl = new URL(first.location);
+  mintedNonce = firstUrl.searchParams.get("nonce") ?? "";
+  await capped.complete({
+    code: "the-code",
+    state: firstUrl.searchParams.get("state") ?? "",
+    transactionId: first.transactionId,
+  });
+  const third = capped.begin();
+  assert.ok(third.location);
+  // The default TTL is ten minutes when the option is not overridden.
+  const rig = makeFlowRig();
+  assert.equal(rig.flow.begin().transactionTtlMs, 10 * 60 * 1000);
+});
+
 test("google id token verifier: signature and expiry discipline", async () => {
   const verifier = new GoogleIdTokenVerifier({
     clientId: CLIENT_ID,
@@ -277,6 +319,9 @@ test("dashboard google oidc routes: start redirects with PKCE, callback binds th
     assert.ok(txCookie.startsWith("cac_oidc_tx="));
     assert.match(start.headers.get("set-cookie") ?? "", /HttpOnly/);
     assert.match(start.headers.get("set-cookie") ?? "", /SameSite=Lax/);
+    // The cookie Max-Age comes from the flow's transaction TTL
+    // (ten minutes by default): one source of truth in the flow.
+    assert.match(start.headers.get("set-cookie") ?? "", /Max-Age=600/);
     await start.text();
 
     // ---- callback: session cookie bound to the tenant principal ----
