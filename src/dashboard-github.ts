@@ -10,6 +10,7 @@
 // status or body. The dashboard handler dispatches here with one
 // call and falls through when this handler returns false.
 
+import type { ServerResponse } from "node:http";
 import { VaultValidationError } from "./vault.js";
 import type { DashboardHandlerRequest } from "./dashboard-handler-types.js";
 
@@ -55,6 +56,11 @@ export async function handleDashboardGitHub(request: DashboardGitHubRequest): Pr
       sendJson(res, 201, await daemon.registerGitHubInstallation(principal, parsed.installationId));
     });
   }
+  if (req.method === "POST" && path === "/api/account/github/connect") {
+    return withVaultValidation(request, () => {
+      sendJson(res, 201, { url: daemon.createGitHubConnectUrl(principal) });
+    });
+  }
   if (req.method === "POST" && path === "/api/account/github-installation/unregister") {
     return withVaultValidation(request, () => {
       if (!daemon.unregisterGitHubInstallation(principal)) {
@@ -65,4 +71,16 @@ export async function handleDashboardGitHub(request: DashboardGitHubRequest): Pr
     });
   }
   return false;
+}
+
+/** Unauthenticated OAuth callback (ENC-1023): uniform static pages, no tokens/ids. */
+export async function handleGitHubOAuthCallbackRoute(daemon: DashboardGitHubRequest["daemon"], res: ServerResponse, url: URL): Promise<void> {
+  const done = (ok: boolean) => {
+    res.writeHead(ok ? 200 : 400, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    res.end(ok ? "<!doctype html><title>GitHub connected</title><p>GitHub is connected. You can close this tab.</p>" : "<!doctype html><title>GitHub connection</title><p>GitHub connection could not be completed. Start the connection again from your account page.</p>");
+  };
+  try {
+    await daemon.handleGitHubOAuthCallback({ code: url.searchParams.get("code"), state: url.searchParams.get("state"), installationId: url.searchParams.get("installation_id") });
+    done(true);
+  } catch { done(false); }
 }

@@ -82,7 +82,7 @@ import {
   type TenantAssertionVerifier,
 } from "./tenant-assertion.js";
 import { handleDashboardMcpTokens } from "./dashboard-mcp-tokens.js";
-import { handleDashboardGitHub } from "./dashboard-github.js";
+import { handleDashboardGitHub, handleGitHubOAuthCallbackRoute } from "./dashboard-github.js";
 import { handleDashboardAdmin } from "./dashboard-admin.js";
 import { handleDashboardEnvironments } from "./dashboard-environments.js";
 import { handleDashboardSessions } from "./dashboard-sessions.js";
@@ -573,6 +573,14 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           firebaseWebConfig: opts.firebaseWebConfig,
         }))
       ) {
+        return;
+      }
+
+      // ---- GitHub OAuth callback (ENC-1023): unauthenticated like the
+      // Google callback; the tenant resolves only from verified signed
+      // state. Extracted handler in dashboard-github.ts. ----
+      if (path === "/auth/github/callback" && req.method === "GET") {
+        await handleGitHubOAuthCallbackRoute(daemon, res, url);
         return;
       }
 

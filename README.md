@@ -481,6 +481,10 @@ runtime.
 | `CAC_GCP_SERVICE_ACCOUNT_KEY_FILE` | `gcp.serviceAccountKeyFile` | path to a service account JSON (or PEM) file | unset |
 | `CAC_GCP_SERVICE_ACCOUNT_PRIVATE_KEY_PEM` | — | Secret Manager service account private key PEM (secret) | unset |
 | `CAC_GITHUB_APP_ID` | `github.appId` | GitHub App id for vault token minting | unset |
+| `CAC_GITHUB_OAUTH_CLIENT_ID` | `github.oauthClientId` | GitHub App OAuth client id for the tenant connect flow (ENC-1023); a public identifier | unset |
+| `CAC_GITHUB_OAUTH_CLIENT_SECRET` | `github.oauthClientSecret` | GitHub App OAuth client secret for the code exchange (secret); production carries it in Fly secrets only | unset |
+| `CAC_GITHUB_OAUTH_STATE_SECRET` | `github.oauthStateSecret` | HMAC secret signing connect state (secret); Fly secrets only in production | unset |
+| `CAC_GITHUB_OAUTH_CALLBACK_ORIGIN` | `github.oauthCallbackOrigin` | Public origin for the fixed `/auth/github/callback` route (ENC-1025 swaps the host) | `https://cac.enclave-app.com` |
 | `CAC_GITHUB_APP_INSTALLATION_ID` | `github.installationId` | GitHub App installation id for vault token minting (operator tenant only; tenants register their own via `POST /api/account/github-installation`) | unset |
 | `CAC_GITHUB_API_URL` | `github.apiUrl` | GitHub API base URL (tests) | `https://api.github.com` |
 | `CAC_GITHUB_ENV_REPOS` | `github.environmentRepos` | JSON object mapping environment or project names to `owner/repo` slugs for minted tokens | `{}` |

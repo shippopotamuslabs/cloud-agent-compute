@@ -367,6 +367,14 @@ export class McpServer {
           return textResult({ ok: true, stopped: args.session_id });
         }
         case "env.setup_start": {
+          // ENC-1023: a GitHub-bound create by a tenant that is not
+          // connected (or whose refresh failed) answers with a fresh
+          // connect URL only — never tokens, never upstream errors.
+          const effectiveRepo = (typeof args.repo === "string" && args.repo.trim() !== "") || (typeof args.environment === "string" && d.store.getEnvironment(acting.tenantId, args.environment)?.repo);
+          if (effectiveRepo) {
+            const connectUrl = await d.githubConnectUrlIfRequired(acting);
+            if (connectUrl !== null) return textResult({ error: "github sign-in required", connect_url: connectUrl }, true);
+          }
           const r = await d.startSetupSession({
             environment: String(args.environment ?? ""),
             provider: args.provider as string | undefined,
