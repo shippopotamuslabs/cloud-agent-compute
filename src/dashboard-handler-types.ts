@@ -14,6 +14,19 @@ export type DashboardReadRequestBody = (
   res: ServerResponse,
   tooLargeMsg: string,
 ) => Promise<string | null>;
+/** Collect a request body as raw bytes; null when it exceeds maxBytes. */
+export async function readRawRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer | null> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buf.length;
+    if (size > maxBytes) return null;
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
 export type DashboardParseJsonObject = (
   body: string,
   res: ServerResponse,

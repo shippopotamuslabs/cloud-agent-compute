@@ -81,7 +81,7 @@ import {
   type TenantAssertionVerifier,
 } from "./tenant-assertion.js";
 import { handleDashboardMcpTokens } from "./dashboard-mcp-tokens.js";
-import { handleDashboardGitHub } from "./dashboard-github.js";
+import { handleDashboardGitHub, handleGitHubOAuthCallbackRoute, handleGitHubWebhookRoute } from "./dashboard-github.js";
 import { handleDashboardAdmin } from "./dashboard-admin.js";
 import { handleDashboardEnvironments } from "./dashboard-environments.js";
 import { handleDashboardSessions } from "./dashboard-sessions.js";
@@ -531,6 +531,22 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           sessionCookieHeader,
         }))
       ) {
+        return;
+      }
+
+      // ---- GitHub OAuth callback (ENC-1023): unauthenticated like the
+      // Google callback; the tenant resolves only from verified signed
+      // state. Extracted handler in dashboard-github.ts. ----
+      if (path === "/auth/github/callback" && req.method === "GET") {
+        await handleGitHubOAuthCallbackRoute(daemon, res, url);
+        return;
+      }
+
+      // ---- GitHub App webhook (ENC-1023 P2-B): unauthenticated by
+      // design like the callback; authenticity is the HMAC over the
+      // raw body, verified in dashboard-github.ts before any parse. ----
+      if (path === "/auth/github/webhook" && req.method === "POST") {
+        await handleGitHubWebhookRoute(daemon, req, res);
         return;
       }
 

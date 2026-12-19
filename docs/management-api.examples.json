@@ -518,13 +518,17 @@
     "installationId": "555",
     "accountLogin": "tenant-a-org",
     "accountId": "777",
-    "registeredAt": "2026-01-01T00:00:10.000Z"
+    "registeredAt": "2026-01-01T00:00:10.000Z",
+    "repositories": [],
+    "connected": true
   },
   "POST /api/account/github-installation": {
     "installationId": "555",
     "accountLogin": "tenant-a-org",
     "accountId": "777",
-    "registeredAt": "2026-01-01T00:00:10.000Z"
+    "registeredAt": "2026-01-01T00:00:10.000Z",
+    "repositories": [],
+    "connected": true
   },
   "POST /api/account/github-installation/unregister": {
     "ok": true
