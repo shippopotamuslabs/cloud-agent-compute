@@ -45,8 +45,12 @@ export interface GitHubInstallationOptions {
 
 const UNIFORM_FAILURE = "github app installation could not be verified";
 
-function assertGitHubRegistrationTenant(principal: Principal, operatorTenantId: string): string {
-  if (!isTenantPrincipal(principal) || principal.tenantId === operatorTenantId) {
+/** The one tenant-only predicate for GitHub registration/connect surfaces. */
+export function isGitHubRegistrationTenant(principal: Principal, operatorTenantId: string): boolean {
+  return isTenantPrincipal(principal) && principal.tenantId !== operatorTenantId;
+}
+export function assertGitHubRegistrationTenant(principal: Principal, operatorTenantId: string): string {
+  if (!isGitHubRegistrationTenant(principal, operatorTenantId)) {
     throw new VaultValidationError("github installation registration is tenant-only");
   }
   return principal.tenantId;
@@ -58,7 +62,7 @@ function assertGitHubRegistrationTenant(principal: Principal, operatorTenantId: 
  * string (leading zeros stripped) normalizes to its digit string;
  * anything else is null.
  */
-function normalizeGitHubInstallationIdOrNull(value: unknown): string | null {
+export function normalizeGitHubInstallationIdOrNull(value: unknown): string | null {
   if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return String(value);
   if (typeof value === "string" && /^[0-9]+$/.test(value)) {
     const normalized = value.replace(/^0+/, "");

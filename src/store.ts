@@ -41,6 +41,14 @@ export interface McpTokenSummary {
   revokedAt: string | null;
 }
 
+/** Durable GitHub OAuth signed-in state (ENC-1023); no token material. */
+export interface GitHubOAuthConnectionRecord {
+  installationId: string | null;
+  login: string | null;
+  status: "connected" | "disconnected";
+  updatedAt: string;
+}
+
 /** One tenant's registered GitHub App installation (ENC-808). */
 export interface GitHubInstallationRecord {
   installationId: string;
@@ -203,6 +211,19 @@ export class EventStore {
         account_login TEXT,
         account_id  TEXT NOT NULL,
         created_at  TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS github_oauth_states (
+        nonce_hash  TEXT PRIMARY KEY,
+        tenant_id   TEXT NOT NULL,
+        expires_at  TEXT NOT NULL,
+        consumed_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS github_oauth_connections (
+        tenant_id   TEXT PRIMARY KEY,
+        installation_id TEXT,
+        login       TEXT,
+        status      TEXT NOT NULL,
+        updated_at  TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS metering_records (
         tenant_id   TEXT NOT NULL,
@@ -849,6 +870,37 @@ export class EventStore {
       .prepare(`DELETE FROM github_installations WHERE tenant_id = ?`)
       .run(tenantId);
     return Number(res.changes) === 1;
+  }
+
+  // ---- GitHub OAuth connect state (ENC-1023): single-use nonces are
+  // stored hashed; consumption is durable so a replay after restart
+  // still fails. Connections carry identifiers/status only.
+
+  putGitHubOAuthState(nonce: string, tenantId: string, expiresAt: string, nowIso: string): void {
+    this.db.prepare(`DELETE FROM github_oauth_states WHERE expires_at <= ?`).run(nowIso);
+    this.db.prepare(`INSERT INTO github_oauth_states (nonce_hash, tenant_id, expires_at) VALUES (?, ?, ?)`).run(sha256Hex(nonce), tenantId, expiresAt);
+  }
+
+  /** Consume a nonce once; returns its tenant only when fresh and unconsumed. */
+  consumeGitHubOAuthState(nonce: string, nowIso: string): string | null {
+    const hash = sha256Hex(nonce);
+    const row = this.db.prepare(`SELECT tenant_id, expires_at, consumed_at FROM github_oauth_states WHERE nonce_hash = ?`).get(hash) as { tenant_id: string; expires_at: string; consumed_at: string | null } | undefined;
+    if (!row || row.consumed_at !== null || row.expires_at <= nowIso) return null;
+    const res = this.db.prepare(`UPDATE github_oauth_states SET consumed_at = ? WHERE nonce_hash = ? AND consumed_at IS NULL`).run(nowIso, hash);
+    return Number(res.changes) === 1 ? row.tenant_id : null;
+  }
+
+  putGitHubOAuthConnection(tenantId: string, installationId: string | null, login: string | null, status: "connected" | "disconnected", updatedAt: string): void {
+    this.db.prepare(`INSERT INTO github_oauth_connections (tenant_id, installation_id, login, status, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant_id) DO UPDATE SET installation_id = excluded.installation_id, login = excluded.login, status = excluded.status, updated_at = excluded.updated_at`).run(tenantId, installationId, login, status, updatedAt);
+  }
+
+  getGitHubOAuthConnection(tenantId: string): GitHubOAuthConnectionRecord | null {
+    const row = this.db.prepare(`SELECT installation_id, login, status, updated_at FROM github_oauth_connections WHERE tenant_id = ?`).get(tenantId) as { installation_id: string | null; login: string | null; status: "connected" | "disconnected"; updated_at: string } | undefined;
+    return row ? { installationId: row.installation_id, login: row.login, status: row.status, updatedAt: row.updated_at } : null;
+  }
+
+  setGitHubOAuthConnectionStatus(tenantId: string, status: "connected" | "disconnected", updatedAt: string): void {
+    this.db.prepare(`UPDATE github_oauth_connections SET status = ?, updated_at = ? WHERE tenant_id = ?`).run(status, updatedAt, tenantId);
   }
 
   /** True when any tenant already owns this installation id. */

@@ -197,7 +197,7 @@ async function seed(opts: { targetSession?: boolean } = {}): Promise<SeedResult>
       events: 4,
       session_vault_credentials: 1,
       mcp_tokens: 1,
-      github_installations: 1,
+      github_installations: 1, github_oauth_states: 0, github_oauth_connections: 0,
       metering_records: 1,
       wake_records: 1,
     },

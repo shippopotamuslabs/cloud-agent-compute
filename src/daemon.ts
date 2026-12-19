@@ -53,6 +53,15 @@ import {
   type GitHubInstallationOptions,
   type GitHubInstallationSummary,
 } from "./github-installations.js";
+import {
+  createGitHubConnectUrl,
+  getFreshGitHubAccessToken, encryptGitHubOAuthTokens,
+  githubConnectUrlIfRequired,
+  handleGitHubOAuthCallback,
+  DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN,
+  GITHUB_OAUTH_TOKENS_SECRET,
+  type GitHubOAuthOptions,
+} from "./github-oauth.js";
 import { isLabelSafeAlias, type SecretManagerLike, type TenantCiphertext } from "./secret-manager.js";
 import type { ExecChannel } from "./channel.js";
 import {
@@ -175,6 +184,13 @@ export interface DaemonOptions {
     environmentRepos?: Record<string, string>;
     /** Fetch override for tests. */
     fetchFn?: typeof fetch;
+    /** GitHub App OAuth connect flow (ENC-1023); secrets stay Fly-side, never logged. */
+    oauthClientId?: string;
+    oauthClientSecret?: string;
+    oauthStateSecret?: string;
+    oauthCallbackOrigin?: string;
+    oauthAuthorizeUrl?: string;
+    oauthTokenUrl?: string;
     /**
      * Repository clone runner override for tests (ENC-1013): receives
      * the session channel, bound slug, and minted token; the default
@@ -2429,7 +2445,7 @@ export class Daemon {
    * bound, or decrypted as a tenant secret; minting owns the name).
    */
   private tenantVaultCatalogNames(tenantId: string, smNames: string[]): string[] {
-    const names = smNames.filter((name) => name !== GITHUB_APP_KEY_SECRET);
+    const names = smNames.filter((name) => name !== GITHUB_APP_KEY_SECRET && name !== GITHUB_OAUTH_TOKENS_SECRET);
     if (this.store.getGitHubInstallation(tenantId)) names.push(GITHUB_APP_KEY_SECRET);
     return names.sort();
   }
@@ -3086,7 +3102,41 @@ export class Daemon {
 
   /** Remove the caller's registration. True only when a row was removed. */
   unregisterGitHubInstallation(principal: Principal): boolean {
-    return unregisterGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal);
+    const removed = unregisterGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal);
+    // ENC-1023: unregister disconnects OAuth sign-in and overwrites the token ciphertext.
+    if (removed) this.store.setGitHubOAuthConnectionStatus(principal.tenantId, "disconnected", new Date().toISOString());
+    const oauthSecret = this.githubOAuthOpts().oauthStateSecret;
+    if (removed && this.secretManager && oauthSecret) void this.secretManager.putCiphertext(principal.tenantId, GITHUB_OAUTH_TOKENS_SECRET, GITHUB_OAUTH_TOKENS_SECRET, encryptGitHubOAuthTokens(oauthSecret, { accessToken: "", refreshToken: "", accessExpiresAt: new Date(0).toISOString(), refreshExpiresAt: null })).catch(() => undefined);
+    return removed;
+  }
+
+  private githubOAuthOpts(): GitHubOAuthOptions {
+    const g = this.githubOpts;
+    return {
+      ...this.githubInstallationOpts(), oauthClientId: g.oauthClientId, oauthClientSecret: g.oauthClientSecret,
+      oauthStateSecret: g.oauthStateSecret, oauthCallbackOrigin: g.oauthCallbackOrigin ?? DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN,
+      authorizeUrl: g.oauthAuthorizeUrl, tokenUrl: g.oauthTokenUrl,
+    };
+  }
+
+  /** Fresh GitHub authorize URL for a tenant principal (ENC-1023 connect entry). */
+  createGitHubConnectUrl(principal: Principal): string {
+    return createGitHubConnectUrl(this.store, this.githubOAuthOpts(), principal);
+  }
+
+  /** Complete the unauthenticated OAuth callback; tenant resolved only from verified state. */
+  async handleGitHubOAuthCallback(input: { code: unknown; state: unknown; installationId: unknown }): Promise<{ tenantId: string; login: string | null }> {
+    return handleGitHubOAuthCallback(this.store, this.secretManager, this.githubOAuthOpts(), input);
+  }
+
+  /** Fresh user access token for a tenant (refresh persists rotation; failure flips state). */
+  async getFreshGitHubAccessToken(tenantId: string): Promise<string> {
+    return getFreshGitHubAccessToken(this.store, this.secretManager, this.githubOAuthOpts(), tenantId);
+  }
+
+  /** Connect URL when the acting tenant must (re)connect for a GitHub-bound create, else null. */
+  async githubConnectUrlIfRequired(principal: Principal): Promise<string | null> {
+    return githubConnectUrlIfRequired(this.store, this.secretManager, this.githubOAuthOpts(), principal);
   }
 
   /**
