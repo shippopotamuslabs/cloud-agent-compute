@@ -98,6 +98,7 @@ import {
   type PublishAttribution,
   type RateCard,
 } from "./metering.js";
+import { UsageLedgerGate } from "./usage-ledger.js";
 import { isDashboardOperator, isOwnerBreakglass, isTenantPrincipal, type Principal } from "./principal.js";
 import {
   CURATED_ENVIRONMENTS,
@@ -223,6 +224,14 @@ export interface DaemonOptions {
    * each citing the card version that priced it.
    */
   rateCard?: RateCard;
+  /**
+   * ENC-811: shared-pool ledger gate. When set, session create, setup
+   * create, and publish verification reserve before provider spend and
+   * deny on any ledger failure (fail closed). When absent, no ledger
+   * calls happen (operator-only and test setups keep prior behavior);
+   * production wiring sets it from CAC_USAGE_LEDGER_URL (ENC-1040).
+   */
+  usageLedgerGate?: UsageLedgerGate;
   /**
    * ENC-811 seam: notified once per sprite successfully reaped by the
    * orphan reconciler (shape only here; no billing or settlement events).
@@ -447,6 +456,7 @@ export class Daemon {
   private readonly entitlementGate: EntitlementGate;
   private readonly spendObserver?: SpendObserver;
   private readonly rateCard: RateCard;
+  private readonly usageLedgerGate?: UsageLedgerGate;
   private readonly onDeadSessionSettled?: DeadSessionSettledObserver;
   private readonly spriteReaperIntervalMs: number;
   private readonly zombieStaleMs: number;
@@ -480,6 +490,7 @@ export class Daemon {
     this.entitlementGate = opts.entitlementGate ?? new EntitlementGate({});
     this.spendObserver = opts.spendObserver;
     this.rateCard = opts.rateCard ?? DEFAULT_RATE_CARD;
+    this.usageLedgerGate = opts.usageLedgerGate;
     this.onDeadSessionSettled = opts.onDeadSessionSettled;
     this.spriteReaperIntervalMs = opts.spriteReaper?.intervalMs ?? 60_000;
     this.zombieStaleMs =
@@ -940,6 +951,34 @@ export class Daemon {
     }
   }
 
+  /** ENC-811: reserve before provider spend. Break-glass principals
+   * fund their own compute and skip the pool, matching the entitlement
+   * gate. Any ledger failure throws and denies the create. */
+  private async reserveLedger(args: { key: string; principal: Principal; provider: string }): Promise<void> {
+    if (!this.usageLedgerGate || isOwnerBreakglass(args.principal)) return;
+    const uid = args.principal.uid;
+    await this.usageLedgerGate.reserve({ key: args.key, uid, tenantId: args.principal.tenantId, provider: args.provider, card: this.rateCard });
+  }
+
+  /** ENC-811: final ledger accounting from a metering record. Fire and
+   * forget: failures keep the hold for the gate sweeper, and a daemon
+   * crash leaves the server hold to expire on its TTL. */
+  private settleLedger(key: string, costMicros: number, outcome: "completed" | "aborted"): void {
+    if (!this.usageLedgerGate) return;
+    void this.usageLedgerGate.settleOrRelease(key, costMicros, outcome).catch(() => undefined);
+  }
+
+  /** ENC-811: release a hold whose provider create never completed. */
+  private releaseLedger(key: string): void {
+    if (!this.usageLedgerGate) return;
+    void this.usageLedgerGate.settleOrRelease(key, null, "aborted").catch(() => undefined);
+  }
+
+  /** ENC-811: lifetime-cap sweep, for the reaper interval and tests. */
+  async sweepUsageLedger(): Promise<{ settled: string[] }> {
+    return this.usageLedgerGate ? this.usageLedgerGate.sweep() : { settled: [] };
+  }
+
   /**
    * ENC-810 settlement seam (ENC-809 reconciler calls this with
    * source "reconcile"; nothing wires billing there yet): record one
@@ -956,19 +995,19 @@ export class Daemon {
     try {
       const reg = this.store.getSessionRecord(tenantId, sessionId);
       if (!reg) return false;
-      const inserted = this.store.insertMeteringRecord(
-        buildMeteringRecord({
-          tenantId,
-          sessionId,
-          kind: reg.kind === "setup" ? "setup" : "session",
-          environment: reg.environment,
-          provider: reg.provider,
-          startedAt: reg.created_at,
-          stoppedAt: stoppedAtIso,
-          source,
-          card: this.rateCard,
-        }),
-      );
+      const record = buildMeteringRecord({
+        tenantId,
+        sessionId,
+        kind: reg.kind === "setup" ? "setup" : "session",
+        environment: reg.environment,
+        provider: reg.provider,
+        startedAt: reg.created_at,
+        stoppedAt: stoppedAtIso,
+        source,
+        card: this.rateCard,
+      });
+      const inserted = this.store.insertMeteringRecord(record);
+      if (inserted) this.settleLedger(sessionId, record.costMicros, source === "stop" ? "completed" : "aborted");
       return inserted;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -993,8 +1032,7 @@ export class Daemon {
     attribution: PublishAttribution;
   }): boolean {
     try {
-      return this.store.insertMeteringRecord(
-        buildMeteringRecord({
+      const verifyRecord = buildMeteringRecord({
           tenantId: args.tenantId,
           sessionId: args.attribution.verifySessionId,
           kind: "verify",
@@ -1005,8 +1043,10 @@ export class Daemon {
           source: args.source,
           attribution: args.attribution,
           card: this.rateCard,
-        }),
-      );
+      });
+      const inserted = this.store.insertMeteringRecord(verifyRecord);
+      if (inserted) this.settleLedger(args.attribution.verifySessionId, verifyRecord.costMicros, "completed");
+      return inserted;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`[cac] metering settle failed (${args.source}, verify ${args.attribution.verifySessionId}): ${msg}\n`);
@@ -1262,13 +1302,20 @@ export class Daemon {
     const bootstrapFile =
       publishedScript !== null ? makeBootstrapFile(publishedScript, bootstrapNonce) : null;
     this.notifySpend({ kind: "session", tenantId, environment, provider: providerName });
-    const providerSession = await provider.createSession({
+    await this.reserveLedger({ key: session_id, principal, provider: providerName });
+    let providerSession: Awaited<ReturnType<typeof provider.createSession>>;
+    try {
+      providerSession = await provider.createSession({
       tenant_id: tenantId,
       session_id,
       environment,
       project,
       ...(bootstrapFile ? { bootstrapFiles: [bootstrapFile] } : {}),
-    });
+      });
+    } catch (err) {
+      this.releaseLedger(session_id);
+      throw err;
+    }
 
     const isAsyncBootstrap = publishedScript !== null && publishedSha !== null && bootstrapFile !== null;
     let title: string | null = null;
@@ -1523,6 +1570,9 @@ export class Daemon {
   }
 
   agentFor(sessionId: string, principal: Principal): SessionAgent {
+    if (this.usageLedgerGate) {
+      void this.usageLedgerGate.extendOnActivity(sessionId, this.rateCard).catch(() => undefined);
+    }
     const live = this.live.get(principal.tenantId, sessionId);
     if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
     if (live.provisioning) {
@@ -1705,12 +1755,19 @@ export class Daemon {
 
     const session_id = randomUUID();
     this.notifySpend({ kind: "setup", tenantId, environment: name, provider: providerName });
-    const providerSession = await provider.createSession({
+    await this.reserveLedger({ key: session_id, principal: args.principal, provider: providerName });
+    let providerSession: Awaited<ReturnType<typeof provider.createSession>>;
+    try {
+      providerSession = await provider.createSession({
       tenant_id: tenantId,
       session_id,
       environment: name,
       project: name,
-    });
+      });
+    } catch (err) {
+      this.releaseLedger(session_id);
+      throw err;
+    }
     try {
       if (!existingEnv) {
         this.store.upsertEnvironment(tenantId, name, providerName, null, null, effectiveRepo);
@@ -1889,6 +1946,7 @@ export class Daemon {
     const scriptRevision = envState.script_revision;
     const targetVersion = envState.version + 1;
     const verifySessionId = randomUUID();
+    await this.reserveLedger({ key: verifySessionId, principal, provider: envState.provider });
     const verifyNonce = randomUUID().replace(/-/g, "").slice(0, 12);
     const bootstrapFile = makeBootstrapFile(script, verifyNonce);
     const abortController = new AbortController();
@@ -1993,7 +2051,10 @@ export class Daemon {
     // ENC-810: settle the verify lifetime after destroy, on either
     // outcome. No record when VM creation itself failed.
     const settleVerifyAtDestroy = (): void => {
-      if (!verifySession || !verifyStartedAt) return;
+      if (!verifySession || !verifyStartedAt) {
+        this.releaseLedger(verifySessionId);
+        return;
+      }
       this.settleVerify({
         tenantId,
         environment: name,

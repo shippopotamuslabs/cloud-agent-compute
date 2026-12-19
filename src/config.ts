@@ -100,6 +100,14 @@ export interface CacConfigFile {
     timeoutMs?: number;
     cacheTtlMs?: number;
   };
+  usageLedger?: {
+    url?: string;
+    callerEmail?: string;
+    maxLivePerTenant?: number;
+    maxLifetimeMs?: number;
+    estimatedLifetimeMs?: number;
+    timeoutMs?: number;
+  };
   metering?: {
     rateCardVersion?: string;
     currency?: string;
@@ -254,6 +262,13 @@ export interface CacConfig {
    * unmasked. Unconfigured prices are all zero: real minutes at cost 0.
    */
   metering: RateCard;
+  /** ENC-811 ledger config. URL unset means the gate is not wired. The
+   * caller private key reuses the gcp service-account material. */
+  usageLedger: {
+    url?: string; callerEmail?: string;
+    maxLivePerTenant?: number; maxLifetimeMs?: number;
+    estimatedLifetimeMs?: number; timeoutMs?: number;
+  };
   /**
    * Event-log growth budgets (ENC-812), fully resolved: cac.json
    * `storage` section under the CAC_TENANT_EVENT_BUDGET_BYTES /
@@ -956,6 +971,14 @@ export function loadConfig(opts?: {
       serviceAccountPrivateKeyPem: gcpPrivateKeyPem,
     },
     metering: rateCard,
+    usageLedger: {
+      url: nonEmpty(env.CAC_USAGE_LEDGER_URL) ?? file.usageLedger?.url,
+      callerEmail: nonEmpty(env.CAC_USAGE_LEDGER_CALLER_EMAIL) ?? file.usageLedger?.callerEmail,
+      maxLivePerTenant: file.usageLedger?.maxLivePerTenant,
+      maxLifetimeMs: file.usageLedger?.maxLifetimeMs,
+      estimatedLifetimeMs: file.usageLedger?.estimatedLifetimeMs,
+      timeoutMs: file.usageLedger?.timeoutMs,
+    },
     storage: {
       tenantEventBudgetBytes,
       maxEventBytes,
@@ -1054,6 +1077,10 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
       serviceAccountKeyJson: maskSecret(cfg.gcp.serviceAccountKeyJson),
       serviceAccountKeyFile: cfg.gcp.serviceAccountKeyFile ?? null,
       serviceAccountPrivateKeyPem: maskSecret(cfg.gcp.serviceAccountPrivateKeyPem),
+    },
+    usageLedger: {
+      url: cfg.usageLedger.url ?? null,
+      callerEmail: cfg.usageLedger.callerEmail ?? null,
     },
     metering: {
       version: cfg.metering.version,
