@@ -31,30 +31,22 @@
 // upstream response bodies; the dashboard maps every failure to the
 // one generic login error.
 
-import { constants, createHash, createPublicKey, createVerify, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   principalFromFirebaseClaims,
   type FirebaseClaims,
   type FirebaseIdTokenVerifierLike,
   type FirebaseJwk,
 } from "./firebase-auth.js";
+import { Rs256JwksVerifier, type JwtVerifyReason } from "./jwt-verifier.js";
 import type { Principal } from "./principal.js";
 
 export type GoogleOidcErrorReason =
-  | "malformed"
-  | "bad-alg"
-  | "missing-kid"
-  | "unknown-kid"
-  | "bad-signature"
-  | "wrong-issuer"
-  | "wrong-audience"
-  | "expired"
-  | "not-yet-valid"
-  | "missing-subject"
-  | "jwks-unavailable"
+  | JwtVerifyReason
   | "state-unknown"
   | "state-expired"
   | "transaction-mismatch"
+  | "transaction-store-full"
   | "code-missing"
   | "exchange-failed"
   | "nonce-mismatch"
@@ -104,181 +96,60 @@ export interface GoogleIdTokenVerifierLike {
 
 const GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
 const GOOGLE_ISSUERS = new Set(["https://accounts.google.com", "accounts.google.com"]);
-const JWKS_CACHE_CAP_SEC = 3600;
-const JWKS_CACHE_FLOOR_SEC = 60;
-const JWKS_MIN_REFRESH_INTERVAL_MS = 60_000;
-/** Small future-skew allowance for issuer-clock claims (iat, nbf) only. Never applied to exp. */
-const FUTURE_SKEW_MS = 60_000;
+const REQUEST_TIMEOUT_MS = 5_000;
 
-function clampCacheSec(maxAgeSec: number | undefined): number {
-  if (maxAgeSec === undefined || !Number.isFinite(maxAgeSec)) return JWKS_CACHE_CAP_SEC;
-  return Math.min(JWKS_CACHE_CAP_SEC, Math.max(JWKS_CACHE_FLOOR_SEC, Math.floor(maxAgeSec)));
-}
-
-const BASE64URL_RE = /^[A-Za-z0-9_-]+={0,2}$/;
-
-function decodeBase64UrlStrict(part: string): Buffer {
-  if (!BASE64URL_RE.test(part)) throw new GoogleOidcError("malformed");
-  const unpadded = part.replace(/=+$/, "");
-  if (unpadded.length % 4 === 1) throw new GoogleOidcError("malformed");
-  const buf = Buffer.from(unpadded, "base64url");
-  if (buf.toString("base64url") !== unpadded) throw new GoogleOidcError("malformed");
-  return buf;
-}
-
-function parseJsonObject(buf: Buffer): Record<string, unknown> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(buf.toString("utf8"));
-  } catch {
-    throw new GoogleOidcError("malformed");
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new GoogleOidcError("malformed");
-  }
-  return parsed as Record<string, unknown>;
-}
-
-async function fetchGoogleJwks(): Promise<GoogleJwksFetchResult> {
+/** fetch with a hard timeout; the one timeout shape every upstream call in this module uses. */
+async function fetchWithTimeout(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number = REQUEST_TIMEOUT_MS,
+): Promise<Response> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5_000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(GOOGLE_JWKS_URL, { signal: controller.signal });
-    if (!res.ok) throw new Error("jwks http status");
-    const body = (await res.json()) as { keys?: unknown };
-    if (!Array.isArray(body.keys)) throw new Error("jwks shape");
-    const cacheControl = res.headers.get("cache-control") ?? "";
-    const match = /max-age=(\d+)/.exec(cacheControl);
-    return {
-      keys: body.keys as FirebaseJwk[],
-      maxAgeSec: match ? Number.parseInt(match[1], 10) : undefined,
-    };
+    return await fetchFn(url, { ...init, signal: controller.signal });
   } finally {
     clearTimeout(timer);
   }
 }
 
-type JwkKeyInput = Extract<Parameters<typeof createPublicKey>[0], { format: "jwk" }>["key"];
+async function fetchGoogleJwks(): Promise<GoogleJwksFetchResult> {
+  const res = await fetchWithTimeout(fetch, GOOGLE_JWKS_URL, {});
+  if (!res.ok) throw new Error("jwks http status");
+  const body = (await res.json()) as { keys?: unknown };
+  if (!Array.isArray(body.keys)) throw new Error("jwks shape");
+  const cacheControl = res.headers.get("cache-control") ?? "";
+  const match = /max-age=(\d+)/.exec(cacheControl);
+  return {
+    keys: body.keys as FirebaseJwk[],
+    maxAgeSec: match ? Number.parseInt(match[1], 10) : undefined,
+  };
+}
 
 /**
- * Google ID-token verifier with the firebase-auth.ts cache discipline:
- * keys cached by kid under the JWKS max-age (capped at 1h, floored at
- * 60s), one refresh on an unknown kid subject to a minimum refresh
- * interval so unauthenticated tokens cannot hammer Google's endpoint.
- * Reuse one instance per process so the cache survives across calls.
+ * Google ID-token verifier: the jwt-verifier.ts core configured for
+ * the Google profile (OAuth2 JWKS, accounts.google.com issuers,
+ * audience = OAuth client id, subject capped at 255 chars). Reuse one
+ * instance per process so the JWKS cache survives across calls.
  */
 export class GoogleIdTokenVerifier implements GoogleIdTokenVerifierLike {
-  private readonly clientId: string;
-  private readonly fetchJwks: () => Promise<GoogleJwksFetchResult>;
-  private readonly now: () => number;
-  private keysByKid = new Map<string, FirebaseJwk>();
-  private cacheExpiresAt = 0;
-  private lastRefreshAttemptAt: number | null = null;
-  private inflight: Promise<void> | null = null;
+  private readonly core: Rs256JwksVerifier;
 
   constructor(opts: GoogleIdTokenVerifierOptions) {
     if (!opts.clientId) throw new Error("google verifier requires a clientId");
-    this.clientId = opts.clientId;
-    this.fetchJwks = opts.fetchJwks ?? fetchGoogleJwks;
-    this.now = opts.now ?? (() => Date.now());
-  }
-
-  private async refreshJwks(): Promise<void> {
-    if (this.inflight) return this.inflight;
-    this.lastRefreshAttemptAt = this.now();
-    this.inflight = (async () => {
-      try {
-        const { keys, maxAgeSec } = await this.fetchJwks();
-        if (!Array.isArray(keys)) throw new Error("jwks shape");
-        const next = new Map<string, FirebaseJwk>();
-        for (const key of keys) {
-          if (key && typeof key.kid === "string" && key.kid !== "") next.set(key.kid, key);
-        }
-        this.keysByKid = next;
-        this.cacheExpiresAt = this.now() + clampCacheSec(maxAgeSec) * 1000;
-      } catch (err) {
-        if (err instanceof GoogleOidcError) throw err;
-        throw new GoogleOidcError("jwks-unavailable");
-      } finally {
-        this.inflight = null;
-      }
-    })();
-    return this.inflight;
-  }
-
-  private async keyForKid(kid: string): Promise<FirebaseJwk> {
-    const cached = this.keysByKid.get(kid);
-    const now = this.now();
-    if (cached && this.cacheExpiresAt > now) return cached;
-    const cacheEmptyOrExpired = this.cacheExpiresAt <= now;
-    const intervalElapsed =
-      this.lastRefreshAttemptAt === null || now - this.lastRefreshAttemptAt >= JWKS_MIN_REFRESH_INTERVAL_MS;
-    if (!cacheEmptyOrExpired && !intervalElapsed && this.inflight === null) {
-      throw new GoogleOidcError("unknown-kid");
-    }
-    await this.refreshJwks();
-    const key = this.keysByKid.get(kid);
-    if (!key) throw new GoogleOidcError("unknown-kid");
-    return key;
+    this.core = new Rs256JwksVerifier({
+      fetchJwks: opts.fetchJwks ?? fetchGoogleJwks,
+      expectedAudience: opts.clientId,
+      issuerMatches: (iss) => typeof iss === "string" && GOOGLE_ISSUERS.has(iss),
+      maxSubjectLength: 255,
+      makeError: (reason) => new GoogleOidcError(reason),
+      now: opts.now,
+    });
   }
 
   async verify(token: string): Promise<GoogleClaims> {
-    if (typeof token !== "string") throw new GoogleOidcError("malformed");
-    const parts = token.split(".");
-    if (parts.length !== 3) throw new GoogleOidcError("malformed");
-    const [headerPart, payloadPart, signaturePart] = parts;
-    const header = parseJsonObject(decodeBase64UrlStrict(headerPart));
-
-    // Algorithm first, before any key work or payload trust: RS256 only.
-    if (header.alg !== "RS256") throw new GoogleOidcError("bad-alg");
-    const kid = header.kid;
-    if (typeof kid !== "string" || kid === "") throw new GoogleOidcError("missing-kid");
-
-    if (payloadPart.length === 0 || signaturePart.length === 0) {
-      throw new GoogleOidcError("malformed");
-    }
-    const payload = parseJsonObject(decodeBase64UrlStrict(payloadPart));
-    const signature = decodeBase64UrlStrict(signaturePart);
-
-    const jwk = await this.keyForKid(kid);
-    let publicKey;
-    try {
-      publicKey = createPublicKey({ key: jwk as unknown as JwkKeyInput, format: "jwk" });
-    } catch {
-      throw new GoogleOidcError("jwks-unavailable");
-    }
-    let signatureOk = false;
-    try {
-      const verify = createVerify("RSA-SHA256");
-      verify.update(`${headerPart}.${payloadPart}`, "ascii");
-      verify.end();
-      signatureOk = verify.verify({ key: publicKey, padding: constants.RSA_PKCS1_PADDING }, signature);
-    } catch {
-      signatureOk = false;
-    }
-    if (!signatureOk) throw new GoogleOidcError("bad-signature");
-
-    const nowMs = this.now();
-    if (typeof payload.iss !== "string" || !GOOGLE_ISSUERS.has(payload.iss)) {
-      throw new GoogleOidcError("wrong-issuer");
-    }
-    if (payload.aud !== this.clientId) throw new GoogleOidcError("wrong-audience");
-
-    const exp = payload.exp;
-    if (typeof exp !== "number" || !Number.isFinite(exp)) throw new GoogleOidcError("malformed");
-    // Strict expiry with no clock-skew allowance.
-    if (exp * 1000 <= nowMs) throw new GoogleOidcError("expired");
-
-    const iat = payload.iat;
-    if (typeof iat !== "number" || !Number.isFinite(iat)) throw new GoogleOidcError("malformed");
-    if (iat * 1000 > nowMs + FUTURE_SKEW_MS) throw new GoogleOidcError("not-yet-valid");
-
-    const sub = payload.sub;
-    if (typeof sub !== "string" || sub === "" || sub.length > 255) {
-      throw new GoogleOidcError("missing-subject");
-    }
-
-    return payload as unknown as GoogleClaims;
+    return (await this.core.verify(token)) as unknown as GoogleClaims;
   }
 }
 
@@ -306,7 +177,6 @@ export interface FirebaseIdpExchangerOptions {
 }
 
 const IDENTITY_TOOLKIT_URL = "https://identitytoolkit.googleapis.com/v1";
-const REQUEST_TIMEOUT_MS = 5_000;
 
 export class FirebaseIdpExchanger implements FirebaseIdpExchangerLike {
   private readonly apiKey: string;
@@ -323,10 +193,9 @@ export class FirebaseIdpExchanger implements FirebaseIdpExchangerLike {
   }
 
   async exchangeGoogleIdToken(googleIdToken: string): Promise<string> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
-      const res = await this.fetchFn(
+      const res = await fetchWithTimeout(
+        this.fetchFn,
         `${this.apiUrl}/accounts:signInWithIdp?key=${encodeURIComponent(this.apiKey)}`,
         {
           method: "POST",
@@ -337,7 +206,6 @@ export class FirebaseIdpExchanger implements FirebaseIdpExchangerLike {
             returnIdpCredential: true,
             returnSecureToken: true,
           }),
-          signal: controller.signal,
         },
       );
       if (!res.ok) throw new GoogleOidcError("identity-unresolved");
@@ -349,8 +217,6 @@ export class FirebaseIdpExchanger implements FirebaseIdpExchangerLike {
     } catch (err) {
       if (err instanceof GoogleOidcError) throw err;
       throw new GoogleOidcError("identity-unresolved");
-    } finally {
-      clearTimeout(timer);
     }
   }
 }
@@ -381,6 +247,8 @@ export interface GoogleOidcFlowOptions {
   randomBytes?: (size: number) => Buffer;
   /** Transaction lifetime; defaults to ten minutes. */
   transactionTtlMs?: number;
+  /** Cap on live transactions; begin() refuses past it. Defaults to 1000. */
+  maxTransactions?: number;
   /** Endpoint overrides for tests. */
   authorizeUrl?: string;
   tokenUrl?: string;
@@ -388,13 +256,20 @@ export interface GoogleOidcFlowOptions {
 
 /** Minimal flow surface the dashboard depends on. */
 export interface GoogleOidcFlowLike {
-  begin(): { location: string; transactionId: string };
+  begin(): { location: string; transactionId: string; transactionTtlMs: number };
   complete(input: { code?: string; state?: string; transactionId?: string }): Promise<Principal>;
 }
 
 const GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const DEFAULT_TRANSACTION_TTL_MS = 10 * 60 * 1000;
+/**
+ * Live-transaction cap. The start route is unauthenticated, so the
+ * store is the one memory an internet caller can grow at will; the
+ * cap keeps a flood from exhausting the daemon, and bounds the
+ * begin() expiry sweep by the same number.
+ */
+const DEFAULT_MAX_TRANSACTIONS = 1000;
 
 function timingSafeStringEqual(a: string, b: string): boolean {
   const ba = Buffer.from(a);
@@ -419,6 +294,7 @@ export class GoogleOidcFlow implements GoogleOidcFlowLike {
   private readonly now: () => number;
   private readonly random: (size: number) => Buffer;
   private readonly transactionTtlMs: number;
+  private readonly maxTransactions: number;
   private readonly authorizeUrl: string;
   private readonly tokenUrl: string;
   private readonly transactions = new Map<string, OidcTransaction>();
@@ -437,12 +313,16 @@ export class GoogleOidcFlow implements GoogleOidcFlowLike {
     this.now = opts.now ?? (() => Date.now());
     this.random = opts.randomBytes ?? ((size) => randomBytes(size));
     this.transactionTtlMs = opts.transactionTtlMs ?? DEFAULT_TRANSACTION_TTL_MS;
+    this.maxTransactions = opts.maxTransactions ?? DEFAULT_MAX_TRANSACTIONS;
     this.authorizeUrl = opts.authorizeUrl ?? GOOGLE_AUTHORIZE_URL;
     this.tokenUrl = opts.tokenUrl ?? GOOGLE_TOKEN_URL;
   }
 
-  begin(): { location: string; transactionId: string } {
+  begin(): { location: string; transactionId: string; transactionTtlMs: number } {
     this.sweepExpired();
+    if (this.transactions.size >= this.maxTransactions) {
+      throw new GoogleOidcError("transaction-store-full");
+    }
     const state = this.random(32).toString("hex");
     const transaction: OidcTransaction = {
       transactionId: this.random(32).toString("hex"),
@@ -462,7 +342,11 @@ export class GoogleOidcFlow implements GoogleOidcFlowLike {
       code_challenge: challenge,
       code_challenge_method: "S256",
     });
-    return { location: `${this.authorizeUrl}?${params.toString()}`, transactionId: transaction.transactionId };
+    return {
+      location: `${this.authorizeUrl}?${params.toString()}`,
+      transactionId: transaction.transactionId,
+      transactionTtlMs: this.transactionTtlMs,
+    };
   }
 
   async complete(input: { code?: string; state?: string; transactionId?: string }): Promise<Principal> {
@@ -499,10 +383,8 @@ export class GoogleOidcFlow implements GoogleOidcFlowLike {
   }
 
   private async exchangeCode(code: string, codeVerifier: string): Promise<string> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
-      const res = await this.fetchFn(this.tokenUrl, {
+      const res = await fetchWithTimeout(this.fetchFn, this.tokenUrl, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
@@ -513,7 +395,6 @@ export class GoogleOidcFlow implements GoogleOidcFlowLike {
           grant_type: "authorization_code",
           code_verifier: codeVerifier,
         }).toString(),
-        signal: controller.signal,
       });
       if (!res.ok) throw new GoogleOidcError("exchange-failed");
       const body = (await res.json()) as { id_token?: unknown };
@@ -524,8 +405,6 @@ export class GoogleOidcFlow implements GoogleOidcFlowLike {
     } catch (err) {
       if (err instanceof GoogleOidcError) throw err;
       throw new GoogleOidcError("exchange-failed");
-    } finally {
-      clearTimeout(timer);
     }
   }
 
