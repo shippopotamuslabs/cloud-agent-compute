@@ -108,6 +108,7 @@ export async function handleDashboardGoogleOidc(
     sendLoginPage(res, 401, {
       error: "Google sign-in did not finish. Try again, or use the dashboard password.",
       setCookie: clearTxCookie,
+      googleSignIn: true,
     });
     return true;
   }

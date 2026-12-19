@@ -302,6 +302,12 @@ test("dashboard google oidc routes: start redirects with PKCE, callback binds th
     });
     const base = `http://127.0.0.1:${dash.port}`;
 
+    // ---- login page: the configured flow renders the Google link ----
+    const loginRes = await fetch(base + "/login");
+    assert.equal(loginRes.status, 200);
+    const loginHtml = await loginRes.text();
+    assert.match(loginHtml, /<a class="btn-google" id="google-signin" href="\/auth\/google\/start">Sign in with Google<\/a>/);
+
     // ---- start: 302 to Google with the flow parameters + tx cookie ----
     const start = await fetch(base + "/auth/google/start", { redirect: "manual" });
     assert.equal(start.status, 302);

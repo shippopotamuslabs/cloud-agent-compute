@@ -135,6 +135,8 @@ test("dashboard and login page apply dark/light gospel palette, glass sidebar, p
       // BUTTON-SHAPE-GOSPEL.md: full pill -> 12px + scale(0.96) on press
       assert.match(html, /border-radius:\s*9999px/, `${name}: pill button shape`);
       assert.match(html, /button:not\(:disabled\):active[\s\S]*border-radius:\s*12px[\s\S]*scale\(0\.96\)/, `${name}: press morph`);
+      assert.match(html, /\.btn-google\s*\{[^}]*border-radius:\s*9999px/, `${name}: google link pill shape`);
+      assert.match(html, /\.btn-google:active\s*\{[^}]*border-radius:\s*12px[^}]*scale\(0\.96\)/, `${name}: google link press morph`);
       assert.equal(html.includes("innerHTML"), false, `${name}: never uses innerHTML`);
     }
 

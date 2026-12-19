@@ -149,7 +149,7 @@ test("dashboard firebase: exchange binds a tenant cookie session; bearer and pas
   }
 });
 
-test("dashboard login page offers Google sign-in as a plain OIDC link, password form intact", { timeout: 60_000 }, async () => {
+test("dashboard login page hides the Google link when OIDC is unconfigured, password form intact", { timeout: 60_000 }, async () => {
   const h = await makeTestHarness({
     dataDirPrefix: "cac-dash-login-sso-",
     tenantId: "test-tenant",
@@ -172,10 +172,13 @@ test("dashboard login page offers Google sign-in as a plain OIDC link, password 
     assert.doesNotMatch(csp, /gstatic/);
     assert.doesNotMatch(csp, /\*/);
     const html = await res.text();
-    // Google sign-in: a plain link into the daemon's server-side
-    // OIDC flow. No Firebase SDK, no Google script, no inline script
-    // of any kind on the page.
-    assert.match(html, /<a class="btn-google" id="google-signin" href="\/auth\/google\/start">Sign in with Google<\/a>/);
+    // This harness configures no OIDC flow, so the Google link is
+    // hidden: rendering it would send the user to the flow's 404.
+    // The configured rendering is pinned in google-oidc.test.ts.
+    // No Firebase SDK, no Google script, no inline script of any
+    // kind on the page either way.
+    assert.doesNotMatch(html, /google-signin/);
+    assert.doesNotMatch(html, /auth\/google\/start/);
     assert.doesNotMatch(html, /<script/);
     assert.doesNotMatch(html, /firebase/);
     assert.doesNotMatch(html, /signInWithPopup/);

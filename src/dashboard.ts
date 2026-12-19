@@ -469,7 +469,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           res.end();
           return;
         }
-        sendLoginPage(res, 200);
+        sendLoginPage(res, 200, { googleSignIn: !!opts.googleOidc });
         return;
       }
       if (hashMode && path === "/login" && req.method === "POST") {
@@ -503,7 +503,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
         await sleep(throttle.recordFailure(clientKey(req, "login")));
-        sendLoginPage(res, 401, { error: "Wrong password. Try again." });
+        sendLoginPage(res, 401, { error: "Wrong password. Try again.", googleSignIn: !!opts.googleOidc });
         return;
       }
       if (hashMode && path === "/logout" && req.method === "POST") {

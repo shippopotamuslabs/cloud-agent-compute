@@ -85,6 +85,7 @@ export interface CacConfigFile {
   };
   firebase?: {
     projectId?: string;
+    webApiKey?: string;
   };
   googleOidc?: {
     clientId?: string;
@@ -209,6 +210,13 @@ export interface CacConfig {
   };
   firebase: {
     projectId: string;
+    /**
+     * API key of the registered Firebase web app for this project.
+     * A public identifier that ships in every Firebase web client,
+     * not a secret. The OIDC flow's Identity Toolkit exchange runs
+     * under it (ENC-1045).
+     */
+    webApiKey: string;
   };
   /**
    * Server-side Google sign-in for the dashboard (ENC-1045): an OAuth
@@ -457,6 +465,7 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
     if (!isRecord(raw.firebase)) throw new Error("config error: firebase must be an object");
     out.firebase = {
       projectId: optionalString(raw.firebase, "projectId", "firebase"),
+      webApiKey: optionalString(raw.firebase, "webApiKey", "firebase"),
     };
   }
 
@@ -765,11 +774,13 @@ export function loadConfig(opts?: {
       : (file.providers?.sprites?.zombieStaleMs ?? 24 * 60 * 60 * 1000);
 
   const firebaseProjectId = nonEmpty(env.CAC_FIREBASE_PROJECT_ID) ?? file.firebase?.projectId ?? "enclave-497101";
-  // The project id becomes the dashboard's Firebase authDomain
-  // (`<projectId>.firebaseapp.com`), which the login page interpolates
-  // into its Content-Security-Policy header. Restrict it to the
-  // project-id charset (one lowercase label: letters, digits, hyphens)
-  // so no configured value can carry header or directive separators.
+  const firebaseWebApiKey =
+    nonEmpty(env.CAC_FIREBASE_WEB_API_KEY) ?? file.firebase?.webApiKey ?? "AIzaSyD7TJ5IX-uF4w7qiDx5EgX_Tas4LNJylJ0";
+  // The project id binds the Firebase ID-token verifier: it is the
+  // expected audience and part of the expected issuer for every token
+  // the daemon accepts. Restrict it to the project-id charset (one
+  // lowercase label: letters, digits, hyphens) so a configured value
+  // cannot smuggle separators into that binding.
   if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(firebaseProjectId)) {
     throw new Error(
       "config error: firebase projectId must be lowercase letters, digits, and hyphens (CAC_FIREBASE_PROJECT_ID / firebase.projectId)",
@@ -942,6 +953,7 @@ export function loadConfig(opts?: {
     },
     firebase: {
       projectId: firebaseProjectId,
+      webApiKey: firebaseWebApiKey,
     },
     googleOidc: {
       clientId: nonEmpty(env.CAC_GOOGLE_OIDC_CLIENT_ID) ?? file.googleOidc?.clientId,
@@ -1042,6 +1054,7 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
     },
     firebase: {
       projectId: cfg.firebase.projectId,
+      webApiKey: cfg.firebase.webApiKey,
     },
     googleOidc: {
       clientId: cfg.googleOidc.clientId ?? null,

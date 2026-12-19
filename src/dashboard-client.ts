@@ -59,7 +59,7 @@ export function loginContentSecurityPolicy(): string {
 export function sendLoginPage(
   res: ServerResponse,
   status: number,
-  opts?: { error?: string; setCookie?: string | string[] },
+  opts?: { error?: string; setCookie?: string | string[]; googleSignIn?: boolean },
 ): void {
   res.writeHead(status, {
     "content-type": "text/html; charset=utf-8",
@@ -67,10 +67,10 @@ export function sendLoginPage(
     ...(opts?.setCookie ? { "set-cookie": opts.setCookie } : {}),
     "content-security-policy": loginContentSecurityPolicy(),
   });
-  res.end(buildLoginPage({ error: opts?.error }));
+  res.end(buildLoginPage({ error: opts?.error, googleSignIn: opts?.googleSignIn }));
 }
 
-export function buildLoginPage(opts?: { error?: string }): string {
+export function buildLoginPage(opts?: { error?: string; googleSignIn?: boolean }): string {
   // Google sign-in is a plain link to the OIDC start route
   // (ENC-1045): the daemon runs the authorization-code flow
   // server-side and the callback binds the same session cookie the
@@ -85,8 +85,10 @@ export function buildLoginPage(opts?: { error?: string }): string {
     `<style>${THEME_CSS}</style></head>` +
     `<body><main class="login-shell"><div class="login-card">` +
     `<div><div class="login-brand">CAC</div><h1>CAC dashboard</h1></div>` +
-    `<a class="btn-google" id="google-signin" href="/auth/google/start">Sign in with Google</a>` +
-    `<div class="login-divider"><span>or use the dashboard password</span></div>` +
+    (opts?.googleSignIn
+      ? `<a class="btn-google" id="google-signin" href="/auth/google/start">Sign in with Google</a>` +
+        `<div class="login-divider"><span>or use the dashboard password</span></div>`
+      : "") +
     `<form method="post" action="/login" class="login-form">` +
     (error ? `<p role="alert" class="login-error">${escapeHtml(error)}</p>` : "") +
     `<label class="login-field">Password` +
