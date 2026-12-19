@@ -25,6 +25,7 @@ import { FirebaseIdpExchanger, GoogleOidcFlow } from "./google-oidc.js";
 import { assertionKeyringFromConfig } from "./tenant-assertion.js";
 import { EntitlementGate, HttpEntitlementClient } from "./entitlement.js";
 import { SecretManagerClient, type SecretManagerLike } from "./secret-manager.js";
+import { HttpUsageLedgerClient, ServiceAccountIdTokenProvider, UsageLedgerGate } from "./usage-ledger.js";
 import type { Broker } from "./broker.js";
 
 function buildBroker(cfg: CacConfig): { broker: Broker | undefined; label: string } {
@@ -107,6 +108,34 @@ const secretManager: SecretManagerLike | undefined =
         privateKeyPem: cfg.gcp.serviceAccountPrivateKeyPem,
       })
     : undefined;
+// ENC-811: the ledger gate wires only when URL, caller email, and the
+// ledger service-account key all resolve. Partial config stays unwired and
+// ENC-1040 completes the production sign-in configuration.
+const ledgerUrl = cfg.usageLedger.url;
+const ledgerCallerEmail = cfg.usageLedger.callerEmail;
+const ledgerCallerKey = cfg.usageLedger.callerPrivateKeyPem;
+const ledgerTokenProvider =
+  ledgerUrl && ledgerCallerEmail && ledgerCallerKey
+    ? new ServiceAccountIdTokenProvider({
+        clientEmail: ledgerCallerEmail,
+        privateKeyPem: ledgerCallerKey,
+        audience: ledgerUrl,
+      })
+    : undefined;
+const usageLedgerGate =
+  ledgerUrl && ledgerTokenProvider
+    ? new UsageLedgerGate({
+        client: new HttpUsageLedgerClient({
+          url: ledgerUrl,
+          timeoutMs: cfg.usageLedger.timeoutMs,
+          tokenProvider: () => ledgerTokenProvider.getToken(),
+        }),
+        maxLivePerTenant: cfg.usageLedger.maxLivePerTenant,
+        maxLifetimeMs: cfg.usageLedger.maxLifetimeMs,
+        estimatedLifetimeMs: cfg.usageLedger.estimatedLifetimeMs,
+      })
+    : undefined;
+process.stderr.write(`[cac] usage ledger: ${usageLedgerGate ? "configured" : "unconfigured"}\n`);
 const daemon = new Daemon({
   dataDir: cfg.dataDir,
   tenantId: cfg.tenantId,
@@ -152,6 +181,7 @@ const daemon = new Daemon({
   secretManager,
   secretManagerProjectId: cfg.gcp.secretManagerProjectId,
   rateCard: cfg.metering,
+  usageLedgerGate,
   storage: cfg.storage,
 });
 daemon.start();
