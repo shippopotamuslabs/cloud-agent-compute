@@ -58,6 +58,39 @@ test("firebase sdk store: upstream failure and unknown modules serve nothing", a
   assert.equal(await store.getModule("../firebase-app.js"), null);
 });
 
+test("firebase sdk store: a failed load is evicted and the next request retries", async () => {
+  const counter = { calls: 0 };
+  let available = false;
+  const flakyFetch = (async (input: string | URL) => {
+    counter.calls += 1;
+    if (!available) return new Response("upstream down", { status: 503 });
+    const url = String(input);
+    const name = url.slice(url.lastIndexOf("/") + 1);
+    return new Response(name === "firebase-app.js" ? APP_SOURCE : AUTH_SOURCE, { status: 200 });
+  }) as typeof fetch;
+  const store = createFirebaseSdkStore({ files: FILES, fetchImpl: flakyFetch });
+  assert.equal(await store.getModule("firebase-app.js"), null);
+  available = true;
+  assert.equal(await store.getModule("firebase-app.js"), APP_SOURCE);
+  assert.equal(counter.calls, 2);
+  // The recovered module caches normally after the retry.
+  assert.equal(await store.getModule("firebase-app.js"), APP_SOURCE);
+  assert.equal(counter.calls, 2);
+});
+
+test("firebase sdk store: a rejecting fetch is evicted and the next request retries", async () => {
+  let calls = 0;
+  const rejectingThenOk = (async () => {
+    calls += 1;
+    if (calls === 1) throw new Error("network reset");
+    return new Response(APP_SOURCE, { status: 200 });
+  }) as typeof fetch;
+  const store = createFirebaseSdkStore({ files: FILES, fetchImpl: rejectingThenOk });
+  assert.equal(await store.getModule("firebase-app.js"), null);
+  assert.equal(await store.getModule("firebase-app.js"), APP_SOURCE);
+  assert.equal(calls, 2);
+});
+
 test("firebase sdk store: verified modules are fetched once and cached", async () => {
   const counter = { calls: 0 };
   const store = createFirebaseSdkStore({

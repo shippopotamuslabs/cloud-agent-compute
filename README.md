@@ -532,8 +532,10 @@ bound to a tenant principal whose tenant id is the verified uid
 routes resolves the same tenant principal. Verified claims carrying
 the admin custom claim (`admin: true`) resolve the dashboard operator
 principal instead (ENC-1044). The login page offers both paths: "Sign
-in with Google" runs Firebase sign-in in the browser (web SDK loaded
-from Google's CDN, web app config in `src/firebase-web-config.ts`) and
+in with Google" runs Firebase sign-in in the browser (web SDK served
+same-origin from `/assets/firebase/`, fetched once from upstream and
+pinned by SHA-256 in `src/firebase-sdk.ts`, web app config in
+`src/firebase-web-config.ts`) and
 exchanges the resulting ID token at that route; the dashboard
 password form remains as the fallback. The operator views (the Admin section,
 `GET /api/system`) serve that principal, tenant principals receive

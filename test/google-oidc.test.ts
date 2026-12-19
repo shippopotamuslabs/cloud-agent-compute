@@ -357,6 +357,44 @@ test("dashboard google oidc routes: start redirects with PKCE, callback binds th
   }
 });
 
+test("dashboard google oidc routes: a failed callback renders the overridden Firebase project config", { timeout: 60_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-oidc-config-"));
+  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
+  daemon.start();
+  let dash: RunningDashboard | null = null;
+  try {
+    const rig = makeFlowRig();
+    dash = await startDashboard(daemon, {
+      passwordHash: await hashPassword(PASSWORD),
+      port: 0,
+      firebaseVerifier: makeTestVerifier(),
+      googleOidc: rig.flow,
+      firebaseWebConfig: {
+        apiKey: "test-api-key-not-real",
+        authDomain: "override-project-123.firebaseapp.com",
+        projectId: "override-project-123",
+        appId: "1:123:web:override",
+      },
+      mcp: { server: new McpServer(daemon), token: "test-mcp-credential" },
+    });
+    const base = `http://127.0.0.1:${dash.port}`;
+    const forged = await fetch(`${base}/auth/google/callback?code=the-code&state=forged-state`, {
+      redirect: "manual",
+    });
+    assert.equal(forged.status, 401);
+    const csp = forged.headers.get("content-security-policy") ?? "";
+    assert.match(csp, /frame-src https:\/\/override-project-123\.firebaseapp\.com;/);
+    assert.doesNotMatch(csp, /enclave-497101/);
+    const html = await forged.text();
+    assert.match(html, /override-project-123/);
+    assert.doesNotMatch(html, /enclave-497101/);
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("dashboard google oidc routes: unconfigured flow 404s both routes", { timeout: 60_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-oidc-off-"));
   const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });

@@ -75,6 +75,7 @@ import {
 import { isOwnerBreakglass, isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
 import type { GoogleOidcFlowLike } from "./google-oidc.js";
 import { handleDashboardGoogleOidc } from "./dashboard-google-oidc.js";
+import { cookieValue as readCookieValue } from "./cookies.js";
 import {
   createTenantAssertionVerifier,
   type AssertionKeyring,
@@ -274,21 +275,8 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
    */
   const loginSessions = new Map<string, DashboardSession>();
 
-  const cookieValue = (req: IncomingMessage, name: string = COOKIE_NAME): string | null => {
-    const cookie = req.headers.cookie;
-    if (!cookie) return null;
-    for (const part of cookie.split(";")) {
-      const [k, ...rest] = part.trim().split("=");
-      if (k === name) {
-        try {
-          return decodeURIComponent(rest.join("="));
-        } catch {
-          return rest.join("=");
-        }
-      }
-    }
-    return null;
-  };
+  const cookieValue = (req: IncomingMessage, name: string = COOKIE_NAME): string | null =>
+    readCookieValue(req, name);
 
   /**
    * Bind a principal to a fresh login session; returns the session
@@ -591,6 +579,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           throttle,
           bindLoginSession,
           sessionCookieHeader,
+          firebaseWebConfig: opts.firebaseWebConfig,
         }))
       ) {
         return;
