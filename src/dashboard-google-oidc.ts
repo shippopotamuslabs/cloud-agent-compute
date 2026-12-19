@@ -21,7 +21,6 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { clientKey, sleep, type AuthThrottle } from "./auth-throttle.js";
 import { cookieValue } from "./cookies.js";
 import { sendLoginPage } from "./dashboard-client.js";
-import type { FirebaseWebConfig } from "./firebase-web-config.js";
 import { GoogleOidcError, type GoogleOidcFlowLike } from "./google-oidc.js";
 import type { Principal } from "./principal.js";
 
@@ -36,13 +35,6 @@ export interface GoogleOidcHandlerDeps {
   bindLoginSession: (principal: Principal) => string;
   /** The session Set-Cookie header value for a session id. */
   sessionCookieHeader: (sid: string) => string;
-  /**
-   * Firebase web app config for the login page rendered on a failed
-   * callback; matches the config the dashboard passes on its own
-   * login routes so an overridden project id never falls back to
-   * the registered defaults on this page.
-   */
-  firebaseWebConfig?: FirebaseWebConfig;
 }
 
 function sendJson(res: ServerResponse, status: number, value: unknown): void {
@@ -113,11 +105,10 @@ export async function handleDashboardGoogleOidc(
     await sleep(deps.throttle.recordFailure(clientKey(req, "google-oidc")));
     const reason = err instanceof GoogleOidcError ? err.reason : "exchange-failed";
     process.stderr.write(`[cac] dashboard google sign-in refused (${reason})\n`);
-    sendLoginPage(res, {
-      status: 401,
+    sendLoginPage(res, 401, {
       error: "Google sign-in did not finish. Try again, or use the dashboard password.",
-      firebaseWebConfig: deps.firebaseWebConfig,
       setCookie: clearTxCookie,
+      googleSignIn: true,
     });
     return true;
   }

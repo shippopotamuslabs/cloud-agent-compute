@@ -3,11 +3,9 @@
 // /assets/dashboard.js behind dashboard authentication.
 
 import { createHash } from "node:crypto";
-import type { ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
+import type { ServerResponse } from "node:http";
 import { DASHBOARD_CSS, THEME_CSS } from "./dashboard-styles.js";
-import { FIREBASE_WEB_CONFIG, type FirebaseWebConfig } from "./firebase-web-config.js";
-import { FIREBASE_SDK_ASSET_BASE } from "./firebase-sdk.js";
 
 function escapeHtml(s: string): string {
   return s
@@ -34,112 +32,51 @@ export function getDashboardBundle(): DashboardBundle {
   return cachedBundle;
 }
 
-// The sign-in script imports the Firebase web SDK from the
-// dashboard's own origin (see firebase-sdk.ts for the pinned,
-// hash-verified serving path; the repo keeps zero runtime
-// dependencies, so the SDK is never an npm package). Every import
-// in the script derives from the one asset base.
-
-function serializeFirebaseWebConfig(config: FirebaseWebConfig): string {
-  return JSON.stringify(config).replaceAll("<", "\\u003c");
-}
-
-// The browser half of Google sign-in. The SDK modules load with
-// dynamic import() inside the click handler, so a failed module
-// load lands in the same try/catch as every other failure and
-// surfaces in the error box instead of leaving a dead button. The app initializes
-// exactly once per page (a cached promise, reset on failure) and the
-// auth instance persists in memory only; the page signs the Firebase
-// session out as soon as the ID token is in hand, so the durable
-// credential is the dashboard cookie session the exchange sets, and
-// signing out of the dashboard ends the whole session.
-export function buildGoogleSignInScript(config: FirebaseWebConfig): string {
-  const firebaseConfigJson = serializeFirebaseWebConfig(config);
-  return (
-    `const button = document.getElementById("google-signin");` +
-    `const errorBox = document.getElementById("google-signin-error");` +
-    `const firebaseConfig = ${firebaseConfigJson};` +
-    `let authReady = null;` +
-    `function loadAuth() {` +
-    `  if (!authReady) {` +
-    `    authReady = (async () => {` +
-    `      const appModule = await import("${FIREBASE_SDK_ASSET_BASE}/firebase-app.js");` +
-    `      const authModule = await import("${FIREBASE_SDK_ASSET_BASE}/firebase-auth.js");` +
-    `      const app = appModule.getApps().length > 0 ? appModule.getApp() : appModule.initializeApp(firebaseConfig);` +
-    `      const auth = authModule.getAuth(app);` +
-    `      await authModule.setPersistence(auth, authModule.inMemoryPersistence);` +
-    `      return { auth: auth, authModule: authModule };` +
-    `    })();` +
-    `    authReady.catch(() => { authReady = null; });` +
-    `  }` +
-    `  return authReady;` +
-    `}` +
-    `button.addEventListener("click", async () => {` +
-    `  button.disabled = true; errorBox.hidden = true;` +
-    `  try {` +
-    `    const loaded = await loadAuth();` +
-    `    const credential = await loaded.authModule.signInWithPopup(loaded.auth, new loaded.authModule.GoogleAuthProvider());` +
-    `    const idToken = await credential.user.getIdToken();` +
-    `    try { await loaded.authModule.signOut(loaded.auth); } catch { }` +
-    `    const res = await fetch("/api/auth/firebase", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idToken: idToken }) });` +
-    `    if (!res.ok) throw new Error("token exchange failed");` +
-    `    window.location.assign("/");` +
-    `  } catch {` +
-    `    errorBox.textContent = "Google sign-in did not finish. Try again, or use the dashboard password.";` +
-    `    errorBox.hidden = false; button.disabled = false;` +
-    `  }` +
-    `});`
-  );
-}
-
-// Content-Security-Policy for the login page. SDK code may come only
-// from this origin (the hash-verified Firebase SDK modules and the
-// dashboard's own assets) and from the inline sign-in module itself,
-// pinned by its SHA-256 hash; the page talks only to its own origin
-// and the Firebase Auth endpoints. Two allowances exist because the
-// pinned firebase-auth module reaches them at runtime, outside the
-// bytes the SDK store verifies:
-// - script-src names https://apis.google.com because firebase-auth
-//   injects the gapi loader (https://apis.google.com/js/api.js) to
-//   run its iframe machinery before the sign-in popup opens. Without
-//   it the browser refuses the script and sign-in dies instantly
-//   (live bug, Dec 18 2026, ENC-1044). The allowance names that one
-//   origin only; gapi serves its own modules from the same origin.
-// - frame-src names the app's authDomain because firebase-auth
-//   embeds https://<authDomain>/__/auth/iframe through gapi. With no
-//   frame-src the policy fell back to default-src 'none' and
-//   refused the iframe.
-// The password form and the Google button share this page, so the
-// policy is the integrity boundary for both.
-export function loginContentSecurityPolicy(config: FirebaseWebConfig = FIREBASE_WEB_CONFIG): string {
-  const scriptHash = createHash("sha256").update(buildGoogleSignInScript(config)).digest("base64");
-  // authDomain lands in a header value, so it must be a plain
-  // hostname (lowercase labels of letters, digits, hyphens, dots).
-  // The config loader already restricts the project id it derives
-  // from; this check is the sink-side guard for any other caller. A
-  // value outside the pattern omits frame-src entirely: the header
-  // stays well-formed, the auth iframe is refused, and the password
-  // login is unaffected.
-  const frameSrc = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(config.authDomain)
-    ? `frame-src https://${config.authDomain}; `
-    : "";
+// Content-Security-Policy for the login page (ENC-1045). The page
+// carries no script of its own at all: Google sign-in is a plain link
+// into the daemon's server-side OIDC flow, and the password form is a
+// plain form post. Scripts and connections stay same-origin, frames
+// fall under default-src 'none', and no third-party origin appears
+// anywhere. The two allowances the Firebase popup flow needed
+// (script-src https://apis.google.com for the gapi loader, frame-src
+// for the auth iframe, PR #78 under ENC-1044) are gone because
+// nothing on this page loads either any more; the regression test
+// pins this exact policy so they cannot drift back silently.
+export function loginContentSecurityPolicy(): string {
   return (
     `default-src 'none'; ` +
-    `script-src 'self' https://apis.google.com 'sha256-${scriptHash}'; ` +
-    frameSrc +
-    `connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; ` +
+    `script-src 'self'; ` +
+    `connect-src 'self'; ` +
     `style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`
   );
 }
 
-export function buildLoginPage(opts?: { error?: string; firebaseWebConfig?: FirebaseWebConfig }): string {
-  // Google sign-in runs in the browser with the Firebase web SDK (see
-  // buildGoogleSignInScript). The popup returns an ID token; the page
-  // exchanges it at POST /api/auth/firebase, which sets the same
-  // session cookie the password form sets, bound to the principal the
-  // verified claims produce (tenant, or dashboard operator with the
-  // admin claim).
-  const config = opts?.firebaseWebConfig ?? FIREBASE_WEB_CONFIG;
+/**
+ * Write the login page response: the one place the login response
+ * headers are set, shared by the login GET, the failed password
+ * POST, and the failed OIDC callback so the three sites cannot drift.
+ */
+export function sendLoginPage(
+  res: ServerResponse,
+  status: number,
+  opts?: { error?: string; setCookie?: string | string[]; googleSignIn?: boolean },
+): void {
+  res.writeHead(status, {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    ...(opts?.setCookie ? { "set-cookie": opts.setCookie } : {}),
+    "content-security-policy": loginContentSecurityPolicy(),
+  });
+  res.end(buildLoginPage({ error: opts?.error, googleSignIn: opts?.googleSignIn }));
+}
+
+export function buildLoginPage(opts?: { error?: string; googleSignIn?: boolean }): string {
+  // Google sign-in is a plain link to the OIDC start route
+  // (ENC-1045): the daemon runs the authorization-code flow
+  // server-side and the callback binds the same session cookie the
+  // password form sets, bound to the principal the verified claims
+  // produce (tenant, or dashboard operator with the admin claim).
+  // The page loads no Firebase SDK and no Google script.
   const error = opts?.error;
   return (
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
@@ -148,47 +85,19 @@ export function buildLoginPage(opts?: { error?: string; firebaseWebConfig?: Fire
     `<style>${THEME_CSS}</style></head>` +
     `<body><main class="login-shell"><div class="login-card">` +
     `<div><div class="login-brand">CAC</div><h1>CAC dashboard</h1></div>` +
-    `<p role="alert" class="login-error" id="google-signin-error" hidden></p>` +
-    `<button type="button" class="btn-google" id="google-signin">Sign in with Google</button>` +
-    `<div class="login-divider"><span>or use the dashboard password</span></div>` +
+    (opts?.googleSignIn
+      ? `<a class="btn-google" id="google-signin" href="/auth/google/start">Sign in with Google</a>` +
+        `<div class="login-divider"><span>or use the dashboard password</span></div>`
+      : "") +
     `<form method="post" action="/login" class="login-form">` +
     (error ? `<p role="alert" class="login-error">${escapeHtml(error)}</p>` : "") +
     `<label class="login-field">Password` +
     `<input type="password" name="password" autocomplete="current-password" required></label>` +
     `<button type="submit" class="btn-primary">Log in</button>` +
-    `</form></div></main>` +
-    `<script type="module">${buildGoogleSignInScript(config)}</script></body></html>`
+    `</form></div></main></body></html>`
   );
 }
 
-
-/**
- * Write the login page response: the one place the content-type,
- * cache-control, and CSP headers meet the page body, so every
- * login-rendering route (GET /login, failed POST /login, the OIDC
- * callback failure) threads its Firebase web config the same way
- * and a future route cannot drift back to the registered defaults
- * (ENC-1048). [setCookie] carries a route's extra Set-Cookie header
- * (the OIDC transaction-cookie clear) alongside the page.
- */
-export function sendLoginPage(
-  res: ServerResponse,
-  opts?: {
-    status?: number;
-    error?: string;
-    firebaseWebConfig?: FirebaseWebConfig;
-    setCookie?: string | string[];
-  },
-): void {
-  const headers: Record<string, string | string[]> = {
-    "content-type": "text/html; charset=utf-8",
-    "cache-control": "no-store",
-    "content-security-policy": loginContentSecurityPolicy(opts?.firebaseWebConfig),
-  };
-  if (opts?.setCookie !== undefined) headers["set-cookie"] = opts.setCookie;
-  res.writeHead(opts?.status ?? 200, headers);
-  res.end(buildLoginPage({ error: opts?.error, firebaseWebConfig: opts?.firebaseWebConfig }));
-}
 export function buildDashboardPage(opts: { hashMode: boolean }): string {
   const bundle = getDashboardBundle();
   const logoutHtml = opts.hashMode

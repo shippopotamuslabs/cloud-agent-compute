@@ -75,7 +75,6 @@ import {
 import { isOwnerBreakglass, isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
 import type { GoogleOidcFlowLike } from "./google-oidc.js";
 import { handleDashboardGoogleOidc } from "./dashboard-google-oidc.js";
-import { cookieValue } from "./cookies.js";
 import {
   createTenantAssertionVerifier,
   type AssertionKeyring,
@@ -89,8 +88,7 @@ import { handleDashboardSessions } from "./dashboard-sessions.js";
 import { handleDashboardWake } from "./dashboard-wake.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, getDashboardBundle, sendLoginPage } from "./dashboard-client.js";
-import type { FirebaseWebConfig } from "./firebase-web-config.js";
-import { FIREBASE_SDK_ASSET_BASE, type FirebaseSdkStore } from "./firebase-sdk.js";
+import { cookieValue } from "./cookies.js";
 import { curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
 
@@ -158,25 +156,10 @@ export interface DashboardOptions {
    * a transaction and redirects to Google, GET /auth/google/callback
    * completes it and binds the resulting principal to a cookie
    * session, the same session the Firebase exchange binds. When
-   * omitted, both routes 404 and the login page's Google link (PR 2
-   * of ENC-1045) leads nowhere until the flow is configured.
+   * omitted, both routes 404 and Google sign-in stays unavailable
+   * until the flow is configured.
    */
   googleOidc?: GoogleOidcFlowLike;
-  /**
-   * Firebase web app config rendered into the login page for Google
-   * sign-in. index.ts builds it from the server configuration so its
-   * projectId matches the verifier's project; when omitted, the login
-   * page uses the registered web app defaults.
-   */
-  firebaseWebConfig?: FirebaseWebConfig;
-  /**
-   * Pinned, hash-verified Firebase SDK modules served from this
-   * origin for the login page (see firebase-sdk.ts). When set, the
-   * two SDK files are reachable unauthenticated under
-   * FIREBASE_SDK_ASSET_BASE, like the login page itself; when
-   * omitted, those paths 404 and Google sign-in stays unavailable.
-   */
-  firebaseSdk?: FirebaseSdkStore;
 }
 
 interface DashboardSession {
@@ -486,27 +469,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           res.end();
           return;
         }
-        sendLoginPage(res, { firebaseWebConfig: opts.firebaseWebConfig });
-        return;
-      }
-      // ---- Firebase SDK modules for the login page: pinned upstream
-      // bytes, SHA-256 verified by the store before serving, from this
-      // origin only. Unauthenticated like the login page; the modules
-      // are public client code and carry no deployment data. ----
-      if (hashMode && path.startsWith(`${FIREBASE_SDK_ASSET_BASE}/`) && req.method === "GET") {
-        const source = opts.firebaseSdk
-          ? await opts.firebaseSdk.getModule(path.slice(FIREBASE_SDK_ASSET_BASE.length + 1))
-          : null;
-        if (source === null) {
-          res.writeHead(404, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
-          res.end("not found");
-          return;
-        }
-        res.writeHead(200, {
-          "content-type": "text/javascript; charset=utf-8",
-          "cache-control": "public, max-age=86400",
-        });
-        res.end(source);
+        sendLoginPage(res, 200, { googleSignIn: !!opts.googleOidc });
         return;
       }
       if (hashMode && path === "/login" && req.method === "POST") {
@@ -540,11 +503,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
         await sleep(throttle.recordFailure(clientKey(req, "login")));
-        sendLoginPage(res, {
-          status: 401,
-          error: "Wrong password. Try again.",
-          firebaseWebConfig: opts.firebaseWebConfig,
-        });
+        sendLoginPage(res, 401, { error: "Wrong password. Try again.", googleSignIn: !!opts.googleOidc });
         return;
       }
       if (hashMode && path === "/logout" && req.method === "POST") {
@@ -570,7 +529,6 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           throttle,
           bindLoginSession,
           sessionCookieHeader,
-          firebaseWebConfig: opts.firebaseWebConfig,
         }))
       ) {
         return;

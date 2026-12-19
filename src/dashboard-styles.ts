@@ -216,6 +216,8 @@ export const THEME_CSS = `
   @media (prefers-reduced-motion: reduce) {
     button { transition: none; }
     button:not(:disabled):active { transform: none; }
+    .btn-google { transition: none; }
+    .btn-google:active { transform: none; }
     .row-expand-btn .row-chevron { transition: none; }
   }
   input[type="password"], input[type="text"], input[type="search"], select, textarea {
@@ -266,13 +268,23 @@ export const THEME_CSS = `
   }
   .login-form { display: grid; gap: 16px; }
   .btn-google {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
     min-height: 44px;
+    padding: 8px 18px;
+    border-radius: 9999px;
     background: var(--surface-2);
     color: var(--text-primary);
     border: 1px solid var(--border-default);
     width: 100%;
+    font-weight: 500;
+    text-decoration: none;
+    transition: border-radius 140ms cubic-bezier(0.2, 0.9, 0.3, 1.15), transform 140ms cubic-bezier(0.2, 0.9, 0.3, 1.15), background-color 120ms ease, border-color 120ms ease;
   }
-  .btn-google:hover:not(:disabled) { border-color: var(--border-strong); }
+  .btn-google:hover { color: var(--text-primary); text-decoration: none; border-color: var(--border-strong); }
+  .btn-google:active { border-radius: 12px; transform: scale(0.96); }
   .login-divider {
     display: flex;
     align-items: center;
