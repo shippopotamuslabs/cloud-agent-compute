@@ -463,6 +463,9 @@ runtime.
 | `CAC_ASSERTION_KID_PREVIOUS` | `http.assertionKidPrevious` | Key id of the previous assertion secret | `k0` |
 | `CAC_BREAKGLASS_BEARER_MODE` | `http.breakglassBearerMode` | Break-glass bearer mode on `/mcp` (ENC-1044): `allow` keeps the legacy bearer as the owner break-glass path; `retire` makes the bearer a gateway-assertion transport only, and a bearer call with no assertion is refused. Flip to `retire` only after the dashboard admin sign-in and the gateway-assertion MCP cutover are both verified | `allow` |
 | `CAC_FIREBASE_PROJECT_ID` | `firebase.projectId` | Firebase project id: expected ID-token audience and issuer | `enclave-497101` |
+| `CAC_GOOGLE_OIDC_CLIENT_ID` | `googleOidc.clientId` | OAuth 2.0 web client id for server-side Google sign-in (ENC-1045); a public identifier. The sign-in flow is enabled only when the id and the secret are both set | unset |
+| `CAC_GOOGLE_OIDC_CLIENT_SECRET` | `googleOidc.clientSecret` | OAuth client secret for the code exchange (secret); production carries it in Fly secrets only | unset |
+| `CAC_GOOGLE_OIDC_REDIRECT_URI` | `googleOidc.redirectUri` | Redirect URI registered on the OAuth client; the daemon's callback route | `https://cac.enclave-app.com/auth/google/callback` |
 | `CAC_ENTITLEMENT_URL` | `entitlement.url` | Enclave entitlement endpoint (POST `{uid, tenantId}`); unset keeps tenant spend closed | unset |
 | `CAC_ENTITLEMENT_TOKEN` | `entitlement.token` | Bearer token for the entitlement endpoint (secret) | unset |
 | `CAC_ENTITLEMENT_OVERRIDE_UIDS` | `entitlement.overrideUids` | Comma-separated uids that are always entitled | unset |

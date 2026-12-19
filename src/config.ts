@@ -77,6 +77,12 @@ export interface CacConfigFile {
   firebase?: {
     projectId?: string;
   };
+  googleOidc?: {
+    clientId?: string;
+    /** OAuth client secret (secret). Prefer env over committing this. */
+    clientSecret?: string;
+    redirectUri?: string;
+  };
   entitlement?: {
     url?: string;
     token?: string;
@@ -184,6 +190,20 @@ export interface CacConfig {
   };
   firebase: {
     projectId: string;
+  };
+  /**
+   * Server-side Google sign-in for the dashboard (ENC-1045): an OAuth
+   * 2.0 web client for the Firebase project, used by the daemon's OIDC
+   * authorization-code flow. The client id is a public identifier; the
+   * client secret is SECRET: masked in prints, never logged, and in
+   * production it lives in Fly secrets only. The flow is enabled only
+   * when both id and secret resolve; the redirect URI defaults to the
+   * production dashboard callback and is overridable for staging.
+   */
+  googleOidc: {
+    clientId?: string;
+    clientSecret?: string;
+    redirectUri: string;
   };
   entitlement: {
     url?: string;
@@ -413,6 +433,15 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
     if (!isRecord(raw.firebase)) throw new Error("config error: firebase must be an object");
     out.firebase = {
       projectId: optionalString(raw.firebase, "projectId", "firebase"),
+    };
+  }
+
+  if (raw.googleOidc !== undefined) {
+    if (!isRecord(raw.googleOidc)) throw new Error("config error: googleOidc must be an object");
+    out.googleOidc = {
+      clientId: optionalString(raw.googleOidc, "clientId", "googleOidc"),
+      clientSecret: optionalString(raw.googleOidc, "clientSecret", "googleOidc"),
+      redirectUri: optionalString(raw.googleOidc, "redirectUri", "googleOidc"),
     };
   }
 
@@ -723,6 +752,29 @@ export function loadConfig(opts?: {
     );
   }
 
+  // Server-side Google sign-in (ENC-1045): the OAuth client id and
+  // secret resolve env over file, the redirect URI defaults to the
+  // production dashboard callback. The URI lands in a redirect target,
+  // so it must parse as an https URL (http only for loopback staging).
+  const googleOidcRedirectUri =
+    nonEmpty(env.CAC_GOOGLE_OIDC_REDIRECT_URI) ??
+    file.googleOidc?.redirectUri ??
+    "https://cac.enclave-app.com/auth/google/callback";
+  let redirectOrigin: URL;
+  try {
+    redirectOrigin = new URL(googleOidcRedirectUri);
+  } catch {
+    throw new Error("config error: googleOidc redirectUri must be a valid URL (CAC_GOOGLE_OIDC_REDIRECT_URI)");
+  }
+  const redirectIsLoopbackHttp =
+    redirectOrigin.protocol === "http:" &&
+    (redirectOrigin.hostname === "localhost" || redirectOrigin.hostname === "127.0.0.1");
+  if (redirectOrigin.protocol !== "https:" && !redirectIsLoopbackHttp) {
+    throw new Error(
+      "config error: googleOidc redirectUri must be https (http only for loopback) (CAC_GOOGLE_OIDC_REDIRECT_URI)",
+    );
+  }
+
   const gcpKeyFile = nonEmpty(env.CAC_GCP_SERVICE_ACCOUNT_KEY_FILE) ?? file.gcp?.serviceAccountKeyFile;
   const gcpKeyJsonRaw = nonEmpty(env.CAC_GCP_SERVICE_ACCOUNT_KEY_JSON) ?? file.gcp?.serviceAccountKeyJson;
   const gcpFromJson: ServiceAccountMaterial = gcpKeyJsonRaw
@@ -862,6 +914,11 @@ export function loadConfig(opts?: {
     firebase: {
       projectId: firebaseProjectId,
     },
+    googleOidc: {
+      clientId: nonEmpty(env.CAC_GOOGLE_OIDC_CLIENT_ID) ?? file.googleOidc?.clientId,
+      clientSecret: nonEmpty(env.CAC_GOOGLE_OIDC_CLIENT_SECRET) ?? file.googleOidc?.clientSecret,
+      redirectUri: googleOidcRedirectUri,
+    },
     gcp: {
       secretManagerProjectId: gcpSecretManagerProjectId,
       serviceAccountEmail: gcpServiceAccountEmail,
@@ -951,6 +1008,11 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
     },
     firebase: {
       projectId: cfg.firebase.projectId,
+    },
+    googleOidc: {
+      clientId: cfg.googleOidc.clientId ?? null,
+      clientSecret: maskSecret(cfg.googleOidc.clientSecret),
+      redirectUri: cfg.googleOidc.redirectUri,
     },
     gcp: {
       secretManagerProjectId: cfg.gcp.secretManagerProjectId ?? null,

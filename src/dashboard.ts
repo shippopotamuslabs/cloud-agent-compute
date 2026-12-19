@@ -73,6 +73,8 @@ import {
   type FirebaseIdTokenVerifierLike,
 } from "./firebase-auth.js";
 import { isOwnerBreakglass, isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
+import type { GoogleOidcFlowLike } from "./google-oidc.js";
+import { handleDashboardGoogleOidc } from "./dashboard-google-oidc.js";
 import {
   createTenantAssertionVerifier,
   type AssertionKeyring,
@@ -149,6 +151,16 @@ export interface DashboardOptions {
    * stay off /api/wake, the vault endpoints, and /mcp.
    */
   firebaseVerifier?: FirebaseIdTokenVerifierLike;
+  /**
+   * Server-side Google sign-in flow (ENC-1045). When set, the two
+   * unauthenticated OIDC routes answer: GET /auth/google/start begins
+   * a transaction and redirects to Google, GET /auth/google/callback
+   * completes it and binds the resulting principal to a cookie
+   * session, the same session the Firebase exchange binds. When
+   * omitted, both routes 404 and the login page's Google link (PR 2
+   * of ENC-1045) leads nowhere until the flow is configured.
+   */
+  googleOidc?: GoogleOidcFlowLike;
   /**
    * Firebase web app config rendered into the login page for Google
    * sign-in. index.ts builds it from the server configuration so its
@@ -262,12 +274,12 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
    */
   const loginSessions = new Map<string, DashboardSession>();
 
-  const cookieValue = (req: IncomingMessage): string | null => {
+  const cookieValue = (req: IncomingMessage, name: string = COOKIE_NAME): string | null => {
     const cookie = req.headers.cookie;
     if (!cookie) return null;
     for (const part of cookie.split(";")) {
       const [k, ...rest] = part.trim().split("=");
-      if (k === COOKIE_NAME) {
+      if (k === name) {
         try {
           return decodeURIComponent(rest.join("="));
         } catch {
@@ -277,6 +289,23 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     }
     return null;
   };
+
+  /**
+   * Bind a principal to a fresh login session; returns the session
+   * id. The one construction site for cookie sessions: password login
+   * (owner break-glass), the Firebase exchange, and the Google OIDC
+   * callback all bind through here, so the session shape and TTL
+   * cannot drift between sign-in paths.
+   */
+  const bindLoginSession = (principal: Principal): string => {
+    const sid = randomBytes(32).toString("hex");
+    loginSessions.set(sid, { principal, expiresAt: Date.now() + SESSION_TTL_MS });
+    return sid;
+  };
+
+  /** The session Set-Cookie header value for a session id. */
+  const sessionCookieHeader = (sid: string): string =>
+    `${COOKIE_NAME}=${sid}; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}`;
 
   /**
    * Request principal resolution, in deterministic order:
@@ -521,14 +550,10 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         }
         if (password && (await verifyPassword(password, opts.passwordHash!))) {
           throttle.recordSuccess(clientKey(req, "login"));
-          const sid = randomBytes(32).toString("hex");
           // Break-glass: password-login session binds the owner principal.
-          loginSessions.set(sid, {
-            principal: ownerBreakglassPrincipal(daemon.tenantId),
-            expiresAt: Date.now() + SESSION_TTL_MS,
-          });
+          const sid = bindLoginSession(ownerBreakglassPrincipal(daemon.tenantId));
           res.writeHead(302, {
-            "set-cookie": `${COOKIE_NAME}=${sid}; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}`,
+            "set-cookie": sessionCookieHeader(sid),
             location: "/",
           });
           res.end();
@@ -551,6 +576,23 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           location: "/login",
         });
         res.end();
+        return;
+      }
+
+      // ---- Google sign-in, server-side OIDC (ENC-1045): extracted
+      // handler (dashboard-google-oidc.ts). Unauthenticated like the
+      // login page; the handler binds the flow-built principal to a
+      // cookie session through bindLoginSession. ----
+      if (
+        hashMode &&
+        (path === "/auth/google/start" || path === "/auth/google/callback") &&
+        (await handleDashboardGoogleOidc(req, res, url, {
+          flow: opts.googleOidc,
+          throttle,
+          bindLoginSession,
+          sessionCookieHeader,
+        }))
+      ) {
         return;
       }
 
@@ -580,12 +622,11 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           // admin-claim sign-in carries operator access for the session.
           const principal = principalFromFirebaseClaims(claims);
           throttle.recordSuccess(clientKey(req, "firebase-auth"));
-          const sid = randomBytes(32).toString("hex");
-          loginSessions.set(sid, { principal, expiresAt: Date.now() + SESSION_TTL_MS });
+          const sid = bindLoginSession(principal);
           res.writeHead(200, {
             "content-type": "application/json",
             "cache-control": "no-store",
-            "set-cookie": `${COOKIE_NAME}=${sid}; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}`,
+            "set-cookie": sessionCookieHeader(sid),
           });
           res.end(JSON.stringify({ tenantId: principal.tenantId }));
           return;
