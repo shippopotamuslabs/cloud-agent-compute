@@ -111,21 +111,24 @@ const secretManager: SecretManagerLike | undefined =
       })
     : undefined;
 // ENC-811: the ledger gate wires only when URL, caller email, and the
-// GCP service-account key all resolve. Partial config stays unwired and
+// ledger service-account key all resolve. Partial config stays unwired and
 // ENC-1040 completes the production sign-in configuration.
+const ledgerUrl = cfg.usageLedger.url;
+const ledgerCallerEmail = cfg.usageLedger.callerEmail;
+const ledgerCallerKey = cfg.usageLedger.callerPrivateKeyPem;
 const ledgerTokenProvider =
-  cfg.usageLedger.url && cfg.usageLedger.callerEmail && cfg.gcp.serviceAccountPrivateKeyPem
+  ledgerUrl && ledgerCallerEmail && ledgerCallerKey
     ? new ServiceAccountIdTokenProvider({
-        clientEmail: cfg.usageLedger.callerEmail,
-        privateKeyPem: cfg.gcp.serviceAccountPrivateKeyPem,
-        audience: cfg.usageLedger.url,
+        clientEmail: ledgerCallerEmail,
+        privateKeyPem: ledgerCallerKey,
+        audience: ledgerUrl,
       })
     : undefined;
 const usageLedgerGate =
-  cfg.usageLedger.url && ledgerTokenProvider
+  ledgerUrl && ledgerTokenProvider
     ? new UsageLedgerGate({
         client: new HttpUsageLedgerClient({
-          url: cfg.usageLedger.url,
+          url: ledgerUrl,
           timeoutMs: cfg.usageLedger.timeoutMs,
           tokenProvider: () => ledgerTokenProvider.getToken(),
         }),

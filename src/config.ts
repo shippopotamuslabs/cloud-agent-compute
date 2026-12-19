@@ -103,6 +103,8 @@ export interface CacConfigFile {
   usageLedger?: {
     url?: string;
     callerEmail?: string;
+    /** Ledger caller private key (secret). Prefer env over committing this. */
+    callerPrivateKeyPem?: string;
     maxLivePerTenant?: number;
     maxLifetimeMs?: number;
     estimatedLifetimeMs?: number;
@@ -263,9 +265,10 @@ export interface CacConfig {
    */
   metering: RateCard;
   /** ENC-811 ledger config. URL unset means the gate is not wired. The
-   * caller private key reuses the gcp service-account material. */
+   * caller key is the ledger service account's own key, separate from
+   * every other credential domain. */
   usageLedger: {
-    url?: string; callerEmail?: string;
+    url?: string; callerEmail?: string; callerPrivateKeyPem?: string;
     maxLivePerTenant?: number; maxLifetimeMs?: number;
     estimatedLifetimeMs?: number; timeoutMs?: number;
   };
@@ -492,6 +495,22 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
       serviceAccountEmail: optionalString(g, "serviceAccountEmail", "gcp"),
       serviceAccountKeyJson: optionalString(g, "serviceAccountKeyJson", "gcp"),
       serviceAccountKeyFile: optionalString(g, "serviceAccountKeyFile", "gcp"),
+    };
+  }
+
+  if (raw.usageLedger !== undefined) {
+    if (!isRecord(raw.usageLedger)) throw new Error("config error: usageLedger must be an object");
+    const u = raw.usageLedger;
+    const positive = (v: unknown, name: string): number | undefined =>
+      v !== undefined ? parseTimeoutMs(v, `usageLedger.${name}`) : undefined;
+    out.usageLedger = {
+      url: optionalString(u, "url", "usageLedger"),
+      callerEmail: optionalString(u, "callerEmail", "usageLedger"),
+      callerPrivateKeyPem: optionalString(u, "callerPrivateKeyPem", "usageLedger"),
+      maxLivePerTenant: positive(u.maxLivePerTenant, "maxLivePerTenant"),
+      maxLifetimeMs: positive(u.maxLifetimeMs, "maxLifetimeMs"),
+      estimatedLifetimeMs: positive(u.estimatedLifetimeMs, "estimatedLifetimeMs"),
+      timeoutMs: positive(u.timeoutMs, "timeoutMs"),
     };
   }
 
@@ -974,6 +993,7 @@ export function loadConfig(opts?: {
     usageLedger: {
       url: nonEmpty(env.CAC_USAGE_LEDGER_URL) ?? file.usageLedger?.url,
       callerEmail: nonEmpty(env.CAC_USAGE_LEDGER_CALLER_EMAIL) ?? file.usageLedger?.callerEmail,
+      callerPrivateKeyPem: nonEmpty(env.CAC_USAGE_LEDGER_CALLER_PRIVATE_KEY_PEM) ?? file.usageLedger?.callerPrivateKeyPem,
       maxLivePerTenant: file.usageLedger?.maxLivePerTenant,
       maxLifetimeMs: file.usageLedger?.maxLifetimeMs,
       estimatedLifetimeMs: file.usageLedger?.estimatedLifetimeMs,
@@ -1081,6 +1101,7 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
     usageLedger: {
       url: cfg.usageLedger.url ?? null,
       callerEmail: cfg.usageLedger.callerEmail ?? null,
+      callerPrivateKeyPem: maskSecret(cfg.usageLedger.callerPrivateKeyPem),
     },
     metering: {
       version: cfg.metering.version,

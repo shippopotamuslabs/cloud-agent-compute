@@ -567,6 +567,7 @@ export class Daemon {
       this.spriteReaperIntervalMs > 0
     ) {
       this.spriteReaperTimer = setInterval(() => {
+        void this.sweepUsageLedger().catch(() => undefined);
         void this.reconcileSpritesOnce().catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
           process.stderr.write(`[cac] sprite reconciler: tick failed: ${msg}\n`);
@@ -960,18 +961,32 @@ export class Daemon {
     await this.usageLedgerGate.reserve({ key: args.key, uid, tenantId: args.principal.tenantId, provider: args.provider, card: this.rateCard });
   }
 
+  /** ENC-811: one owned reserve protocol for every provider spend:
+   * reserve, run the create, release the hold when the create fails. */
+  private async withLedgerReservation<T>(args: {
+    key: string; principal: Principal; provider: string; create: () => Promise<T>;
+  }): Promise<T> {
+    await this.reserveLedger({ key: args.key, principal: args.principal, provider: args.provider });
+    try {
+      return await args.create();
+    } catch (err) {
+      this.releaseLedger(args.key);
+      throw err;
+    }
+  }
+
   /** ENC-811: final ledger accounting from a metering record. Fire and
    * forget: failures keep the hold for the gate sweeper, and a daemon
    * crash leaves the server hold to expire on its TTL. */
   private settleLedger(key: string, costMicros: number, outcome: "completed" | "aborted"): void {
     if (!this.usageLedgerGate) return;
-    void this.usageLedgerGate.settleOrRelease(key, costMicros, outcome).catch(() => undefined);
+    void this.usageLedgerGate.settle(key, costMicros, outcome).catch(() => undefined);
   }
 
   /** ENC-811: release a hold whose provider create never completed. */
   private releaseLedger(key: string): void {
     if (!this.usageLedgerGate) return;
-    void this.usageLedgerGate.settleOrRelease(key, null, "aborted").catch(() => undefined);
+    void this.usageLedgerGate.release(key).catch(() => undefined);
   }
 
   /** ENC-811: lifetime-cap sweep, for the reaper interval and tests. */
@@ -1302,20 +1317,16 @@ export class Daemon {
     const bootstrapFile =
       publishedScript !== null ? makeBootstrapFile(publishedScript, bootstrapNonce) : null;
     this.notifySpend({ kind: "session", tenantId, environment, provider: providerName });
-    await this.reserveLedger({ key: session_id, principal, provider: providerName });
-    let providerSession: Awaited<ReturnType<typeof provider.createSession>>;
-    try {
-      providerSession = await provider.createSession({
+    const providerSession = await this.withLedgerReservation({
+      key: session_id, principal, provider: providerName,
+      create: () => provider.createSession({
       tenant_id: tenantId,
       session_id,
       environment,
       project,
       ...(bootstrapFile ? { bootstrapFiles: [bootstrapFile] } : {}),
-      });
-    } catch (err) {
-      this.releaseLedger(session_id);
-      throw err;
-    }
+      }),
+    });
 
     const isAsyncBootstrap = publishedScript !== null && publishedSha !== null && bootstrapFile !== null;
     let title: string | null = null;
@@ -1755,19 +1766,15 @@ export class Daemon {
 
     const session_id = randomUUID();
     this.notifySpend({ kind: "setup", tenantId, environment: name, provider: providerName });
-    await this.reserveLedger({ key: session_id, principal: args.principal, provider: providerName });
-    let providerSession: Awaited<ReturnType<typeof provider.createSession>>;
-    try {
-      providerSession = await provider.createSession({
+    const providerSession = await this.withLedgerReservation({
+      key: session_id, principal: args.principal, provider: providerName,
+      create: () => provider.createSession({
       tenant_id: tenantId,
       session_id,
       environment: name,
       project: name,
-      });
-    } catch (err) {
-      this.releaseLedger(session_id);
-      throw err;
-    }
+      }),
+    });
     try {
       if (!existingEnv) {
         this.store.upsertEnvironment(tenantId, name, providerName, null, null, effectiveRepo);

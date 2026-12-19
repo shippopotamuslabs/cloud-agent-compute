@@ -23,13 +23,14 @@ class FakeLedger implements UsageLedgerClient {
   settled = 0;
   released = 0;
   failWith: UsageLedgerError | null = null;
+  shortExpiry = false;
   async reserve(args: { uid: string; estimatedMicroUsd: number; reservationId: string }): Promise<ReserveResult> {
     if (this.failWith) throw this.failWith;
     const existing = this.holds.get(args.reservationId);
     return {
       reservationId: args.reservationId, periodKey: "2026-12",
       reservedMicroUsd: existing ?? args.estimatedMicroUsd,
-      expiresAtMillis: Date.now() + 1_200_000,
+      expiresAtMillis: this.shortExpiry ? 1000 : Date.now() + 1_200_000,
       alreadyReserved: existing !== undefined, remainingMicroUsd: 1_000_000,
     };
   }
@@ -60,7 +61,7 @@ test("lifecycle: reserve sizes from the rate card, settle charges the actual, no
   const gate = gateWith(ledger, { estimatedLifetimeMs: 3_600_000 });
   const hold = await gate.reserve({ key: "s1", uid: "u1", tenantId: "u1", provider: "local", card: CARD });
   assert.equal(hold.estimatedMicroUsd, 3_600_000, "60 minutes at 60000 micros per minute");
-  assert.equal(await gate.settleOrRelease("s1", 12_345, "completed"), true);
+  assert.equal(await gate.settle("s1", 12_345, "completed"), true);
   assert.equal(ledger.settled, 12_345);
   assert.equal(ledger.holds.size, 0);
   assert.equal(gate.liveCount("u1"), 0);
@@ -70,7 +71,7 @@ test("release path: no actual settles nothing and frees the full hold", async ()
   const ledger = new FakeLedger();
   const gate = gateWith(ledger);
   await gate.reserve({ key: "s1", uid: "u1", tenantId: "u1", provider: "local", card: CARD });
-  assert.equal(await gate.settleOrRelease("s1", null, "aborted"), true);
+  assert.equal(await gate.release("s1"), true);
   assert.equal(ledger.settled, 0);
   assert.equal(ledger.released, 3_600_000);
   assert.equal(ledger.holds.size, 0);
@@ -82,7 +83,7 @@ test("crash path: a failed settle keeps the hold and the sweeper retries it", as
   const gate = gateWith(ledger, { maxLifetimeMs: 1000, now: () => now });
   await gate.reserve({ key: "s1", uid: "u1", tenantId: "u1", provider: "local", card: CARD });
   ledger.failWith = new UsageLedgerError("unavailable", null);
-  assert.equal(await gate.settleOrRelease("s1", 500, "aborted"), false);
+  assert.equal(await gate.settle("s1", 500, "aborted"), false);
   assert.equal(gate.liveCount("u1"), 1, "hold survives for the sweeper");
   ledger.failWith = null;
   now += 2000;
@@ -108,13 +109,14 @@ test("heartbeat: extension swaps an expiring hold for a fresh one", async () => 
   const ledger = new FakeLedger();
   let now = 0;
   const gate = gateWith(ledger, { holdTtlMs: 1000, now: () => now });
+  ledger.shortExpiry = true;
   const hold = await gate.reserve({ key: "s1", uid: "u1", tenantId: "u1", provider: "local", card: CARD });
-  // Fake returns wall-clock expiry; force the tracked expiry instead.
-  hold.expiresAtMillis = 1000;
+  assert.equal(hold.expiresAtMillis, 1000);
   now = 900;
   assert.equal(await gate.extendOnActivity("s1", CARD), true);
-  assert.equal(hold.extensions, 1);
-  assert.match(hold.reservationId, /-x1$/);
+  const after = gate.getHold("s1")!;
+  assert.equal(after.extensions, 1);
+  assert.match(after.reservationId, /-x1$/);
   assert.equal(ledger.holds.size, 1, "old hold released, new hold tracked");
 });
 
