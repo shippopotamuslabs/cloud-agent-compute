@@ -15,6 +15,10 @@ name: Chomp Review
 # FORGE_APP_PRIVATE_KEY (the same Shippopotamus Chomp GitHub App
 # used on Enclave; the app must be installed on this repo, passed
 # here as CHOMP_APP_PRIVATE_KEY). LINEAR_API_KEY is optional.
+# Requires the org variables CHOMP_MODEL and
+# CHOMP_REASONING_EFFORT to be set and accessible to this
+# repository; they carry the review model, so a missing variable
+# downgrades every review on this repo.
 
 on:
   pull_request:
