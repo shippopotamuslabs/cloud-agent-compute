@@ -8,6 +8,14 @@
  * - "tenant" principals are built only through tenantPrincipal(), from
  *   verified Firebase claims or from verified per-user MCP token
  *   resolution, with uid === tenantId enforced in that one constructor.
+ * - "operator" principals are built only through
+ *   dashboardOperatorPrincipal(), from verified Firebase claims carrying
+ *   the admin custom claim (ENC-1044). An operator principal is scoped
+ *   to the dashboard surface: it unlocks the operator views (the
+ *   ENC-1005 Admin section, the system surface) and nothing else. It is
+ *   constructed on the dashboard auth paths only, and no MCP transport
+ *   path constructs one, so an operator principal can never drive the
+ *   MCP tool surface.
  * - "owner-breakglass" principals come only from legacy credential success
  *   (dashboard password, dashboard legacy token, MCP bearer) or the stdio
  *   local transport. Break-glass means the operator's own path, kept alive
@@ -16,6 +24,7 @@
  */
 export type Principal =
   | { kind: "tenant"; tenantId: string; uid: string }
+  | { kind: "operator"; tenantId: string; uid: string }
   | { kind: "owner-breakglass"; tenantId: string };
 
 /**
@@ -38,9 +47,46 @@ export function tenantPrincipal(tenantId: string): Principal {
   return { kind: "tenant", tenantId, uid: tenantId };
 }
 
-/** Operator principals are the owner break-glass kind. */
-export function isOperatorPrincipal(principal: Principal): principal is Extract<Principal, { kind: "owner-breakglass" }> {
+/**
+ * Dashboard operator construction site (ENC-1044). Call this only with
+ * the uid from verified Firebase claims that carry the admin custom
+ * claim; firebase-auth.ts is the one call site. The operator's own
+ * tenant id is their uid, matching the tenant construction, so the
+ * operator reads their own tenant data as themselves and the operator
+ * views as an operator.
+ */
+export function dashboardOperatorPrincipal(uid: string): Principal {
+  return { kind: "operator", tenantId: uid, uid };
+}
+
+/**
+ * Owner break-glass principals only: the legacy credential path. This
+ * predicate guards the break-glass privileges themselves: the
+ * entitlement spend-gate bypass and the env-sourced vault catalog and
+ * bindings. The Firebase dashboard operator kind deliberately does NOT
+ * match here: an admin-claim sign-in reaches the operator surfaces,
+ * and spends and vault access stay on the tenant path for its own
+ * tenant, gated like any tenant.
+ */
+export function isOwnerBreakglass(
+  principal: Principal,
+): principal is Extract<Principal, { kind: "owner-breakglass" }> {
   return principal.kind === "owner-breakglass";
+}
+
+/**
+ * Dashboard operator surfaces: the Admin section, the system surface,
+ * the account surface's operator kind, and storage stats. Both
+ * operator kinds match (the legacy break-glass credentials and the
+ * Firebase admin-claim operator), because those surfaces are the
+ * operator views either sign-in was built for. Privileges beyond the
+ * surfaces (spend-gate bypass, env-sourced vault) key off
+ * isOwnerBreakglass instead, never this predicate.
+ */
+export function isDashboardOperator(
+  principal: Principal,
+): principal is Extract<Principal, { kind: "owner-breakglass" | "operator" }> {
+  return principal.kind === "owner-breakglass" || principal.kind === "operator";
 }
 
 /** Tenant principals are the verified tenant kind. */

@@ -5,11 +5,14 @@
 // section gate below returns false for tenant principals, so every
 // admin API path falls through to the dashboard handler's final
 // 404/405 answers and reads as absent, byte-identical to an unknown
-// route. The dashboard handler dispatches here with one call and
-// falls through when this handler returns false.
+// route. Operator principals arrive two ways: the legacy break-glass
+// credentials, and a Firebase sign-in whose verified claims carry the
+// admin custom claim (ENC-1044, the dashboard operator principal). The
+// dashboard handler dispatches here with one call and falls through
+// when this handler returns false.
 
 import type { DashboardHandlerRequest } from "./dashboard-handler-types.js";
-import { isTenantPrincipal } from "./principal.js";
+import { isDashboardOperator } from "./principal.js";
 import { isValidTenantEventBudgetBytes } from "./store.js";
 
 export type { DashboardParseJsonObject, DashboardReadRequestBody, DashboardSendJson } from "./dashboard-handler-types.js";
@@ -19,10 +22,10 @@ export type DashboardAdminRequest = DashboardHandlerRequest;
 export async function handleDashboardAdmin(request: DashboardAdminRequest): Promise<boolean> {
   const { daemon, principal, req, res, path, sendJson, readRequestBody, parseJsonObject } = request;
 
-  // Section-level operator gate: tenant principals never reach a route
-  // body, so the tenant-absent behavior does not depend on fall-through
-  // ordering past each route.
-  if (path.startsWith("/api/admin/") && isTenantPrincipal(principal)) return false;
+  // Section-level operator gate: principals short of operator never
+  // reach a route body, so the tenant-absent behavior does not depend
+  // on fall-through ordering past each route.
+  if (path.startsWith("/api/admin/") && !isDashboardOperator(principal)) return false;
 
   if (req.method === "GET" && path === "/api/admin/tenants") {
     sendJson(res, 200, daemon.getAdminTenantRollups());

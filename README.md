@@ -461,6 +461,7 @@ runtime.
 | `CAC_ASSERTION_SECRET_PREVIOUS` | `http.assertionSecretPrevious` | Previous assertion HMAC secret, verify-only during rotation (secret) | unset |
 | `CAC_ASSERTION_KID` | `http.assertionKid` | Key id of the current assertion secret; matches the gateway's `CAC_ASSERTION_KID` | `k1` |
 | `CAC_ASSERTION_KID_PREVIOUS` | `http.assertionKidPrevious` | Key id of the previous assertion secret | `k0` |
+| `CAC_BREAKGLASS_BEARER_MODE` | `http.breakglassBearerMode` | Break-glass bearer mode on `/mcp` (ENC-1044): `allow` keeps the legacy bearer as the owner break-glass path; `retire` makes the bearer a gateway-assertion transport only, and a bearer call with no assertion is refused. Flip to `retire` only after the dashboard admin sign-in and the gateway-assertion MCP cutover are both verified | `allow` |
 | `CAC_FIREBASE_PROJECT_ID` | `firebase.projectId` | Firebase project id: expected ID-token audience and issuer | `enclave-497101` |
 | `CAC_ENTITLEMENT_URL` | `entitlement.url` | Enclave entitlement endpoint (POST `{uid, tenantId}`); unset keeps tenant spend closed | unset |
 | `CAC_ENTITLEMENT_TOKEN` | `entitlement.token` | Bearer token for the entitlement endpoint (secret) | unset |
@@ -525,7 +526,13 @@ The dashboard accepts Firebase ID tokens from the configured project
 token for the same HttpOnly cookie session the password login sets,
 bound to a tenant principal whose tenant id is the verified uid
 (`sub`). A JWT-shaped `Authorization: Bearer` value on dashboard API
-routes resolves the same tenant principal. Verification has zero
+routes resolves the same tenant principal. Verified claims carrying
+the admin custom claim (`admin: true`) resolve the dashboard operator
+principal instead (ENC-1044): the operator views (the Admin section,
+`GET /api/system`) serve that principal, tenant principals receive
+the 404 answer an unknown route receives on those surfaces, and the
+operator principal lives on the dashboard surface only, so it never
+presents on `/mcp`. Verification has zero
 runtime dependencies: RS256 signatures check against Google's
 securetoken JWKS with `node:crypto`, expiry is strict, and rejections
 carry a machine-readable reason only, never token material.
@@ -587,6 +594,12 @@ it, then revoke the previous token.
 that bearer resolves the owner tenant exactly as before, and per-user
 tokens resolve their owning tenant. A Firebase ID token stays a
 dashboard credential and presents on dashboard routes only.
+`CAC_BREAKGLASS_BEARER_MODE=retire` (ENC-1044) retires that direct
+path: the bearer then transports gateway tenant assertions only, and
+a bearer call with no assertion header is refused before any tool
+runs. The mode defaults to `allow`, so the direct path stays live
+until the operator flips it after the dashboard admin sign-in and the
+gateway-assertion MCP cutover are both verified working.
 
 ### Per-request tenant scoping
 
