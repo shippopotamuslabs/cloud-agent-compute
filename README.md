@@ -489,6 +489,13 @@ runtime.
 | `CAC_GITHUB_APP_INSTALLATION_ID` | `github.installationId` | GitHub App installation id for vault token minting (operator tenant only; tenants register their own via `POST /api/account/github-installation`) | unset |
 | `CAC_GITHUB_API_URL` | `github.apiUrl` | GitHub API base URL (tests) | `https://api.github.com` |
 | `CAC_GITHUB_ENV_REPOS` | `github.environmentRepos` | JSON object mapping environment or project names to `owner/repo` slugs for minted tokens | `{}` |
+| `CAC_USAGE_LEDGER_URL` | `usageLedger.url` | ENC-811 shared-pool ledger endpoint (Enclave `usageLedgerApi`); the gate wires only when this, `CAC_USAGE_LEDGER_CALLER_EMAIL`, and the ledger caller key (`CAC_USAGE_LEDGER_CALLER_PRIVATE_KEY_PEM`) all resolve, and then session, setup, and publish-verify creation reserve before provider spend and deny on any ledger failure | unset |
+| `CAC_USAGE_LEDGER_CALLER_PRIVATE_KEY_PEM` | `usageLedger.callerPrivateKeyPem` | private key for the ledger caller service account (secret); a dedicated credential for the ledger surface only | unset |
+| — | `usageLedger.maxLivePerTenant` | per-tenant live-session cap enforced by the ledger gate (ENC-811) | `3` |
+| — | `usageLedger.maxLifetimeMs` | lifetime cap per session hold; the reaper-interval sweeper settles holds past it | `14400000` (4h) |
+| — | `usageLedger.estimatedLifetimeMs` | session lifetime estimate used to size each reserve | `3600000` (60min) |
+| — | `usageLedger.timeoutMs` | ledger request timeout in ms; a timeout denies the create (fail closed) | `5000` |
+| `CAC_USAGE_LEDGER_CALLER_EMAIL` | `usageLedger.callerEmail` | service-account email that mints the OIDC ID token for the ledger call; the caller service account has its own key (`CAC_USAGE_LEDGER_CALLER_PRIVATE_KEY_PEM`) | unset |
 | `CAC_RATE_CARD_JSON` | `metering` | whole metering rate card as JSON: `{"version": "...", "currency": "USD", "perMinuteMicros": {"sprites": 123}}` (integer micro-USD per minute, >= 0); replaces the `cac.json` `metering` section when set | zero-price default card (`v0-unmetered`) |
 | `CAC_TENANT_EVENT_BUDGET_BYTES` | `storage.tenantEventBudgetBytes` | per-tenant stored event payload byte budget (integer >= 1); new events past the budget throw and dead-letter (redeliveries of stored events still ack as duplicates; `session.archived`/`session.unarchived` always pass and still count). Ships off: set a value only after reading the `storage` block on `GET /api/system` | unset (unlimited) |
 | `CAC_MAX_EVENT_BYTES` | `storage.maxEventBytes` | per-event payload byte cap (integer >= 1); larger payloads dead-letter (stored-event redeliveries still ack) | unset (no cap) |
