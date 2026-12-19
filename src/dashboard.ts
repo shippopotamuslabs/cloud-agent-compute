@@ -576,6 +576,28 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         return;
       }
 
+      // ---- GitHub OAuth callback (ENC-1023): unauthenticated like the
+      // Google callback; the tenant resolves only from verified signed
+      // state inside the daemon. Uniform generic failures, no tokens/ids
+      // in the response, nothing upstream echoed. ----
+      if (path === "/auth/github/callback" && req.method === "GET") {
+        const done = (ok: boolean) => {
+          res.writeHead(ok ? 200 : 400, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+          res.end(ok ? "<!doctype html><title>GitHub connected</title><p>GitHub is connected. You can close this tab.</p>" : "<!doctype html><title>GitHub connection</title><p>GitHub connection could not be completed. Start the connection again from your account page.</p>");
+        };
+        try {
+          await daemon.handleGitHubOAuthCallback({
+            code: url.searchParams.get("code"),
+            state: url.searchParams.get("state"),
+            installationId: url.searchParams.get("installation_id"),
+          });
+          done(true);
+        } catch {
+          done(false);
+        }
+        return;
+      }
+
       // ---- Firebase exchange (ENC-800): verified ID token -> cookie
       // session bound to the claims-built principal (tenant, or the
       // dashboard operator principal when the admin claim is set,

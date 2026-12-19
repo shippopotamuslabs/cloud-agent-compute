@@ -70,6 +70,12 @@ export interface CacConfigFile {
     appId?: string;
     /** Operator-tenant installation only (ENC-808); other tenants register their own. */
     installationId?: string;
+    oauthClientId?: string;
+    /** GitHub App OAuth client secret (secret). Prefer env over committing this. */
+    oauthClientSecret?: string;
+    /** HMAC secret signing OAuth connect state (secret). */
+    oauthStateSecret?: string;
+    oauthCallbackOrigin?: string;
     apiUrl?: string;
     /** Repository slug ("owner/repo") bound to an environment or project name. */
     environmentRepos?: Record<string, string>;
@@ -185,6 +191,14 @@ export interface CacConfig {
   github: {
     appId?: string;
     installationId?: string;
+    /** GitHub App OAuth (ENC-1023): client id is a public identifier; the
+     * client and state secrets are SECRET (masked, never logged, Fly
+     * secrets in production) and unlock only the connect/callback flow.
+     * callbackOrigin is a public identifier; the callback path is fixed. */
+    oauthClientId?: string;
+    oauthClientSecret?: string;
+    oauthStateSecret?: string;
+    oauthCallbackOrigin: string;
     apiUrl: string;
     environmentRepos: Record<string, string>;
   };
@@ -424,6 +438,10 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
     out.github = {
       appId: optionalString(g, "appId", "github"),
       installationId: optionalString(g, "installationId", "github"),
+      oauthClientId: optionalString(g, "oauthClientId", "github"),
+      oauthClientSecret: optionalString(g, "oauthClientSecret", "github"),
+      oauthStateSecret: optionalString(g, "oauthStateSecret", "github"),
+      oauthCallbackOrigin: optionalString(g, "oauthCallbackOrigin", "github"),
       apiUrl: optionalString(g, "apiUrl", "github"),
       environmentRepos,
     };
@@ -908,6 +926,10 @@ export function loadConfig(opts?: {
     github: {
       appId: nonEmpty(env.CAC_GITHUB_APP_ID) ?? file.github?.appId,
       installationId: nonEmpty(env.CAC_GITHUB_APP_INSTALLATION_ID) ?? file.github?.installationId,
+      oauthClientId: nonEmpty(env.CAC_GITHUB_OAUTH_CLIENT_ID) ?? file.github?.oauthClientId,
+      oauthClientSecret: nonEmpty(env.CAC_GITHUB_OAUTH_CLIENT_SECRET) ?? file.github?.oauthClientSecret,
+      oauthStateSecret: nonEmpty(env.CAC_GITHUB_OAUTH_STATE_SECRET) ?? file.github?.oauthStateSecret,
+      oauthCallbackOrigin: (nonEmpty(env.CAC_GITHUB_OAUTH_CALLBACK_ORIGIN) ?? file.github?.oauthCallbackOrigin ?? "https://cac.enclave-app.com").replace(/\/$/, ""),
       apiUrl: (nonEmpty(env.CAC_GITHUB_API_URL) ?? file.github?.apiUrl ?? "https://api.github.com").replace(/\/$/, ""),
       environmentRepos: envReposOverride ?? file.github?.environmentRepos ?? {},
     },
@@ -1003,6 +1025,10 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
     github: {
       appId: cfg.github.appId ?? null,
       installationId: cfg.github.installationId ?? null,
+      oauthClientId: cfg.github.oauthClientId ?? null,
+      oauthClientSecret: maskSecret(cfg.github.oauthClientSecret),
+      oauthStateSecret: maskSecret(cfg.github.oauthStateSecret),
+      oauthCallbackOrigin: cfg.github.oauthCallbackOrigin,
       apiUrl: cfg.github.apiUrl,
       environmentRepos: cfg.github.environmentRepos,
     },

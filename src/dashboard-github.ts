@@ -55,6 +55,11 @@ export async function handleDashboardGitHub(request: DashboardGitHubRequest): Pr
       sendJson(res, 201, await daemon.registerGitHubInstallation(principal, parsed.installationId));
     });
   }
+  if (req.method === "POST" && path === "/api/account/github/connect") {
+    return withVaultValidation(request, () => {
+      sendJson(res, 201, { url: daemon.createGitHubConnectUrl(principal) });
+    });
+  }
   if (req.method === "POST" && path === "/api/account/github-installation/unregister") {
     return withVaultValidation(request, () => {
       if (!daemon.unregisterGitHubInstallation(principal)) {
