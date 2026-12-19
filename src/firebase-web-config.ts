@@ -5,6 +5,13 @@
 // as safe to embed). The dashboard uses them to run Google sign-in in
 // the browser and exchange the resulting ID token at
 // POST /api/auth/firebase.
+//
+// This constant is the default. At startup index.ts overrides
+// projectId and authDomain from the server configuration
+// (CAC_FIREBASE_PROJECT_ID / cfg.firebase.projectId), the same value
+// the token verifier is built from, so the browser and the verifier
+// always name the same project. apiKey and appId stay with the
+// registered web app recorded here.
 
 export interface FirebaseWebConfig {
   apiKey: string;

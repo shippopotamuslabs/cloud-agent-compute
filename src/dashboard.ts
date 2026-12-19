@@ -85,7 +85,8 @@ import { handleDashboardEnvironments } from "./dashboard-environments.js";
 import { handleDashboardSessions } from "./dashboard-sessions.js";
 import { handleDashboardWake } from "./dashboard-wake.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
-import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
+import { buildDashboardPage, buildLoginPage, getDashboardBundle, loginContentSecurityPolicy } from "./dashboard-client.js";
+import type { FirebaseWebConfig } from "./firebase-web-config.js";
 import { curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
 
@@ -147,6 +148,13 @@ export interface DashboardOptions {
    * stay off /api/wake, the vault endpoints, and /mcp.
    */
   firebaseVerifier?: FirebaseIdTokenVerifierLike;
+  /**
+   * Firebase web app config rendered into the login page for Google
+   * sign-in. index.ts builds it from the server configuration so its
+   * projectId matches the verifier's project; when omitted, the login
+   * page uses the registered web app defaults.
+   */
+  firebaseWebConfig?: FirebaseWebConfig;
 }
 
 interface DashboardSession {
@@ -455,8 +463,12 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           res.end();
           return;
         }
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(buildLoginPage());
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "content-security-policy": loginContentSecurityPolicy(opts.firebaseWebConfig),
+        });
+        res.end(buildLoginPage({ firebaseWebConfig: opts.firebaseWebConfig }));
         return;
       }
       if (hashMode && path === "/login" && req.method === "POST") {
@@ -494,8 +506,12 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
         await sleep(throttle.recordFailure(clientKey(req, "login")));
-        res.writeHead(401, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(buildLoginPage("Wrong password. Try again."));
+        res.writeHead(401, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "content-security-policy": loginContentSecurityPolicy(opts.firebaseWebConfig),
+        });
+        res.end(buildLoginPage({ error: "Wrong password. Try again.", firebaseWebConfig: opts.firebaseWebConfig }));
         return;
       }
       if (hashMode && path === "/logout" && req.method === "POST") {

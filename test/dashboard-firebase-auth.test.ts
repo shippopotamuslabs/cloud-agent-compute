@@ -21,6 +21,7 @@ import {
   makeTokenWithClaims,
   testJwk,
 } from "./helpers/firebase-auth.js";
+import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
 
 const UID = "uid-tenant-1";
 const MCP_TOKEN = "test-mcp-credential";
@@ -148,21 +149,20 @@ test("dashboard firebase: exchange binds a tenant cookie session; bearer and pas
 });
 
 test("dashboard login page offers Google sign-in wired to the Firebase exchange, password form intact", { timeout: 60_000 }, async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-login-sso-"));
-  const daemon = new Daemon({ dataDir, tenantId: "test-tenant" });
-  daemon.start();
-  let dash: RunningDashboard | null = null;
+  const h = await makeTestHarness({
+    dataDirPrefix: "cac-dash-login-sso-",
+    tenantId: "test-tenant",
+    mcpToken: MCP_TOKEN,
+  });
   try {
-    dash = await startDashboard(daemon, {
-      passwordHash: await hashPassword(PASSWORD),
-      wakeToken: WAKE_TOKEN,
-      port: 0,
-      firebaseVerifier: makeTestVerifier(),
-      mcp: { server: new McpServer(daemon), token: MCP_TOKEN },
-    });
-    const base = `http://127.0.0.1:${dash.port}`;
-    const res = await fetch(base + "/login");
+    const res = await fetch(h.base + "/login");
     assert.equal(res.status, 200);
+    // The login page carries a CSP that pins scripts to the Firebase
+    // SDK directory on Google's CDN plus the hash of its own inline
+    // sign-in module.
+    const csp = res.headers.get("content-security-policy") ?? "";
+    assert.match(csp, /script-src https:\/\/www\.gstatic\.com\/firebasejs\/[\d.]+\/ 'sha256-[A-Za-z0-9+/=]+'/);
+    assert.match(csp, /frame-ancestors 'none'/);
     const html = await res.text();
     // Google sign-in: button, Firebase web SDK from Google's CDN, the
     // project config, and the exchange call that binds the session.
@@ -173,13 +173,15 @@ test("dashboard login page offers Google sign-in wired to the Firebase exchange,
     assert.match(html, /signInWithPopup/);
     assert.match(html, /"projectId":"enclave-497101"/);
     assert.match(html, /fetch\("\/api\/auth\/firebase"/);
+    // The Firebase session is memory-only and signed out once the ID
+    // token is in hand; the dashboard cookie is the durable session.
+    assert.match(html, /inMemoryPersistence/);
+    assert.match(html, /signOut/);
     // The password fallback stays on the same page.
     assert.match(html, /<form method="post" action="\/login"/);
     assert.match(html, /name="password"/);
   } finally {
-    if (dash) await dash.close();
-    await daemon.shutdown();
-    rmSync(dataDir, { recursive: true, force: true });
+    await cleanupTestHarness(h);
   }
 });
 

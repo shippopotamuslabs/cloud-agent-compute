@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DASHBOARD_CSS, THEME_CSS } from "./dashboard-styles.js";
-import { FIREBASE_WEB_CONFIG } from "./firebase-web-config.js";
+import { FIREBASE_WEB_CONFIG, type FirebaseWebConfig } from "./firebase-web-config.js";
 
 function escapeHtml(s: string): string {
   return s
@@ -32,15 +32,91 @@ export function getDashboardBundle(): DashboardBundle {
   return cachedBundle;
 }
 
-export function buildLoginPage(error?: string): string {
-  // Google sign-in runs in the browser with the Firebase web SDK loaded
-  // from Google's CDN (the repo keeps zero runtime dependencies, so the
-  // SDK stays a browser-side module import, never an npm package). The
-  // popup returns an ID token; the page exchanges it at
-  // POST /api/auth/firebase, which sets the same session cookie the
-  // password form sets, bound to the principal the verified claims
-  // produce (tenant, or dashboard operator with the admin claim).
-  const firebaseConfigJson = JSON.stringify(FIREBASE_WEB_CONFIG).replaceAll("<", "\\u003c");
+// Pinned Firebase web SDK release for the login page. The SDK loads
+// from Google's CDN as browser modules (the repo keeps zero runtime
+// dependencies, so the SDK is never an npm package); the version and
+// base URL live here once and every import in the sign-in script
+// derives from them.
+export const FIREBASE_SDK_VERSION = "11.3.1";
+export const FIREBASE_SDK_BASE_URL = `https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}`;
+
+function serializeFirebaseWebConfig(config: FirebaseWebConfig): string {
+  return JSON.stringify(config).replaceAll("<", "\\u003c");
+}
+
+// The browser half of Google sign-in. The SDK modules load with
+// dynamic import() inside the click handler, so a CDN failure lands
+// in the same try/catch as every other failure and surfaces in the
+// error box instead of leaving a dead button. The app initializes
+// exactly once per page (a cached promise, reset on failure) and the
+// auth instance persists in memory only; the page signs the Firebase
+// session out as soon as the ID token is in hand, so the durable
+// credential is the dashboard cookie session the exchange sets, and
+// signing out of the dashboard ends the whole session.
+export function buildGoogleSignInScript(config: FirebaseWebConfig): string {
+  const firebaseConfigJson = serializeFirebaseWebConfig(config);
+  return (
+    `const button = document.getElementById("google-signin");` +
+    `const errorBox = document.getElementById("google-signin-error");` +
+    `const firebaseConfig = ${firebaseConfigJson};` +
+    `let authReady = null;` +
+    `function loadAuth() {` +
+    `  if (!authReady) {` +
+    `    authReady = (async () => {` +
+    `      const appModule = await import("${FIREBASE_SDK_BASE_URL}/firebase-app.js");` +
+    `      const authModule = await import("${FIREBASE_SDK_BASE_URL}/firebase-auth.js");` +
+    `      const app = appModule.getApps().length > 0 ? appModule.getApp() : appModule.initializeApp(firebaseConfig);` +
+    `      const auth = authModule.getAuth(app);` +
+    `      await authModule.setPersistence(auth, authModule.inMemoryPersistence);` +
+    `      return { auth: auth, authModule: authModule };` +
+    `    })();` +
+    `    authReady.catch(() => { authReady = null; });` +
+    `  }` +
+    `  return authReady;` +
+    `}` +
+    `button.addEventListener("click", async () => {` +
+    `  button.disabled = true; errorBox.hidden = true;` +
+    `  try {` +
+    `    const loaded = await loadAuth();` +
+    `    const credential = await loaded.authModule.signInWithPopup(loaded.auth, new loaded.authModule.GoogleAuthProvider());` +
+    `    const idToken = await credential.user.getIdToken();` +
+    `    try { await loaded.authModule.signOut(loaded.auth); } catch { }` +
+    `    const res = await fetch("/api/auth/firebase", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idToken: idToken }) });` +
+    `    if (!res.ok) throw new Error("token exchange failed");` +
+    `    window.location.assign("/");` +
+    `  } catch {` +
+    `    errorBox.textContent = "Google sign-in did not finish. Try again, or use the dashboard password.";` +
+    `    errorBox.hidden = false; button.disabled = false;` +
+    `  }` +
+    `});`
+  );
+}
+
+// Content-Security-Policy for the login page. Scripts may come only
+// from the pinned Firebase SDK directory on Google's CDN and from
+// the inline sign-in module itself, pinned by its SHA-256 hash; the
+// page talks only to its own origin and the Firebase Auth endpoints.
+// The password form and the Google button share this page, so the
+// policy is the integrity boundary for both.
+export function loginContentSecurityPolicy(config: FirebaseWebConfig = FIREBASE_WEB_CONFIG): string {
+  const scriptHash = createHash("sha256").update(buildGoogleSignInScript(config)).digest("base64");
+  return (
+    `default-src 'none'; ` +
+    `script-src https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}/ 'sha256-${scriptHash}'; ` +
+    `connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; ` +
+    `style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`
+  );
+}
+
+export function buildLoginPage(opts?: { error?: string; firebaseWebConfig?: FirebaseWebConfig }): string {
+  // Google sign-in runs in the browser with the Firebase web SDK (see
+  // buildGoogleSignInScript). The popup returns an ID token; the page
+  // exchanges it at POST /api/auth/firebase, which sets the same
+  // session cookie the password form sets, bound to the principal the
+  // verified claims produce (tenant, or dashboard operator with the
+  // admin claim).
+  const config = opts?.firebaseWebConfig ?? FIREBASE_WEB_CONFIG;
+  const error = opts?.error;
   return (
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width, initial-scale=1">` +
@@ -57,26 +133,7 @@ export function buildLoginPage(error?: string): string {
     `<input type="password" name="password" autocomplete="current-password" required></label>` +
     `<button type="submit" class="btn-primary">Log in</button>` +
     `</form></div></main>` +
-    `<script type="module">` +
-    `import { initializeApp } from "https://www.gstatic.com/firebasejs/11.3.1/firebase-app.js";` +
-    `import { getAuth, GoogleAuthProvider, signInWithPopup } from "https://www.gstatic.com/firebasejs/11.3.1/firebase-auth.js";` +
-    `const button = document.getElementById("google-signin");` +
-    `const errorBox = document.getElementById("google-signin-error");` +
-    `button.addEventListener("click", async () => {` +
-    `  button.disabled = true; errorBox.hidden = true;` +
-    `  try {` +
-    `    const auth = getAuth(initializeApp(${firebaseConfigJson}));` +
-    `    const credential = await signInWithPopup(auth, new GoogleAuthProvider());` +
-    `    const idToken = await credential.user.getIdToken();` +
-    `    const res = await fetch("/api/auth/firebase", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idToken }) });` +
-    `    if (!res.ok) throw new Error("token exchange failed");` +
-    `    window.location.assign("/");` +
-    `  } catch {` +
-    `    errorBox.textContent = "Google sign-in did not finish. Try again, or use the dashboard password.";` +
-    `    errorBox.hidden = false; button.disabled = false;` +
-    `  }` +
-    `});` +
-    `</script></body></html>`
+    `<script type="module">${buildGoogleSignInScript(config)}</script></body></html>`
   );
 }
 
