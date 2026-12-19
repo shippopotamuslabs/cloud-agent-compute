@@ -21,6 +21,7 @@ import {
   makeTokenWithClaims,
   testJwk,
 } from "./helpers/firebase-auth.js";
+import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
 
 const UID = "uid-tenant-1";
 const MCP_TOKEN = "test-mcp-credential";
@@ -144,6 +145,46 @@ test("dashboard firebase: exchange binds a tenant cookie session; bearer and pas
     if (dash) await dash.close();
     await daemon.shutdown();
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("dashboard login page offers Google sign-in wired to the Firebase exchange, password form intact", { timeout: 60_000 }, async () => {
+  const h = await makeTestHarness({
+    dataDirPrefix: "cac-dash-login-sso-",
+    tenantId: "test-tenant",
+    mcpToken: MCP_TOKEN,
+  });
+  try {
+    const res = await fetch(h.base + "/login");
+    assert.equal(res.status, 200);
+    // The login page carries a CSP that pins scripts to this origin
+    // plus the hash of its own inline sign-in module; no third-party
+    // script origin appears anywhere in the policy.
+    const csp = res.headers.get("content-security-policy") ?? "";
+    assert.match(csp, /script-src 'self' 'sha256-[A-Za-z0-9+/=]+'/);
+    assert.doesNotMatch(csp, /gstatic/);
+    assert.match(csp, /frame-ancestors 'none'/);
+    const html = await res.text();
+    // Google sign-in: button, Firebase web SDK served from this
+    // origin, the project config, and the exchange call that binds
+    // the session.
+    assert.match(html, /id="google-signin"/);
+    assert.match(html, /Sign in with Google/);
+    assert.match(html, /\/assets\/firebase\/firebase-app\.js/);
+    assert.match(html, /\/assets\/firebase\/firebase-auth\.js/);
+    assert.doesNotMatch(html, /gstatic\.com/);
+    assert.match(html, /signInWithPopup/);
+    assert.match(html, /"projectId":"enclave-497101"/);
+    assert.match(html, /fetch\("\/api\/auth\/firebase"/);
+    // The Firebase session is memory-only and signed out once the ID
+    // token is in hand; the dashboard cookie is the durable session.
+    assert.match(html, /inMemoryPersistence/);
+    assert.match(html, /signOut/);
+    // The password fallback stays on the same page.
+    assert.match(html, /<form method="post" action="\/login"/);
+    assert.match(html, /name="password"/);
+  } finally {
+    await cleanupTestHarness(h);
   }
 });
 
