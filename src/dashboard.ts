@@ -87,7 +87,7 @@ import { handleDashboardEnvironments } from "./dashboard-environments.js";
 import { handleDashboardSessions } from "./dashboard-sessions.js";
 import { handleDashboardWake } from "./dashboard-wake.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
-import { buildDashboardPage, buildLoginPage, getDashboardBundle, loginContentSecurityPolicy } from "./dashboard-client.js";
+import { buildDashboardPage, getDashboardBundle, sendLoginPage } from "./dashboard-client.js";
 import { curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
 
@@ -484,12 +484,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           res.end();
           return;
         }
-        res.writeHead(200, {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": "no-store",
-          "content-security-policy": loginContentSecurityPolicy(),
-        });
-        res.end(buildLoginPage());
+        sendLoginPage(res, 200);
         return;
       }
       if (hashMode && path === "/login" && req.method === "POST") {
@@ -523,12 +518,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
         await sleep(throttle.recordFailure(clientKey(req, "login")));
-        res.writeHead(401, {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": "no-store",
-          "content-security-policy": loginContentSecurityPolicy(),
-        });
-        res.end(buildLoginPage({ error: "Wrong password. Try again." }));
+        sendLoginPage(res, 401, { error: "Wrong password. Try again." });
         return;
       }
       if (hashMode && path === "/logout" && req.method === "POST") {

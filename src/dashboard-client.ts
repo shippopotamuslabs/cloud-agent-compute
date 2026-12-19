@@ -4,6 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import type { ServerResponse } from "node:http";
 import { DASHBOARD_CSS, THEME_CSS } from "./dashboard-styles.js";
 
 function escapeHtml(s: string): string {
@@ -48,6 +49,25 @@ export function loginContentSecurityPolicy(): string {
     `connect-src 'self'; ` +
     `style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`
   );
+}
+
+/**
+ * Write the login page response: the one place the login response
+ * headers are set, shared by the login GET, the failed password
+ * POST, and the failed OIDC callback so the three sites cannot drift.
+ */
+export function sendLoginPage(
+  res: ServerResponse,
+  status: number,
+  opts?: { error?: string; setCookie?: string | string[] },
+): void {
+  res.writeHead(status, {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    ...(opts?.setCookie ? { "set-cookie": opts.setCookie } : {}),
+    "content-security-policy": loginContentSecurityPolicy(),
+  });
+  res.end(buildLoginPage({ error: opts?.error }));
 }
 
 export function buildLoginPage(opts?: { error?: string }): string {

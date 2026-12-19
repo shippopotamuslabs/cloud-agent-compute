@@ -19,7 +19,7 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { clientKey, sleep, type AuthThrottle } from "./auth-throttle.js";
-import { buildLoginPage, loginContentSecurityPolicy } from "./dashboard-client.js";
+import { sendLoginPage } from "./dashboard-client.js";
 import { GoogleOidcError, type GoogleOidcFlowLike } from "./google-oidc.js";
 import type { Principal } from "./principal.js";
 
@@ -114,17 +114,10 @@ export async function handleDashboardGoogleOidc(
     await sleep(deps.throttle.recordFailure(clientKey(req, "google-oidc")));
     const reason = err instanceof GoogleOidcError ? err.reason : "exchange-failed";
     process.stderr.write(`[cac] dashboard google sign-in refused (${reason})\n`);
-    res.writeHead(401, {
-      "content-type": "text/html; charset=utf-8",
-      "cache-control": "no-store",
-      "set-cookie": clearTxCookie,
-      "content-security-policy": loginContentSecurityPolicy(),
+    sendLoginPage(res, 401, {
+      error: "Google sign-in did not finish. Try again, or use the dashboard password.",
+      setCookie: clearTxCookie,
     });
-    res.end(
-      buildLoginPage({
-        error: "Google sign-in did not finish. Try again, or use the dashboard password.",
-      }),
-    );
     return true;
   }
 }

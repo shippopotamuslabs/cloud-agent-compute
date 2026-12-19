@@ -22,7 +22,7 @@ import { CloudflareQueuesBroker } from "./cf-broker.js";
 import { formatRedactedConfig, loadConfig, type CacConfig } from "./config.js";
 import { FirebaseIdTokenVerifier } from "./firebase-auth.js";
 import { FirebaseIdpExchanger, GoogleOidcFlow } from "./google-oidc.js";
-import { FIREBASE_WEB_CONFIG } from "./firebase-web-config.js";
+import { FIREBASE_WEB_API_KEY } from "./firebase-web-config.js";
 import { assertionKeyringFromConfig } from "./tenant-assertion.js";
 import { EntitlementGate, HttpEntitlementClient } from "./entitlement.js";
 import { SecretManagerClient, type SecretManagerLike } from "./secret-manager.js";
@@ -82,7 +82,7 @@ const googleOidc =
         redirectUri: cfg.googleOidc.redirectUri,
         firebaseVerifier,
         exchanger: new FirebaseIdpExchanger({
-          apiKey: FIREBASE_WEB_CONFIG.apiKey,
+          apiKey: FIREBASE_WEB_API_KEY,
           requestUri: new URL(cfg.googleOidc.redirectUri).origin,
         }),
       })
