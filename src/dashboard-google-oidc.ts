@@ -19,6 +19,7 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { clientKey, sleep, type AuthThrottle } from "./auth-throttle.js";
+import { cookieValue } from "./cookies.js";
 import { sendLoginPage } from "./dashboard-client.js";
 import { GoogleOidcError, type GoogleOidcFlowLike } from "./google-oidc.js";
 import type { Principal } from "./principal.js";
@@ -34,16 +35,6 @@ export interface GoogleOidcHandlerDeps {
   bindLoginSession: (principal: Principal) => string;
   /** The session Set-Cookie header value for a session id. */
   sessionCookieHeader: (sid: string) => string;
-}
-
-function readCookie(req: IncomingMessage, name: string): string | null {
-  const cookie = req.headers.cookie;
-  if (!cookie) return null;
-  for (const part of cookie.split(";")) {
-    const [k, ...rest] = part.trim().split("=");
-    if (k === name) return rest.join("=") || null;
-  }
-  return null;
 }
 
 function sendJson(res: ServerResponse, status: number, value: unknown): void {
@@ -99,7 +90,7 @@ export async function handleDashboardGoogleOidc(
     const principal = await deps.flow.complete({
       code: url.searchParams.get("code") ?? undefined,
       state: url.searchParams.get("state") ?? undefined,
-      transactionId: readCookie(req, OIDC_TX_COOKIE_NAME) ?? undefined,
+      transactionId: cookieValue(req, OIDC_TX_COOKIE_NAME) ?? undefined,
     });
     deps.throttle.recordSuccess(clientKey(req, "google-oidc"));
     const sid = deps.bindLoginSession(principal);

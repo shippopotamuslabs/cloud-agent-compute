@@ -88,6 +88,7 @@ import { handleDashboardSessions } from "./dashboard-sessions.js";
 import { handleDashboardWake } from "./dashboard-wake.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, getDashboardBundle, sendLoginPage } from "./dashboard-client.js";
+import { cookieValue } from "./cookies.js";
 import { curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
 
@@ -257,22 +258,6 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
    */
   const loginSessions = new Map<string, DashboardSession>();
 
-  const cookieValue = (req: IncomingMessage, name: string = COOKIE_NAME): string | null => {
-    const cookie = req.headers.cookie;
-    if (!cookie) return null;
-    for (const part of cookie.split(";")) {
-      const [k, ...rest] = part.trim().split("=");
-      if (k === name) {
-        try {
-          return decodeURIComponent(rest.join("="));
-        } catch {
-          return rest.join("=");
-        }
-      }
-    }
-    return null;
-  };
-
   /**
    * Bind a principal to a fresh login session; returns the session
    * id. The one construction site for cookie sessions: password login
@@ -310,7 +295,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     req: IncomingMessage,
     url: URL,
   ): Promise<Principal | null> => {
-    const sid = cookieValue(req);
+    const sid = cookieValue(req, COOKIE_NAME);
     if (sid) {
       const session = loginSessions.get(sid);
       if (session && session.expiresAt > Date.now()) return session.principal;
@@ -351,7 +336,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         // Break-glass: dashboard legacy token (?token=) success.
         return ownerBreakglassPrincipal(daemon.tenantId);
       }
-      const cookie = cookieValue(req);
+      const cookie = cookieValue(req, COOKIE_NAME);
       if (cookie && tokenMatches(cookie, opts.token!)) {
         // Break-glass: dashboard legacy token (cookie) success.
         return ownerBreakglassPrincipal(daemon.tenantId);
@@ -522,7 +507,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         return;
       }
       if (hashMode && path === "/logout" && req.method === "POST") {
-        const sid = cookieValue(req);
+        const sid = cookieValue(req, COOKIE_NAME);
         if (sid) loginSessions.delete(sid);
         res.writeHead(302, {
           "set-cookie": `${COOKIE_NAME}=; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=0`,
