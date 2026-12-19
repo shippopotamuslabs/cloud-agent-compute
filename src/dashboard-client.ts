@@ -3,6 +3,7 @@
 // /assets/dashboard.js behind dashboard authentication.
 
 import { createHash } from "node:crypto";
+import type { ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
 import { DASHBOARD_CSS, THEME_CSS } from "./dashboard-styles.js";
 import { FIREBASE_WEB_CONFIG, type FirebaseWebConfig } from "./firebase-web-config.js";
@@ -160,6 +161,34 @@ export function buildLoginPage(opts?: { error?: string; firebaseWebConfig?: Fire
   );
 }
 
+
+/**
+ * Write the login page response: the one place the content-type,
+ * cache-control, and CSP headers meet the page body, so every
+ * login-rendering route (GET /login, failed POST /login, the OIDC
+ * callback failure) threads its Firebase web config the same way
+ * and a future route cannot drift back to the registered defaults
+ * (ENC-1048). [setCookie] carries a route's extra Set-Cookie header
+ * (the OIDC transaction-cookie clear) alongside the page.
+ */
+export function sendLoginPage(
+  res: ServerResponse,
+  opts?: {
+    status?: number;
+    error?: string;
+    firebaseWebConfig?: FirebaseWebConfig;
+    setCookie?: string | string[];
+  },
+): void {
+  const headers: Record<string, string | string[]> = {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "content-security-policy": loginContentSecurityPolicy(opts?.firebaseWebConfig),
+  };
+  if (opts?.setCookie !== undefined) headers["set-cookie"] = opts.setCookie;
+  res.writeHead(opts?.status ?? 200, headers);
+  res.end(buildLoginPage({ error: opts?.error, firebaseWebConfig: opts?.firebaseWebConfig }));
+}
 export function buildDashboardPage(opts: { hashMode: boolean }): string {
   const bundle = getDashboardBundle();
   const logoutHtml = opts.hashMode

@@ -73,6 +73,16 @@ export function createFirebaseSdkStore(deps?: {
       if (!pending) {
         pending = load(file);
         cache.set(file.name, pending);
+        // A failed load serves nothing for this request only. Evict
+        // the entry once it settles null (or, defensively, rejects)
+        // so the next request retries the upstream fetch instead of
+        // replaying the failure until the daemon restarts.
+        const evictIfCurrent = () => {
+          if (cache.get(file.name) === pending) cache.delete(file.name);
+        };
+        void pending.then((source) => {
+          if (source === null) evictIfCurrent();
+        }, evictIfCurrent);
       }
       return pending;
     },
