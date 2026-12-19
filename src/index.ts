@@ -22,6 +22,7 @@ import { CloudflareQueuesBroker } from "./cf-broker.js";
 import { formatRedactedConfig, loadConfig, type CacConfig } from "./config.js";
 import { FirebaseIdTokenVerifier } from "./firebase-auth.js";
 import { FIREBASE_WEB_CONFIG } from "./firebase-web-config.js";
+import { createFirebaseSdkStore } from "./firebase-sdk.js";
 import { assertionKeyringFromConfig } from "./tenant-assertion.js";
 import { EntitlementGate, HttpEntitlementClient } from "./entitlement.js";
 import { SecretManagerClient, type SecretManagerLike } from "./secret-manager.js";
@@ -180,6 +181,9 @@ if (dashboardPassword || dashboardPasswordHash) {
       projectId: cfg.firebase.projectId,
       authDomain: `${cfg.firebase.projectId}.firebaseapp.com`,
     },
+    // Login-page SDK modules: fetched from the pinned upstream
+    // release and SHA-256 verified before serving (firebase-sdk.ts).
+    firebaseSdk: createFirebaseSdkStore(),
   });
   process.stderr.write(
     `[cac] dashboard: http://${host ?? "127.0.0.1"}:${dashboard.port}/ (${dashboardPasswordHash ? "login form (hashed password)" : "password auth"}, session & environment management)\n`,

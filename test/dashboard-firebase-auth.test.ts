@@ -157,19 +157,22 @@ test("dashboard login page offers Google sign-in wired to the Firebase exchange,
   try {
     const res = await fetch(h.base + "/login");
     assert.equal(res.status, 200);
-    // The login page carries a CSP that pins scripts to the Firebase
-    // SDK directory on Google's CDN plus the hash of its own inline
-    // sign-in module.
+    // The login page carries a CSP that pins scripts to this origin
+    // plus the hash of its own inline sign-in module; no third-party
+    // script origin appears anywhere in the policy.
     const csp = res.headers.get("content-security-policy") ?? "";
-    assert.match(csp, /script-src https:\/\/www\.gstatic\.com\/firebasejs\/[\d.]+\/ 'sha256-[A-Za-z0-9+/=]+'/);
+    assert.match(csp, /script-src 'self' 'sha256-[A-Za-z0-9+/=]+'/);
+    assert.doesNotMatch(csp, /gstatic/);
     assert.match(csp, /frame-ancestors 'none'/);
     const html = await res.text();
-    // Google sign-in: button, Firebase web SDK from Google's CDN, the
-    // project config, and the exchange call that binds the session.
+    // Google sign-in: button, Firebase web SDK served from this
+    // origin, the project config, and the exchange call that binds
+    // the session.
     assert.match(html, /id="google-signin"/);
     assert.match(html, /Sign in with Google/);
-    assert.match(html, /firebasejs\/[\d.]+\/firebase-app\.js/);
-    assert.match(html, /firebasejs\/[\d.]+\/firebase-auth\.js/);
+    assert.match(html, /\/assets\/firebase\/firebase-app\.js/);
+    assert.match(html, /\/assets\/firebase\/firebase-auth\.js/);
+    assert.doesNotMatch(html, /gstatic\.com/);
     assert.match(html, /signInWithPopup/);
     assert.match(html, /"projectId":"enclave-497101"/);
     assert.match(html, /fetch\("\/api\/auth\/firebase"/);

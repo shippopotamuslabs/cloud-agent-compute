@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DASHBOARD_CSS, THEME_CSS } from "./dashboard-styles.js";
 import { FIREBASE_WEB_CONFIG, type FirebaseWebConfig } from "./firebase-web-config.js";
+import { FIREBASE_SDK_ASSET_BASE } from "./firebase-sdk.js";
 
 function escapeHtml(s: string): string {
   return s
@@ -32,22 +33,20 @@ export function getDashboardBundle(): DashboardBundle {
   return cachedBundle;
 }
 
-// Pinned Firebase web SDK release for the login page. The SDK loads
-// from Google's CDN as browser modules (the repo keeps zero runtime
-// dependencies, so the SDK is never an npm package); the version and
-// base URL live here once and every import in the sign-in script
-// derives from them.
-export const FIREBASE_SDK_VERSION = "11.3.1";
-export const FIREBASE_SDK_BASE_URL = `https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}`;
+// The sign-in script imports the Firebase web SDK from the
+// dashboard's own origin (see firebase-sdk.ts for the pinned,
+// hash-verified serving path; the repo keeps zero runtime
+// dependencies, so the SDK is never an npm package). Every import
+// in the script derives from the one asset base.
 
 function serializeFirebaseWebConfig(config: FirebaseWebConfig): string {
   return JSON.stringify(config).replaceAll("<", "\\u003c");
 }
 
 // The browser half of Google sign-in. The SDK modules load with
-// dynamic import() inside the click handler, so a CDN failure lands
-// in the same try/catch as every other failure and surfaces in the
-// error box instead of leaving a dead button. The app initializes
+// dynamic import() inside the click handler, so a failed module
+// load lands in the same try/catch as every other failure and
+// surfaces in the error box instead of leaving a dead button. The app initializes
 // exactly once per page (a cached promise, reset on failure) and the
 // auth instance persists in memory only; the page signs the Firebase
 // session out as soon as the ID token is in hand, so the durable
@@ -63,8 +62,8 @@ export function buildGoogleSignInScript(config: FirebaseWebConfig): string {
     `function loadAuth() {` +
     `  if (!authReady) {` +
     `    authReady = (async () => {` +
-    `      const appModule = await import("${FIREBASE_SDK_BASE_URL}/firebase-app.js");` +
-    `      const authModule = await import("${FIREBASE_SDK_BASE_URL}/firebase-auth.js");` +
+    `      const appModule = await import("${FIREBASE_SDK_ASSET_BASE}/firebase-app.js");` +
+    `      const authModule = await import("${FIREBASE_SDK_ASSET_BASE}/firebase-auth.js");` +
     `      const app = appModule.getApps().length > 0 ? appModule.getApp() : appModule.initializeApp(firebaseConfig);` +
     `      const auth = authModule.getAuth(app);` +
     `      await authModule.setPersistence(auth, authModule.inMemoryPersistence);` +
@@ -93,16 +92,17 @@ export function buildGoogleSignInScript(config: FirebaseWebConfig): string {
 }
 
 // Content-Security-Policy for the login page. Scripts may come only
-// from the pinned Firebase SDK directory on Google's CDN and from
-// the inline sign-in module itself, pinned by its SHA-256 hash; the
-// page talks only to its own origin and the Firebase Auth endpoints.
-// The password form and the Google button share this page, so the
-// policy is the integrity boundary for both.
+// from this origin (the hash-verified Firebase SDK modules and the
+// dashboard's own assets) and from the inline sign-in module itself,
+// pinned by its SHA-256 hash; the page talks only to its own origin
+// and the Firebase Auth endpoints. The password form and the Google
+// button share this page, so the policy is the integrity boundary
+// for both.
 export function loginContentSecurityPolicy(config: FirebaseWebConfig = FIREBASE_WEB_CONFIG): string {
   const scriptHash = createHash("sha256").update(buildGoogleSignInScript(config)).digest("base64");
   return (
     `default-src 'none'; ` +
-    `script-src https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}/ 'sha256-${scriptHash}'; ` +
+    `script-src 'self' 'sha256-${scriptHash}'; ` +
     `connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; ` +
     `style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`
   );
