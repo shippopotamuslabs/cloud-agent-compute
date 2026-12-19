@@ -59,10 +59,11 @@ function verifyAndConsumeState(store: Store, opts: ConfiguredGitHubOAuthOptions,
   let payload: { t?: unknown; n?: unknown; e?: unknown };
   try { payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")); } catch { fail(); }
   const now = (opts.now ?? Date.now)();
-  if (typeof payload!.t !== "string" || payload!.t === "" || typeof payload!.n !== "string" || typeof payload!.e !== "number" || payload!.e <= now) fail();
-  const tenantId = store.consumeGitHubOAuthState(payload!.n as string, new Date(now).toISOString());
-  if (tenantId === null || tenantId !== payload!.t) fail();
-  return tenantId!;
+  const t = payload?.t, n = payload?.n, e = payload?.e;
+  if (typeof t !== "string" || t === "" || typeof n !== "string" || typeof e !== "number" || e <= now) fail();
+  const tenantId = store.consumeGitHubOAuthState(n, new Date(now).toISOString());
+  if (tenantId === null || tenantId !== t) fail();
+  return tenantId;
 }
 
 const tokenKey = (secret: string) => Buffer.from(hkdfSync("sha256", secret, "", "cac-github-oauth-tokens-v1", 32));
@@ -87,7 +88,7 @@ async function postTokenGrant(opts: ConfiguredGitHubOAuthOptions, grant: Record<
   const body = (await res.json()) as Record<string, unknown>, now = (opts.now ?? Date.now)();
   if (typeof body.access_token !== "string" || body.access_token === "" || typeof body.refresh_token !== "string" || typeof body.expires_in !== "number" || !(body.expires_in > 0)) throw new Error("github oauth token exchange returned an unexpected shape");
   const expiry = (secs: unknown) => (typeof secs === "number" && secs > 0 ? new Date(now + secs * 1000).toISOString() : null);
-  return { bundle: { accessToken: body.access_token, refreshToken: body.refresh_token, accessExpiresAt: expiry(body.expires_in)!, refreshExpiresAt: expiry(body.refresh_token_expires_in) }, installationId: body.installation_id };
+  return { bundle: { accessToken: body.access_token, refreshToken: body.refresh_token, accessExpiresAt: new Date(now + (body.expires_in as number) * 1000).toISOString(), refreshExpiresAt: expiry(body.refresh_token_expires_in) }, installationId: body.installation_id };
 }
 
 /** Callback: state verified and consumed before any exchange; every failure throws the one uniform message. */
@@ -101,14 +102,14 @@ export async function handleGitHubOAuthCallback(
   const tenantId = verifyAndConsumeState(store, opts, input.state);
   if (typeof input.code !== "string" || input.code === "") uniform();
   const existing = store.getGitHubInstallation(tenantId);
-  let bundle: GitHubTokenBundle; let responseInstallationId: unknown;
-  try { ({ bundle, installationId: responseInstallationId } = await postTokenGrant(opts, { code: input.code as string })); } catch { return uniform(); }
-  const claimed = normalizeGitHubInstallationIdOrNull(input.installationId), fromResponse = normalizeGitHubInstallationIdOrNull(responseInstallationId);
-  if ((claimed !== null && fromResponse !== null && claimed !== fromResponse) || (claimed ?? fromResponse) === null) uniform();
-  const installationId = (claimed ?? fromResponse)!;
+  const exchanged = await postTokenGrant(opts, { code: input.code as string }).catch(() => null); if (!exchanged) return uniform();
+  const { bundle, installationId: responseInstallationId } = exchanged, claimed = normalizeGitHubInstallationIdOrNull(input.installationId), fromResponse = normalizeGitHubInstallationIdOrNull(responseInstallationId);
+  const installationId = claimed ?? fromResponse;
+  if (claimed !== null && fromResponse !== null && claimed !== fromResponse) uniform();
+  if (installationId === null) uniform();
   // The exchanged user token must itself be authorized for this installation.
   try {
-    const res = await (opts.fetchFn ?? fetch)(`${(opts.apiUrl ?? "https://api.github.com").replace(/\/$/, "")}/user/installations`, { headers: { authorization: `Bearer ${bundle!.accessToken}`, accept: "application/vnd.github+json" } });
+    const res = await (opts.fetchFn ?? fetch)(`${(opts.apiUrl ?? "https://api.github.com").replace(/\/$/, "")}/user/installations`, { headers: { authorization: `Bearer ${bundle.accessToken}`, accept: "application/vnd.github+json" } });
     if (res.status !== 200) return uniform();
     const list = ((await res.json()) as { installations?: { id?: unknown }[] }).installations ?? [];
     if (!list.some((i) => normalizeGitHubInstallationIdOrNull(i.id) === installationId)) return uniform();
@@ -121,7 +122,7 @@ export async function handleGitHubOAuthCallback(
   const nowIso = new Date((opts.now ?? Date.now)()).toISOString();
   if (!existing && !store.registerGitHubInstallation(tenantId, { installationId: verified.installationId, accountLogin: verified.accountLogin, accountId: verified.accountId, createdAt: nowIso })) return uniform();
   try {
-    await sm.putCiphertext(tenantId, GITHUB_OAUTH_TOKENS_SECRET, GITHUB_OAUTH_TOKENS_SECRET, encryptGitHubOAuthTokens(opts.oauthStateSecret, bundle!));
+    await sm.putCiphertext(tenantId, GITHUB_OAUTH_TOKENS_SECRET, GITHUB_OAUTH_TOKENS_SECRET, encryptGitHubOAuthTokens(opts.oauthStateSecret, bundle));
     store.putGitHubOAuthConnection(tenantId, verified.installationId, verified.accountLogin, "connected", nowIso);
   } catch { if (!existing) store.unregisterGitHubInstallation(tenantId); return uniform(); }
   return { tenantId, login: verified.accountLogin };
@@ -145,11 +146,10 @@ async function getFreshGitHubAccessTokenInner(store: Store, secretManager: Secre
   try { assertConfigured(configured); } catch { reconnect(); }
   const conn = store.getGitHubOAuthConnection(tenantId);
   if (!conn || conn.status !== "connected" || conn.installationId !== store.getGitHubInstallation(tenantId)?.installationId) reconnect();
-  let bundle: GitHubTokenBundle;
-  try { bundle = await loadBundle(sm, configured, tenantId); } catch { return reconnect(); }
-  if (Date.parse(bundle!.accessExpiresAt) - (opts.now ?? Date.now)() > REFRESH_MARGIN_MS) return bundle!.accessToken;
+  const bundle = await loadBundle(sm, configured, tenantId).catch(() => null); if (!bundle) return reconnect();
+  if (Date.parse(bundle.accessExpiresAt) - (opts.now ?? Date.now)() > REFRESH_MARGIN_MS) return bundle.accessToken;
   try {
-    const { bundle: rotated } = await postTokenGrant(configured, { grant_type: "refresh_token", refresh_token: bundle!.refreshToken });
+    const { bundle: rotated } = await postTokenGrant(configured, { grant_type: "refresh_token", refresh_token: bundle.refreshToken });
     await sm.putCiphertext(tenantId, GITHUB_OAUTH_TOKENS_SECRET, GITHUB_OAUTH_TOKENS_SECRET, encryptGitHubOAuthTokens(configured.oauthStateSecret, rotated));
     return rotated.accessToken;
   } catch (err) {

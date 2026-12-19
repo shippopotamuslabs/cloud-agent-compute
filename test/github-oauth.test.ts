@@ -118,5 +118,8 @@ test("taken installation uniform + intact; refresh rotates; refresh failure flip
       assert.ok(out.includes("connect_url") && out.includes("github.com/login/oauth/authorize?client_id="), out);
       assert.ok(!out.includes("gho_access") && !out.includes("gho_refresh") && !out.includes("test-client-secret"), "MCP payload carries no token material");
     }
+    const origPut = sm.putCiphertext.bind(sm); sm.putCiphertext = async () => { throw new Error("vault unavailable"); };
+    res = await callback(h, `code=code-666&state=${encodeURIComponent(await connectState(h, h.asB))}`); assert.equal(res.status, 400); await res.text(); sm.putCiphertext = origPut;
+    assert.equal(d.store.getGitHubInstallation("tenant-b"), null, "vault write failure rolls back the new registration"); assert.equal(d.store.getGitHubOAuthConnection("tenant-b"), null);
   } finally { await cleanupTestHarness(h); }
 });
