@@ -73,6 +73,7 @@ import {
   type FirebaseIdTokenVerifierLike,
 } from "./firebase-auth.js";
 import { isOwnerBreakglass, isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
+import { GoogleOidcError, type GoogleOidcFlowLike } from "./google-oidc.js";
 import {
   createTenantAssertionVerifier,
   type AssertionKeyring,
@@ -150,6 +151,16 @@ export interface DashboardOptions {
    */
   firebaseVerifier?: FirebaseIdTokenVerifierLike;
   /**
+   * Server-side Google sign-in flow (ENC-1045). When set, the two
+   * unauthenticated OIDC routes answer: GET /auth/google/start begins
+   * a transaction and redirects to Google, GET /auth/google/callback
+   * completes it and binds the resulting principal to a cookie
+   * session, the same session the Firebase exchange binds. When
+   * omitted, both routes 404 and the login page's Google link (PR 2
+   * of ENC-1045) leads nowhere until the flow is configured.
+   */
+  googleOidc?: GoogleOidcFlowLike;
+  /**
    * Firebase web app config rendered into the login page for Google
    * sign-in. index.ts builds it from the server configuration so its
    * projectId matches the verifier's project; when omitted, the login
@@ -189,6 +200,8 @@ export interface RunningDashboard {
 }
 
 const COOKIE_NAME = "cac_token";
+const OIDC_TX_COOKIE_NAME = "cac_oidc_tx";
+const OIDC_TX_TTL_MS = 10 * 60 * 1000;
 const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 
 function tokenMatches(provided: string | null, expected: string): boolean {
@@ -274,6 +287,19 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return rest.join("=");
         }
       }
+    }
+    return null;
+  };
+
+  // Transient OIDC transaction cookie (ENC-1045): carries only the
+  // transaction id that binds a callback to the browser that began
+  // the flow. Scoped to the flow's path and short-lived by design.
+  const oidcTransactionCookie = (req: IncomingMessage): string | null => {
+    const cookie = req.headers.cookie;
+    if (!cookie) return null;
+    for (const part of cookie.split(";")) {
+      const [k, ...rest] = part.trim().split("=");
+      if (k === OIDC_TX_COOKIE_NAME) return rest.join("=") || null;
     }
     return null;
   };
@@ -552,6 +578,73 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         });
         res.end();
         return;
+      }
+
+      // ---- Google sign-in, server-side OIDC (ENC-1045): the start
+      // route mints a transaction and redirects to Google; the
+      // callback completes it and binds the flow-built principal
+      // (tenant, or the dashboard operator principal on the admin
+      // claim) to the same cookie session the password form and the
+      // Firebase exchange bind. Unauthenticated like the login page.
+      // Failures render the login page with the one generic sign-in
+      // error; the flow's reason never reaches the page. ----
+      if (hashMode && path === "/auth/google/start" && req.method === "GET") {
+        if (!opts.googleOidc) {
+          sendJson(res, 404, { error: "not found" });
+          return;
+        }
+        const begun = opts.googleOidc.begin();
+        res.writeHead(302, {
+          "cache-control": "no-store",
+          "set-cookie": `${OIDC_TX_COOKIE_NAME}=${begun.transactionId}; HttpOnly; Secure; Path=/auth/google; SameSite=Lax; Max-Age=${OIDC_TX_TTL_MS / 1000}`,
+          location: begun.location,
+        });
+        res.end();
+        return;
+      }
+      if (hashMode && path === "/auth/google/callback" && req.method === "GET") {
+        if (!opts.googleOidc) {
+          sendJson(res, 404, { error: "not found" });
+          return;
+        }
+        const clearTxCookie = `${OIDC_TX_COOKIE_NAME}=; HttpOnly; Secure; Path=/auth/google; SameSite=Lax; Max-Age=0`;
+        try {
+          const principal = await opts.googleOidc.complete({
+            code: url.searchParams.get("code") ?? undefined,
+            state: url.searchParams.get("state") ?? undefined,
+            transactionId: oidcTransactionCookie(req) ?? undefined,
+          });
+          throttle.recordSuccess(clientKey(req, "google-oidc"));
+          const sid = randomBytes(32).toString("hex");
+          loginSessions.set(sid, { principal, expiresAt: Date.now() + SESSION_TTL_MS });
+          res.writeHead(302, {
+            "cache-control": "no-store",
+            "set-cookie": [
+              `${COOKIE_NAME}=${sid}; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}`,
+              clearTxCookie,
+            ],
+            location: "/",
+          });
+          res.end();
+          return;
+        } catch (err) {
+          await sleep(throttle.recordFailure(clientKey(req, "google-oidc")));
+          const reason = err instanceof GoogleOidcError ? err.reason : "exchange-failed";
+          process.stderr.write(`[cac] dashboard google sign-in refused (${reason})\n`);
+          res.writeHead(401, {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+            "set-cookie": clearTxCookie,
+            "content-security-policy": loginContentSecurityPolicy(opts.firebaseWebConfig),
+          });
+          res.end(
+            buildLoginPage({
+              error: "Google sign-in did not finish. Try again, or use the dashboard password.",
+              firebaseWebConfig: opts.firebaseWebConfig,
+            }),
+          );
+          return;
+        }
       }
 
       // ---- Firebase exchange (ENC-800): verified ID token -> cookie

@@ -21,6 +21,7 @@ import { startDashboard, type RunningDashboard } from "./dashboard.js";
 import { CloudflareQueuesBroker } from "./cf-broker.js";
 import { formatRedactedConfig, loadConfig, type CacConfig } from "./config.js";
 import { FirebaseIdTokenVerifier } from "./firebase-auth.js";
+import { FirebaseIdpExchanger, GoogleOidcFlow } from "./google-oidc.js";
 import { FIREBASE_WEB_CONFIG } from "./firebase-web-config.js";
 import { createFirebaseSdkStore } from "./firebase-sdk.js";
 import { assertionKeyringFromConfig } from "./tenant-assertion.js";
@@ -69,6 +70,25 @@ const localProviderEnabled = !cfg.noStdio || process.env.CAC_ENABLE_LOCAL_PROVID
 // (tenants stay unentitled until CAC_ENTITLEMENT_URL is set); the owner
 // break-glass paths (stdio, dashboard password, MCP bearer) are unchanged.
 const firebaseVerifier = new FirebaseIdTokenVerifier({ projectId: cfg.firebase.projectId });
+// ENC-1045: server-side Google sign-in. The flow exists only when the
+// OAuth client id and secret both resolve (production carries them in
+// Fly secrets); unconfigured, the OIDC routes 404 and the dashboard
+// keeps the password and Firebase exchange paths. The IdP exchanger
+// uses the registered web app's API key, a public identifier.
+const googleOidc =
+  cfg.googleOidc.clientId && cfg.googleOidc.clientSecret
+    ? new GoogleOidcFlow({
+        clientId: cfg.googleOidc.clientId,
+        clientSecret: cfg.googleOidc.clientSecret,
+        redirectUri: cfg.googleOidc.redirectUri,
+        firebaseVerifier,
+        exchanger: new FirebaseIdpExchanger({
+          apiKey: FIREBASE_WEB_CONFIG.apiKey,
+          requestUri: new URL(cfg.googleOidc.redirectUri).origin,
+        }),
+      })
+    : undefined;
+process.stderr.write(`[cac] dashboard google sign-in: ${googleOidc ? "server-side OIDC configured" : "unconfigured"}\n`);
 const entitlementGate = new EntitlementGate({
   client: cfg.entitlement.url
     ? new HttpEntitlementClient(cfg.entitlement.url, {
@@ -173,6 +193,7 @@ if (dashboardPassword || dashboardPasswordHash) {
     brokerLabel,
     version: packageVersion,
     firebaseVerifier,
+    googleOidc,
     // The login page's Firebase web config names the same project the
     // verifier checks (cfg.firebase.projectId is the single source);
     // apiKey and appId stay with the registered web app.
