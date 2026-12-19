@@ -2,16 +2,13 @@
 // in project enclave-497101). These values are public identifiers that
 // ship in every Firebase web client; they are not secrets (AGENTS.md
 // secret rules cover credentials, and Firebase documents the web config
-// as safe to embed). The dashboard uses them to run Google sign-in in
-// the browser and exchange the resulting ID token at
-// POST /api/auth/firebase.
+// as safe to embed).
 //
-// This constant is the default. At startup index.ts overrides
-// projectId and authDomain from the server configuration
-// (CAC_FIREBASE_PROJECT_ID / cfg.firebase.projectId), the same value
-// the token verifier is built from, so the browser and the verifier
-// always name the same project. apiKey and appId stay with the
-// registered web app recorded here.
+// Since ENC-1045 the dashboard runs Google sign-in server-side, so no
+// browser code consumes this config any more. The record stays because
+// the OIDC flow's Identity Toolkit exchange (google-oidc.ts) runs
+// under the registered web app's apiKey, and the remaining fields keep
+// the one canonical record of that web app.
 
 export interface FirebaseWebConfig {
   apiKey: string;

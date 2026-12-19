@@ -87,8 +87,6 @@ import { handleDashboardSessions } from "./dashboard-sessions.js";
 import { handleDashboardWake } from "./dashboard-wake.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, buildLoginPage, getDashboardBundle, loginContentSecurityPolicy } from "./dashboard-client.js";
-import type { FirebaseWebConfig } from "./firebase-web-config.js";
-import { FIREBASE_SDK_ASSET_BASE, type FirebaseSdkStore } from "./firebase-sdk.js";
 import { curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
 
@@ -156,25 +154,10 @@ export interface DashboardOptions {
    * a transaction and redirects to Google, GET /auth/google/callback
    * completes it and binds the resulting principal to a cookie
    * session, the same session the Firebase exchange binds. When
-   * omitted, both routes 404 and the login page's Google link (PR 2
-   * of ENC-1045) leads nowhere until the flow is configured.
+   * omitted, both routes 404 and Google sign-in stays unavailable
+   * until the flow is configured.
    */
   googleOidc?: GoogleOidcFlowLike;
-  /**
-   * Firebase web app config rendered into the login page for Google
-   * sign-in. index.ts builds it from the server configuration so its
-   * projectId matches the verifier's project; when omitted, the login
-   * page uses the registered web app defaults.
-   */
-  firebaseWebConfig?: FirebaseWebConfig;
-  /**
-   * Pinned, hash-verified Firebase SDK modules served from this
-   * origin for the login page (see firebase-sdk.ts). When set, the
-   * two SDK files are reachable unauthenticated under
-   * FIREBASE_SDK_ASSET_BASE, like the login page itself; when
-   * omitted, those paths 404 and Google sign-in stays unavailable.
-   */
-  firebaseSdk?: FirebaseSdkStore;
 }
 
 interface DashboardSession {
@@ -501,29 +484,9 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         res.writeHead(200, {
           "content-type": "text/html; charset=utf-8",
           "cache-control": "no-store",
-          "content-security-policy": loginContentSecurityPolicy(opts.firebaseWebConfig),
+          "content-security-policy": loginContentSecurityPolicy(),
         });
-        res.end(buildLoginPage({ firebaseWebConfig: opts.firebaseWebConfig }));
-        return;
-      }
-      // ---- Firebase SDK modules for the login page: pinned upstream
-      // bytes, SHA-256 verified by the store before serving, from this
-      // origin only. Unauthenticated like the login page; the modules
-      // are public client code and carry no deployment data. ----
-      if (hashMode && path.startsWith(`${FIREBASE_SDK_ASSET_BASE}/`) && req.method === "GET") {
-        const source = opts.firebaseSdk
-          ? await opts.firebaseSdk.getModule(path.slice(FIREBASE_SDK_ASSET_BASE.length + 1))
-          : null;
-        if (source === null) {
-          res.writeHead(404, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
-          res.end("not found");
-          return;
-        }
-        res.writeHead(200, {
-          "content-type": "text/javascript; charset=utf-8",
-          "cache-control": "public, max-age=86400",
-        });
-        res.end(source);
+        res.end(buildLoginPage());
         return;
       }
       if (hashMode && path === "/login" && req.method === "POST") {
@@ -564,9 +527,9 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         res.writeHead(401, {
           "content-type": "text/html; charset=utf-8",
           "cache-control": "no-store",
-          "content-security-policy": loginContentSecurityPolicy(opts.firebaseWebConfig),
+          "content-security-policy": loginContentSecurityPolicy(),
         });
-        res.end(buildLoginPage({ error: "Wrong password. Try again.", firebaseWebConfig: opts.firebaseWebConfig }));
+        res.end(buildLoginPage({ error: "Wrong password. Try again." }));
         return;
       }
       if (hashMode && path === "/logout" && req.method === "POST") {
@@ -635,12 +598,11 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             "content-type": "text/html; charset=utf-8",
             "cache-control": "no-store",
             "set-cookie": clearTxCookie,
-            "content-security-policy": loginContentSecurityPolicy(opts.firebaseWebConfig),
+            "content-security-policy": loginContentSecurityPolicy(),
           });
           res.end(
             buildLoginPage({
               error: "Google sign-in did not finish. Try again, or use the dashboard password.",
-              firebaseWebConfig: opts.firebaseWebConfig,
             }),
           );
           return;

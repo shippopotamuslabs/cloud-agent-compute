@@ -23,7 +23,6 @@ import {
 } from "./helpers/firebase-auth.js";
 import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
 import { loginContentSecurityPolicy } from "../src/dashboard-client.js";
-import { FIREBASE_WEB_CONFIG } from "../src/firebase-web-config.js";
 
 const UID = "uid-tenant-1";
 const MCP_TOKEN = "test-mcp-credential";
@@ -150,7 +149,7 @@ test("dashboard firebase: exchange binds a tenant cookie session; bearer and pas
   }
 });
 
-test("dashboard login page offers Google sign-in wired to the Firebase exchange, password form intact", { timeout: 60_000 }, async () => {
+test("dashboard login page offers Google sign-in as a plain OIDC link, password form intact", { timeout: 60_000 }, async () => {
   const h = await makeTestHarness({
     dataDirPrefix: "cac-dash-login-sso-",
     tenantId: "test-tenant",
@@ -159,39 +158,28 @@ test("dashboard login page offers Google sign-in wired to the Firebase exchange,
   try {
     const res = await fetch(h.base + "/login");
     assert.equal(res.status, 200);
-    // The login page carries a CSP that pins SDK scripts to this
-    // origin plus the hash of its own inline sign-in module. Two
-    // allowances are deliberate and pinned here so they cannot drift
-    // silently: script-src names https://apis.google.com because
-    // firebase-auth injects the gapi loader from that origin at
-    // runtime (without it sign-in dies instantly; live bug, Dec 18
-    // 2026, ENC-1044), and frame-src names the app authDomain
-    // because firebase-auth embeds its /__/auth/iframe from there.
-    // No wildcard and no gstatic origin appear anywhere: the SDK
-    // itself stays same-origin and hash-verified.
+    // The login page CSP (ENC-1045) is pinned exactly: the page runs
+    // no script of its own, talks only to its own origin, and names
+    // no third-party origin anywhere. The two allowances the
+    // Firebase popup flow needed (script-src https://apis.google.com
+    // for the gapi loader, frame-src for the auth iframe, PR #78
+    // under ENC-1044) are gone; this pin keeps them from drifting
+    // back silently.
     const csp = res.headers.get("content-security-policy") ?? "";
-    assert.match(csp, /script-src 'self' https:\/\/apis\.google\.com 'sha256-[A-Za-z0-9+/=]+'/);
-    assert.match(csp, /frame-src https:\/\/enclave-497101\.firebaseapp\.com;/);
-    assert.match(csp, /connect-src 'self' https:\/\/identitytoolkit\.googleapis\.com https:\/\/securetoken\.googleapis\.com/);
-    assert.doesNotMatch(csp, /\*/);
+    assert.equal(csp, loginContentSecurityPolicy());
+    assert.doesNotMatch(csp, /apis\.google\.com/);
+    assert.doesNotMatch(csp, /frame-src/);
     assert.doesNotMatch(csp, /gstatic/);
-    assert.match(csp, /frame-ancestors 'none'/);
+    assert.doesNotMatch(csp, /\*/);
     const html = await res.text();
-    // Google sign-in: button, Firebase web SDK served from this
-    // origin, the project config, and the exchange call that binds
-    // the session.
-    assert.match(html, /id="google-signin"/);
-    assert.match(html, /Sign in with Google/);
-    assert.match(html, /\/assets\/firebase\/firebase-app\.js/);
-    assert.match(html, /\/assets\/firebase\/firebase-auth\.js/);
-    assert.doesNotMatch(html, /gstatic\.com/);
-    assert.match(html, /signInWithPopup/);
-    assert.match(html, /"projectId":"enclave-497101"/);
-    assert.match(html, /fetch\("\/api\/auth\/firebase"/);
-    // The Firebase session is memory-only and signed out once the ID
-    // token is in hand; the dashboard cookie is the durable session.
-    assert.match(html, /inMemoryPersistence/);
-    assert.match(html, /signOut/);
+    // Google sign-in: a plain link into the daemon's server-side
+    // OIDC flow. No Firebase SDK, no Google script, no inline script
+    // of any kind on the page.
+    assert.match(html, /<a class="btn-google" id="google-signin" href="\/auth\/google\/start">Sign in with Google<\/a>/);
+    assert.doesNotMatch(html, /<script/);
+    assert.doesNotMatch(html, /firebase/);
+    assert.doesNotMatch(html, /signInWithPopup/);
+    assert.doesNotMatch(html, /googleapis/);
     // The password fallback stays on the same page.
     assert.match(html, /<form method="post" action="\/login"/);
     assert.match(html, /name="password"/);
@@ -200,24 +188,12 @@ test("dashboard login page offers Google sign-in wired to the Firebase exchange,
   }
 });
 
-test("login CSP omits frame-src when authDomain is not a plain hostname", () => {
-  // authDomain is interpolated into a header value; a value carrying
-  // directive separators must never reach the header. The policy
-  // omits frame-src instead, which refuses the auth iframe and
-  // leaves the password login working.
-  const hostile = loginContentSecurityPolicy({
-    ...FIREBASE_WEB_CONFIG,
-    authDomain: "evil.example; script-src *",
-  });
-  assert.doesNotMatch(hostile, /frame-src/);
-  assert.doesNotMatch(hostile, /evil/);
-  assert.match(hostile, /script-src 'self' https:\/\/apis\.google\.com/);
-  const newline = loginContentSecurityPolicy({
-    ...FIREBASE_WEB_CONFIG,
-    authDomain: "enclave-497101.firebaseapp.com\r\nx-injected: 1",
-  });
-  assert.doesNotMatch(newline, /frame-src/);
-  assert.doesNotMatch(newline, /x-injected/);
+test("login CSP is the exact pinned policy with no third-party origin", () => {
+  assert.equal(
+    loginContentSecurityPolicy(),
+    "default-src 'none'; script-src 'self'; connect-src 'self'; " +
+      "style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  );
 });
 
 test("dashboard firebase: credential separation holds on wake, mcp, and vault", { timeout: 60_000 }, async () => {
