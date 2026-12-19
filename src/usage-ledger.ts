@@ -2,7 +2,7 @@
 // The ledger lives in Enclave Firebase; CAC keeps no second copy. Wire
 // contract (functions/src/inference/usageLedgerApi.ts, verified on
 // Enclave main): one POST endpoint, JSON body {action, uid, ...},
-// action in reserve|settle|release|getUsage, Authorization: Bearer
+// action in reserve|settle|release|getUsage (the client uses the first three; getUsage stays a server-side read), Authorization: Bearer
 // <Google OIDC ID token> for the pinned caller service account with the
 // function URL as audience. Every failure is fail-closed: callers deny
 // the spend with a plain reason. A 401 (caller/audience config unset on
@@ -33,14 +33,13 @@ export class UsageLedgerError extends Error {
 
 export interface ReserveResult {
   reservationId: string; periodKey: string; reservedMicroUsd: number;
-  expiresAtMillis: number; alreadyReserved: boolean; remainingMicroUsd: number | null;
+  expiresAtMillis: number;
 }
 
 export interface UsageLedgerClient {
   reserve(args: { uid: string; estimatedMicroUsd: number; reservationId: string; holdTtlMs?: number; note?: string }): Promise<ReserveResult>;
   settle(args: { uid: string; reservationId: string; periodKey?: string; outcome: "completed" | "aborted"; actualMicroUsd?: number }): Promise<void>;
   release(args: { uid: string; reservationId: string; periodKey?: string }): Promise<void>;
-  getUsage(args: { uid: string; periodKey?: string }): Promise<{ remainingMicroUsd: number | null }>;
 }
 
 export type TokenProvider = () => Promise<string>;
@@ -119,8 +118,6 @@ export class HttpUsageLedgerClient implements UsageLedgerClient {
     return {
       reservationId: r.reservationId, periodKey: r.periodKey,
       reservedMicroUsd: r.reservedMicroUsd, expiresAtMillis: r.expiresAtMillis,
-      alreadyReserved: r.alreadyReserved === true,
-      remainingMicroUsd: typeof r.remainingMicroUsd === "number" ? r.remainingMicroUsd : null,
     };
   }
   async settle(args: { uid: string; reservationId: string; periodKey?: string; outcome: "completed" | "aborted"; actualMicroUsd?: number }): Promise<void> {
@@ -135,10 +132,6 @@ export class HttpUsageLedgerClient implements UsageLedgerClient {
       action: "release", uid: args.uid, reservationId: args.reservationId,
       ...(args.periodKey ? { periodKey: args.periodKey } : {}),
     });
-  }
-  async getUsage(args: { uid: string; periodKey?: string }): Promise<{ remainingMicroUsd: number | null }> {
-    const r = await this.call({ action: "getUsage", uid: args.uid, ...(args.periodKey ? { periodKey: args.periodKey } : {}) });
-    return { remainingMicroUsd: typeof r.remainingMicroUsd === "number" ? r.remainingMicroUsd : null };
   }
 }
 

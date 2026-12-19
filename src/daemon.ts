@@ -1953,7 +1953,6 @@ export class Daemon {
     const scriptRevision = envState.script_revision;
     const targetVersion = envState.version + 1;
     const verifySessionId = randomUUID();
-    await this.reserveLedger({ key: verifySessionId, principal, provider: envState.provider });
     const verifyNonce = randomUUID().replace(/-/g, "").slice(0, 12);
     const bootstrapFile = makeBootstrapFile(script, verifyNonce);
     const abortController = new AbortController();
@@ -1983,6 +1982,7 @@ export class Daemon {
     }
 
     activePublish.promise = this.runPublishVerification({
+      principal,
       tenantId,
       activePublish,
       name,
@@ -2011,6 +2011,7 @@ export class Daemon {
   }
 
   private async runPublishVerification(args: {
+    principal: Principal;
     tenantId: string;
     activePublish: ActivePublish;
     name: string;
@@ -2027,6 +2028,7 @@ export class Daemon {
     signal: AbortSignal;
   }): Promise<void> {
     const {
+      principal,
       tenantId,
       activePublish,
       name,
@@ -2116,13 +2118,16 @@ export class Daemon {
 
       this.notifySpend({ kind: "verify", tenantId, environment: name, provider: providerName });
       verifyStartedAt = new Date().toISOString();
-      verifySession = await provider.createSession({
+      verifySession = await this.withLedgerReservation({
+        key: verifySessionId, principal, provider: providerName,
+        create: () => provider.createSession({
         tenant_id: tenantId,
         session_id: verifySessionId,
         environment: name,
         project: `${name}-verify`,
         purpose: "verify",
         bootstrapFiles: [bootstrapFile],
+        }),
       });
       activePublish.verifyProviderRef = verifySession.provider_ref;
 

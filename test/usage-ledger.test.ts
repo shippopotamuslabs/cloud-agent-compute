@@ -31,7 +31,6 @@ class FakeLedger implements UsageLedgerClient {
       reservationId: args.reservationId, periodKey: "2026-12",
       reservedMicroUsd: existing ?? args.estimatedMicroUsd,
       expiresAtMillis: this.shortExpiry ? 1000 : Date.now() + 1_200_000,
-      alreadyReserved: existing !== undefined, remainingMicroUsd: 1_000_000,
     };
   }
   async settle(args: { uid: string; reservationId: string; actualMicroUsd?: number }): Promise<void> {
@@ -45,7 +44,6 @@ class FakeLedger implements UsageLedgerClient {
     this.released += this.holds.get(args.reservationId) ?? 0;
     this.holds.delete(args.reservationId);
   }
-  async getUsage(): Promise<{ remainingMicroUsd: number | null }> { return { remainingMicroUsd: 1_000_000 }; }
   track(gateHoldId: string, amount: number): void { this.holds.set(gateHoldId, amount); }
 }
 
@@ -141,7 +139,6 @@ test("wire: reserve posts the contract body and parses the contract reply", asyn
   assert.equal(sent.action, "reserve");
   assert.equal(sent.kind, "compute");
   assert.equal(r.periodKey, "2026-12");
-  assert.equal(r.remainingMicroUsd, 7);
 });
 
 test("fail-closed matrix: 402, 401, 500, network, and malformed all deny", async () => {

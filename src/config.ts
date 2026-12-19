@@ -1102,6 +1102,10 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
       url: cfg.usageLedger.url ?? null,
       callerEmail: cfg.usageLedger.callerEmail ?? null,
       callerPrivateKeyPem: maskSecret(cfg.usageLedger.callerPrivateKeyPem),
+      maxLivePerTenant: cfg.usageLedger.maxLivePerTenant ?? null,
+      maxLifetimeMs: cfg.usageLedger.maxLifetimeMs ?? null,
+      estimatedLifetimeMs: cfg.usageLedger.estimatedLifetimeMs ?? null,
+      timeoutMs: cfg.usageLedger.timeoutMs ?? null,
     },
     metering: {
       version: cfg.metering.version,
