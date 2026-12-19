@@ -91,18 +91,31 @@ export function buildGoogleSignInScript(config: FirebaseWebConfig): string {
   );
 }
 
-// Content-Security-Policy for the login page. Scripts may come only
+// Content-Security-Policy for the login page. SDK code may come only
 // from this origin (the hash-verified Firebase SDK modules and the
 // dashboard's own assets) and from the inline sign-in module itself,
 // pinned by its SHA-256 hash; the page talks only to its own origin
-// and the Firebase Auth endpoints. The password form and the Google
-// button share this page, so the policy is the integrity boundary
-// for both.
+// and the Firebase Auth endpoints. Two allowances exist because the
+// pinned firebase-auth module reaches them at runtime, outside the
+// bytes the SDK store verifies:
+// - script-src names https://apis.google.com because firebase-auth
+//   injects the gapi loader (https://apis.google.com/js/api.js) to
+//   run its iframe machinery before the sign-in popup opens. Without
+//   it the browser refuses the script and sign-in dies instantly
+//   (live bug, Dec 18 2026, ENC-1044). The allowance names that one
+//   origin only; gapi serves its own modules from the same origin.
+// - frame-src names the app's authDomain because firebase-auth
+//   embeds https://<authDomain>/__/auth/iframe through gapi. With no
+//   frame-src the policy fell back to default-src 'none' and
+//   refused the iframe.
+// The password form and the Google button share this page, so the
+// policy is the integrity boundary for both.
 export function loginContentSecurityPolicy(config: FirebaseWebConfig = FIREBASE_WEB_CONFIG): string {
   const scriptHash = createHash("sha256").update(buildGoogleSignInScript(config)).digest("base64");
   return (
     `default-src 'none'; ` +
-    `script-src 'self' 'sha256-${scriptHash}'; ` +
+    `script-src 'self' https://apis.google.com 'sha256-${scriptHash}'; ` +
+    `frame-src https://${config.authDomain}; ` +
     `connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; ` +
     `style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`
   );

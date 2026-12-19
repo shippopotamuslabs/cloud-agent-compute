@@ -157,11 +157,21 @@ test("dashboard login page offers Google sign-in wired to the Firebase exchange,
   try {
     const res = await fetch(h.base + "/login");
     assert.equal(res.status, 200);
-    // The login page carries a CSP that pins scripts to this origin
-    // plus the hash of its own inline sign-in module; no third-party
-    // script origin appears anywhere in the policy.
+    // The login page carries a CSP that pins SDK scripts to this
+    // origin plus the hash of its own inline sign-in module. Two
+    // allowances are deliberate and pinned here so they cannot drift
+    // silently: script-src names https://apis.google.com because
+    // firebase-auth injects the gapi loader from that origin at
+    // runtime (without it sign-in dies instantly; live bug, Dec 18
+    // 2026, ENC-1044), and frame-src names the app authDomain
+    // because firebase-auth embeds its /__/auth/iframe from there.
+    // No wildcard and no gstatic origin appear anywhere: the SDK
+    // itself stays same-origin and hash-verified.
     const csp = res.headers.get("content-security-policy") ?? "";
-    assert.match(csp, /script-src 'self' 'sha256-[A-Za-z0-9+/=]+'/);
+    assert.match(csp, /script-src 'self' https:\/\/apis\.google\.com 'sha256-[A-Za-z0-9+/=]+'/);
+    assert.match(csp, /frame-src https:\/\/enclave-497101\.firebaseapp\.com;/);
+    assert.match(csp, /connect-src 'self' https:\/\/identitytoolkit\.googleapis\.com https:\/\/securetoken\.googleapis\.com/);
+    assert.doesNotMatch(csp, /\*/);
     assert.doesNotMatch(csp, /gstatic/);
     assert.match(csp, /frame-ancestors 'none'/);
     const html = await res.text();
