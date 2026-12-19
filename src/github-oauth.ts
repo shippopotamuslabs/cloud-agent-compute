@@ -3,8 +3,8 @@
 // encrypted in the tenant vault and exist only in memory at pull time.
 // The manual installation route (ENC-808) stays the fallback.
 import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
-import { assertGitHubRegistrationTenant, normalizeGitHubInstallationIdOrNull, type GitHubInstallationOptions } from "./github-installations.js";
-import { isTenantPrincipal, type Principal } from "./principal.js";
+import { assertGitHubRegistrationTenant, isGitHubRegistrationTenant, normalizeGitHubInstallationIdOrNull, type GitHubInstallationOptions } from "./github-installations.js";
+import type { Principal } from "./principal.js";
 import type { SecretManagerLike } from "./secret-manager.js";
 import type { EventStore } from "./store.js";
 import { VaultValidationError, decryptTenantSecret, encryptTenantSecret, verifyGitHubInstallation } from "./vault.js";
@@ -28,12 +28,12 @@ export interface GitHubOAuthOptions extends GitHubInstallationOptions {
 }
 
 /** Options after assertConfigured: every OAuth secret present, typed. */
-export type ConfiguredGitHubOAuthOptions = GitHubOAuthOptions & { oauthClientId: string; oauthClientSecret: string; oauthStateSecret: string };
+export type ConfiguredGitHubOAuthOptions = GitHubOAuthOptions & { oauthClientId: string; oauthClientSecret: string; oauthStateSecret: string; appId: string; privateKeyPem: string };
 export interface GitHubTokenBundle { accessToken: string; refreshToken: string; accessExpiresAt: string; refreshExpiresAt: string | null; }
-type Store = Pick<EventStore, "putGitHubOAuthState" | "consumeGitHubOAuthState" | "getGitHubInstallation" | "isGitHubInstallationTaken" | "registerGitHubInstallation" | "putGitHubOAuthConnection" | "getGitHubOAuthConnection" | "setGitHubOAuthConnectionStatus">;
+type Store = Pick<EventStore, "putGitHubOAuthState" | "consumeGitHubOAuthState" | "getGitHubInstallation" | "isGitHubInstallationTaken" | "registerGitHubInstallation" | "unregisterGitHubInstallation" | "putGitHubOAuthConnection" | "getGitHubOAuthConnection" | "setGitHubOAuthConnectionStatus">;
 
 function assertConfigured(opts: GitHubOAuthOptions): asserts opts is ConfiguredGitHubOAuthOptions {
-  if (!opts.oauthClientId || !opts.oauthClientSecret || !opts.oauthStateSecret) throw new VaultValidationError("github oauth is not configured on the daemon");
+  if (!opts.oauthClientId || !opts.oauthClientSecret || !opts.oauthStateSecret || !opts.appId || !opts.privateKeyPem) throw new VaultValidationError("github oauth is not configured on the daemon");
 }
 const signState = (secret: string, body: string) => createHmac("sha256", secret).update(body, "utf8").digest("base64url");
 
@@ -50,7 +50,7 @@ export function createGitHubConnectUrl(store: Store, opts: GitHubOAuthOptions, p
 
 /** Validate signature, expiry, and single-use consume; returns the bound tenant. Throws uniform. */
 function verifyAndConsumeState(store: Store, opts: ConfiguredGitHubOAuthOptions, state: unknown): string {
-  const fail = (): never => { throw new VaultValidationError(FAIL); };
+  function fail(): never { throw new VaultValidationError(FAIL); }
   if (typeof state !== "string" || state === "") fail();
   const parts = (state as string).split(".");
   if (parts.length !== 2) fail();
@@ -95,9 +95,9 @@ export async function handleGitHubOAuthCallback(
   store: Store, secretManager: SecretManagerLike | undefined, opts: GitHubOAuthOptions,
   input: { code?: unknown; state?: unknown; installationId?: unknown },
 ): Promise<{ tenantId: string; login: string | null }> {
-  const uniform = (): never => { throw new VaultValidationError(FAIL); };
+  function uniform(): never { throw new VaultValidationError(FAIL); }
   assertConfigured(opts);
-  if (!secretManager || !opts.appId || !opts.privateKeyPem) uniform();
+  if (!secretManager) uniform(); const sm = secretManager;
   const tenantId = verifyAndConsumeState(store, opts, input.state);
   if (typeof input.code !== "string" || input.code === "") uniform();
   const existing = store.getGitHubInstallation(tenantId);
@@ -116,43 +116,41 @@ export async function handleGitHubOAuthCallback(
   if (normalizeGitHubInstallationIdOrNull(opts.configInstallationId) === installationId) uniform();
   if (existing ? existing.installationId !== installationId : store.isGitHubInstallationTaken(installationId)) uniform();
   let verified;
-  try { verified = await verifyGitHubInstallation({ appId: opts.appId!, privateKeyPem: opts.privateKeyPem!, apiUrl: opts.apiUrl, fetchFn: opts.fetchFn }, installationId); } catch { return uniform(); }
+  try { verified = await verifyGitHubInstallation({ appId: opts.appId, privateKeyPem: opts.privateKeyPem, apiUrl: opts.apiUrl, fetchFn: opts.fetchFn }, installationId); } catch { return uniform(); }
   if (verified.installationId !== installationId) uniform();
   const nowIso = new Date((opts.now ?? Date.now)()).toISOString();
   if (!existing && !store.registerGitHubInstallation(tenantId, { installationId: verified.installationId, accountLogin: verified.accountLogin, accountId: verified.accountId, createdAt: nowIso })) return uniform();
   try {
-    await secretManager!.putCiphertext(tenantId, GITHUB_OAUTH_TOKENS_SECRET, GITHUB_OAUTH_TOKENS_SECRET, encryptGitHubOAuthTokens(opts.oauthStateSecret, bundle!));
+    await sm.putCiphertext(tenantId, GITHUB_OAUTH_TOKENS_SECRET, GITHUB_OAUTH_TOKENS_SECRET, encryptGitHubOAuthTokens(opts.oauthStateSecret, bundle!));
     store.putGitHubOAuthConnection(tenantId, verified.installationId, verified.accountLogin, "connected", nowIso);
-  } catch { return uniform(); }
+  } catch { if (!existing) store.unregisterGitHubInstallation(tenantId); return uniform(); }
   return { tenantId, login: verified.accountLogin };
 }
 
 async function loadBundle(secretManager: SecretManagerLike, opts: ConfiguredGitHubOAuthOptions, tenantId: string): Promise<GitHubTokenBundle> {
   const stored = await secretManager.getCiphertext(tenantId, GITHUB_OAUTH_TOKENS_SECRET);
-  if (!stored) throw new GitHubReconnectError("github sign-in required");
-  return decryptGitHubOAuthTokens(opts.oauthStateSecret, stored.bytes);
+  if (!stored) throw new GitHubReconnectError("github sign-in required"); return decryptGitHubOAuthTokens(opts.oauthStateSecret, stored.bytes);
 }
 const refreshInflight = new Map<string, Promise<string>>();
 /** A fresh user access token for a tenant; refreshes (and persists rotation) when near expiry. Single-flight per tenant. */
 export function getFreshGitHubAccessToken(store: Store, secretManager: SecretManagerLike | undefined, opts: GitHubOAuthOptions, tenantId: string): Promise<string> {
-  const hit = refreshInflight.get(tenantId);
-  if (hit) return hit;
+  const hit = refreshInflight.get(tenantId); if (hit) return hit;
   const promise = getFreshGitHubAccessTokenInner(store, secretManager, opts, tenantId).finally(() => refreshInflight.delete(tenantId));
   refreshInflight.set(tenantId, promise);
   return promise;
 }
 async function getFreshGitHubAccessTokenInner(store: Store, secretManager: SecretManagerLike | undefined, opts: GitHubOAuthOptions, tenantId: string): Promise<string> {
-  const reconnect = (): never => { throw new GitHubReconnectError("github sign-in required"); };
-  if (!secretManager) reconnect();
-  assertConfigured(opts);
+  function reconnect(): never { throw new GitHubReconnectError("github sign-in required"); }
+  if (!secretManager) reconnect(); const sm = secretManager, configured = opts;
+  try { assertConfigured(configured); } catch { reconnect(); }
   const conn = store.getGitHubOAuthConnection(tenantId);
-  if (!conn || conn.status !== "connected") reconnect();
+  if (!conn || conn.status !== "connected" || conn.installationId !== store.getGitHubInstallation(tenantId)?.installationId) reconnect();
   let bundle: GitHubTokenBundle;
-  try { bundle = await loadBundle(secretManager!, opts, tenantId); } catch { return reconnect(); }
+  try { bundle = await loadBundle(sm, configured, tenantId); } catch { return reconnect(); }
   if (Date.parse(bundle!.accessExpiresAt) - (opts.now ?? Date.now)() > REFRESH_MARGIN_MS) return bundle!.accessToken;
   try {
-    const { bundle: rotated } = await postTokenGrant(opts, { grant_type: "refresh_token", refresh_token: bundle!.refreshToken });
-    await secretManager!.putCiphertext(tenantId, GITHUB_OAUTH_TOKENS_SECRET, GITHUB_OAUTH_TOKENS_SECRET, encryptGitHubOAuthTokens(opts.oauthStateSecret, rotated));
+    const { bundle: rotated } = await postTokenGrant(configured, { grant_type: "refresh_token", refresh_token: bundle!.refreshToken });
+    await sm.putCiphertext(tenantId, GITHUB_OAUTH_TOKENS_SECRET, GITHUB_OAUTH_TOKENS_SECRET, encryptGitHubOAuthTokens(configured.oauthStateSecret, rotated));
     return rotated.accessToken;
   } catch (err) {
     // Only a definitive rejection (HTTP 4xx) disconnects; transient failures keep the bundle usable later.
@@ -162,7 +160,7 @@ async function getFreshGitHubAccessTokenInner(store: Store, secretManager: Secre
 }
 /** MCP gate: fresh connect URL when the tenant must (re)connect, else null. Manual-only keeps ENC-808 fallback; operator never intercepted. */
 export async function githubConnectUrlIfRequired(store: Store, secretManager: SecretManagerLike | undefined, opts: GitHubOAuthOptions, principal: Principal): Promise<string | null> {
-  if (!isTenantPrincipal(principal) || principal.tenantId === opts.operatorTenantId) return null;
+  if (!isGitHubRegistrationTenant(principal, opts.operatorTenantId)) return null;
   const tenantId = principal.tenantId, conn = store.getGitHubOAuthConnection(tenantId);
   if (!conn && store.getGitHubInstallation(tenantId)) return null;
   if (conn?.status === "connected") {

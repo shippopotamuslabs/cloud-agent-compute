@@ -45,8 +45,12 @@ export interface GitHubInstallationOptions {
 
 const UNIFORM_FAILURE = "github app installation could not be verified";
 
+/** The one tenant-only predicate for GitHub registration/connect surfaces. */
+export function isGitHubRegistrationTenant(principal: Principal, operatorTenantId: string): boolean {
+  return isTenantPrincipal(principal) && principal.tenantId !== operatorTenantId;
+}
 export function assertGitHubRegistrationTenant(principal: Principal, operatorTenantId: string): string {
-  if (!isTenantPrincipal(principal) || principal.tenantId === operatorTenantId) {
+  if (!isGitHubRegistrationTenant(principal, operatorTenantId)) {
     throw new VaultValidationError("github installation registration is tenant-only");
   }
   return principal.tenantId;

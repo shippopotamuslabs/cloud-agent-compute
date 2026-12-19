@@ -55,7 +55,7 @@ import {
 } from "./github-installations.js";
 import {
   createGitHubConnectUrl,
-  getFreshGitHubAccessToken,
+  getFreshGitHubAccessToken, encryptGitHubOAuthTokens,
   githubConnectUrlIfRequired,
   handleGitHubOAuthCallback,
   DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN,
@@ -3103,9 +3103,10 @@ export class Daemon {
   /** Remove the caller's registration. True only when a row was removed. */
   unregisterGitHubInstallation(principal: Principal): boolean {
     const removed = unregisterGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal);
-    // ENC-1023: unregister also disconnects OAuth sign-in so stale
-    // tokens can never pass the connect gate for a later registration.
+    // ENC-1023: unregister disconnects OAuth sign-in and overwrites the token ciphertext.
     if (removed) this.store.setGitHubOAuthConnectionStatus(principal.tenantId, "disconnected", new Date().toISOString());
+    const oauthSecret = this.githubOAuthOpts().oauthStateSecret;
+    if (removed && this.secretManager && oauthSecret) void this.secretManager.putCiphertext(principal.tenantId, GITHUB_OAUTH_TOKENS_SECRET, GITHUB_OAUTH_TOKENS_SECRET, encryptGitHubOAuthTokens(oauthSecret, { accessToken: "", refreshToken: "", accessExpiresAt: new Date(0).toISOString(), refreshExpiresAt: null })).catch(() => undefined);
     return removed;
   }
 
