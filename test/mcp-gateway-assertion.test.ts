@@ -20,7 +20,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHmac, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
@@ -44,11 +44,16 @@ import {
   type EntitlementClient,
   type EntitlementResult,
 } from "../src/entitlement.js";
+import {
+  TEST_ASSERTION_SECRET,
+  TEST_ASSERTION_SECRET_PREVIOUS,
+  craftAssertion,
+} from "./helpers/tenant-assertion.js";
 
 const DASH = "test-dashboard-password";
 const MCP = "test-mcp-credential";
-const CURRENT_SECRET = "test-assertion-secret-current";
-const PREVIOUS_SECRET = "test-assertion-secret-previous";
+const CURRENT_SECRET = TEST_ASSERTION_SECRET;
+const PREVIOUS_SECRET = TEST_ASSERTION_SECRET_PREVIOUS;
 const KEYRING: AssertionKeyring = {
   current: { kid: "k1", secret: CURRENT_SECRET },
   previous: { kid: "k0", secret: PREVIOUS_SECRET },
@@ -57,41 +62,6 @@ const KEYRING: AssertionKeyring = {
 function fakeGate(answer: EntitlementResult): EntitlementGate {
   const client: EntitlementClient = { check: async () => answer };
   return new EntitlementGate({ client });
-}
-
-function base64UrlEncode(data: string | Buffer): string {
-  const buffer = typeof data === "string" ? Buffer.from(data, "utf8") : data;
-  return buffer.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-/** Crafts an assertion token the way the gateway's signer does (test fixtures only). */
-function craftAssertion(opts: {
-  kid?: string;
-  secret?: string;
-  sub: string;
-  aud?: string;
-  iat?: number;
-  exp?: number;
-  jti?: string;
-}): string {
-  const now = Date.now();
-  const header = base64UrlEncode(
-    JSON.stringify({ alg: "HS256", typ: "cac-assertion", kid: opts.kid ?? "k1" }),
-  );
-  const payload = base64UrlEncode(
-    JSON.stringify({
-      sub: opts.sub,
-      aud: opts.aud ?? CAC_ASSERTION_AUDIENCE,
-      iat: opts.iat ?? now,
-      exp: opts.exp ?? now + CAC_ASSERTION_TTL_MS,
-      jti: opts.jti ?? randomUUID(),
-    }),
-  );
-  const signingInput = `${header}.${payload}`;
-  const signature = createHmac("sha256", opts.secret ?? CURRENT_SECRET)
-    .update(signingInput, "utf8")
-    .digest();
-  return `${signingInput}.${base64UrlEncode(signature)}`;
 }
 
 interface Rig {

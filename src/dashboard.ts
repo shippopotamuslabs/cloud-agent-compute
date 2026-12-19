@@ -72,7 +72,7 @@ import {
   principalFromFirebaseClaims,
   type FirebaseIdTokenVerifierLike,
 } from "./firebase-auth.js";
-import { isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
+import { isOwnerBreakglass, isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
 import {
   createTenantAssertionVerifier,
   type AssertionKeyring,
@@ -128,6 +128,12 @@ export interface DashboardOptions {
      * When unset, a presented assertion fails closed.
      */
     assertionKeyring?: AssertionKeyring | null;
+    /**
+     * Break-glass retirement (ENC-1044): when true, the MCP transport
+     * refuses the legacy bearer presented with no tenant assertion.
+     * Defaults false (current behavior).
+     */
+    breakglassBearerRetired?: boolean;
   };
   /** Broker label shown on the System page (e.g. "cloudflare-queues" or "local"). */
   brokerLabel?: string;
@@ -158,8 +164,9 @@ export interface RunningDashboard {
    * credential. Null means unauthenticated. This is the same resolution
    * the HTTP gate uses; it exists as a seam so tests (and later
    * per-request tenant threading, ENC-801) can observe the binding.
-   * Note the gate applies one extra rule on top: tenant principals are
-   * refused on the wake routes.
+   * Note the gate applies one extra rule on top: the wake routes are
+   * an allowlist, and every principal short of owner break-glass is
+   * refused there.
    */
   resolvePrincipal(req: IncomingMessage, url?: URL | string): Promise<Principal | null>;
 }
@@ -259,8 +266,10 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
    * 1. Cookie session (password login or Firebase exchange), when fresh.
    * 2. Bearer: when the value is JWT-shaped (three dotted parts) and a
    *    Firebase verifier is configured, Firebase verification is tried
-   *    first; success yields a tenant principal built only from verified
-   *    claims. A JWT-shaped value that fails verification falls through
+   *    first; success yields a principal built only from verified
+   *    claims: the dashboard operator principal when the claims carry
+   *    the admin custom claim (ENC-1044), a tenant principal otherwise.
+   *    A JWT-shaped value that fails verification falls through
    *    to the legacy credential check, so the legacy password-as-bearer
    *    keeps working exactly as before. A non-JWT Bearer never reaches
    *    the verifier.
@@ -285,7 +294,8 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       if (opts.firebaseVerifier && looksLikeJwt(bearer)) {
         try {
           const claims = await opts.firebaseVerifier.verify(bearer);
-          // Tenant principal: constructed only from verified Firebase claims.
+          // Principal constructed only from verified Firebase claims:
+          // operator when the admin claim is set, tenant otherwise.
           return principalFromFirebaseClaims(claims);
         } catch {
           // Fall through to the legacy credential check (step 3). The
@@ -433,6 +443,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         await handleMcpHttpRequest(opts.mcp.server, opts.mcp.token ?? null, req, res, throttle, {
           resolveTokenPrincipal: (presented) => daemon.resolveMcpTokenPrincipal(presented),
           verifyTenantAssertion: assertionVerifier,
+          breakglassBearerRetired: opts.mcp.breakglassBearerRetired ?? false,
         });
         return;
       }
@@ -498,8 +509,10 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         return;
       }
 
-      // ---- Firebase exchange (ENC-800): verified ID token -> tenant-bound
-      // cookie session. Unauthenticated like the login form; throttled like
+      // ---- Firebase exchange (ENC-800): verified ID token -> cookie
+      // session bound to the claims-built principal (tenant, or the
+      // dashboard operator principal when the admin claim is set,
+      // ENC-1044). Unauthenticated like the login form; throttled like
       // other auth failures. This route exists only when a verifier is
       // configured. Failures carry the verifier reason only, never token
       // material. Data routes below run under the resolved principal's
@@ -516,7 +529,10 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         }
         try {
           const claims = await opts.firebaseVerifier.verify(idToken);
-          // Tenant principal: constructed only from verified Firebase claims.
+          // Principal constructed only from verified Firebase claims:
+          // operator when the admin claim is set (ENC-1044), tenant
+          // otherwise. The session cookie binds that principal, so an
+          // admin-claim sign-in carries operator access for the session.
           const principal = principalFromFirebaseClaims(claims);
           throttle.recordSuccess(clientKey(req, "firebase-auth"));
           const sid = randomBytes(32).toString("hex");
@@ -594,14 +610,16 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       }
 
       // ---- auth: every other route, no exceptions ----
-      // The wake routes keep their own credential domain: a tenant
-      // principal (Firebase Bearer or Firebase cookie session) never
-      // passes here. The wake token itself, and legacy dashboard
-      // credentials (break-glass principals), keep today's behavior.
+      // The wake routes keep their own credential domain, gated as an
+      // allowlist: the wake token itself, or a legacy dashboard
+      // credential (owner break-glass principal), passes. Every other
+      // principal kind is refused here, tenant and dashboard operator
+      // alike, so a Firebase sign-in (Bearer or cookie session, admin
+      // claim or not) never unlocks the wake feed.
       const requestPrincipal = wakeAuthed ? null : await resolvePrincipal(req, url);
-      const tenantOnWakeRoute =
-        isWakeRoute && requestPrincipal?.kind === "tenant";
-      if (!wakeAuthed && (tenantOnWakeRoute || requestPrincipal === null)) {
+      const nonBreakglassOnWakeRoute =
+        isWakeRoute && requestPrincipal !== null && !isOwnerBreakglass(requestPrincipal);
+      if (!wakeAuthed && (nonBreakglassOnWakeRoute || requestPrincipal === null)) {
         // Diagnostic (kept deliberately): never log credential values, only
         // the shape of what was PRESENTED — which channels carried something
         // and how long it was. The expected credential's shape is never

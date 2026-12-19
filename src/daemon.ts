@@ -88,7 +88,7 @@ import {
   type PublishAttribution,
   type RateCard,
 } from "./metering.js";
-import { isOperatorPrincipal, isTenantPrincipal, type Principal } from "./principal.js";
+import { isDashboardOperator, isOwnerBreakglass, isTenantPrincipal, type Principal } from "./principal.js";
 import {
   CURATED_ENVIRONMENTS,
   isCuratedEnvironmentSlug,
@@ -622,7 +622,10 @@ export class Daemon {
    * consults the override list, the definitive-only cache, and the
    * client exactly like a spend check, and mutates nothing beyond the
    * cache entries a definitive answer already records. Break-glass
-   * principals report "operator" and bypass the gate by design.
+   * principals report "operator" and bypass the gate by design. The
+   * Firebase dashboard operator kind reports kind "operator" with its
+   * own tenant entitlement verdict: the admin claim grants the
+   * operator surfaces, and the spend gate still applies to it.
    */
   async getAccount(principal: Principal): Promise<{
     tenantId: string;
@@ -630,11 +633,19 @@ export class Daemon {
     entitlement: EntitlementStatus;
     managementApiVersion: typeof MANAGEMENT_API_VERSION;
   }> {
-    if (isOperatorPrincipal(principal)) {
+    if (isOwnerBreakglass(principal)) {
       return {
         tenantId: principal.tenantId,
         kind: "operator",
         entitlement: "operator",
+        managementApiVersion: MANAGEMENT_API_VERSION,
+      };
+    }
+    if (isDashboardOperator(principal)) {
+      return {
+        tenantId: principal.tenantId,
+        kind: "operator",
+        entitlement: await this.entitlementGate.status(principal),
         managementApiVersion: MANAGEMENT_API_VERSION,
       };
     }
@@ -865,7 +876,7 @@ export class Daemon {
    * dashboard route additionally 404s tenant principals before calling.
    */
   getStorageStats(principal: Principal): StorageStats & { dataDirFreeBytes: number | null } {
-    if (!isOperatorPrincipal(principal)) {
+    if (!isDashboardOperator(principal)) {
       throw new Error("storage stats are operator-only");
     }
     let dataDirFreeBytes: number | null = null;
@@ -2377,13 +2388,16 @@ export class Daemon {
   }
 
   /**
-   * Vault-name catalog for one principal (ENC-807). Operator principals
-   * (and a tenant principal acting on the operator tenant) read the
-   * env-sourced catalog. Other tenants read their Secret Manager names
-   * through a 60s per-tenant cache; unconfigured reads empty.
+   * Vault-name catalog for one principal (ENC-807). Break-glass
+   * principals (and a tenant principal acting on the operator tenant)
+   * read the env-sourced catalog. Other tenants read their Secret
+   * Manager names through a 60s per-tenant cache; unconfigured reads
+   * empty. The Firebase dashboard operator kind reads its own tenant
+   * catalog here, like a tenant: env-sourced names stay break-glass
+   * only.
    */
   async listVaultSecretNamesFor(principal: Principal): Promise<string[]> {
-    if (isOperatorPrincipal(principal) || principal.tenantId === this.tenantId) {
+    if (isOwnerBreakglass(principal) || principal.tenantId === this.tenantId) {
       return this.listVaultSecretNames();
     }
     const smNames = this.secretManager ? await this.refreshVaultCatalog(principal.tenantId) : [];
@@ -2392,7 +2406,7 @@ export class Daemon {
 
   /** Synchronous catalog read for env payloads: serve the cache, refresh in the background. */
   private vaultSecretNamesFor(principal: Principal): string[] {
-    if (isOperatorPrincipal(principal) || principal.tenantId === this.tenantId) {
+    if (isOwnerBreakglass(principal) || principal.tenantId === this.tenantId) {
       return this.listVaultSecretNames();
     }
     let smNames: string[] = [];
@@ -2555,12 +2569,12 @@ export class Daemon {
       );
     }
     if (bound) {
-      // Operator principals, and a tenant principal on the operator
+      // Break-glass principals, and a tenant principal on the operator
       // tenant, keep env-sourced semantics verbatim (ENC-807). Other
       // tenants bind only names present in their own Secret Manager
       // catalog, so a binding can never reference operator values or
       // another tenant's ciphertext.
-      const envSourced = isOperatorPrincipal(principal) || tenantId === this.tenantId;
+      const envSourced = isOwnerBreakglass(principal) || tenantId === this.tenantId;
       if (envSourced) {
         const value = this.vaultEnv[secretName];
         if (typeof value !== "string" || value === "") {
