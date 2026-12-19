@@ -19,7 +19,7 @@
 // Nothing in this module logs. Callers must uphold the same rule: secret
 // values and vault tokens never appear in logs, events, or error text.
 
-import { createDecipheriv, createHash, createSign, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createSign, randomBytes } from "node:crypto";
 import { constants } from "node:crypto";
 
 export const VAULT_PREFIX = "CAC_VAULT_";
@@ -311,6 +311,15 @@ export async function verifyGitHubInstallation(
  */
 export function vaultSecretAad(alias: string): Buffer {
   return Buffer.from(`ApiKeyManager|api_key_value|${alias}`, "utf8");
+}
+
+/** Encrypt one secret in the tenant-vault format: iv(12) || ciphertext || tag(16), AAD-bound alias. */
+export function encryptTenantSecret(dek: Buffer, plaintext: string, alias: string): Buffer {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", dek, iv);
+  cipher.setAAD(vaultSecretAad(alias));
+  const ct = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  return Buffer.concat([iv, ct, cipher.getAuthTag()]);
 }
 
 /**

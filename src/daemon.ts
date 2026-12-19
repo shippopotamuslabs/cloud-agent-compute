@@ -58,6 +58,7 @@ import {
   getFreshGitHubAccessToken,
   githubConnectUrlIfRequired,
   handleGitHubOAuthCallback,
+  DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN,
   GITHUB_OAUTH_TOKENS_SECRET,
   type GitHubOAuthOptions,
 } from "./github-oauth.js";
@@ -3101,15 +3102,18 @@ export class Daemon {
 
   /** Remove the caller's registration. True only when a row was removed. */
   unregisterGitHubInstallation(principal: Principal): boolean {
-    return unregisterGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal);
+    const removed = unregisterGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal);
+    // ENC-1023: unregister also disconnects OAuth sign-in so stale
+    // tokens can never pass the connect gate for a later registration.
+    if (removed) this.store.setGitHubOAuthConnectionStatus(principal.tenantId, "disconnected", new Date().toISOString());
+    return removed;
   }
 
   private githubOAuthOpts(): GitHubOAuthOptions {
     const g = this.githubOpts;
     return {
-      operatorTenantId: this.tenantId, configInstallationId: g.installationId, appId: g.appId, apiUrl: g.apiUrl, fetchFn: g.fetchFn,
-      privateKeyPem: this.vaultEnv[GITHUB_APP_KEY_SECRET], oauthClientId: g.oauthClientId, oauthClientSecret: g.oauthClientSecret,
-      oauthStateSecret: g.oauthStateSecret, oauthCallbackOrigin: g.oauthCallbackOrigin ?? "https://cac.enclave-app.com",
+      ...this.githubInstallationOpts(), oauthClientId: g.oauthClientId, oauthClientSecret: g.oauthClientSecret,
+      oauthStateSecret: g.oauthStateSecret, oauthCallbackOrigin: g.oauthCallbackOrigin ?? DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN,
       authorizeUrl: g.oauthAuthorizeUrl, tokenUrl: g.oauthTokenUrl,
     };
   }

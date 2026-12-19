@@ -45,7 +45,7 @@ export interface McpTokenSummary {
 export interface GitHubOAuthConnectionRecord {
   installationId: string | null;
   login: string | null;
-  status: string;
+  status: "connected" | "disconnected";
   updatedAt: string;
 }
 
@@ -890,16 +890,16 @@ export class EventStore {
     return Number(res.changes) === 1 ? row.tenant_id : null;
   }
 
-  putGitHubOAuthConnection(tenantId: string, installationId: string | null, login: string | null, status: string, updatedAt: string): void {
+  putGitHubOAuthConnection(tenantId: string, installationId: string | null, login: string | null, status: "connected" | "disconnected", updatedAt: string): void {
     this.db.prepare(`INSERT INTO github_oauth_connections (tenant_id, installation_id, login, status, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant_id) DO UPDATE SET installation_id = excluded.installation_id, login = excluded.login, status = excluded.status, updated_at = excluded.updated_at`).run(tenantId, installationId, login, status, updatedAt);
   }
 
   getGitHubOAuthConnection(tenantId: string): GitHubOAuthConnectionRecord | null {
-    const row = this.db.prepare(`SELECT installation_id, login, status, updated_at FROM github_oauth_connections WHERE tenant_id = ?`).get(tenantId) as { installation_id: string | null; login: string | null; status: string; updated_at: string } | undefined;
+    const row = this.db.prepare(`SELECT installation_id, login, status, updated_at FROM github_oauth_connections WHERE tenant_id = ?`).get(tenantId) as { installation_id: string | null; login: string | null; status: "connected" | "disconnected"; updated_at: string } | undefined;
     return row ? { installationId: row.installation_id, login: row.login, status: row.status, updatedAt: row.updated_at } : null;
   }
 
-  setGitHubOAuthConnectionStatus(tenantId: string, status: string, updatedAt: string): void {
+  setGitHubOAuthConnectionStatus(tenantId: string, status: "connected" | "disconnected", updatedAt: string): void {
     this.db.prepare(`UPDATE github_oauth_connections SET status = ?, updated_at = ? WHERE tenant_id = ?`).run(status, updatedAt, tenantId);
   }
 

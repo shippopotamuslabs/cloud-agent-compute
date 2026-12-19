@@ -13,6 +13,7 @@ import {
 } from "./metering.js";
 import { resolveEnvWithDeprecation } from "./env.js";
 import type { StorageBudgetOptions } from "./store.js";
+import { DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN } from "./github-oauth.js";
 
 export interface CacConfigFile {
   dataDir?: string;
@@ -929,7 +930,7 @@ export function loadConfig(opts?: {
       oauthClientId: nonEmpty(env.CAC_GITHUB_OAUTH_CLIENT_ID) ?? file.github?.oauthClientId,
       oauthClientSecret: nonEmpty(env.CAC_GITHUB_OAUTH_CLIENT_SECRET) ?? file.github?.oauthClientSecret,
       oauthStateSecret: nonEmpty(env.CAC_GITHUB_OAUTH_STATE_SECRET) ?? file.github?.oauthStateSecret,
-      oauthCallbackOrigin: (nonEmpty(env.CAC_GITHUB_OAUTH_CALLBACK_ORIGIN) ?? file.github?.oauthCallbackOrigin ?? "https://cac.enclave-app.com").replace(/\/$/, ""),
+      oauthCallbackOrigin: nonEmpty(env.CAC_GITHUB_OAUTH_CALLBACK_ORIGIN) ?? file.github?.oauthCallbackOrigin ?? DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN,
       apiUrl: (nonEmpty(env.CAC_GITHUB_API_URL) ?? file.github?.apiUrl ?? "https://api.github.com").replace(/\/$/, ""),
       environmentRepos: envReposOverride ?? file.github?.environmentRepos ?? {},
     },

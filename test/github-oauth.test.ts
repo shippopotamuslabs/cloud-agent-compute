@@ -22,6 +22,7 @@ async function makeHarness() {
   const api = fakeGitHubApi([]);
   const fetchFn = (async (url: unknown, init?: RequestInit) => {
     const u = String(url);
+    if (u.includes("/user/installations")) return new Response(JSON.stringify({ installations: [{ id: 555 }, { id: 666 }, { id: 987 }] }), { status: 200 });
     if (!u.includes("/login/oauth/access_token")) return api(u, init);
     const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
     exchanges += 1;
@@ -103,6 +104,13 @@ test("taken installation uniform + intact; refresh rotates; refresh failure flip
     await sm.putCiphertext("tenant-a", GITHUB_OAUTH_TOKENS_SECRET, GITHUB_OAUTH_TOKENS_SECRET, encryptGitHubOAuthTokens(STATE_SECRET, { ...expired, refreshToken: "gho_refresh_rotated" }));
     await assert.rejects(() => d.getFreshGitHubAccessToken("tenant-a"), /github sign-in required/);
     assert.equal(d.store.getGitHubOAuthConnection("tenant-a")?.status, "disconnected");
+
+    // Same-tenant reconnect reuses the existing installation row.
+    res = await callback(h, `code=code-555&state=${encodeURIComponent(await connectState(h, h.asA))}`);
+    assert.equal(res.status, 200); await res.text();
+    assert.equal(d.store.getGitHubOAuthConnection("tenant-a")?.status, "connected");
+    assert.equal(d.unregisterGitHubInstallation(a), true);
+    assert.equal(d.store.getGitHubOAuthConnection("tenant-a")?.status, "disconnected", "unregister disconnects OAuth sign-in");
 
     const mcp = new McpServer(d);
     for (const principal of [a, tenantPrincipal("tenant-b")]) {
