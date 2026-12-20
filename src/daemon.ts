@@ -104,8 +104,8 @@ import {
   type PublishAttribution,
   type RateCard,
 } from "./metering.js";
-import { UsageLedgerGate } from "./usage-ledger.js";
-import { isDashboardOperator, isOwnerBreakglass, isTenantPrincipal, type Principal } from "./principal.js";
+import { UsageLedgerError, UsageLedgerGate } from "./usage-ledger.js";
+import { isDashboardOperator, isOwnerBreakglass, isTenantPrincipal, tenantPrincipal, type Principal } from "./principal.js";
 import {
   CURATED_ENVIRONMENTS,
   isCuratedEnvironmentSlug,
@@ -219,9 +219,9 @@ export interface DaemonOptions {
   entitlementGate?: EntitlementGate;
   /**
    * ENC-811 seam: notified immediately before provider spend at setup VM
-   * create, publish-verify VM create, and session create. ENC-811 will
-   * reserve against the shared spend pool here; no reservation logic
-   * lives here now. A throwing observer never changes behavior.
+   * create, publish-verify VM create, and session create. Reservation
+   * itself lives in withLedgerReservation. A throwing observer never
+   * changes behavior.
    */
   spendObserver?: SpendObserver;
   /**
@@ -233,9 +233,9 @@ export interface DaemonOptions {
   /**
    * ENC-811: shared-pool ledger gate. When set, session create, setup
    * create, and publish verification reserve before provider spend and
-   * deny on any ledger failure (fail closed). When absent, no ledger
-   * calls happen (operator-only and test setups keep prior behavior);
-   * production wiring sets it from CAC_USAGE_LEDGER_URL (ENC-1040).
+   * deny on any ledger failure (fail closed). When absent, tenant and
+   * dashboard-operator spend deny (fail closed); owner break-glass
+   * still proceeds because that path funds compute personally.
    */
   usageLedgerGate?: UsageLedgerGate;
   /**
@@ -577,7 +577,7 @@ export class Daemon {
     }
     if (
       !this.spriteReaperTimer &&
-      (this.spriteReconciler.armedProvider() || this.spriteReconciler.zombieEnabled) &&
+      (this.spriteReconciler.armedProvider() || this.spriteReconciler.zombieEnabled || this.usageLedgerGate) &&
       this.spriteReaperIntervalMs > 0
     ) {
       this.spriteReaperTimer = setInterval(() => {
@@ -970,9 +970,11 @@ export class Daemon {
 
   /** ENC-811: reserve before provider spend. Break-glass principals
    * fund their own compute and skip the pool, matching the entitlement
-   * gate. Any ledger failure throws and denies the create. */
+   * gate. An absent gate denies tenant and operator spend (fail closed).
+   * Any ledger failure throws and denies the create. */
   private async reserveLedger(args: { key: string; principal: Principal; provider: string }): Promise<void> {
-    if (!this.usageLedgerGate || isOwnerBreakglass(args.principal)) return;
+    if (isOwnerBreakglass(args.principal)) return;
+    if (!this.usageLedgerGate) throw new UsageLedgerError("unavailable", null);
     const uid = args.principal.uid;
     await this.usageLedgerGate.reserve({ key: args.key, uid, tenantId: args.principal.tenantId, provider: args.provider, card: this.rateCard });
   }
@@ -1005,9 +1007,22 @@ export class Daemon {
     void this.usageLedgerGate.release(key).catch(() => undefined);
   }
 
-  /** ENC-811: lifetime-cap sweep, for the reaper interval and tests. */
+  /** ENC-811: lifetime-cap sweep, for the reaper interval and tests.
+   * Settling a hold without stopping the VM would leave provider spend
+   * running after the pool reservation ended, so each settled key stops
+   * its live session or aborts its publish verification. */
   async sweepUsageLedger(): Promise<{ settled: string[] }> {
-    return this.usageLedgerGate ? this.usageLedgerGate.sweep() : { settled: [] };
+    if (!this.usageLedgerGate) return { settled: [] };
+    const { settled } = await this.usageLedgerGate.sweep();
+    for (const row of settled) {
+      if (this.live.has(row.tenantId, row.key)) {
+        await this.stopSession(row.key, tenantPrincipal(row.tenantId)).catch(() => undefined);
+      }
+      for (const pub of this.publishingEnvs.values()) {
+        if (pub.verifySessionId === row.key) pub.abortController.abort();
+      }
+    }
+    return { settled: settled.map((row) => row.key) };
   }
 
   /**
@@ -1360,6 +1375,7 @@ export class Daemon {
       });
     } catch (err) {
       await provider.destroySession(providerSession).catch(() => undefined);
+      this.releaseLedger(session_id);
       throw err;
     }
     // Vault bootstrap: issue the session's one-time bootstrap token and
@@ -1618,16 +1634,25 @@ export class Daemon {
     };
   }
 
-  agentFor(sessionId: string, principal: Principal): SessionAgent {
-    if (this.usageLedgerGate) {
-      void this.usageLedgerGate.extendOnActivity(sessionId, this.rateCard).catch(() => undefined);
-    }
+  async agentFor(sessionId: string, principal: Principal): Promise<SessionAgent> {
     const live = this.live.get(principal.tenantId, sessionId);
     if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
     if (live.provisioning) {
       throw new Error(
         `session ${sessionId} is still provisioning environment ${live.environment}; wait until status is running`,
       );
+    }
+    if (!isOwnerBreakglass(principal)) {
+      await this.entitlementGate.assertEntitled(principal);
+      if (!this.usageLedgerGate || !this.usageLedgerGate.getHold(sessionId)) {
+        await this.stopSession(sessionId, principal).catch(() => undefined);
+        throw new UsageLedgerError("unavailable", null);
+      }
+      const extension = await this.usageLedgerGate.extendOnActivity(sessionId, this.rateCard);
+      if (extension === "lost" || !this.usageLedgerGate.getHold(sessionId)) {
+        await this.stopSession(sessionId, principal).catch(() => undefined);
+        throw new UsageLedgerError("allowance_exhausted", null);
+      }
     }
     return live.agent;
   }
@@ -1850,6 +1875,11 @@ export class Daemon {
       return { session_id, environment: name, provider: providerName, repo: effectiveRepo };
     } catch (err) {
       this.live.delete(tenantId, session_id);
+      if (this.store.getSessionRecord(tenantId, session_id)) {
+        this.settleSession(tenantId, session_id, new Date().toISOString(), "bootstrap-failure");
+      } else {
+        this.releaseLedger(session_id);
+      }
       await provider.destroySession(providerSession).catch(() => undefined);
       throw err;
     }
@@ -1953,6 +1983,7 @@ export class Daemon {
     script_revision: number;
     script_sha256: string;
   }> {
+    await this.entitlementGate.assertEntitled(principal);
     const tenantId = principal.tenantId;
     const { environment: name } = this.resolvePublishSetupSession(sessionId, principal);
     const envState = this.store.foldEnvironmentState(tenantId, name);

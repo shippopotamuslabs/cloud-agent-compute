@@ -115,8 +115,9 @@ if (telemetry.enabled) {
   process.stderr.write(`[cac] telemetry: OTLP export to ${cfg.telemetry.endpoint} every ${cfg.telemetry.exportIntervalMs}ms\n`);
 }
 // ENC-811: the ledger gate wires only when URL, caller email, and the
-// ledger service-account key all resolve. Partial config stays unwired and
-// ENC-1040 completes the production sign-in configuration.
+// ledger service-account key all resolve. Partial config stays unwired;
+// tenant spend then denies (fail closed) until ENC-1040 completes the
+// production sign-in configuration.
 const ledgerUrl = cfg.usageLedger.url;
 const ledgerCallerEmail = cfg.usageLedger.callerEmail;
 const ledgerCallerKey = cfg.usageLedger.callerPrivateKeyPem;

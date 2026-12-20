@@ -463,7 +463,7 @@ test("boot-time orphan sweep reaps orphaned verification VMs across providers, f
     await mcp1.callTool("env.set_script", { session_id: sCrash.session_id, script: crashScript });
     await mcp1.callTool("env.request_approval", { session_id: sCrash.session_id });
     await daemon1.appendEnvDecision("crashed-env", "approved", { script_revision: 1, script_sha256: crashSha }, ownerBreakglassPrincipal(daemon1.tenantId));
-    const crashAgent = daemon1.agentFor(sCrash.session_id, ownerBreakglassPrincipal(daemon1.tenantId));
+    const crashAgent = await daemon1.agentFor(sCrash.session_id, ownerBreakglassPrincipal(daemon1.tenantId));
     crashAgent.emitEvent("env.publish_started", {
       environment: "crashed-env",
       provider: "local",

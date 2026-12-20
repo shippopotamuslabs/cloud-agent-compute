@@ -34,6 +34,7 @@ import { fakeGitHubApi, type RecordedGitHubCall } from "./helpers/github-fake.js
 import { makeKeypair } from "./helpers/tenant-vault.js";
 import { makeTestHarness, cleanupTestHarness } from "./helpers/dashboard-harness.js";
 import { EntitlementGate, type EntitlementClient } from "../src/entitlement.js";
+import { alwaysOpenLedgerGate } from "./helpers/usage-ledger.js";
 
 const SLUG = "shippopotamuslabs/stratum";
 const TENANT = "tenant-a";
@@ -87,6 +88,7 @@ function makeDaemon(): TestDaemon {
     entitlementGate: new EntitlementGate({
       client: { check: async () => "entitled" } satisfies EntitlementClient,
     }),
+    usageLedgerGate: alwaysOpenLedgerGate(),
     vaultEnv: { [GITHUB_APP_KEY_SECRET]: privatePem },
     github: {
       appId: "123456",
@@ -427,7 +429,7 @@ test("capture failure (git broken before stop) settles cleanly with no diff", { 
     await publishRepoEnv(t, principal, "broken-env");
     const created = await t.daemon.createSession({ environment: "broken-env", project: "alpha", principal });
     await waitFor("session running", () => t.daemon.getState(created.session_id, principal)?.status === "running");
-    const agent = t.daemon.agentFor(created.session_id, principal);
+    const agent = await t.daemon.agentFor(created.session_id, principal);
     await agent.exec("rm -rf .git");
     await agent.write("app.txt", "line1\nchanged\n");
     await t.daemon.flushEvents();
@@ -463,7 +465,7 @@ test("non-repo environment: no clone, no baseline, no diff, no git capture", { t
 
     const created = await t.daemon.createSession({ environment: "plain-env", project: "alpha", principal });
     await waitFor("session running", () => t.daemon.getState(created.session_id, principal)?.status === "running");
-    await t.daemon.agentFor(created.session_id, principal).write("app.txt", "changed\n");
+    await (await t.daemon.agentFor(created.session_id, principal)).write("app.txt", "changed\n");
     await t.daemon.flushEvents();
     await t.daemon.stopSession(created.session_id, principal);
     assert.equal(t.clones.length, 0, "clone never ran for an unbound environment");
@@ -484,7 +486,7 @@ test("reap captures the diff before the destroy attempt (local destroyByRef refu
     const created = await t.daemon.createSession({ environment: "reap-env", project: "alpha", principal });
     sid = created.session_id;
     await waitFor("session running", () => t.daemon.getState(sid, principal)?.status === "running");
-    await t.daemon.agentFor(sid, principal).write("app.txt", "line1\nreaped change\n");
+    await (await t.daemon.agentFor(sid, principal)).write("app.txt", "line1\nreaped change\n");
     await t.daemon.flushEvents();
     await t.daemon.shutdown();
 

@@ -338,7 +338,7 @@ void test("GET working-diff: clean, dirty files, tenant isolation, unknown sessi
     assert.equal(ignoredTenant.status, 200);
     assert.equal(asDiff(ignoredTenant.body).session_id, sidA);
 
-    const agent = h.daemon.agentFor(sidA, principalA);
+    const agent = await h.daemon.agentFor(sidA, principalA);
     await agent.write("app.txt", "line1\nchanged by agent\n");
     await agent.write("added.txt", "fresh file\n");
     await agent.exec("rm gone.txt");

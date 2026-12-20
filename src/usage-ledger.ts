@@ -242,14 +242,14 @@ export class UsageLedgerGate {
    * hold TTL, release the old hold first (freeing its allowance), then
    * take a fresh one. A failed release keeps the old hold tracked; a
    * failed re-reserve drops the local hold, because the server hold is
-   * already released, and the sweeper has nothing left to leak. */
-  async extendOnActivity(key: string, card: RateCard): Promise<boolean> {
+   * already released, and the caller must stop the spend. */
+  async extendOnActivity(key: string, card: RateCard): Promise<"held" | "extended" | "lost"> {
     const hold = this.holds.get(key);
-    if (!hold) return false;
-    if (this.now() < hold.expiresAtMillis - Math.floor(this.holdTtlMs / 4)) return false;
+    if (!hold) return "lost";
+    if (this.now() < hold.expiresAtMillis - Math.floor(this.holdTtlMs / 4)) return "held";
     try {
       await this.opts.client.release({ uid: hold.uid, reservationId: hold.reservationId, periodKey: hold.periodKey });
-    } catch { return false; }
+    } catch { return "held"; }
     try {
       const result = await this.opts.client.reserve({
         uid: hold.uid, estimatedMicroUsd: this.estimateMicroUsd(hold.provider, card),
@@ -260,10 +260,10 @@ export class UsageLedgerGate {
       hold.estimatedMicroUsd = result.reservedMicroUsd;
       hold.expiresAtMillis = result.expiresAtMillis;
       hold.extensions++;
-      return true;
+      return "extended";
     } catch {
       this.holds.delete(key);
-      return false;
+      return "lost";
     }
   }
 
@@ -296,12 +296,16 @@ export class UsageLedgerGate {
   }
 
   /** Lifetime-cap sweeper: settle holds older than the cap at their
-   * reserved estimate (aborted) and retry any failed final accounting. */
-  async sweep(): Promise<{ settled: string[] }> {
-    const settled: string[] = [];
+   * reserved estimate (aborted) and retry any failed final accounting.
+   * Each settled row carries tenantId so the daemon can stop the VM. */
+  async sweep(): Promise<{ settled: Array<{ key: string; tenantId: string }> }> {
+    const settled: Array<{ key: string; tenantId: string }> = [];
     for (const hold of [...this.holds.values()]) {
       if (this.now() - hold.startedAtMs >= this.maxLifetimeMs) {
-        if (await this.settle(hold.key, hold.estimatedMicroUsd, "aborted")) settled.push(hold.key);
+        const tenantId = hold.tenantId;
+        if (await this.settle(hold.key, hold.estimatedMicroUsd, "aborted")) {
+          settled.push({ key: hold.key, tenantId });
+        }
       }
     }
     return { settled };

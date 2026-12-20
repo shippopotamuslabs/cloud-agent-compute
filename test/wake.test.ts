@@ -61,7 +61,7 @@ test("wake: waiting/note/complete each wake exactly once; ordinary events never 
     await call("session.exec", { session_id: sid, command: "echo working" });
     await call("session.set_todos", { session_id: sid, todos: [{ text: "t", status: "in_progress" }] });
     await call("session.post_message", { session_id: sid, text: "narrating" });
-    const agent = daemon.agentFor(sid, ownerBreakglassPrincipal(daemon.tenantId));
+    const agent = await daemon.agentFor(sid, ownerBreakglassPrincipal(daemon.tenantId));
     agent.emitEvent("session.heartbeat", {});
     await agent.flushEvents();
     await daemon.flushEvents();
@@ -144,7 +144,7 @@ test("wake: session.fail wakes; nonzero background exit wakes once; clean exit d
   try {
     const created = await call("session.create", { environment: "default", project: "wake-fail" });
     const sid: string = created.session_id;
-    const agent = daemon.agentFor(sid, ownerBreakglassPrincipal(daemon.tenantId));
+    const agent = await daemon.agentFor(sid, ownerBreakglassPrincipal(daemon.tenantId));
     const wakes = () => daemon.store.listWakeRecords("test-tenant");
 
     const waitForExit = async (processId: string): Promise<void> => {

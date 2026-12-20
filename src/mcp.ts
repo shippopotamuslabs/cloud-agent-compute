@@ -277,7 +277,7 @@ export class McpServer {
           return textResult(r);
         }
         case "session.exec": {
-          const agent = d.agentFor(sid(), acting);
+          const agent = await d.agentFor(sid(), acting);
           const r = await agent.exec(String(args.command ?? ""), {
             timeout_ms: args.timeout_ms as number | undefined,
             background: args.background as boolean | undefined,
@@ -286,43 +286,43 @@ export class McpServer {
           return textResult(r);
         }
         case "session.read": {
-          const r = await d.agentFor(sid(), acting).read(String(args.path ?? ""));
+          const r = await (await d.agentFor(sid(), acting)).read(String(args.path ?? ""));
           await d.flushEvents();
           return textResult(r);
         }
         case "session.write": {
-          await d.agentFor(sid(), acting).write(String(args.path ?? ""), String(args.content ?? ""));
+          await (await d.agentFor(sid(), acting)).write(String(args.path ?? ""), String(args.content ?? ""));
           await d.flushEvents();
           return textResult({ ok: true, path: args.path });
         }
         case "session.edit": {
-          await d.agentFor(sid(), acting).edit(String(args.path ?? ""), String(args.old_text ?? ""), String(args.new_text ?? ""));
+          await (await d.agentFor(sid(), acting)).edit(String(args.path ?? ""), String(args.old_text ?? ""), String(args.new_text ?? ""));
           await d.flushEvents();
           return textResult({ ok: true, path: args.path });
         }
         case "session.process_list": {
-          const r = await d.agentFor(sid(), acting).processList();
+          const r = await (await d.agentFor(sid(), acting)).processList();
           await d.flushEvents();
           return textResult(r);
         }
         case "session.process_log": {
-          const r = await d.agentFor(sid(), acting).processLog(String(args.process_id ?? ""), args.lines as number | undefined);
+          const r = await (await d.agentFor(sid(), acting)).processLog(String(args.process_id ?? ""), args.lines as number | undefined);
           await d.flushEvents();
           return textResult(r);
         }
         case "session.process_kill": {
-          await d.agentFor(sid(), acting).processKill(String(args.process_id ?? ""));
+          await (await d.agentFor(sid(), acting)).processKill(String(args.process_id ?? ""));
           await d.flushEvents();
           return textResult({ ok: true, process_id: args.process_id });
         }
         case "session.set_todos": {
           const todos = Array.isArray(args.todos) ? args.todos : [];
-          d.agentFor(sid(), acting).setTodos(todos);
+          (await d.agentFor(sid(), acting)).setTodos(todos);
           await d.flushEvents();
           return textResult({ ok: true, count: todos.length });
         }
         case "session.post_message": {
-          d.agentFor(sid(), acting).postMessage(String(args.text ?? ""));
+          (await d.agentFor(sid(), acting)).postMessage(String(args.text ?? ""));
           await d.flushEvents();
           return textResult({ ok: true });
         }

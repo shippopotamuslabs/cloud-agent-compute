@@ -104,7 +104,7 @@ test("env.set_script and env.request_approval reject literal secrets without ech
     // Defense in depth: even if an env.script_updated with a secret somehow existed in the log,
     // env.request_approval rejects it before emitting env.approval_requested.
     const dirtyScript = "#!/bin/bash\necho sk-ant-FakeDefenseInDepth0123456789abcdef\n";
-    const agent = daemon.agentFor(sid, ownerBreakglassPrincipal(daemon.tenantId));
+    const agent = await daemon.agentFor(sid, ownerBreakglassPrincipal(daemon.tenantId));
     agent.emitEvent("env.script_updated", {
       environment: "secret-env",
       script: dirtyScript,

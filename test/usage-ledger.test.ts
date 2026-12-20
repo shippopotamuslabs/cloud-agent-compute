@@ -86,7 +86,7 @@ test("crash path: a failed settle keeps the hold and the sweeper retries it", as
   ledger.failWith = null;
   now += 2000;
   const swept = await gate.sweep();
-  assert.deepEqual(swept.settled, ["s1"]);
+  assert.deepEqual(swept.settled, [{ key: "s1", tenantId: "u1" }]);
   assert.equal(gate.liveCount("u1"), 0);
   assert.equal(ledger.holds.size, 0);
 });
@@ -111,7 +111,7 @@ test("heartbeat: extension swaps an expiring hold for a fresh one", async () => 
   const hold = await gate.reserve({ key: "s1", uid: "u1", tenantId: "u1", provider: "local", card: CARD });
   assert.equal(hold.expiresAtMillis, 1000);
   now = 900;
-  assert.equal(await gate.extendOnActivity("s1", CARD), true);
+  assert.equal(await gate.extendOnActivity("s1", CARD), "extended");
   const after = gate.getHold("s1")!;
   assert.equal(after.extensions, 1);
   assert.match(after.reservationId, /-x1$/);

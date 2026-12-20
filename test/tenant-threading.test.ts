@@ -29,6 +29,7 @@ import {
   type EntitlementResult,
 } from "../src/entitlement.js";
 import { VaultAuthError, hashVaultToken, newVaultToken } from "../src/vault.js";
+import { alwaysOpenLedgerGate } from "./helpers/usage-ledger.js";
 import type { SessionEvent } from "../src/types.js";
 
 const MCP_TOKEN = "test-mcp-credential";
@@ -90,6 +91,7 @@ function makeDaemon(extra: { gate?: EntitlementResult } = {}): { daemon: Daemon;
     dataDir,
     tenantId: OWNER_TENANT,
     entitlementGate: fakeGate(extra.gate ?? "entitled"),
+    usageLedgerGate: alwaysOpenLedgerGate(),
   });
   daemon.start();
   return { daemon, dataDir, owner: ownerBreakglassPrincipal(daemon.tenantId) };
