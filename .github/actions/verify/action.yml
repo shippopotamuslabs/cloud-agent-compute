@@ -1,0 +1,14 @@
+name: Build and test
+description: >-
+  Single-sourced install + build + test step sequence shared by the
+  CI gate, the deploy verify job, and the tag image publish.
+
+runs:
+  using: composite
+  steps:
+    - name: Install dependencies, build, and test
+      shell: bash
+      run: |
+        npm ci
+        npm run build
+        npm test

@@ -101,6 +101,10 @@ step. Runtime code paths keep events append-only.
   `git commit`.
 - One pull request per change, targeting roughly 400–500 lines of
   production code (tests do not count). Slices keep main green.
+- PR titles follow `type(scope): imperative subject (KEY-123)`;
+  squash merges make them commit subjects on main. The prefix list
+  is single-sourced in `.github/prompts/commit-subject-prefix.txt`
+  and enforced by the PR Title workflow.
 - Merge only with required checks green and no outstanding review
   findings; an open finding blocks the merge and is addressed in the
   PR, not deferred to a follow-up ticket.
