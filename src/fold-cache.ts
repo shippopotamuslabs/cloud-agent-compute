@@ -15,6 +15,7 @@ import type {
   TodoItem,
   ToolCallRecord,
 } from "./types.js";
+import { sanitizeStageTimings } from "./bootstrap-stages.js";
 
 /** Bounded fold caches (ENC-812): a miss is always a plain refold. */
 const SESSION_CACHE_CAP = 512;
@@ -109,6 +110,13 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
         if (!stickyOutcome) state.status = next;
         if (next !== "waiting") state.waiting = null;
       }
+      // ENC-1079: the provisioning-complete transition carries the
+      // create-time replay's total and per-stage timings.
+      if (typeof p.bootstrap_duration_ms === "number") {
+        state.bootstrap_duration_ms = p.bootstrap_duration_ms;
+      }
+      const changedStages = sanitizeStageTimings(p.bootstrap_stages);
+      if (changedStages !== null) state.bootstrap_stages = changedStages;
       break;
     }
     case "session.waiting":
@@ -127,11 +135,18 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
       state.waiting = null;
       state.completion = { summary: typeof p.summary === "string" ? p.summary : null, at: ev.ts };
       break;
-    case "session.failed":
+    case "session.failed": {
       state.status = "failed";
       state.waiting = null;
       state.failure = { error: typeof p.error === "string" ? p.error : null, at: ev.ts };
+      // ENC-1079: a bootstrap failure carries the replay's timings too.
+      if (typeof p.duration_ms === "number") {
+        state.bootstrap_duration_ms = p.duration_ms;
+      }
+      const failedStages = sanitizeStageTimings(p.bootstrap_stages);
+      if (failedStages !== null) state.bootstrap_stages = failedStages;
       break;
+    }
     case "session.diff_captured":
       // ENC-1013 settle capture: a malformed payload folds no diff
       // rather than a partial one; the daemon only appends complete

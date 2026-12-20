@@ -60,6 +60,7 @@ export function projectCuratedEnvironment(operatorState: PublishedEnvironmentSna
     published_provider: operatorState.published_provider,
     published_strategy: operatorState.published_strategy,
     published_verification_duration_ms: operatorState.published_verification_duration_ms,
+    published_verification_stages: operatorState.published_verification_stages,
     last_publish_error: null,
     publishing: null,
     script_history: operatorState.script_history
