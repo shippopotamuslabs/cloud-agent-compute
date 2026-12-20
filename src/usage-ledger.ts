@@ -161,6 +161,15 @@ export interface UsageLedgerGateOptions {
   /** Hold TTL sent to the ledger. Default 20min (the server default). */
   holdTtlMs?: number;
   now?: () => number;
+  /** Receives ledger failures the gate reports: orphaned-hold release
+   * failures here, and SpendLedger settle/release failures, which
+   * delegate to this same reporter. The default writes one line to
+   * stderr; the line carries the session key and the error message only. */
+  onError?: (message: string) => void;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /**
@@ -179,12 +188,20 @@ export class UsageLedgerGate {
   private readonly maxLifetimeMs: number;
   private readonly estimatedLifetimeMs: number;
   private readonly holdTtlMs: number;
+  private readonly onError: (message: string) => void;
   constructor(private opts: UsageLedgerGateOptions) {
     this.now = opts.now ?? (() => Date.now());
     this.maxLivePerTenant = opts.maxLivePerTenant ?? LEDGER_DEFAULTS.maxLivePerTenant;
     this.maxLifetimeMs = opts.maxLifetimeMs ?? LEDGER_DEFAULTS.maxLifetimeMs;
     this.estimatedLifetimeMs = opts.estimatedLifetimeMs ?? LEDGER_DEFAULTS.estimatedLifetimeMs;
     this.holdTtlMs = opts.holdTtlMs ?? LEDGER_DEFAULTS.holdTtlMs;
+    this.onError = opts.onError ?? ((msg) => process.stderr.write(`${msg}\n`));
+  }
+
+  /** The gate's one error reporter; SpendLedger delegates here so every
+   * ledger failure reaches the same seam. */
+  reportError(message: string): void {
+    this.onError(message);
   }
 
   estimateMicroUsd(provider: string, card: RateCard): number {
@@ -284,7 +301,18 @@ export class UsageLedgerGate {
         reservationId: `cac-${key}-x${hold.extensions + 1}`, holdTtlMs: this.holdTtlMs, note: `cac ${hold.provider}`,
       });
       const current = this.holds.get(key);
-      if (!current || current.reservationId !== releasedId) return Boolean(current);
+      if (!current || current.reservationId !== releasedId) {
+        // The local hold was settled, released, or replaced while the
+        // re-reserve was in flight. Free the new reservation so it
+        // cannot leak server-side; a failed release leaves it to the
+        // server TTL.
+        try {
+          await this.opts.client.release({ uid: hold.uid, reservationId: result.reservationId, periodKey: result.periodKey });
+        } catch (err) {
+          this.onError(`[cac] spend ledger orphaned hold release failed (session ${key}): ${errorMessage(err)}`);
+        }
+        return Boolean(this.holds.get(key));
+      }
       current.reservationId = result.reservationId;
       current.periodKey = result.periodKey;
       current.estimatedMicroUsd = result.reservedMicroUsd;
@@ -345,7 +373,8 @@ export class UsageLedgerGate {
 
 /** Default-closed spend facade: break-glass skips the pool, an absent
  * gate denies tenant spend, and settle/release/sweep no-op only when
- * there is no configured ledger to account against. */
+ * there is no configured ledger to account against. Settle/release
+ * failures are reported through the gate's onError reporter. */
 export class SpendLedger {
   constructor(private readonly gate: UsageLedgerGate | undefined) {}
 
@@ -384,13 +413,25 @@ export class SpendLedger {
   }
 
   settle(key: string, actualMicroUsd: number, outcome: "completed" | "aborted"): void {
-    if (!this.gate) return;
-    void this.gate.settle(key, actualMicroUsd, outcome).catch(() => undefined);
+    const gate = this.gate;
+    if (!gate) return;
+    this.reportFireAndForget(key, "settle", () => gate.settle(key, actualMicroUsd, outcome));
   }
 
   release(key: string): void {
-    if (!this.gate) return;
-    void this.gate.release(key).catch(() => undefined);
+    const gate = this.gate;
+    if (!gate) return;
+    this.reportFireAndForget(key, "release", () => gate.release(key));
+  }
+
+  private reportFireAndForget(key: string, verb: "settle" | "release", action: () => Promise<boolean>): void {
+    void action()
+      .then((ok) => {
+        if (!ok) this.gate?.reportError(`[cac] spend ledger ${verb} failed (session ${key}): hold kept for sweeper`);
+      })
+      .catch((err: unknown) => {
+        this.gate?.reportError(`[cac] spend ledger ${verb} failed (session ${key}): ${errorMessage(err)}`);
+      });
   }
 
   expiredHolds(): Array<{ key: string; tenantId: string }> {
