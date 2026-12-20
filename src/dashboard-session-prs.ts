@@ -1,15 +1,21 @@
 // Session pull-request routes (ENC-1069): tenant-scoped GitHub PR
-// listing for one session. Auth is the Management API Firebase gate
-// already applied by the dashboard handler. Tenant comes from the
-// verified principal; a tenantId query parameter is ignored.
+// listing and detail for one session. Auth is the Management API
+// Firebase gate already applied by the dashboard handler. Tenant
+// comes from the verified principal; a tenantId query parameter is
+// ignored.
 
 import type { DashboardHandlerRequest } from "./dashboard-handler-types.js";
 import { decodeSessionId } from "./dashboard-sessions.js";
-import { SessionPullRequestError, type SessionPullRequestErrorCode } from "./github-prs.js";
+import {
+  SessionPullRequestError,
+  parsePullRequestNumber,
+  type SessionPullRequestErrorCode,
+} from "./github-prs.js";
 
 export function sessionPullRequestHttpStatus(code: SessionPullRequestErrorCode): number {
   switch (code) {
     case "unknown_session":
+    case "unknown_pull_request":
       return 404;
     case "no_repository":
     case "no_installation":
@@ -53,6 +59,26 @@ export async function handleDashboardSessionPullRequests(request: DashboardHandl
     }
     try {
       sendJson(res, 200, await daemon.listSessionPullRequests(sessionId, principal));
+    } catch (err) {
+      sendSessionPullRequestError(request, err, sessionId);
+    }
+    return true;
+  }
+
+  const detail = path.match(/^\/api\/sessions\/([^/]+)\/pull-requests\/([^/]+)$/);
+  if (req.method === "GET" && detail) {
+    const sessionId = decodeSessionId(detail[1]);
+    const number = parsePullRequestNumber(detail[2]);
+    if (sessionId === null) {
+      sendJson(res, 404, { error: "unknown session" });
+      return true;
+    }
+    if (number === null) {
+      sendJson(res, 404, { error: "unknown pull request" });
+      return true;
+    }
+    try {
+      sendJson(res, 200, await daemon.getSessionPullRequest(sessionId, number, principal));
     } catch (err) {
       sendSessionPullRequestError(request, err, sessionId);
     }

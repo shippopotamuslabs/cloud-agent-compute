@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { tenantPrincipal, type Principal } from "../src/principal.js";
 import { GITHUB_APP_KEY_SECRET } from "../src/vault.js";
 import {
+  PULL_REQUEST_FILE_MAX_BYTES,
   SessionPullRequestError,
   listPullRequestsForHead,
   summarizePullRequest,
@@ -274,6 +275,101 @@ void test("GET session pull-requests: missing GitHub installation answers 409", 
     const missing = await getJson(h, `/api/sessions/${created.session_id}/pull-requests`, h.asA);
     assert.equal(missing.status, 409);
     assert.deepEqual(missing.body, { error: "no github app installation is registered for this tenant" });
+  } finally {
+    await cleanupTestHarness(h);
+  }
+});
+
+void test("GET session pull-request detail: checks, reviews, files, truncation, isolation", { timeout: 180_000 }, async () => {
+  const huge = "x".repeat(PULL_REQUEST_FILE_MAX_BYTES + 2048);
+  const state: FakeGitHubPrState = {
+    pulls: [
+      samplePull(),
+      samplePull({
+        number: 13,
+        head: { ref: "other-branch", sha: "dddddddddddddddddddddddddddddddddddddddd" },
+        html_url: "https://github.com/shippopotamuslabs/stratum/pull/13",
+      }),
+    ],
+    files: {
+      12: [
+        {
+          filename: "app.txt",
+          status: "modified",
+          additions: 1,
+          deletions: 1,
+          patch: "@@ -1 +1 @@\n-line1\n+line2\n",
+        },
+        {
+          filename: "big.txt",
+          status: "added",
+          additions: 1,
+          deletions: 0,
+          patch: huge,
+        },
+      ],
+    },
+    checks: {
+      bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb: [
+        { name: "Build and test", status: "completed", conclusion: "success" },
+      ],
+    },
+    combinedState: { bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb: "success" },
+    reviews: { 12: [{ user: { login: "reviewer" }, state: "APPROVED", body: "LGTM" }] },
+    comments: { 12: [{ user: { login: "reviewer" }, body: "note" }] },
+  };
+  const h = await makeHarness(state);
+  const principalA = tenantPrincipal(TENANT_A);
+  const principalB = tenantPrincipal(TENANT_B);
+  try {
+    registerInstallation(h, TENANT_A, "555");
+    registerInstallation(h, TENANT_B, "666");
+    await publishRepoEnv(h, principalA, "pr-detail-a");
+    await publishRepoEnv(h, principalB, "pr-detail-b");
+    const createdA = await h.daemon.createSession({ environment: "pr-detail-a", project: "alpha", principal: principalA });
+    const sidA = createdA.session_id;
+    await waitFor("session A running", () => h.daemon.getState(sidA, principalA)?.status === "running");
+
+    const detail = await getJson(h, `/api/sessions/${sidA}/pull-requests/12`, h.asA);
+    assert.equal(detail.status, 200);
+    assert.equal(detail.cacheControl, "no-store");
+    const body = detail.body as {
+      title: string;
+      body: string;
+      state: string;
+      checks: { overall: string; runs: { name: string }[] };
+      review: { decision: string; conversation_count: number };
+      files: { path: string; truncated: boolean; diff: string }[];
+      truncated: boolean;
+      mergeable: boolean;
+    };
+    assert.equal(body.title, "Add session PR viewer");
+    assert.equal(body.body, "Viewer body");
+    assert.equal(body.state, "open");
+    assert.equal(body.mergeable, true);
+    assert.equal(body.checks.overall, "passing");
+    assert.equal(body.checks.runs[0].name, "Build and test");
+    assert.equal(body.review.decision, "approved");
+    assert.equal(body.review.conversation_count, 1);
+    assert.equal(body.files.length, 2);
+    assert.equal(body.truncated, true);
+    assert.equal(body.files.find((file) => file.path === "big.txt")?.truncated, true);
+    assert.equal(detail.text.includes("fake-minted-token"), false);
+
+    const otherBranch = await getJson(h, `/api/sessions/${sidA}/pull-requests/13`, h.asA);
+    assert.equal(otherBranch.status, 404);
+    assert.deepEqual(otherBranch.body, { error: "unknown pull request" });
+
+    const createdB = await h.daemon.createSession({ environment: "pr-detail-b", project: "beta", principal: principalB });
+    await waitFor("session B running", () => h.daemon.getState(createdB.session_id, principalB)?.status === "running");
+    const unknown = await getJson(h, "/api/sessions/no-such-session/pull-requests/12", h.asA);
+    const cross = await getJson(h, `/api/sessions/${createdB.session_id}/pull-requests/12`, h.asA);
+    assert.equal(unknown.status, 404);
+    assert.equal(cross.text, unknown.text);
+
+    const badNumber = await getJson(h, `/api/sessions/${sidA}/pull-requests/0`, h.asA);
+    assert.equal(badNumber.status, 404);
+    assert.deepEqual(badNumber.body, { error: "unknown pull request" });
   } finally {
     await cleanupTestHarness(h);
   }
