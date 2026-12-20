@@ -414,6 +414,30 @@ Errors: 401; 404 unknown session or unknown pull request; 409 for
 the same missing repository, branch, or installation cases as the
 list route; 500 `{"error": "github request failed"}`.
 
+#### POST /api/sessions/:id/pull-requests/:number/merge
+
+Merges a session-linked pull request with the tenant GitHub App
+installation token. GitHub branch protection stays in force. The
+daemon never sends an admin bypass. The merge PUT includes the
+`head_sha` inspected before the merge, so a moved head answers
+conflict. Body is optional JSON: `{"merge_method": "squash"}`.
+`merge_method` may be `merge`, `squash`, or `rebase` and defaults
+to `squash`. An empty body uses the default.
+
+200 with
+`{"ok": true, "merged": true, "sha": "<commit>", "message": "Pull Request successfully merged", "pull_request": { ...detail }}`.
+`pull_request` matches `GET /api/sessions/:id/pull-requests/:number`.
+
+Errors: 401; 400 for a malformed body or a `merge_method` outside
+the three allowed values; 404 unknown session or unknown pull
+request; 409 `{"error": "pull request is not mergeable"}` when the
+PR is draft, closed, already merged, blocked, or GitHub answers
+that it cannot merge; 409
+`{"error": "pull request merge conflict"}` when GitHub reports a
+conflict; 409 for the same missing repository, branch, or
+installation cases as the list route; 413 oversized body; 500
+GitHub failure.
+
 #### GET /api/sessions/:id/events
 
 200 with `{"session_id": "...", "events": [...]}`. Each event carries

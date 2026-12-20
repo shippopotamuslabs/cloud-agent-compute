@@ -31,6 +31,27 @@ const DETAIL_PAGE_CAP = 5;
 const GITHUB_FETCH_TIMEOUT_MS = 15_000;
 const GITHUB_BODY_MAX_BYTES = 2 * 1024 * 1024;
 
+/** Write grants for merge, plus the reads needed to refresh detail afterward. */
+export const GITHUB_PR_MERGE_PERMISSIONS: Record<string, string> = {
+  contents: "write",
+  pull_requests: "write",
+  checks: "read",
+  statuses: "read",
+};
+
+export const GITHUB_PR_MERGE_FALLBACK_PERMISSIONS: Record<string, string> = {
+  contents: "write",
+  pull_requests: "write",
+};
+
+export type PullRequestMergeMethod = "merge" | "squash" | "rebase";
+
+export function parseMergeMethod(value: unknown): PullRequestMergeMethod | null {
+  if (value === undefined || value === null || value === "") return "squash";
+  if (value === "merge" || value === "squash" || value === "rebase") return value;
+  return null;
+}
+
 export type SessionPullRequestErrorCode =
   | "unknown_session"
   | "unknown_pull_request"
@@ -38,7 +59,8 @@ export type SessionPullRequestErrorCode =
   | "no_installation"
   | "minting_unconfigured"
   | "no_head_branch"
-  | "github_failed";
+  | "github_failed"
+  | "not_mergeable";
 
 export class SessionPullRequestError extends Error {
   readonly code: SessionPullRequestErrorCode;
@@ -585,5 +607,58 @@ export async function fetchSessionPullRequestDetail(
     file_max_bytes: PULL_REQUEST_FILE_MAX_BYTES,
     total_max_bytes: PULL_REQUEST_TOTAL_MAX_BYTES,
     files: filesLoaded.files,
+  };
+}
+
+export interface SessionPullRequestMergeResult {
+  ok: true;
+  merged: boolean;
+  sha: string | null;
+  message: string;
+  pull_request: SessionPullRequestDetail;
+}
+
+export async function mergeSessionPullRequest(
+  opts: GitHubPrClientOptions,
+  token: string,
+  sessionId: string,
+  repo: string,
+  headBranch: string,
+  number: number,
+  mergeMethod: PullRequestMergeMethod,
+): Promise<SessionPullRequestMergeResult> {
+  const before = await fetchSessionPullRequestDetail(opts, token, sessionId, repo, headBranch, number);
+  if (before.merge_block_reason !== null || before.mergeable !== true || before.state !== "open") {
+    throw new SessionPullRequestError("not_mergeable", "pull request is not mergeable");
+  }
+  const { status, body } = await githubJson(opts, token, `/repos/${repo}/pulls/${number}/merge`, {
+    method: "PUT",
+    body: { merge_method: mergeMethod, sha: before.head_sha },
+  });
+  if (status === 404) {
+    throw new SessionPullRequestError("unknown_pull_request", "unknown pull request");
+  }
+  if (status === 405) {
+    throw new SessionPullRequestError("not_mergeable", "pull request is not mergeable");
+  }
+  if (status === 409) {
+    throw new SessionPullRequestError("not_mergeable", "pull request merge conflict");
+  }
+  const rec = asRecord(body);
+  if (status !== 200 || rec?.merged !== true) {
+    throw new SessionPullRequestError("github_failed", "github request failed");
+  }
+  let pull_request: SessionPullRequestDetail;
+  try {
+    pull_request = await fetchSessionPullRequestDetail(opts, token, sessionId, repo, headBranch, number);
+  } catch {
+    pull_request = { ...before, state: "merged", merged: true, merge_block_reason: "already_merged" };
+  }
+  return {
+    ok: true,
+    merged: true,
+    sha: asString(rec.sha),
+    message: "Pull Request successfully merged",
+    pull_request,
   };
 }

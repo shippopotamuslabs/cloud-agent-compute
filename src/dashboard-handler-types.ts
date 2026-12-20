@@ -33,6 +33,34 @@ export type DashboardParseJsonObject = (
   errorMessage: string,
 ) => Record<string, unknown> | null;
 
+export type DashboardParseOptionalJsonObject = (
+  body: string,
+  res: ServerResponse,
+  errorMessage: string,
+) => Record<string, unknown> | null;
+
+/** Empty bodies become {}. Invalid JSON answers 400 with errorMessage. */
+export function parseOptionalJsonObject(
+  body: string,
+  res: ServerResponse,
+  sendJson: DashboardSendJson,
+  errorMessage: string,
+  invalidJsonMessage = errorMessage,
+): Record<string, unknown> | null {
+  if (body.trim().length === 0) return {};
+  try {
+    const raw = JSON.parse(body) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      sendJson(res, 400, { error: errorMessage });
+      return null;
+    }
+    return raw as Record<string, unknown>;
+  } catch {
+    sendJson(res, 400, { error: invalidJsonMessage });
+    return null;
+  }
+}
+
 /** The request object the dashboard handler dispatches to a route handler with. */
 export interface DashboardHandlerRequest {
   daemon: Daemon;
@@ -45,4 +73,5 @@ export interface DashboardHandlerRequest {
   sendJson: DashboardSendJson;
   readRequestBody: DashboardReadRequestBody;
   parseJsonObject: DashboardParseJsonObject;
+  parseOptionalJsonObject: DashboardParseOptionalJsonObject;
 }

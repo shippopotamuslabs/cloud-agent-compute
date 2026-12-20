@@ -824,12 +824,15 @@ contains.
 Dashboard routes: `GET /`, `GET /sessions/<id>`, `GET /environments`,
 `GET /environments/<name>`, `GET /admin` (operator UI), and `GET /system` (UI), `GET /api/sessions`,
 `GET /api/sessions/<id>`, `GET /api/sessions/<id>/events`,
+`GET /api/sessions/<id>/pull-requests`,
+`GET /api/sessions/<id>/pull-requests/<number>`,
 `GET /api/environments`, `GET /api/environments/<name>`,
 `GET /api/system` (overview, providers, wakes, DLQ),
 `GET /api/admin/tenants|rate-card|vault-status|reconciler` and
 `POST /api/admin/budget` (operator admin surface), `GET /api/events` (SSE),
 `GET /api/vault/secrets` (vault secret names),
 management writes `POST /api/sessions/<id>/notes|stop|archive|unarchive`,
+`POST /api/sessions/<id>/pull-requests/<number>/merge`,
 `POST /api/environments/<name>/approve|reject|publish|archive|unarchive`, and
 `POST /api/environments/<name>/vault-secrets/bind|unbind` (vault scoping),
 the machine-only hook feed `GET /api/wake`, `POST /api/wake/<id>/delivered`,
@@ -904,7 +907,11 @@ Done once for the daemon; every repository after the first reuses it.
    owns the repositories: Settings → Developer settings → GitHub Apps
    → New GitHub App. Repository permissions: **Contents: Read and
    write**, **Pull requests: Read and write**, **Metadata: Read-only**
-   (mandatory). The webhook can stay disabled; CAC never receives one.
+   (mandatory). **Checks: Read-only** and **Commit statuses:
+   Read-only** let the session pull-request viewer fill per-check
+   status; without those two grants the viewer still opens and
+   reports checks as unavailable. The webhook can stay disabled; CAC
+   never receives one.
    Under "Where can this GitHub App be installed?", restrict it to the
    owning account. Note the **App ID** from the app's settings page.
 2. **Generate the private key.** On the same settings page, generate a

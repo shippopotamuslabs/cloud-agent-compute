@@ -334,6 +334,60 @@
       }
     ]
   },
+  "POST /api/sessions/:id/pull-requests/:number/merge": {
+    "ok": true,
+    "merged": true,
+    "sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "message": "Pull Request successfully merged",
+    "pull_request": {
+      "number": 12,
+      "title": "Add session PR viewer",
+      "state": "merged",
+      "draft": false,
+      "merged": true,
+      "html_url": "https://github.com/octocat/hello-world/pull/12",
+      "author": "octocat",
+      "base_ref": "main",
+      "head_ref": "cursor/session-work",
+      "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "session_id": "example-session-id",
+      "repo": "octocat/hello-world",
+      "body": "Viewer body",
+      "body_truncated": false,
+      "body_max_bytes": 65536,
+      "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mergeable": true,
+      "mergeable_state": "clean",
+      "merge_block_reason": "already_merged",
+      "checks": {
+        "overall": "passing",
+        "available": true,
+        "truncated": false,
+        "runs": [{ "name": "Build and test", "status": "completed", "conclusion": "success" }]
+      },
+      "review": {
+        "decision": "approved",
+        "conversation_count": 1,
+        "unresolved_conversation_count": 0,
+        "reviews": [{ "id": 1, "author": "reviewer", "state": "APPROVED", "body": "LGTM" }]
+      },
+      "truncated": false,
+      "file_max_bytes": 65536,
+      "total_max_bytes": 524288,
+      "files": [
+        {
+          "path": "app.txt",
+          "old_path": null,
+          "status": "modified",
+          "additions": 1,
+          "deletions": 0,
+          "binary": false,
+          "diff": "@@ -1 +1 @@\n-line1\n+line2\n",
+          "truncated": false
+        }
+      ]
+    }
+  },
   "GET /api/sessions/:id/events": {
     "session_id": "example-session-id",
     "events": [
