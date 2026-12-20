@@ -22,7 +22,7 @@ const USAGE = {
 function buttonByText(container: HTMLElement, text: string): HTMLButtonElement {
   const btn = Array.from(container.querySelectorAll("button")).find((b) => b.textContent === text);
   assert.ok(btn, `button "${text}" rendered`);
-  return btn as HTMLButtonElement;
+  return btn;
 }
 
 test("account GitHub widget: status, register flow, unregister confirm flow", { timeout: 30_000 }, async () => {

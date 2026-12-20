@@ -51,7 +51,7 @@ function gateWith(ledger: FakeLedger, opts: Record<string, unknown> = {}): Usage
   // Mirror reserve bookkeeping into the fake ledger holds.
   const orig = ledger.reserve.bind(ledger);
   ledger.reserve = async (a) => { const r = await orig(a); ledger.holds.set(r.reservationId, r.reservedMicroUsd); return r; };
-  return new UsageLedgerGate({ client: ledger, ...opts } as never);
+  return new UsageLedgerGate({ client: ledger, ...opts });
 }
 
 test("lifecycle: reserve sizes from the rate card, settle charges the actual, nothing leaks", async () => {

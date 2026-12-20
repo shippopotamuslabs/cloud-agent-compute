@@ -136,7 +136,7 @@ test("account804 system gate: tenant 404 byte-identical to unknown route; operat
 
     const systemOwner = await fetch(h.base + "/api/system", { headers: h.asOwner });
     assert.equal(systemOwner.status, 200);
-    const payload = (await systemOwner.json()) as any;
+    const payload = (await systemOwner.json());
     assert.equal(payload.tenant_id, OWNER_TENANT);
     assert.ok(Array.isArray(payload.providers), "providers present for operator");
     assert.equal(typeof payload.sse_clients, "number");
@@ -173,9 +173,9 @@ test("account804 system gate: tenant 404 byte-identical to unknown route; operat
     h.daemon.store.upsertEnvironment(OWNER_TENANT, "shared", "local");
     const envTenant = await fetch(h.base + "/api/environments/shared", { headers: h.asA });
     assert.equal(envTenant.status, 200);
-    assert.deepEqual(((await envTenant.json()) as any).vault_secret_names, []);
+    assert.deepEqual(((await envTenant.json())).vault_secret_names, []);
     const envOwner = await fetch(h.base + "/api/environments/shared", { headers: h.asOwner });
-    assert.deepEqual(((await envOwner.json()) as any).vault_secret_names, ["CAC_VAULT_ALPHA"]);
+    assert.deepEqual(((await envOwner.json())).vault_secret_names, ["CAC_VAULT_ALPHA"]);
 
     // Regression: tenant session lists stay scoped to the acting tenant.
     const listA = await fetch(h.base + "/api/sessions", { headers: h.asA });
@@ -269,7 +269,7 @@ test("account804 account route: tenant verdicts and operator shape", { timeout: 
       managementApiVersion: 1,
     });
     const accountB = await fetch(entitled.base + "/api/account", { headers: entitled.asB });
-    const bodyB = (await accountB.json()) as any;
+    const bodyB = (await accountB.json());
     assert.equal(bodyB.tenantId, "tenant-b");
     assert.equal(bodyB.kind, "tenant");
 

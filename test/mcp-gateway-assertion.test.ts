@@ -453,7 +453,7 @@ test(
       process.stderr.write = ((chunk: unknown, ...rest: unknown[]) => {
         captured.push(String(chunk));
         return (originalWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
-      }) as typeof process.stderr.write;
+      });
       let withAssertion: Response;
       try {
         withAssertion = await rpc(rig, list, {

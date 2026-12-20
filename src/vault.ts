@@ -205,7 +205,7 @@ export class GitHubAppMinter {
 
   async mintRepoToken(repository: string): Promise<GitHubMintResult> {
     if (!isRepositorySlug(repository)) {
-      throw new VaultValidationError(`invalid repository slug: ${repository}`);
+      throw new VaultValidationError(`invalid repository slug: ${String(repository)}`);
     }
     const permissions = { contents: "write", pull_requests: "write" };
     const jwt = signGitHubAppJwt(this.appId, this.privateKeyPem);

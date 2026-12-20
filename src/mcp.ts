@@ -344,7 +344,7 @@ export class McpServer {
         }
         case "session.get_state": {
           const state = d.getState(sid(), acting);
-          if (!state) return textResult(`unknown session ${args.session_id}`, true);
+          if (!state) return textResult(`unknown session ${String(args.session_id)}`, true);
           return textResult(state);
         }
         case "session.list": {

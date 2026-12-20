@@ -239,7 +239,7 @@ test("hook feed + CLI --once delivers exactly once; DLQ exposed by /api/system b
     const sysNoTok = await fetch(`${base}/api/system`);
     assert.equal(sysNoTok.status, 401, "/api/system requires the token");
     await sysNoTok.text();
-    const sys = (await (await fetch(`${base}/api/system`, { headers: authed })).json()) as any;
+    const sys = (await (await fetch(`${base}/api/system`, { headers: authed })).json());
     assert.equal(sys.dlq_count, 1);
     assert.equal(sys.dlq[0].session_id, sid);
     assert.equal(sys.dlq[0].seq, 999001);

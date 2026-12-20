@@ -52,7 +52,7 @@ export function createGitHubConnectUrl(store: Store, opts: GitHubOAuthOptions, p
 function verifyAndConsumeState(store: Store, opts: ConfiguredGitHubOAuthOptions, state: unknown): string {
   function fail(): never { throw new VaultValidationError(FAIL); }
   if (typeof state !== "string" || state === "") fail();
-  const parts = (state as string).split(".");
+  const parts = (state).split(".");
   if (parts.length !== 2) fail();
   const expected = Buffer.from(signState(opts.oauthStateSecret, parts[0])), presented = Buffer.from(parts[1]);
   if (presented.length !== expected.length || !timingSafeEqual(presented, expected)) fail();
@@ -88,7 +88,7 @@ async function postTokenGrant(opts: ConfiguredGitHubOAuthOptions, grant: Record<
   const body = (await res.json()) as Record<string, unknown>, now = (opts.now ?? Date.now)();
   if (typeof body.access_token !== "string" || body.access_token === "" || typeof body.refresh_token !== "string" || typeof body.expires_in !== "number" || !(body.expires_in > 0)) throw new Error("github oauth token exchange returned an unexpected shape");
   const expiry = (secs: unknown) => (typeof secs === "number" && secs > 0 ? new Date(now + secs * 1000).toISOString() : null);
-  return { bundle: { accessToken: body.access_token, refreshToken: body.refresh_token, accessExpiresAt: new Date(now + (body.expires_in as number) * 1000).toISOString(), refreshExpiresAt: expiry(body.refresh_token_expires_in) }, installationId: body.installation_id };
+  return { bundle: { accessToken: body.access_token, refreshToken: body.refresh_token, accessExpiresAt: new Date(now + (body.expires_in) * 1000).toISOString(), refreshExpiresAt: expiry(body.refresh_token_expires_in) }, installationId: body.installation_id };
 }
 
 /** Callback: state verified and consumed before any exchange; every failure throws the one uniform message. */
@@ -102,7 +102,7 @@ export async function handleGitHubOAuthCallback(
   const tenantId = verifyAndConsumeState(store, opts, input.state);
   if (typeof input.code !== "string" || input.code === "") uniform();
   const existing = store.getGitHubInstallation(tenantId);
-  const exchanged = await postTokenGrant(opts, { code: input.code as string }).catch(() => null); if (!exchanged) return uniform();
+  const exchanged = await postTokenGrant(opts, { code: input.code }).catch(() => null); if (!exchanged) return uniform();
   const { bundle, installationId: responseInstallationId } = exchanged, claimed = normalizeGitHubInstallationIdOrNull(input.installationId), fromResponse = normalizeGitHubInstallationIdOrNull(responseInstallationId);
   const installationId = claimed ?? fromResponse;
   if (claimed !== null && fromResponse !== null && claimed !== fromResponse) uniform();

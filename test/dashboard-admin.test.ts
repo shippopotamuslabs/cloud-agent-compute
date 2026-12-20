@@ -92,7 +92,7 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
 
     const tenantsRes = await fetch(h.base + "/api/admin/tenants", { headers: h.asOwner });
     assert.equal(tenantsRes.status, 200);
-    const tenantsBody = (await tenantsRes.json()) as any;
+    const tenantsBody = (await tenantsRes.json());
     const tenantA = tenantsBody.tenants.find((t: any) => t.tenant_id === "tenant-a");
     assert.ok(tenantA, "tenant-a rollup present");
     assert.equal(tenantA.events, 1);
@@ -125,7 +125,7 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
 
     const reconcilerRes = await fetch(h.base + "/api/admin/reconciler", { headers: h.asOwner });
     assert.equal(reconcilerRes.status, 200);
-    const reconcilerBody = (await reconcilerRes.json()) as any;
+    const reconcilerBody = (await reconcilerRes.json());
     // The ENC-999 boot tick runs at daemon.start(), so last_run_at is
     // already stamped by the time the harness answers.
     assert.equal(typeof reconcilerBody.last_run_at, "string", "boot tick stamps last_run_at");
@@ -151,7 +151,7 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
     assert.deepEqual(await setBudget.json(), { ok: true, budget_bytes: 12345 });
     assert.equal(h.daemon.getTenantEventBudgetBytes(), 12345);
 
-    const afterSet = (await (await fetch(h.base + "/api/admin/tenants", { headers: h.asOwner })).json()) as any;
+    const afterSet = (await (await fetch(h.base + "/api/admin/tenants", { headers: h.asOwner })).json());
     assert.equal(afterSet.budget_bytes, 12345, "budget readback via GET tenants");
 
     const clearBudget = await fetch(h.base + "/api/admin/budget", {
@@ -161,7 +161,7 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
     });
     assert.equal(clearBudget.status, 200);
     assert.deepEqual(await clearBudget.json(), { ok: true, budget_bytes: null });
-    const afterClear = (await (await fetch(h.base + "/api/admin/tenants", { headers: h.asOwner })).json()) as any;
+    const afterClear = (await (await fetch(h.base + "/api/admin/tenants", { headers: h.asOwner })).json());
     assert.equal(afterClear.budget_bytes, null, "cleared budget readback via GET tenants");
   } finally {
     await cleanupTestHarness(h);
@@ -254,7 +254,7 @@ test("admin1005 budget POST validation errors", { timeout: 60_000 }, async () =>
         body: JSON.stringify(body),
       });
       assert.equal(res.status, 400, `body ${JSON.stringify(body)} rejected`);
-      const parsed = (await res.json()) as any;
+      const parsed = (await res.json());
       assert.equal(typeof parsed.error, "string");
     }
     const malformed = await fetch(h.base + "/api/admin/budget", {
