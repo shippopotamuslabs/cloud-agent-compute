@@ -1,0 +1,55 @@
+name: Main Red
+
+# Main-red (mirrors Enclave's main-red.yml): a plain failure signal,
+# nothing automated beyond it. When a push-to-main CI run completes
+# and fails, this workflow runs and fails visibly, naming the
+# failing commit and the failed jobs. There is no bisect, no
+# automatic ticket, and no automatic revert: fixing forward (or
+# reverting by hand) is a human/agent decision on the day.
+#
+# Cancellation guard: only completed-and-failed push runs trigger
+# this workflow. Runs cancelled because a newer push superseded
+# them conclude `cancelled`, not `failure` — they are not failures
+# and must never signal. The job condition below is the guard.
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: main-red
+  cancel-in-progress: false
+
+jobs:
+  main-red:
+    name: main-red
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      ${{
+        github.event.workflow_run.conclusion == 'failure' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.event == 'push'
+      }}
+    steps:
+      - name: Signal the failed main run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          echo "::error title=Main red::CI failed on main at ${HEAD_SHA}"
+          echo "Failing commit: ${HEAD_SHA}"
+          echo "Failed run: ${RUN_URL}"
+          echo "Failed jobs:"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs" \
+            --jq '.jobs[] | select(.conclusion == "failure") | "- " + .name' || true
+          echo "Fix forward on main (or revert by hand). Production has not deployed this commit: Deploy to Fly re-runs build+test before deploying."
+          exit 1

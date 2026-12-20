@@ -1,0 +1,25 @@
+# Dependabot: weekly update PRs for dev dependencies and workflow
+# actions. Runtime dependencies are zero by design (AGENTS.md), so
+# npm updates touch the build/test toolchain only; github-actions
+# updates keep the pinned action SHAs in deploy.yml/ci.yml current
+# (bump the trailing # vN comment with the SHA). Update PRs land
+# through the same CI + Chomp gate as any other change; the
+# commit-message prefixes below make Dependabot titles conform to
+# the PR Title format (chore: bump ..., ci: bump ...).
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore"
+      prefix-development: "chore"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
