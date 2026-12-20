@@ -119,7 +119,7 @@ test("dashboard hash mode: login form, session cookie, bearer-by-password, no ?t
     const setCookie = right.headers.get("set-cookie") ?? "";
     assert.match(setCookie, /cac_token=[a-f0-9]{64}/);
     assert.match(setCookie, /HttpOnly/);
-    assert.match(setCookie, /SameSite=Strict/);
+    assert.match(setCookie, /SameSite=Lax/);
     const cookie = setCookie.split(";")[0];
     const withCookie = await fetch(base + "/api/sessions", { headers: { cookie } });
     assert.equal(withCookie.status, 200);

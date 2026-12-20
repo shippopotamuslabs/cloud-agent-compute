@@ -271,9 +271,15 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     return sid;
   };
 
-  /** The session Set-Cookie header value for a session id. */
+  /**
+   * The session Set-Cookie header value for a session id.
+   * Lax, not Strict: the Google OIDC callback binds the session on a
+   * redirect chain that began cross-site at Google, and browsers
+   * withhold Strict cookies on such chains, so the landing request
+   * would arrive with no cookie at all (ENC-1045).
+   */
   const sessionCookieHeader = (sid: string): string =>
-    `${COOKIE_NAME}=${sid}; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}`;
+    `${COOKIE_NAME}=${sid}; HttpOnly; Secure; Path=/; SameSite=Lax; Max-Age=${SESSION_TTL_MS / 1000}`;
 
   /**
    * Request principal resolution, in deterministic order:
@@ -510,7 +516,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         const sid = cookieValue(req, COOKIE_NAME);
         if (sid) loginSessions.delete(sid);
         res.writeHead(302, {
-          "set-cookie": `${COOKIE_NAME}=; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=0`,
+          "set-cookie": `${COOKIE_NAME}=; HttpOnly; Secure; Path=/; SameSite=Lax; Max-Age=0`,
           location: "/login",
         });
         res.end();

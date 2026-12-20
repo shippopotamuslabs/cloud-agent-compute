@@ -340,6 +340,17 @@ test("dashboard google oidc routes: start redirects with PKCE, callback binds th
     assert.equal(callback.headers.get("location"), "/");
     const sessionCookie = (callback.headers.get("set-cookie") ?? "").split(";")[0];
     assert.ok(sessionCookie.startsWith("cac_token="));
+    // The session cookie rides a redirect chain that began cross-site
+    // at Google, so it must be SameSite=Lax: a Strict cookie is
+    // withheld on that chain and the landing request arrives bare
+    // (ENC-1045). Pin the session cookie's own segment, not the
+    // transaction-cookie segment that shares the header.
+    const sessionSegment = (callback.headers.get("set-cookie") ?? "")
+      .split(", ")
+      .find((part) => part.startsWith("cac_token="));
+    assert.ok(sessionSegment);
+    assert.match(sessionSegment, /SameSite=Lax/);
+    assert.doesNotMatch(sessionSegment, /SameSite=Strict/);
     await callback.text();
     assert.deepEqual(
       await dash.resolvePrincipal({ headers: { cookie: sessionCookie } } as unknown as IncomingMessage, "/api/sessions"),
