@@ -1,0 +1,34 @@
+name: PR Title
+
+# PR titles are the squash-merge commit subjects on main, so titles
+# follow the house format: type(scope): imperative subject (KEY-123)
+# The full convention lives in AGENTS.md ("Working rules"). The
+# ticket suffix stays optional here; the type/scope prefix is
+# single-sourced in .github/prompts/commit-subject-prefix.txt.
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  pr-title:
+    name: pr-title
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check PR title format
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          suffix='[^ ].*( \([A-Z]{2,}-[0-9]+\))?$'
+          pattern="$(cat .github/prompts/commit-subject-prefix.txt)${suffix}"
+          if [[ ! "$PR_TITLE" =~ $pattern ]]; then
+            echo "::error::PR title must follow: type(scope): imperative subject (KEY-123) - see AGENTS.md"
+            echo "Got: $PR_TITLE"
+            exit 1
+          fi
+          echo "Title OK: $PR_TITLE"

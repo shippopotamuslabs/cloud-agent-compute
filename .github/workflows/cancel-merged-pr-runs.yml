@@ -1,0 +1,47 @@
+name: Cancel merged PR runs
+
+# Cancel-on-merge: merging a PR does not stop its queued or
+# in-progress pull_request runs — they run to completion on a head
+# sha whose result can no longer matter, while the merge separately
+# starts a push run on main. On close with merged == true, cancel
+# every queued/in-progress/pending run for the PR head sha. All PR
+# branches here are in-repo, so the workflow token can cancel runs
+# (no fork-token caveat). The query filters event=pull_request, so
+# the push run created by the merge itself is never matched
+# regardless of merge method (including fast-forward, where head
+# shas coincide), and this workflow skips its own run id so the
+# loops always run to completion.
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cancel-merged-pr-runs:
+    name: cancel-merged-pr-runs
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Cancel runs for the merged PR head sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          for status in queued in_progress pending; do
+            ids=$(gh api "repos/${{ github.repository }}/actions/runs?head_sha=$HEAD_SHA&event=pull_request&status=$status&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" = "$GITHUB_RUN_ID" ]; then
+                echo "skipping own run $id"
+                continue
+              fi
+              echo "cancelling run $id ($status) for head sha $HEAD_SHA"
+              gh run cancel "$id" --repo "${{ github.repository }}" || true
+            done
+          done
+          echo "done cancelling runs for $HEAD_SHA"

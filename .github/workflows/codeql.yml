@@ -1,0 +1,59 @@
+name: "CodeQL Analysis"
+
+# Weekly scheduled signal only, mirroring Enclave's demotion of
+# CodeQL off push/pull_request (.github/workflows/codeql.yml there):
+# PR-gating on a slow analyzer buys little over the build+test gate
+# and the Chomp review, and a multi-language manual build is the
+# slowest leg this repo can run. Findings on the Friday run surface
+# as a failed scheduled run for triage. The actions leg analyzes the
+# workflows themselves: they handle the Fly deploy token and the
+# package write scope, so workflow injection and unpinned actions
+# are in scope here.
+on:
+  schedule:
+    - cron: '30 1 * * 5'
+  workflow_dispatch:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, actions]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        if: matrix.language == 'javascript-typescript'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.language == 'javascript-typescript' && 'manual' || 'none' }}
+
+      - name: Build with npm
+        if: matrix.language == 'javascript-typescript'
+        run: |
+          npm ci
+          npm run build
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          category: "/language:${{ matrix.language }}"
