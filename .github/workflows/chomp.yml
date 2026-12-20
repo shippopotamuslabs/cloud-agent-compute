@@ -1,7 +1,7 @@
 name: Chomp Review
 
 # Chomp consolidated code review caller. Wires the chomp-reviewer
-# reusable workflow pinned at v2.8.2; bump both pins (the `uses:`
+# reusable workflow pinned at v2.8.3; bump both pins (the `uses:`
 # tag and `chomp_ref`) together to upgrade. Only the declared
 # secrets are passed by name, never `secrets: inherit`.
 #
@@ -11,7 +11,7 @@ name: Chomp Review
 # reads them, older pins silently fell back to Chomp's small
 # default model and reviews died in synthesis (ENC-1044). Each
 # input carries no fallback (CHOMP-107): an unset org variable
-# reaches Chomp empty and v2.8.2 fails the run, in the open.
+# reaches Chomp empty and v2.8.3 fails the run, in the open.
 #
 # Requires repo or org secrets OPENROUTER_API_KEY and
 # FORGE_APP_PRIVATE_KEY (the same Shippopotamus Chomp GitHub App
@@ -32,9 +32,9 @@ permissions:
 
 jobs:
   chomp-review:
-    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.8.2
+    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.8.3
     with:
-      chomp_ref: v2.8.2
+      chomp_ref: v2.8.3
       chomp_agent: "on"
       model: ${{ vars.CHOMP_MODEL }}
       reasoning_effort: ${{ vars.CHOMP_REASONING_EFFORT }}
