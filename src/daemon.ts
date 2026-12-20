@@ -81,12 +81,17 @@ import {
 } from "./working-diff.js";
 import {
   GITHUB_PR_DETAIL_PERMISSIONS,
+  GITHUB_PR_MERGE_FALLBACK_PERMISSIONS,
+  GITHUB_PR_MERGE_PERMISSIONS,
   GITHUB_PR_READ_PERMISSIONS,
   SessionPullRequestError,
   fetchSessionPullRequestDetail,
   listPullRequestsForHead,
+  mergeSessionPullRequest,
+  type PullRequestMergeMethod,
   type SessionPullRequestDetail,
   type SessionPullRequestList,
+  type SessionPullRequestMergeResult,
 } from "./github-prs.js";
 
 /** How long an unlocked tenant vault key stays in daemon memory (ENC-807). */
@@ -4014,6 +4019,49 @@ export class Daemon {
     );
   }
 
+  /**
+   * Merge a session-linked pull request with the tenant installation
+   * token. GitHub branch protection stays in force: a blocked or
+   * conflicting pull request answers not_mergeable, never an admin
+   * bypass.
+   */
+  async mergeSessionPullRequest(
+    sessionId: string,
+    number: number,
+    mergeMethod: PullRequestMergeMethod,
+    principal: Principal,
+  ): Promise<SessionPullRequestMergeResult> {
+    const ctx = await this.sessionPullRequestContext(
+      sessionId,
+      principal,
+      GITHUB_PR_MERGE_PERMISSIONS,
+      GITHUB_PR_MERGE_FALLBACK_PERMISSIONS,
+    );
+    const result = await mergeSessionPullRequest(
+      this.githubPrClientOpts(),
+      ctx.token,
+      sessionId,
+      ctx.repo,
+      ctx.headBranch,
+      number,
+      mergeMethod,
+    );
+    try {
+      this.store.appendAuditEvent(principal.tenantId, {
+        action: "session_pull_request_merged",
+        session_id: sessionId,
+        pull_request: number,
+        merge_method: mergeMethod,
+        sha: result.sha,
+        actor_tenant_id: principal.tenantId,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[cac] merge audit append failed (session ${sessionId}): ${msg}\n`);
+    }
+    return result;
+  }
+
   private githubPrClientOpts(): { apiUrl?: string; fetchFn?: typeof fetch } {
     return { apiUrl: this.githubOpts.apiUrl, fetchFn: this.githubOpts.fetchFn };
   }
@@ -4055,7 +4103,7 @@ export class Daemon {
   }
 
   /**
-   * Mint a read-only, repo-scoped token for pull-request reads.
+   * Mint a repo-scoped token for one pull-request operation.
    * Repo lookup inside minting is the installation-membership check.
    * Fallback retries only on HTTP 422. Failures log the status-only
    * mint reason; 404 maps to repository-inaccessible.
