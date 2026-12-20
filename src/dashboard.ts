@@ -271,9 +271,31 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     return sid;
   };
 
+  /**
+   * The session cookie attribute suffix, shared by the set and clear
+   * headers so the two can never drift apart.
+   * Lax, not Strict: the Google OIDC callback binds the session on a
+   * redirect chain that began cross-site at Google, and browsers
+   * withhold Strict cookies on such chains, so the landing request
+   * would arrive with no cookie at all (ENC-1045).
+   */
+  const sessionCookieAttributes = "HttpOnly; Secure; Path=/; SameSite=Lax";
+
   /** The session Set-Cookie header value for a session id. */
   const sessionCookieHeader = (sid: string): string =>
-    `${COOKIE_NAME}=${sid}; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}`;
+    `${COOKIE_NAME}=${sid}; ${sessionCookieAttributes}; Max-Age=${SESSION_TTL_MS / 1000}`;
+
+  /** The session clear header for logout: same cookie, empty and expired. */
+  const clearSessionCookieHeader = `${COOKIE_NAME}=; ${sessionCookieAttributes}; Max-Age=0`;
+
+  /**
+   * The legacy ?token= exchange cookie. It shares COOKIE_NAME with the
+   * session cookie but keeps its own historical attributes (Strict, no
+   * Max-Age) on purpose: legacy mode predates the session cookie
+   * policy, and the divergence is confined to this one named helper.
+   */
+  const legacyTokenCookieHeader = (token: string): string =>
+    `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Secure; Path=/; SameSite=Strict`;
 
   /**
    * Request principal resolution, in deterministic order:
@@ -510,7 +532,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         const sid = cookieValue(req, COOKIE_NAME);
         if (sid) loginSessions.delete(sid);
         res.writeHead(302, {
-          "set-cookie": `${COOKIE_NAME}=; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=0`,
+          "set-cookie": clearSessionCookieHeader,
           location: "/login",
         });
         res.end();
@@ -696,7 +718,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       // the URL is cleaned, so the token does not linger in the address bar.
       if (!hashMode && url.searchParams.has("token") && isDashboardHtmlPath(path)) {
         res.writeHead(302, {
-          "set-cookie": `${COOKIE_NAME}=${encodeURIComponent(opts.token!)}; HttpOnly; Secure; Path=/; SameSite=Strict`,
+          "set-cookie": legacyTokenCookieHeader(opts.token!),
           location: path,
         });
         res.end();

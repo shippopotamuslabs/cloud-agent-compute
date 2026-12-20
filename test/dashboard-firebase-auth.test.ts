@@ -64,7 +64,7 @@ test("dashboard firebase: exchange binds a tenant cookie session; bearer and pas
     assert.match(setCookie, /cac_token=[a-f0-9]{64}/);
     assert.match(setCookie, /HttpOnly/);
     assert.match(setCookie, /Secure/);
-    assert.match(setCookie, /SameSite=Strict/);
+    assert.match(setCookie, /SameSite=Lax/);
     assert.match(setCookie, /Max-Age=604800/);
     const cookie = setCookie.split(";")[0];
 
