@@ -792,8 +792,8 @@ void test("created verification sprite lists only with its session recorded (ENC
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ sprites: created.map((name) => ({ name })), org: { name: "test-org" } }));
       } else if (req.method === "POST" && url.pathname.endsWith("/exec")) {
-        res.setHeader("Content-Type", "application/octet-stream");
-        res.end(framed({}, 0));
+        res.setHeader("Content-Type", "application/x-ndjson");
+        res.end(ndjsonExec({}, 0));
       } else {
         res.statusCode = 404;
         res.end(JSON.stringify({ error: "not found" }));
