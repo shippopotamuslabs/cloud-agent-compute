@@ -15,6 +15,7 @@ import type {
   TodoItem,
   ToolCallRecord,
 } from "./types.js";
+import { sanitizeStageTimings } from "./bootstrap-stages.js";
 
 /** Bounded fold caches (ENC-812): a miss is always a plain refold. */
 const SESSION_CACHE_CAP = 512;
@@ -71,6 +72,23 @@ export function normalizeTodo(raw: unknown): TodoItem {
 }
 
 /**
+ * ENC-1079: fold the bootstrap replay timings a provisioning event
+ * carries. The stages array rides under the unified `stages` key
+ * (`bootstrap_stages` is the legacy key from the first cut and still
+ * folds); the total arrives as `bootstrap_duration_ms` on the success
+ * transition and as `duration_ms` on the failure event.
+ */
+function applyBootstrapTimings(state: SessionState, p: Record<string, unknown>): void {
+  if (typeof p.bootstrap_duration_ms === "number") {
+    state.bootstrap_duration_ms = p.bootstrap_duration_ms;
+  } else if (typeof p.duration_ms === "number") {
+    state.bootstrap_duration_ms = p.duration_ms;
+  }
+  const stages = sanitizeStageTimings(p.stages ?? p.bootstrap_stages);
+  if (stages !== null) state.bootstrap_stages = stages;
+}
+
+/**
  * Apply one event to a session accumulator. This single function drives
  * both the full fold replay and the incremental cache update on append,
  * so the two paths cannot drift (ENC-812 fold-cache identity).
@@ -109,6 +127,9 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
         if (!stickyOutcome) state.status = next;
         if (next !== "waiting") state.waiting = null;
       }
+      // ENC-1079: the provisioning-complete transition carries the
+      // create-time replay's total and per-stage timings.
+      applyBootstrapTimings(state, p);
       break;
     }
     case "session.waiting":
@@ -127,11 +148,14 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
       state.waiting = null;
       state.completion = { summary: typeof p.summary === "string" ? p.summary : null, at: ev.ts };
       break;
-    case "session.failed":
+    case "session.failed": {
       state.status = "failed";
       state.waiting = null;
       state.failure = { error: typeof p.error === "string" ? p.error : null, at: ev.ts };
+      // ENC-1079: a bootstrap failure carries the replay's timings too.
+      applyBootstrapTimings(state, p);
       break;
+    }
     case "session.diff_captured":
       // ENC-1013 settle capture: a malformed payload folds no diff
       // rather than a partial one; the daemon only appends complete

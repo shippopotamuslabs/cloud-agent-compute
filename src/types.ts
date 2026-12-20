@@ -226,6 +226,10 @@ export interface SessionState {
   completion: CompletionInfo | null;
   /** Set by session.failed; survives a later teardown stop. */
   failure: FailureInfo | null;
+  /** Wall-clock duration of the create-time bootstrap replay (ENC-1079); null when no replay ran or none has finished. */
+  bootstrap_duration_ms: number | null;
+  /** Per-stage timings of the create-time bootstrap replay (ENC-1079); null when no replay ran or none has finished. */
+  bootstrap_stages: BootstrapStageTiming[] | null;
   /** Set by session.diff_captured (ENC-1013); null for non-repo sessions and sessions that never settled with a live VM. Exposed on detail reads only; list summaries omit the diff text. */
   diff: SessionDiffInfo | null;
   archived: boolean;
@@ -265,7 +269,24 @@ export interface EnvironmentPublishError {
   script_sha256: string | null;
   exit_code: number | null;
   duration_ms: number | null;
+  /** Per-stage timings of the failed verification replay (ENC-1079); null when the replay never ran. */
+  stages: BootstrapStageTiming[] | null;
   at: string;
+}
+
+/**
+ * Timing for one stage of a clean-room bootstrap replay (ENC-1079).
+ * Stages come from `# cac-stage: <name>` markers in the setup script;
+ * a script without markers replays as a single stage named "script".
+ * Times are epoch milliseconds from the replaying machine's clock.
+ */
+export interface BootstrapStageTiming {
+  stage: string;
+  start_ms: number;
+  end_ms: number;
+  duration_ms: number;
+  /** Exit code the stage ended with (the script's exit code for the final stage); null when the stage was cut off. */
+  exit_code: number | null;
 }
 
 /** In-flight publish verification metadata recorded by env.publish_started. */
@@ -320,6 +341,8 @@ export interface EnvironmentState {
   published_strategy: string | null;
   /** Duration of clean-room publish verification in milliseconds. */
   published_verification_duration_ms: number | null;
+  /** Per-stage timings of the latest publish verification replay (ENC-1079). */
+  published_verification_stages: BootstrapStageTiming[] | null;
   /** Last publish verification failure (cleared when a subsequent publish or script update occurs). */
   last_publish_error: EnvironmentPublishError | null;
   /** In-flight publish verification metadata (non-null while status is "publishing"). */

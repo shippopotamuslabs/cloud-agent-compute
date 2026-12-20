@@ -13,9 +13,16 @@
 
 import { posix as pathPosix } from "node:path";
 import { shq } from "./agent.js";
+import {
+  parseBootstrapStageTimings,
+  stageBoundaries,
+  STAGE_LINE_PREFIX,
+  type StageBoundary,
+} from "./bootstrap-stages.js";
 import { redactSecrets } from "./script-safety.js";
 import { sha256Hex } from "./store.js";
 import type { BootstrapFile, ComputeProvider, ProviderSession } from "./providers/index.js";
+import type { BootstrapStageTiming } from "./types.js";
 
 export const PUBLISH_STRATEGY = "clean-room-replay";
 export const DEFAULT_BOOTSTRAP_TIMEOUT_MS = 10 * 60_000;
@@ -52,7 +59,12 @@ export interface BootstrapRunResult {
   timedOut: boolean;
   aborted: boolean;
   error: string | null;
+  /** Per-stage timings parsed from the runner harness output (ENC-1079). */
+  stages: BootstrapStageTiming[];
 }
+
+/** Strategy-internal result; runBootstrapScript attaches the parsed stages. */
+type BootstrapRunCoreResult = Omit<BootstrapRunResult, "stages">;
 
 function truncateUtf8Tail(text: string, maxBytes: number): string {
   const buf = Buffer.from(text, "utf8");
@@ -123,34 +135,79 @@ function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function buildScrubbedEnvExecCmd(scriptPath: string, stdoutFile: string, stderrFile: string): string {
+/**
+ * The staged script invocation (ENC-1079): the delivered script file
+ * stays byte-identical to the approved script; the harness lives in
+ * this command line. It sources the script in one bash process under
+ * the same flags (`-euo pipefail`), with a DEBUG trap (functrace on)
+ * that appends a CAC_STAGE timing line to the stage file whenever
+ * execution crosses a stage boundary line, and an EXIT trap that
+ * closes the final stage with the script's exit code. Only the main
+ * shell emits: pipeline components, subshells, background jobs, and
+ * command substitutions inherit the trap under functrace but hold a
+ * different BASHPID and return immediately, so a stage whose first
+ * command is a pipeline still records exactly one start. Commands
+ * inside function bodies are ignored (their lines belong to the
+ * definition site, not the call site), so stage attribution follows
+ * top-level execution. A script that replaces the DEBUG or EXIT trap
+ * disables its own later stage lines; the run itself is unaffected.
+ */
+function buildStagedScriptCommand(scriptPath: string, stageFile: string, boundaries: StageBoundary[]): string {
+  const assoc = boundaries.map((b) => `[${b.line}]='${b.name}'`).join(" ");
+  // The wire prefix has exactly one definition (STAGE_LINE_PREFIX in
+  // bootstrap-stages.ts, next to the parser); printf needs the tab as
+  // an escape, so the emitted bytes stay identical.
+  const printfPrefix = STAGE_LINE_PREFIX.replace("\t", "\\t");
+  const harness = [
+    "__cac_script=$1; __cac_stage_file=$2; shift 2; set --",
+    "__cac_main_pid=$BASHPID",
+    `declare -A __cac_stage_at=(${assoc})`,
+    '__cac_cur=""; __cac_next=""; __cac_best=-1; __cac_last_line=-1',
+    '__cac_ms() { local t=${EPOCHREALTIME:-}; if [ -z "$t" ]; then t=$(date +%s.000000); fi; local us=${t%.*}${t#*.}; echo $((10#$us / 1000)); }',
+    "__cac_emit_end() { local rc=$1; [ \"$BASHPID\" = \"$__cac_main_pid\" ] || return 0; if [ -n \"$__cac_cur\" ]; then local end; end=$(__cac_ms); printf '" + printfPrefix + "{\"stage\":\"%s\",\"event\":\"end\",\"ms\":%s,\"exit_code\":%s}\\n' \"$__cac_cur\" \"$end\" \"$rc\" >> \"$__cac_stage_file\"; __cac_cur=\"\"; fi; }",
+    "__cac_dbg() { local line=$2 src=$3 fn=$4; [ \"$BASHPID\" = \"$__cac_main_pid\" ] || return 0; [ -z \"$fn\" ] || return 0; [ \"$src\" = \"$__cac_script\" ] || return 0; if [ \"$line\" != \"$__cac_last_line\" ]; then __cac_last_line=$line; __cac_best=-1; __cac_next=\"\"; local k; for k in \"${!__cac_stage_at[@]}\"; do if [ \"$k\" -lt \"$line\" ] && [ \"$k\" -gt \"$__cac_best\" ]; then __cac_best=$k; __cac_next=${__cac_stage_at[$k]}; fi; done; fi; [ -n \"$__cac_next\" ] || return 0; [ \"$__cac_next\" = \"$__cac_cur\" ] && return 0; __cac_emit_end 0; __cac_cur=$__cac_next; printf '" + printfPrefix + "{\"stage\":\"%s\",\"event\":\"start\",\"ms\":%s}\\n' \"$__cac_cur\" \"$(__cac_ms)\" >> \"$__cac_stage_file\"; return 0; }",
+    "set -T",
+    "trap '__cac_dbg \"$?\" \"$LINENO\" \"${BASH_SOURCE[0]:-}\" \"${FUNCNAME[0]:-}\"' DEBUG",
+    "trap '__cac_emit_end $?' EXIT",
+    'source "$__cac_script"',
+  ].join("\n");
+  return `bash -euo pipefail -c ${shq(harness)} ${shq(scriptPath)} ${shq(scriptPath)} ${shq(stageFile)}`;
+}
+
+function buildScrubbedEnvExecCmd(
+  scriptPath: string,
+  stdoutFile: string,
+  stderrFile: string,
+  stageFile: string,
+  boundaries: StageBoundary[],
+): string {
   return (
     `env -i ` +
     `PATH="\${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}" ` +
     `HOME="\${HOME:-/root}" ` +
     `USER="\${USER:-$(id -un 2>/dev/null || echo root)}" ` +
     `TERM=dumb LANG=C.UTF-8 LC_ALL=C.UTF-8 DEBIAN_FRONTEND=noninteractive ` +
-    `bash -euo pipefail ${shq(scriptPath)} > ${shq(stdoutFile)} 2> ${shq(stderrFile)} < /dev/null`
+    `${buildStagedScriptCommand(scriptPath, stageFile, boundaries)} > ${shq(stdoutFile)} 2> ${shq(stderrFile)} < /dev/null`
   );
 }
 
 async function runAttachedBootstrap(ctx: {
   opts: BootstrapRunOptions;
-  scriptPath: string;
   runDir: string;
   pidFile: string;
   stdoutFile: string;
   stderrFile: string;
+  envCmd: string;
   startedAt: number;
   timeoutMs: number;
   stderrTailBytes: number;
-}): Promise<BootstrapRunResult> {
-  const { opts, scriptPath, runDir, pidFile, stdoutFile, stderrFile, startedAt, timeoutMs, stderrTailBytes } = ctx;
+}): Promise<BootstrapRunCoreResult> {
+  const { opts, runDir, pidFile, stdoutFile, stderrFile, envCmd, startedAt, timeoutMs, stderrTailBytes } = ctx;
   const tickLoop =
     `trap 'kill $sp 2>/dev/null; exit 0' TERM INT; ` +
     `while true; do printf '.\\n'; sleep 10 >/dev/null 2>&1 & sp=$!; wait $sp || true; done`;
   const runEnvCmd =
-    `${buildScrubbedEnvExecCmd(scriptPath, stdoutFile, stderrFile)} & ` +
+    `${envCmd} & ` +
     `_cac_pid=$!; echo $_cac_pid > ${shq(pidFile)}; ` +
     `set +e; wait $_cac_pid; _cac_rc=$?; ` +
     `kill $_cac_tick 2>/dev/null || true; wait $_cac_tick 2>/dev/null || true; ` +
@@ -264,20 +321,20 @@ async function runAttachedBootstrap(ctx: {
 
 async function runDetachedBootstrap(ctx: {
   opts: BootstrapRunOptions;
-  scriptPath: string;
   runDir: string;
   pidFile: string;
   exitFile: string;
   stdoutFile: string;
   stderrFile: string;
+  envCmd: string;
   startedAt: number;
   timeoutMs: number;
   pollIntervalMs: number;
   stderrTailBytes: number;
-}): Promise<BootstrapRunResult> {
-  const { opts, scriptPath, runDir, pidFile, exitFile, stdoutFile, stderrFile, startedAt, timeoutMs, pollIntervalMs, stderrTailBytes } = ctx;
+}): Promise<BootstrapRunCoreResult> {
+  const { opts, runDir, pidFile, exitFile, stdoutFile, stderrFile, envCmd, startedAt, timeoutMs, pollIntervalMs, stderrTailBytes } = ctx;
   const trapCmd = `[ -f ${shq(exitFile)} ] || echo $? > ${shq(exitFile)}`;
-  const runEnvCmd = `${buildScrubbedEnvExecCmd(scriptPath, stdoutFile, stderrFile)}; echo $? > ${shq(exitFile)}`;
+  const runEnvCmd = `${envCmd}; echo $? > ${shq(exitFile)}`;
   const inner = `trap ${shq(trapCmd)} EXIT; ${runEnvCmd}`;
   const spawnCmd =
     `mkdir -p ${shq(runDir)} && chmod 700 ${shq(runDir)} && { ` +
@@ -421,6 +478,37 @@ async function runDetachedBootstrap(ctx: {
   }
 }
 
+/**
+ * Best-effort read of the stage timing file the harness appended to.
+ * Stage timestamps come from the replaying machine's clock, so the
+ * fallback end for a stage left open (killed run, replaced EXIT trap)
+ * is read from that same machine (`date +%s%3N` appended to the read);
+ * the daemon clock is only the last resort when the read fails.
+ */
+async function readStageTimings(
+  providerSession: ProviderSession,
+  stageFile: string,
+  result: BootstrapRunCoreResult,
+): Promise<BootstrapStageTiming[]> {
+  const text = await providerSession.channel
+    .run(`cat ${shq(stageFile)} 2>/dev/null || true; date +%s%3N`, { timeout_ms: 15_000 })
+    .then((r) => r.stdout)
+    .catch(() => "");
+  if (!text) return [];
+  const lines = text.split("\n");
+  let endMs = Date.now();
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const tail = lines[i].trim();
+    if (!tail) continue;
+    if (/^\d{10,16}$/.test(tail)) {
+      endMs = Number.parseInt(tail, 10);
+      lines.splice(i, 1);
+    }
+    break;
+  }
+  return parseBootstrapStageTimings(lines.join("\n"), { endMs, exitCode: result.exitCode });
+}
+
 export async function runBootstrapScript(opts: BootstrapRunOptions): Promise<BootstrapRunResult> {
   const actualSha = sha256Hex(opts.script);
   if (actualSha !== opts.expectedSha256) {
@@ -434,6 +522,7 @@ export async function runBootstrapScript(opts: BootstrapRunOptions): Promise<Boo
   const pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_BOOTSTRAP_POLL_MS;
   const stderrTailBytes = opts.stderrTailBytes ?? DEFAULT_STDERR_TAIL_BYTES;
   const safeNonce = opts.nonce.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "run";
+  const boundaries = stageBoundaries(opts.script);
 
   const scriptPath = opts.providerSession.bootstrapFilesDelivered
     ? opts.bootstrapFile.path
@@ -444,6 +533,7 @@ export async function runBootstrapScript(opts: BootstrapRunOptions): Promise<Boo
   const exitFile = `${runDir}/exit`;
   const stdoutFile = `${runDir}/stdout`;
   const stderrFile = `${runDir}/stderr`;
+  const stageFile = `${runDir}/stages`;
 
   try {
     if (opts.signal?.aborted) {
@@ -455,37 +545,42 @@ export async function runBootstrapScript(opts: BootstrapRunOptions): Promise<Boo
         timedOut: false,
         aborted: true,
         error: "bootstrap aborted before start",
+        stages: [],
       };
     }
 
+    // One shared construction: both strategies launch the identical
+    // scrubbed-env command and differ only in how they hold and poll it.
+    const envCmd = buildScrubbedEnvExecCmd(scriptPath, stdoutFile, stderrFile, stageFile, boundaries);
     const strategy = opts.provider.bootstrapStrategy ?? "detached";
-    if (strategy === "attached") {
-      return await runAttachedBootstrap({
-        opts,
-        scriptPath,
-        runDir,
-        pidFile,
-        stdoutFile,
-        stderrFile,
-        startedAt,
-        timeoutMs,
-        stderrTailBytes,
-      });
-    }
-
-    return await runDetachedBootstrap({
-      opts,
-      scriptPath,
-      runDir,
-      pidFile,
-      exitFile,
-      stdoutFile,
-      stderrFile,
-      startedAt,
-      timeoutMs,
-      pollIntervalMs,
-      stderrTailBytes,
-    });
+    const core =
+      strategy === "attached"
+        ? await runAttachedBootstrap({
+            opts,
+            runDir,
+            pidFile,
+            stdoutFile,
+            stderrFile,
+            envCmd,
+            startedAt,
+            timeoutMs,
+            stderrTailBytes,
+          })
+        : await runDetachedBootstrap({
+            opts,
+            runDir,
+            pidFile,
+            exitFile,
+            stdoutFile,
+            stderrFile,
+            envCmd,
+            startedAt,
+            timeoutMs,
+            pollIntervalMs,
+            stderrTailBytes,
+          });
+    const stages = await readStageTimings(opts.providerSession, stageFile, core);
+    return { ...core, stages };
   } finally {
     await opts.providerSession.channel
       .run(`rm -rf -- ${shq(scriptPath)} ${shq(runDir)}`, { timeout_ms: 15_000 })

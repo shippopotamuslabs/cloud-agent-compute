@@ -23,6 +23,7 @@ import { isFinishedStatus } from "./dashboard-format.js";
 import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
   DEFAULT_TENANT,
+  type BootstrapStageTiming,
   type EnvironmentState,
   type EventType,
   type SessionEvent,
@@ -1699,6 +1700,7 @@ export class Daemon {
           script_revision: scriptRevision,
           script_sha256: expectedSha256,
           bootstrap_duration_ms: result.durationMs,
+          stages: result.stages,
         });
         await live.agent.flushEvents();
         await this.pump.drain();
@@ -1725,6 +1727,7 @@ export class Daemon {
         script_sha256: expectedSha256,
         exit_code: result?.exitCode ?? null,
         duration_ms: result?.durationMs ?? null,
+        stages: result?.stages ?? null,
       });
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
@@ -1749,6 +1752,7 @@ export class Daemon {
         script_sha256: expectedSha256,
         exit_code: null,
         duration_ms: null,
+        stages: null,
       });
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
@@ -2333,6 +2337,7 @@ export class Daemon {
       exitCode: number | null;
       durationMs: number | null;
       timedOut: boolean;
+      stages?: BootstrapStageTiming[] | null;
     }): Promise<void> => {
       if (outcomeEmitted) return;
       outcomeEmitted = true;
@@ -2352,6 +2357,7 @@ export class Daemon {
         exit_code: detail.exitCode,
         duration_ms: detail.durationMs,
         timed_out: detail.timedOut,
+        stages: detail.stages ?? null,
       }).catch(() => undefined);
     };
 
@@ -2418,6 +2424,7 @@ export class Daemon {
           exitCode: null,
           durationMs: result.durationMs,
           timedOut: false,
+          stages: result.stages,
         });
         return;
       }
@@ -2429,6 +2436,7 @@ export class Daemon {
           exitCode: result.exitCode,
           durationMs: result.durationMs,
           timedOut: result.timedOut,
+          stages: result.stages,
         });
         return;
       }
@@ -2449,6 +2457,7 @@ export class Daemon {
         provider: providerName,
         strategy: PUBLISH_STRATEGY,
         verification_duration_ms: result.durationMs,
+        stages: result.stages,
         verify_session_id: verifySessionId,
       }).catch(() => undefined);
     } catch (err) {
