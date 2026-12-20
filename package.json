@@ -5,17 +5,21 @@
     "cac-rekey-tenant": "dist/src/rekey-tenant-cli.js",
     "cac-setup": "dist/src/setup-cli.js"
   },
-  "description": "Cloud Coding Compute — MCP daemon giving Tensor rented micro-VM compute with a durable session event log. Phases 1–4 (single-user): skeleton, harness surface + dashboard, environment setup flow, wake loop.",
+  "description": "Cloud Coding Compute \u2014 MCP daemon giving Tensor rented micro-VM compute with a durable session event log. Phases 1\u20134 (single-user): skeleton, harness surface + dashboard, environment setup flow, wake loop.",
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@testing-library/react": "^16.3.3",
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "esbuild": "^0.28.2",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0",
     "happy-dom": "^21.0.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.76.0"
   },
   "engines": {
     "node": ">=22.5"
