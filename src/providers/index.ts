@@ -82,4 +82,17 @@ export interface ComputeProvider {
    * providerRef alone and ignore it.
    */
   channelForRef?(providerRef: string, workdir: string | null): ExecChannel | null;
+  // Checkpoint capability (optional; absent = replay-only provider).
+  // A checkpoint captures a session VM's state for later forking.
+  createCheckpoint?(
+    session: ProviderSession,
+    opts: { id?: string; comment?: string },
+  ): Promise<{ checkpoint_id: string }>;
+  /** Create a new session VM as a fork of `checkpoint_id` on the source VM. */
+  createSessionFromCheckpoint?(
+    spec: SessionSpec,
+    source: { source_ref: string; checkpoint_id: string },
+  ): Promise<ProviderSession>;
+  deleteCheckpoint?(source_ref: string, checkpoint_id: string): Promise<void>;
+  listCheckpoints?(source_ref: string): Promise<string[]>;
 }

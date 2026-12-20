@@ -355,3 +355,206 @@ test("listVerificationVms matches new and legacy prefixes for the tenant only (c
     server.close();
   }
 });
+
+// ENC-1080 checkpoint/fork client (Sprites 2 API, version 2026-12-01).
+type SeenReq = { method: string; url: string; auth: string | undefined; version: string | string[] | undefined; body: string };
+
+function ndjson(lines: unknown[]): string {
+  return lines.map((l) => JSON.stringify(l)).join("\n") + "\n";
+}
+
+async function startCheckpointMock(opts: { execExit?: number } = {}) {
+  const seen: SeenReq[] = [];
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c as Buffer));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      seen.push({ method: req.method!, url: req.url!, auth: req.headers.authorization, version: req.headers["sprites-api-version"], body });
+      const url = new URL(req.url!, "http://127.0.0.1");
+      const parts = url.pathname.split("/").filter(Boolean);
+      const sendJson = (code: number, obj: unknown) => {
+        res.statusCode = code;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify(obj));
+      };
+      if (req.method === "POST" && url.pathname === "/v1/sprites") {
+        const name = (JSON.parse(body) as { name: string }).name;
+        sendJson(200, { id: "spr_test", name, status: "running" });
+      } else if (req.method === "POST" && parts[3] === "checkpoint") {
+        const parsed = body ? (JSON.parse(body) as { id?: string; comment?: string }) : {};
+        if (parsed.id === "busy-v1") {
+          sendJson(503, { error: { code: "storage_busy", message: "storage is busy" } });
+        } else if (parsed.id === "err-v1") {
+          res.setHeader("Content-Type", "application/x-ndjson");
+          res.end(ndjson([
+            { type: "progress", data: "working" },
+            { type: "error", error: { code: "checkpoint_failed", message: "boom" } },
+          ]));
+        } else {
+          const id = parsed.id ?? "v1";
+          res.setHeader("Content-Type", "application/x-ndjson");
+          res.end(ndjson([
+            { type: "progress", data: "working" },
+            { type: "info", data: `ID: ${id}` },
+          ]));
+        }
+      } else if (req.method === "POST" && parts[3] === "fork") {
+        const parsed = JSON.parse(body) as { id: string; new_sprite_name?: string };
+        if (parsed.id === "err-fork") {
+          res.setHeader("Content-Type", "application/x-ndjson");
+          res.end(ndjson([
+            { type: "progress", data: "forking" },
+            { type: "error", error: { code: "fork_failed", message: "fork boom" } },
+          ]));
+        } else {
+          const newName = parsed.new_sprite_name ?? "forked-sprite";
+          res.setHeader("Content-Type", "application/x-ndjson");
+          res.end(ndjson([
+            { type: "progress", data: "forking" },
+            { type: "fork", sprite: { id: "spr_fork", name: newName }, sprite_name: newName },
+          ]));
+        }
+      } else if (req.method === "GET" && parts[3] === "checkpoints") {
+        const name = parts[2];
+        if (name === "bad-shape") sendJson(200, { unexpected: [] });
+        else if (name === "items-shape") sendJson(200, { items: [{ id: "v9" }] });
+        else sendJson(200, { checkpoints: [{ id: "v1" }, { id: "v2", comment: "second" }] });
+      } else if (req.method === "DELETE" && parts[3] === "checkpoints") {
+        res.statusCode = 204;
+        res.end();
+      } else if (req.method === "POST" && parts[3] === "exec") {
+        res.setHeader("Content-Type", "application/octet-stream");
+        const exit = opts.execExit ?? 0;
+        res.end(exit === 0 ? framed({}, 0) : framed({ stderr: "mkdir failed\n" }, exit));
+      } else if (req.method === "DELETE" && parts[0] === "v1" && parts[1] === "sprites" && parts.length === 3) {
+        res.statusCode = 204;
+        res.end();
+      } else {
+        sendJson(404, { error: { code: "not_found", message: "not found" } });
+      }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  return { server, seen, provider: new SpritesProvider({ token: "test-token", baseUrl: `http://127.0.0.1:${port}` }) };
+}
+
+void test("checkpoint create/list/delete and fork happy path (mock server)", { timeout: 30_000 }, async () => {
+  const { server, seen, provider: p } = await startCheckpointMock();
+  try {
+    const source = await p.createSession({
+      tenant_id: "sean",
+      session_id: "12345678-abcd-4abc-8abc-0123456789ab",
+      environment: "default",
+      project: "mock",
+    });
+    const cp = await p.createCheckpoint(source, { id: "v1", comment: "snap" });
+    assert.equal(cp.checkpoint_id, "v1");
+    const cpReq = seen.find((r) => r.method === "POST" && new URL(r.url, "http://x").pathname.endsWith("/checkpoint"));
+    assert.ok(cpReq, "checkpoint called");
+    assert.equal(new URL(cpReq.url, "http://x").pathname, `/v1/sprites/${source.provider_ref}/checkpoint`);
+    assert.equal(cpReq.version, "2026-12-01");
+    assert.equal(cpReq.auth, "Bearer test-token");
+    assert.deepEqual(JSON.parse(cpReq.body), { id: "v1", comment: "snap" });
+
+    assert.deepEqual(await p.listCheckpoints(source.provider_ref), ["v1", "v2"]);
+    assert.deepEqual(await p.listCheckpoints("items-shape"), ["v9"]);
+    await assert.rejects(() => p.listCheckpoints("bad-shape"), /unrecognized response shape/);
+    const listReq = seen.find((r) => r.method === "GET" && new URL(r.url, "http://x").pathname.endsWith("/checkpoints"));
+    assert.ok(listReq);
+    assert.equal(listReq.version, "2026-12-01");
+    assert.equal(listReq.auth, "Bearer test-token");
+
+    const spec = { tenant_id: "sean", session_id: "87654321-abcd-4abc-8abc-0123456789ab", environment: "default", project: "mock" };
+    const expectedName = spriteNameFor(spec);
+    const forked = await p.createSessionFromCheckpoint(spec, { source_ref: source.provider_ref, checkpoint_id: "v1" });
+    assert.equal(forked.provider_ref, expectedName);
+    const forkReq = seen.find((r) => r.method === "POST" && new URL(r.url, "http://x").pathname.endsWith("/fork"));
+    assert.ok(forkReq, "fork called");
+    assert.equal(new URL(forkReq.url, "http://x").pathname, `/v1/sprites/${source.provider_ref}/fork`);
+    assert.equal(forkReq.version, "2026-12-01");
+    assert.equal(forkReq.auth, "Bearer test-token");
+    assert.deepEqual(JSON.parse(forkReq.body), { id: "v1", new_sprite_name: expectedName });
+    const forkExec = seen.find((r) => {
+      if (r.method !== "POST") return false;
+      const u = new URL(r.url, "http://x");
+      return u.pathname === `/v1/sprites/${expectedName}/exec` && (u.searchParams.getAll("cmd")[2] ?? "").includes("mkdir -p");
+    });
+    assert.ok(forkExec, "forked session workdir mkdir called");
+
+    await p.deleteCheckpoint(source.provider_ref, "v1");
+    const delCp = seen.find((r) => r.method === "DELETE" && new URL(r.url, "http://x").pathname.includes("/checkpoints/"));
+    assert.ok(delCp, "checkpoint deleted");
+    assert.equal(new URL(delCp.url, "http://x").pathname, `/v1/sprites/${source.provider_ref}/checkpoints/v1`);
+    assert.equal(delCp.version, "2026-12-01");
+    assert.equal(delCp.auth, "Bearer test-token");
+  } finally {
+    server.close();
+  }
+});
+
+void test("checkpoint in-stream error at HTTP 200 rejects", { timeout: 30_000 }, async () => {
+  const { server, provider: p } = await startCheckpointMock();
+  try {
+    const source = await p.createSession({
+      tenant_id: "sean", session_id: "12345678-abcd-4abc-8abc-0123456789ab", environment: "default", project: "mock",
+    });
+    await assert.rejects(
+      () => p.createCheckpoint(source, { id: "err-v1" }),
+      /checkpoint_failed.*boom/,
+    );
+  } finally {
+    server.close();
+  }
+});
+
+void test("checkpoint HTTP 503 rejects and surfaces the error code", { timeout: 30_000 }, async () => {
+  const { server, provider: p } = await startCheckpointMock();
+  try {
+    const source = await p.createSession({
+      tenant_id: "sean", session_id: "12345678-abcd-4abc-8abc-0123456789ab", environment: "default", project: "mock",
+    });
+    await assert.rejects(
+      () => p.createCheckpoint(source, { id: "busy-v1" }),
+      /HTTP 503.*storage_busy/,
+    );
+  } finally {
+    server.close();
+  }
+});
+
+void test("fork in-stream error rejects without creating a session", { timeout: 30_000 }, async () => {
+  const { server, seen, provider: p } = await startCheckpointMock();
+  try {
+    const spec = { tenant_id: "sean", session_id: "87654321-abcd-4abc-8abc-0123456789ab", environment: "default", project: "mock" };
+    await assert.rejects(
+      () => p.createSessionFromCheckpoint(spec, { source_ref: "src-sprite", checkpoint_id: "err-fork" }),
+      /fork_failed.*fork boom/,
+    );
+    const expectedName = spriteNameFor(spec);
+    assert.equal(
+      seen.some((r) => r.method === "POST" && new URL(r.url, "http://x").pathname === `/v1/sprites/${expectedName}/exec`),
+      false,
+      "no session channel work on a failed fork",
+    );
+  } finally {
+    server.close();
+  }
+});
+
+void test("fork mkdir failure deletes the forked sprite and rejects", { timeout: 30_000 }, async () => {
+  const { server, seen, provider: p } = await startCheckpointMock({ execExit: 1 });
+  try {
+    const spec = { tenant_id: "sean", session_id: "87654321-abcd-4abc-8abc-0123456789ab", environment: "default", project: "mock" };
+    const expectedName = spriteNameFor(spec);
+    await assert.rejects(
+      () => p.createSessionFromCheckpoint(spec, { source_ref: "src-sprite", checkpoint_id: "v1" }),
+      /could not create workspace/,
+    );
+    const del = seen.find((r) => r.method === "DELETE" && new URL(r.url, "http://x").pathname === `/v1/sprites/${expectedName}`);
+    assert.ok(del, "forked sprite cleanup attempted after mkdir failure");
+  } finally {
+    server.close();
+  }
+});
