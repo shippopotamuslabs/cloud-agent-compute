@@ -438,8 +438,11 @@ void test("listVerificationVms follows recorded sessions over names and payload 
 });
 
 // ENC-1121 (c): name-matching sprites with no record fail closed. They
-// list under no tenant and flag once per sprite per instance by sprite
-// name only, with no tenant values in the report.
+// list under no tenant. The warning fires only on an exact new-scheme
+// segment match, once per sprite per instance, by sprite name only,
+// with no tenant values in the report. A legacy segment match alone
+// carries no warning: the provider cannot attribute a colliding legacy
+// name to the swept tenant (see the colliding-pair test below).
 void test("listVerificationVms fails closed and flags unrecorded name-matching sprites (ENC-1121)", { timeout: 30_000 }, async () => {
   const A = "alice-tenant-0001";
   const B = "bob-tenant-0000002";
@@ -454,13 +457,59 @@ void test("listVerificationVms fails closed and flags unrecorded name-matching s
     assert.deepEqual(await p.listVerificationVms(A), [], "repeat listing stays excluded");
   }, { warn: (m) => warnings.push(m) });
   const flagged = warnings.join("\n");
-  for (const name of [aNew, aLegacy]) {
-    assert.match(flagged, new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), `${name} flagged for operator cleanup`);
-    assert.equal(flagged.split(name).length - 1, 1, `${name} flagged once across repeated listings`);
-  }
+  assert.match(flagged, new RegExp(aNew.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), `${aNew} flagged for operator cleanup`);
+  assert.equal(flagged.split(aNew).length - 1, 1, `${aNew} flagged once across repeated listings`);
+  assert.equal(flagged.includes(aLegacy), false, "unrecorded legacy name stays excluded with no warning");
   assert.match(flagged, /no recorded tenancy proof/, "flag states the missing-proof shape");
   assert.equal(flagged.includes(A), false, "flag carries no tenant value");
   assert.equal(flagged.includes(B), false, "flag carries no other tenant value");
+});
+
+// ENC-1121: a legacy verify name for a short tenant parses as a legacy
+// session sprite (the unstripped `<seg>-verify` segment is itself a
+// valid legacy segment, at most 16 chars, and session wins ties). The
+// recorded-name proof runs before the parse-kind gate, so the recorded
+// orphan still lists for its tenant. Unrecorded, it fails closed.
+void test("listVerificationVms lists recorded legacy verify sprites for short tenants (ENC-1121)", { timeout: 30_000 }, async () => {
+  const T = "sean";
+  assert.ok(legacyTenantSegment(T).length <= 9, "short legacy segment by construction");
+  const legacy = legacyVerifyName(T, SID_A);
+  const fresh = spriteNameFor({ tenant_id: T, session_id: SID_A, environment: "default", project: "x", purpose: "verify" });
+  assert.deepEqual(parseSessionSpriteName(legacy), { scheme: "legacy", segment: "sean-verify" }, "short legacy verify name parses as a session name");
+  const sprites = [legacy, fresh].map((name) => ({ name }));
+  const warnings: string[] = [];
+  await withListedSprites(sprites, async (p) => {
+    const recorded = (await p.listVerificationVms(T, new Set([SID_A]))).map((v) => v.provider_ref).sort();
+    assert.deepEqual(recorded, [fresh, legacy].sort(), "recorded short-tenant legacy verify sprite lists beside the new-scheme one");
+    assert.equal(warnings.length, 0, "recorded sprites stay silent");
+    assert.deepEqual(await p.listVerificationVms(T), [], "unrecorded short-tenant sprites list nowhere");
+    const flagged = warnings.join("\n");
+    assert.match(flagged, new RegExp(fresh.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "unrecorded new-scheme sprite flags");
+    assert.equal(flagged.includes(legacy), false, "unrecorded legacy sprite fails closed with no warning");
+    assert.deepEqual(await p.listVerificationVms("bob-tenant-0000002", new Set([SID_A])), [], "another tenant's sweep lists neither sprite");
+  }, { warn: (m) => warnings.push(m) });
+});
+
+// ENC-1121: on a legacy-colliding pair, a sprite recorded for B must
+// stay silent during A's sweep. A legacy segment match alone proves
+// nothing about the swept tenant, so it never warns; B's own sweep
+// still lists (and the daemon still reaps) its recorded sprite.
+void test("listVerificationVms does not warn on another tenant's recorded legacy sprite (ENC-1121)", { timeout: 30_000 }, async () => {
+  const A = "abcdefghijklmnopAtenant001";
+  const B = "abcdefghijklmnopBtenant001";
+  assert.equal(legacyTenantSegment(A), legacyTenantSegment(B), "legacy segments collide by construction");
+  const aLegacy = legacyVerifyName(A, SID_A);
+  const bLegacy = legacyVerifyName(B, SID_B);
+  const sprites = [aLegacy, bLegacy].map((name) => ({ name }));
+  const warnings: string[] = [];
+  await withListedSprites(sprites, async (p) => {
+    const forA = (await p.listVerificationVms(A, new Set([SID_A]))).map((v) => v.provider_ref);
+    assert.deepEqual(forA, [aLegacy], "A lists only its own recorded legacy sprite");
+    assert.equal(warnings.join("\n").includes(bLegacy), false, "B's recorded sprite stays silent during A's sweep");
+    const forB = (await p.listVerificationVms(B, new Set([SID_B]))).map((v) => v.provider_ref);
+    assert.deepEqual(forB, [bLegacy], "B lists its recorded legacy sprite");
+    assert.deepEqual(warnings, [], "no false unrecorded warnings across the colliding pair");
+  }, { warn: (m) => warnings.push(m) });
 });
 
 // ENC-1121 (d)+(e): creation keeps the {"name"} payload, and the created

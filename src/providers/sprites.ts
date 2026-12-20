@@ -896,33 +896,38 @@ export class SpritesProvider implements ComputeProvider {
     // counts for this tenant only when its name derives from a verify
     // session id the daemon recorded for this tenant (`env.publish_started`
     // persists the id before creation; settled verify metering records
-    // persist it after teardown). Name-matching sprites without a record
-    // fail closed and flag once for operator cleanup; sprites carrying
-    // another tenant's segment stay silent for this sweep.
+    // persist it after teardown). Sprites without a record fail closed.
+    // The warning fires only on an exact new-scheme segment match, which
+    // hashes the raw tenant id and so attributes the sprite to this
+    // tenant. A legacy segment match alone stays silent: tenants can
+    // share one legacy segment, and this sweep holds only this tenant's
+    // records, so another tenant's recorded sprite would read as
+    // unproven here.
     const recordedNames = new Set<string>();
     for (const sid of recordedVerifySessionIds ?? []) {
       for (const n of derivedVerifySpriteNames(tenantId, sid)) recordedNames.add(n);
     }
+    const newVerifyPrefix = `cac-${tenantNameSegment(tenantId)}-verify-`;
     const { sprites } = await this.api.listSprites();
     const results: OrphanVerifyVm[] = [];
     for (const s of sprites) {
       if (typeof s.name !== "string") continue;
-      const parsed = parseSpriteName(s.name);
-      if (parsed?.kind !== "verify") continue;
+      // Recorded proof first, ahead of any name parse. A legacy verify
+      // name for a short tenant parses as a session name (session wins
+      // ties), so a parse-kind gate here would drop a proven orphan.
       if (recordedNames.has(s.name)) {
         results.push({ provider_ref: s.name, label: s.name });
         continue;
       }
       if (
-        parsed.segment === tenantNameSegment(tenantId) ||
-        parsed.segment === sharedLegacyTenantSegment(tenantId)
+        s.name.startsWith(newVerifyPrefix) &&
+        /^[a-f0-9]{16}$/.test(s.name.slice(newVerifyPrefix.length)) &&
+        !this.flaggedUnrecorded.has(s.name)
       ) {
-        if (!this.flaggedUnrecorded.has(s.name)) {
-          this.flaggedUnrecorded.add(s.name);
-          this.warn(
-            `[cac] sprites: excluded verification sprite ${s.name} with no recorded tenancy proof; operator cleanup required`,
-          );
-        }
+        this.flaggedUnrecorded.add(s.name);
+        this.warn(
+          `[cac] sprites: excluded verification sprite ${s.name} with no recorded tenancy proof; operator cleanup required`,
+        );
       }
     }
     return results;
