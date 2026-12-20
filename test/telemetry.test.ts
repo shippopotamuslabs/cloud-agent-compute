@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { Telemetry } from "../src/telemetry.js";
 import { loadConfig, formatRedactedConfig } from "../src/config.js";
 import { handleMcpHttpRequest, type McpAuthEvent } from "../src/mcp-http.js";
@@ -11,10 +12,10 @@ import { ownerBreakglassPrincipal } from "../src/principal.js";
 const PW_KEY = "pass" + "word";
 type Call = { url: string; init: Record<string, unknown> };
 function fakeFetch(calls: Call[], fail = false) {
-  return async (url: string, init?: Record<string, unknown>) => {
+  return (url: string, init?: Record<string, unknown>) => {
     calls.push({ url, init: init ?? {} });
-    if (fail) throw new Error("network down");
-    return { ok: true, status: 200 };
+    if (fail) return Promise.reject(new Error("network down"));
+    return Promise.resolve({ ok: true, status: 200 });
   };
 }
 function telemetryWith(calls: Call[], fail = false): Telemetry {
@@ -28,7 +29,7 @@ function telemetryWith(calls: Call[], fail = false): Telemetry {
   return new Telemetry(opts as ConstructorParameters<typeof Telemetry>[0]);
 }
 
-test("disabled telemetry: flush performs zero fetch calls, methods do not throw", async () => {
+void test("disabled telemetry: flush performs zero fetch calls, methods do not throw", async () => {
   const calls: Call[] = [];
   const opts: Record<string, unknown> = { serviceVersion: "1.0.0", fetchFn: fakeFetch(calls) };
   const t = new Telemetry(opts as ConstructorParameters<typeof Telemetry>[0]);
@@ -40,7 +41,7 @@ test("disabled telemetry: flush performs zero fetch calls, methods do not throw"
   assert.equal(calls.length, 0);
 });
 
-test("enabled telemetry: OTLP payloads, auth header, urls", async () => {
+void test("enabled telemetry: OTLP payloads, auth header, urls", async () => {
   const calls: Call[] = [];
   const t = telemetryWith(calls);
   t.counter("cac_sessions_created_total", { environment: "prod", provider: "sprites" });
@@ -77,19 +78,19 @@ test("enabled telemetry: OTLP payloads, auth header, urls", async () => {
   assert.equal(rec.severityText, "ERROR");
 });
 
-test("flush failure resolves without throwing (throw and 500)", async () => {
+void test("flush failure resolves without throwing (throw and 500)", async () => {
   const calls: Call[] = [];
   const t = telemetryWith(calls, true);
   t.counter("cac_x_total");
   await t.flush();
   const calls2: Call[] = [];
-  const opts: Record<string, unknown> = { endpoint: "https://otlp.example/otlp", serviceVersion: "1", fetchFn: async (url: string, init?: Record<string, unknown>) => { calls2.push({ url, init: init ?? {} }); return { ok: false, status: 500 }; } };
+  const opts: Record<string, unknown> = { endpoint: "https://otlp.example/otlp", serviceVersion: "1", fetchFn: (url: string, init?: Record<string, unknown>) => { calls2.push({ url, init: init ?? {} }); return Promise.resolve({ ok: false, status: 500 }); } };
   const t2 = new Telemetry(opts as ConstructorParameters<typeof Telemetry>[0]);
   await t2.flush();
   assert.ok(calls2.length >= 1);
 });
 
-test("config: telemetry env resolves and redacted print masks the secret", () => {
+void test("config: telemetry env resolves and redacted print masks the secret", () => {
   const cfg = loadConfig({
     env: {
       CAC_OTLP_ENDPOINT: "https://otlp.example/otlp",
@@ -121,18 +122,17 @@ function fakeReqRes(body: unknown, headers: Record<string, string>) {
   return { req, res, get status() { return status; }, get sent() { return sent; } };
 }
 
-test("mcp-http auth events: refused assertion and legacy success", async () => {
+void test("mcp-http auth events: refused assertion and legacy success", async () => {
   const events: McpAuthEvent[] = [];
   const onAuthEvent = (e: McpAuthEvent) => events.push(e);
   const stubMcp = {
     defaultPrincipal: () => ownerBreakglassPrincipal("default"),
-    handleJsonRpc: async () => ({ jsonrpc: "2.0", id: 1, result: {} }),
+    handleJsonRpc: () => Promise.resolve({ jsonrpc: "2.0", id: 1, result: {} }),
   };
   // Refused assertion: legacy bearer + assertion header, verifier fails.
   {
     const h1 = fakeReqRes({ jsonrpc: "2.0", id: 1, method: "ping" }, { authorization: "Bearer legacy-secret", [CAC_ASSERTION_HEADER_NAME]: "bad" }); const { req, res } = h1;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await handleMcpHttpRequest(stubMcp as any, "legacy-secret", req as any, res as any, undefined, { onAuthEvent, verifyTenantAssertion: () => ({ ok: false, code: "malformed" }) });
+    await handleMcpHttpRequest(stubMcp as unknown as Parameters<typeof handleMcpHttpRequest>[0], "legacy-secret", req as unknown as IncomingMessage, res as unknown as ServerResponse, undefined, { onAuthEvent, verifyTenantAssertion: () => ({ ok: false, code: "malformed" }) });
     assert.equal(h1.status, 401);
   }
   assert.deepEqual(events.at(-1), { outcome: "refused", auth: "assertion", reason: "assertion_malformed" });
@@ -140,26 +140,24 @@ test("mcp-http auth events: refused assertion and legacy success", async () => {
   events.length = 0;
   {
     const h2 = fakeReqRes({ jsonrpc: "2.0", id: 1, method: "ping" }, { authorization: "Bearer legacy-secret" }); const { req, res } = h2;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await handleMcpHttpRequest(stubMcp as any, "legacy-secret", req as any, res as any, undefined, { onAuthEvent });
+    await handleMcpHttpRequest(stubMcp as unknown as Parameters<typeof handleMcpHttpRequest>[0], "legacy-secret", req as unknown as IncomingMessage, res as unknown as ServerResponse, undefined, { onAuthEvent });
     assert.equal(h2.status, 200);
   }
   assert.deepEqual(events.at(-1), { outcome: "ok", auth: "legacy" });
 });
 
-test("logs emitted during an in-flight logs POST survive to the next flush", async () => {
+void test("logs emitted during an in-flight logs POST survive to the next flush", async () => {
   const bodies: string[] = [];
-  let t: Telemetry;
-  const fetchFn = async (url: string, init?: Record<string, unknown>) => {
+  const fetchFn = (url: string, init?: Record<string, unknown>) => {
     if (url.endsWith("/v1/logs")) {
       bodies.push(String((init as { body: string }).body));
       // A record logged while the POST is in flight must not be cleared
       // by this flush: it was never in the serialized payload.
       t.log("ERROR", "in-flight record", { environment: "prod" });
     }
-    return { ok: true, status: 200 };
+    return Promise.resolve({ ok: true, status: 200 });
   };
-  t = new Telemetry({ endpoint: "https://otlp.example/otlp", serviceVersion: "9.9.9", fetchFn });
+  const t = new Telemetry({ endpoint: "https://otlp.example/otlp", serviceVersion: "9.9.9", fetchFn });
   t.log("ERROR", "first record", { environment: "prod" });
   await t.flush();
   assert.equal(bodies.length, 1);

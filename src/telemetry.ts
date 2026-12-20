@@ -40,7 +40,7 @@ export class Telemetry {
     this.username = opts.username;
     this.password = opts.password;
     this.serviceVersion = opts.serviceVersion;
-    this.fetchFn = opts.fetchFn ?? ((url, init) => fetch(url, init as RequestInit) as unknown as Promise<{ok:boolean;status:number}>);
+    this.fetchFn = opts.fetchFn ?? ((url, init) => fetch(url, init));
     this.startedNano = String(BigInt(this.startedAtMs) * 1_000_000n);
   }
 
@@ -67,7 +67,7 @@ export class Telemetry {
   histogram(name: string, valueMs: number, attrs: TelemetryAttrs = {}): void {
     if (!this.enabled) return;
     const {key, attrs:a} = this.resolveKey(name, attrs);
-    const cur = this.histograms.get(key) ?? {name, attrs:a, count:0, sum:0, buckets:new Array(BOUNDS.length+1).fill(0)};
+    const cur = this.histograms.get(key) ?? {name, attrs:a, count:0, sum:0, buckets:Array.from({length: BOUNDS.length+1}, () => 0)};
     cur.count += 1; cur.sum += valueMs;
     let idx = BOUNDS.findIndex(b => valueMs <= b);
     if (idx === -1) idx = BOUNDS.length;
