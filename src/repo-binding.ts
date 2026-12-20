@@ -123,6 +123,26 @@ export async function captureBaselineHead(channel: ExecChannel): Promise<string 
   return isValidBaselineSha(sha) ? sha : null;
 }
 
+/** Git branch names GitHub accepts as a pull-request head: no spaces, no `..`, no leading slash. */
+const HEAD_BRANCH_RE = /^(?!\/)(?!.*\.\.)[^\s~^:?*[\\]{1,255}$/;
+
+/**
+ * Capture the workdir branch name for pull-request linkage (ENC-1069).
+ * Returns null for a detached HEAD, a missing repo, or a name GitHub
+ * would reject as a pull-request head.
+ */
+export async function captureHeadBranch(channel: ExecChannel): Promise<string | null> {
+  const res = await channel.run("git rev-parse --abbrev-ref HEAD", { timeout_ms: SESSION_BASELINE_TIMEOUT_MS });
+  if (res.exit_code !== 0) return null;
+  const branch = res.stdout.trim();
+  if (branch === "" || branch === "HEAD" || !HEAD_BRANCH_RE.test(branch)) return null;
+  return branch;
+}
+
+export function isValidHeadBranch(value: string): boolean {
+  return value !== "HEAD" && HEAD_BRANCH_RE.test(value);
+}
+
 export interface SessionDiffCapture {
   base: string;
   diff: string;

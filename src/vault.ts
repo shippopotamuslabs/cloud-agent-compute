@@ -203,11 +203,13 @@ export class GitHubAppMinter {
     this.fetchFn = resolveGitHubFetchFn(opts.fetchFn);
   }
 
-  async mintRepoToken(repository: string): Promise<GitHubMintResult> {
+  async mintRepoToken(
+    repository: string,
+    permissions: Record<string, string> = { contents: "write", pull_requests: "write" },
+  ): Promise<GitHubMintResult> {
     if (!isRepositorySlug(repository)) {
       throw new VaultValidationError(`invalid repository slug: ${String(repository)}`);
     }
-    const permissions = { contents: "write", pull_requests: "write" };
     const jwt = signGitHubAppJwt(this.appId, this.privateKeyPem);
     const jwtHeaders = githubApiHeaders(jwt, { jsonContentType: true });
 

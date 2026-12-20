@@ -172,6 +172,7 @@ export class EventStore {
         kind        TEXT NOT NULL DEFAULT 'run',
         title       TEXT,
         diff_base   TEXT,
+        head_branch TEXT,
         created_at  TEXT NOT NULL,
         PRIMARY KEY (tenant_id, session_id)
       );
@@ -284,6 +285,11 @@ export class EventStore {
       this.db.exec(`ALTER TABLE environments ADD COLUMN repo TEXT`);
     }
     this.ensureSessionColumn("diff_base", `diff_base TEXT`);
+    // Migration for stores created before ENC-1069: sessions gain a
+    // nullable head_branch column (the workspace branch last observed
+    // for pull-request linkage). Existing rows stay NULL; list reads
+    // refresh it from a live workspace when one is reachable.
+    this.ensureSessionColumn("head_branch", `head_branch TEXT`);
     // Seed usage counters now, at construction/boot — after the DDL
     // above guarantees the events table exists, and before the daemon
     // serves requests or appends — so the one-time grouped scan never
@@ -423,11 +429,13 @@ export class EventStore {
     title: string | null;
     /** Baseline HEAD for settle-time diff capture (ENC-1013); null when none was captured. */
     diff_base: string | null;
+    /** Workspace branch last observed for pull-request linkage (ENC-1069); null when unknown. */
+    head_branch: string | null;
     created_at: string;
   } | null {
     const row = this.db
       .prepare(
-        `SELECT session_id, environment, project, kind, provider, provider_ref, workdir, title, diff_base, created_at FROM sessions WHERE tenant_id = ? AND session_id = ?`,
+        `SELECT session_id, environment, project, kind, provider, provider_ref, workdir, title, diff_base, head_branch, created_at FROM sessions WHERE tenant_id = ? AND session_id = ?`,
       )
       .get(tenantId, sessionId) as
       | {
@@ -440,6 +448,7 @@ export class EventStore {
           workdir: string | null;
           title: string | null;
           diff_base: string | null;
+          head_branch: string | null;
           created_at: string;
         }
       | undefined;
@@ -454,6 +463,7 @@ export class EventStore {
       workdir: row.workdir ?? null,
       title: row.title ?? null,
       diff_base: row.diff_base ?? null,
+      head_branch: row.head_branch ?? null,
       created_at: row.created_at,
     };
   }
@@ -468,6 +478,18 @@ export class EventStore {
     this.db
       .prepare(`UPDATE sessions SET diff_base = ? WHERE tenant_id = ? AND session_id = ?`)
       .run(diffBase, tenantId, sessionId);
+  }
+
+  /**
+   * Record the workspace branch used to list pull requests for one
+   * session (ENC-1069). Registry metadata like diff_base: written when
+   * a live workspace reports a named branch, read on later list calls
+   * after the workspace is gone.
+   */
+  setSessionHeadBranch(tenantId: string, sessionId: string, headBranch: string): void {
+    this.db
+      .prepare(`UPDATE sessions SET head_branch = ? WHERE tenant_id = ? AND session_id = ?`)
+      .run(headBranch, tenantId, sessionId);
   }
 
   // ---- metering records (ENC-810) ----

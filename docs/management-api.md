@@ -346,6 +346,55 @@ cannot produce the diff, including when a git listing or diff is
 cut by the channel output cap. A failure never answers 200 with an
 empty `files` list.
 
+#### GET /api/sessions/:id/pull-requests
+
+200 with the pull requests GitHub reports for the session's bound
+repository and head branch (ENC-1069). The daemon resolves the
+repository from the session environment, refreshes `head_branch`
+from a live workspace when one is reachable, and lists PRs with the
+caller's GitHub App installation token. The token never appears in
+the response. Tenant identity comes from the verified Bearer token
+only; a `tenantId` query parameter is ignored.
+
+```json
+{
+  "session_id": "example-session-id",
+  "repo": "octocat/hello-world",
+  "head_branch": "cursor/session-work",
+  "pull_requests": [
+    {
+      "number": 12,
+      "title": "Add session PR viewer",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "html_url": "https://github.com/octocat/hello-world/pull/12",
+      "author": "octocat",
+      "base_ref": "main",
+      "head_ref": "cursor/session-work",
+      "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ]
+}
+```
+
+`state` is `open`, `closed`, `merged`, or `draft`. An empty
+`pull_requests` array is success when GitHub has no PR for that
+head. Errors: 401; 404 `{"error": "unknown session"}` for an
+unknown id, a malformed id, or another tenant's session,
+byte-identical either way; 409
+`{"error": "session has no bound repository"}` when the session
+environment has no GitHub slug; 409
+`{"error": "session has no head branch"}` when no named branch is
+known; 409
+`{"error": "no github app installation is registered for this tenant"}`
+when the tenant has no installation; 409
+`{"error": "github app minting is not configured on the daemon"}`
+when minting is unconfigured; 500
+`{"error": "github request failed"}` when GitHub cannot list the
+PRs; 500 with a repository-inaccessible message when the bound
+slug is outside the caller's installation.
+
 #### GET /api/sessions/:id/events
 
 200 with `{"session_id": "...", "events": [...]}`. Each event carries
