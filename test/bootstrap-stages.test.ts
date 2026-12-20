@@ -47,6 +47,41 @@ void test("stageBoundaries: a marker on line 1 leaves no preamble", () => {
   assert.deepEqual(stageBoundaries(script), [{ line: 1, name: "only" }]);
 });
 
+void test("parseStageMarkers skips marker-shaped lines inside heredocs and function bodies", () => {
+  const script = [
+    "#!/bin/bash",
+    "# cac-stage: real",
+    "cat > template.txt <<'EOF'",
+    "# cac-stage: heredoc-phantom",
+    "some template text",
+    "EOF",
+    "helper() {",
+    "  # cac-stage: function-phantom",
+    "  echo hi",
+    "}",
+    "cat > other.txt <<-PLAIN",
+    "# cac-stage: second-phantom",
+    "PLAIN",
+    "# cac-stage: also-real",
+    "echo go",
+  ].join("\n");
+  assert.deepEqual(parseStageMarkers(script), [
+    { line: 2, name: "real" },
+    { line: 14, name: "also-real" },
+  ]);
+});
+
+void test("parseBootstrapStageTimings dedupes a repeated start for the open stage", () => {
+  const text = [
+    'CAC_STAGE\t{"stage":"jdk","event":"start","ms":1000}',
+    'CAC_STAGE\t{"stage":"jdk","event":"start","ms":1050}',
+    'CAC_STAGE\t{"stage":"jdk","event":"end","ms":1600,"exit_code":0}',
+  ].join("\n");
+  assert.deepEqual(parseBootstrapStageTimings(text, FALLBACK), [
+    { stage: "jdk", start_ms: 1000, end_ms: 1600, duration_ms: 600, exit_code: 0 },
+  ]);
+});
+
 const FALLBACK = { endMs: 10_000, exitCode: 42 };
 
 void test("parseBootstrapStageTimings pairs start/end lines into durations", () => {

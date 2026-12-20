@@ -1754,7 +1754,9 @@ export class EventStore {
           if (typeof p.verification_duration_ms === "number") {
             state.published_verification_duration_ms = p.verification_duration_ms;
           }
-          const verificationStages = sanitizeStageTimings(p.verification_stages);
+          // ENC-1079: stages ride under the unified `stages` key;
+          // `verification_stages` is the legacy key from the first cut.
+          const verificationStages = sanitizeStageTimings(p.stages ?? p.verification_stages);
           if (verificationStages !== null) {
             state.published_verification_stages = verificationStages;
           }

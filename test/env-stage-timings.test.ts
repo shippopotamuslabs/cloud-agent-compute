@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
+import { waitFor } from "./helpers/dashboard-harness.js";
 
 const TOKEN = "stage-timings-token";
 
@@ -21,13 +22,16 @@ function rec(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function parseTool(result: Record<string, unknown>): Record<string, unknown> {
+function toolText(result: Record<string, unknown>): string {
   const content = Array.isArray(result.content) ? result.content : [];
   const first: unknown = content[0];
-  const text =
-    first && typeof first === "object" && "text" in first && typeof first.text === "string"
-      ? first.text
-      : "";
+  return first && typeof first === "object" && "text" in first && typeof first.text === "string"
+    ? first.text
+    : "";
+}
+
+function parseTool(result: Record<string, unknown>): Record<string, unknown> {
+  const text = toolText(result);
   if (result.isError === true) throw new Error(text);
   const parsed: unknown = JSON.parse(text);
   return rec(parsed);
@@ -63,15 +67,6 @@ function stageViews(value: unknown): StageView[] | null {
     const r = rec(item);
     return { stage: reqStr(r, "stage"), duration_ms: reqNum(r, "duration_ms"), exit_code: optNum(r, "exit_code") };
   });
-}
-
-async function waitFor(fn: () => Promise<boolean>, timeoutMs: number, msg: string): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await fn()) return;
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  throw new Error(`timed out waiting for ${msg}`);
 }
 
 function assertStagesSumToTotal(
@@ -142,7 +137,7 @@ void test("publish and session create record per-stage timings that sum to the t
       "echo two > stage-two.txt",
     ].join("\n");
     const setupId = await publishEnv("staged-env", stagedScript);
-    await waitFor(async () => reqStr(await envGet("staged-env"), "status") === "published", 15_000, "staged-env published");
+    await waitFor("staged-env published", async () => reqStr(await envGet("staged-env"), "status") === "published", 15_000);
     const envState = await envGet("staged-env");
     const pubStages = assertStagesSumToTotal(
       stageViews(envState.published_verification_stages),
@@ -162,7 +157,7 @@ void test("publish and session create record per-stage timings that sum to the t
     const createdId = reqStr(created, "session_id");
     const sessionGet = async (): Promise<Record<string, unknown>> =>
       parseTool(await mcp.callTool("session.get_state", { session_id: createdId }));
-    await waitFor(async () => reqStr(await sessionGet(), "status") === "running", 15_000, "session running");
+    await waitFor("session running", async () => reqStr(await sessionGet(), "status") === "running", 15_000);
     const sessionState = await sessionGet();
     assertStagesSumToTotal(stageViews(sessionState.bootstrap_stages), optNum(sessionState, "bootstrap_duration_ms"), [
       "first",
@@ -172,7 +167,7 @@ void test("publish and session create record per-stage timings that sum to the t
 
     // 3. Unmarked script replays as a single "script" stage.
     const plainSetupId = await publishEnv("plain-env", "#!/bin/bash\nsleep 0.1\necho hi > hi.txt\n");
-    await waitFor(async () => reqStr(await envGet("plain-env"), "status") === "published", 15_000, "plain-env published");
+    await waitFor("plain-env published", async () => reqStr(await envGet("plain-env"), "status") === "published", 15_000);
     const plainState = await envGet("plain-env");
     assertStagesSumToTotal(
       stageViews(plainState.published_verification_stages),
@@ -184,10 +179,10 @@ void test("publish and session create record per-stage timings that sum to the t
     // 4. A failing stage is attributed on the publish error record.
     const failingScript = ["#!/bin/bash", "# cac-stage: good", "true", "# cac-stage: bad", "exit 7"].join("\n");
     const failSetupId = await publishEnv("failing-env", failingScript);
-    await waitFor(async () => {
+    await waitFor("failing-env publish failure recorded", async () => {
       const st = await envGet("failing-env");
       return reqStr(st, "status") === "approved" && st.last_publish_error !== null;
-    }, 15_000, "failing-env publish failure recorded");
+    }, 15_000);
     const failState = await envGet("failing-env");
     const publishError = rec(failState.last_publish_error);
     assert.equal(optNum(publishError, "exit_code"), 7);
@@ -199,6 +194,79 @@ void test("publish and session create record per-stage timings that sum to the t
       ],
     );
     await mcp.callTool("session.stop", { session_id: failSetupId });
+  } finally {
+    if (dash) await dash.close();
+    await daemon.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+void test("a stage opening on a pipeline, subshell, or substitution records exactly one entry (ENC-1079)", { timeout: 90_000 }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-stage-pipes-"));
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "test-tenant",
+    bootstrapPollIntervalMs: 25,
+  });
+  daemon.start();
+  const mcp = new McpServer(daemon);
+  let dash: RunningDashboard | null = null;
+  try {
+    dash = await startDashboard(daemon, { token: TOKEN, port: 0 });
+    const base = `http://127.0.0.1:${dash.port}`;
+    const headers = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
+
+    const script = [
+      "#!/bin/bash",
+      "# cac-stage: pipe",
+      "echo hello | tr a-z A-Z > shout.txt",
+      "( echo sub > sub.txt )",
+      "STAMP=$(echo subst)",
+      'echo "$STAMP" > stamp.txt',
+      "# cac-stage: after",
+      "echo done > done.txt",
+    ].join("\n");
+    const setup = parseTool(await mcp.callTool("env.setup_start", { environment: "pipe-env" }));
+    const setupId = reqStr(setup, "session_id");
+    const set = parseTool(await mcp.callTool("env.set_script", { session_id: setupId, script }));
+    await mcp.callTool("env.request_approval", { session_id: setupId });
+    const approve = await fetch(`${base}/api/environments/pipe-env/approve`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        script_revision: reqNum(set, "script_revision"),
+        script_sha256: reqStr(set, "script_sha256"),
+      }),
+    });
+    assert.equal(approve.status, 201);
+    await approve.text();
+    await mcp.callTool("env.publish", { session_id: setupId });
+    const envGet = async (): Promise<Record<string, unknown>> =>
+      parseTool(await mcp.callTool("env.get", { environment: "pipe-env" }));
+    await waitFor("pipe-env published", async () => reqStr(await envGet(), "status") === "published", 15_000);
+    const envState = await envGet();
+    const stages = stageViews(envState.published_verification_stages) ?? [];
+    assert.deepEqual(
+      stages.map((s) => s.stage),
+      ["pipe", "after"],
+      "exactly one entry per stage even when a stage opens on a pipeline",
+    );
+    assert.deepEqual(
+      stages.map((s) => s.exit_code),
+      [0, 0],
+    );
+    await mcp.callTool("session.stop", { session_id: setupId });
+
+    // The constructs themselves still ran with normal shell semantics.
+    const created = parseTool(await mcp.callTool("session.create", { environment: "pipe-env", project: "p1" }));
+    const createdId = reqStr(created, "session_id");
+    await waitFor("pipe session running", async () => {
+      const st = parseTool(await mcp.callTool("session.get_state", { session_id: createdId }));
+      return reqStr(st, "status") === "running";
+    }, 15_000);
+    const shout = await mcp.callTool("session.read", { session_id: createdId, path: "shout.txt" });
+    assert.equal(toolText(shout), "HELLO\n");
+    await mcp.callTool("session.stop", { session_id: createdId });
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();

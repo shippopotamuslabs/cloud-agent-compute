@@ -1700,7 +1700,7 @@ export class Daemon {
           script_revision: scriptRevision,
           script_sha256: expectedSha256,
           bootstrap_duration_ms: result.durationMs,
-          bootstrap_stages: result.stages,
+          stages: result.stages,
         });
         await live.agent.flushEvents();
         await this.pump.drain();
@@ -1727,7 +1727,7 @@ export class Daemon {
         script_sha256: expectedSha256,
         exit_code: result?.exitCode ?? null,
         duration_ms: result?.durationMs ?? null,
-        bootstrap_stages: result?.stages ?? null,
+        stages: result?.stages ?? null,
       });
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
@@ -1752,6 +1752,7 @@ export class Daemon {
         script_sha256: expectedSha256,
         exit_code: null,
         duration_ms: null,
+        stages: null,
       });
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
@@ -2456,7 +2457,7 @@ export class Daemon {
         provider: providerName,
         strategy: PUBLISH_STRATEGY,
         verification_duration_ms: result.durationMs,
-        verification_stages: result.stages,
+        stages: result.stages,
         verify_session_id: verifySessionId,
       }).catch(() => undefined);
     } catch (err) {

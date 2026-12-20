@@ -279,7 +279,13 @@ messages).
 200 with the full folded session state (all summary fields in their
 state form, plus `todos`, `messages`, `tool_calls`, `processes`,
 `intent_notes`, `waiting`, `completion`, `failure`, `diff`, `last_seq`)
-and a `live` flag. `diff` is null until settle-time capture lands for
+and a `live` flag. `bootstrap_duration_ms` (number or null) and
+`bootstrap_stages` (array or null) carry the create-time bootstrap
+replay timings (ENC-1079): both are null until the replay finishes,
+then the total duration and one entry per stage, each
+`{stage, start_ms, end_ms, duration_ms, exit_code}` with epoch
+millisecond timestamps from the replaying machine and a null
+`exit_code` for a stage that was cut off. `diff` is null until settle-time capture lands for
 a repository-bound session, then `{base, diff, truncated}`; the list
 summary never carries diff text. Errors: 401; 404 `{"error": "unknown session"}` for an
 unknown id or another tenant's session, byte-identical either way.
@@ -496,6 +502,12 @@ Environment state carries the additive fields `curated` (boolean),
 `display_name` (string or null), `owner_tenant_id` (string), and
 `repo` (string or null: the GitHub slug bound at creation, cloned
 into sessions of this environment; null when unbound).
+`published_verification_stages` (array or null, ENC-1079) carries the
+per-stage timings of the latest publish verification replay, in the
+same `{stage, start_ms, end_ms, duration_ms, exit_code}` shape as the
+session `bootstrap_stages`; it is null until the first publish, and
+after a failed publish the failed replay's stages ride on
+`last_publish_error.stages` instead.
 Errors: 401.
 
 #### POST /api/environments

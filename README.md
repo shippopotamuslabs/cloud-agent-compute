@@ -301,7 +301,11 @@ none of this is required to start.
 
 **Stage timings.** A setup script can delimit provisioning stages with
 inert comment markers, one per stage, in the form `# cac-stage: <name>`
-(name: letters, digits, `-`, `_`). The replay runner times each stage as
+(name: letters, digits, `-`, `_`). Keep markers at the top level of the
+script: a marker-shaped line inside a heredoc body, a string, or a
+function body is data or definition text, not a stage boundary (the
+runner's scanner skips heredoc bodies and function definitions on a
+best-effort basis, but top-level markers are the supported form). The replay runner times each stage as
 the script executes and records the breakdown next to the total:
 `published_verification_stages` on the environment (latest publish, or
 `last_publish_error.stages` after a failed publish) and

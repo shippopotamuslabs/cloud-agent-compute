@@ -72,6 +72,23 @@ export function normalizeTodo(raw: unknown): TodoItem {
 }
 
 /**
+ * ENC-1079: fold the bootstrap replay timings a provisioning event
+ * carries. The stages array rides under the unified `stages` key
+ * (`bootstrap_stages` is the legacy key from the first cut and still
+ * folds); the total arrives as `bootstrap_duration_ms` on the success
+ * transition and as `duration_ms` on the failure event.
+ */
+function applyBootstrapTimings(state: SessionState, p: Record<string, unknown>): void {
+  if (typeof p.bootstrap_duration_ms === "number") {
+    state.bootstrap_duration_ms = p.bootstrap_duration_ms;
+  } else if (typeof p.duration_ms === "number") {
+    state.bootstrap_duration_ms = p.duration_ms;
+  }
+  const stages = sanitizeStageTimings(p.stages ?? p.bootstrap_stages);
+  if (stages !== null) state.bootstrap_stages = stages;
+}
+
+/**
  * Apply one event to a session accumulator. This single function drives
  * both the full fold replay and the incremental cache update on append,
  * so the two paths cannot drift (ENC-812 fold-cache identity).
@@ -112,11 +129,7 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
       }
       // ENC-1079: the provisioning-complete transition carries the
       // create-time replay's total and per-stage timings.
-      if (typeof p.bootstrap_duration_ms === "number") {
-        state.bootstrap_duration_ms = p.bootstrap_duration_ms;
-      }
-      const changedStages = sanitizeStageTimings(p.bootstrap_stages);
-      if (changedStages !== null) state.bootstrap_stages = changedStages;
+      applyBootstrapTimings(state, p);
       break;
     }
     case "session.waiting":
@@ -140,11 +153,7 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
       state.waiting = null;
       state.failure = { error: typeof p.error === "string" ? p.error : null, at: ev.ts };
       // ENC-1079: a bootstrap failure carries the replay's timings too.
-      if (typeof p.duration_ms === "number") {
-        state.bootstrap_duration_ms = p.duration_ms;
-      }
-      const failedStages = sanitizeStageTimings(p.bootstrap_stages);
-      if (failedStages !== null) state.bootstrap_stages = failedStages;
+      applyBootstrapTimings(state, p);
       break;
     }
     case "session.diff_captured":
