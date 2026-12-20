@@ -72,6 +72,11 @@ import {
   cloneBoundRepository,
   normalizeRepoSlug,
 } from "./repo-binding.js";
+import {
+  WorkingDiffError,
+  captureWorkingDiff,
+  type SessionWorkingDiff,
+} from "./working-diff.js";
 
 /** How long an unlocked tenant vault key stays in daemon memory (ENC-807). */
 export const VAULT_DEK_TTL_MS = 15 * 60 * 1000;
@@ -3697,6 +3702,37 @@ export class Daemon {
   getState(sessionId: string, principal: Principal): SessionState | null {
     const tenantId = principal.tenantId;
     return this.store.foldSessionState(tenantId, sessionId);
+  }
+
+  /**
+   * Live working diff of a session workspace against its recorded
+   * baseline (ENC-1066). Tenant comes from the principal only. Reads
+   * git through the live channel, or a rebuilt channel when the
+   * workspace is still reachable after a restart. Never falls back
+   * to the settle-time captured diff, and never returns an empty
+   * clean result for a missing workspace or a git failure.
+   */
+  async getSessionWorkingDiff(sessionId: string, principal: Principal): Promise<SessionWorkingDiff> {
+    const tenantId = principal.tenantId;
+    if (!this.store.sessionExists(tenantId, sessionId)) {
+      throw new WorkingDiffError("unknown_session", "unknown session");
+    }
+    const rec = this.store.getSessionRecord(tenantId, sessionId);
+    const live = this.live.get(tenantId, sessionId);
+    let channel: ExecChannel | null = null;
+    if (live && !live.provisioning) {
+      channel = live.providerSession.channel;
+    } else if (!live && rec?.provider) {
+      const provider = this.providers.get(rec.provider);
+      channel = provider?.channelForRef?.(rec.provider_ref ?? "", rec.workdir) ?? null;
+    }
+    if (!channel) {
+      throw new WorkingDiffError("workspace_unavailable", "session workspace is unavailable");
+    }
+    if (!rec?.diff_base) {
+      throw new WorkingDiffError("no_baseline", "session has no git baseline");
+    }
+    return await captureWorkingDiff(channel, rec.diff_base, sessionId);
   }
 
   listSessions(principal: Principal): string[] {

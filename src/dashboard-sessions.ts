@@ -10,6 +10,7 @@
 
 import type { Daemon } from "./daemon.js";
 import type { Principal } from "./principal.js";
+import { WorkingDiffError, type WorkingDiffErrorCode } from "./working-diff.js";
 import {
   SESSION_STATUS_CATEGORIES,
   deriveSessionFacets,
@@ -21,6 +22,22 @@ import {
 } from "./dashboard-format.js";
 import type { DashboardHandlerRequest } from "./dashboard-handler-types.js";
 import type { SessionState } from "./types.js";
+
+function workingDiffHttpStatus(code: WorkingDiffErrorCode): number {
+  switch (code) {
+    case "unknown_session":
+      return 404;
+    case "workspace_unavailable":
+    case "no_baseline":
+      return 409;
+    case "git_failed":
+      return 500;
+    default: {
+      const exhaustive: never = code;
+      return exhaustive;
+    }
+  }
+}
 
 export type { DashboardParseJsonObject, DashboardReadRequestBody, DashboardSendJson } from "./dashboard-handler-types.js";
 export type DashboardSessionsRequest = DashboardHandlerRequest;
@@ -60,6 +77,22 @@ function splitCsvParam(raw: string): string[] {
 /** Returns true when the request was the sessions list route and was handled. */
 export async function handleDashboardSessions(request: DashboardSessionsRequest): Promise<boolean> {
   const { daemon, principal, req, res, path, url, sendJson } = request;
+
+  const workingDiff = path.match(/^\/api\/sessions\/([^/]+)\/working-diff$/);
+  if (req.method === "GET" && workingDiff) {
+    const sessionId = decodeURIComponent(workingDiff[1]);
+    try {
+      const diff = await daemon.getSessionWorkingDiff(sessionId, principal);
+      sendJson(res, 200, diff);
+    } catch (err) {
+      if (err instanceof WorkingDiffError) {
+        sendJson(res, workingDiffHttpStatus(err.code), { error: err.message });
+        return true;
+      }
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+    return true;
+  }
 
   if (req.method !== "GET" || path !== "/api/sessions") return false;
 

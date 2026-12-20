@@ -280,6 +280,18 @@ test("management contract805: documented GETs match the fixture; account carries
     assert.equal(detail.status, 200);
     assertStructural(fixture["GET /api/sessions/:id"], detail.body, "GET /api/sessions/:id");
 
+    // ENC-1066: a seeded session with no reachable workspace fails
+    // closed. The success fixture documents the live-session shape.
+    const workingDiffMissing = await call(h, "GET", "/api/sessions/sess-a/working-diff", { headers: h.asA });
+    assert.equal(workingDiffMissing.status, 409);
+    assert.deepEqual(workingDiffMissing.body, { error: "session has no git baseline" });
+    const workingDiffUnknown = await call(h, "GET", "/api/sessions/nope-working-diff/working-diff", { headers: h.asA });
+    assert.equal(workingDiffUnknown.status, 404);
+    assert.deepEqual(workingDiffUnknown.body, { error: "unknown session" });
+    const workingDiffOther = await call(h, "GET", "/api/sessions/sess-b/working-diff", { headers: h.asA });
+    assert.equal(workingDiffOther.status, 404);
+    assert.equal(workingDiffOther.text, workingDiffUnknown.text, "cross-tenant working-diff 404 matches unknown id");
+
     // Events: fixture lists exactly the seeded events, matched per index
     // because payload key sets legitimately vary by event type.
     const events = await call(h, "GET", "/api/sessions/sess-a/events", { headers: h.asA });
