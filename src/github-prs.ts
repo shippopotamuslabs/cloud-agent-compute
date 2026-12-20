@@ -388,17 +388,13 @@ export function mergeBlockReasonOf(
 ): MergeBlockReason | null {
   if (state === "merged") return "already_merged";
   if (state === "closed") return "closed";
-  if (state === "draft") return "draft";
+  if (state === "draft" || mergeableState === "draft") return "draft";
   if (mergeableState === "dirty" || mergeable === false) return "conflicts";
   if (mergeableState === "behind") return "behind";
-  if (mergeableState === "draft") return "draft";
   if (review === "changes_requested") return "changes_requested";
   if (checks === "failing") return "checks_failing";
   if (review === "review_required" || mergeableState === "blocked") return "review_required";
   if (mergeableState === "unstable") return "unstable";
-  if (mergeable === true && (mergeableState === "clean" || mergeableState === "has_hooks" || mergeableState === "unknown")) {
-    return null;
-  }
   if (mergeable === true) return null;
   return "unknown";
 }

@@ -405,8 +405,10 @@ block reason, and per-file patches. The PR must belong to the
 session's bound repository and head branch; any other number
 answers 404 `{"error": "unknown pull request"}`. File patches use
 the working-diff caps: `file_max_bytes` 65536 and `total_max_bytes`
-524288. The body truncates at `body_max_bytes` 65536. Tenant
-identity comes from the verified Bearer token only.
+524288. The body truncates at `body_max_bytes` 65536.
+`unresolved_conversation_count` is the unresolved review-thread
+count, or `null` when GitHub does not return thread resolution.
+Tenant identity comes from the verified Bearer token only.
 
 Errors: 401; 404 unknown session or unknown pull request; 409 for
 the same missing repository, branch, or installation cases as the
