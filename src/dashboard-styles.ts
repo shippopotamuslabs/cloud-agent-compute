@@ -771,14 +771,14 @@ export const DASHBOARD_CSS = `
   .session-group-card.is-flat .session-group-rows { border-radius: 12px; }
   .session-row-wrap:last-child { border-radius: 0 0 12px 12px; }
   .session-row {
-    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap;
     padding: 12px 16px; cursor: pointer;
   }
   .session-row:hover { background: var(--surface-2); }
   .session-row-wrap:last-child:not(.is-expanded) .session-row { border-radius: 0 0 12px 12px; }
   .session-row-wrap:last-child.is-expanded .session-detail-row { border-radius: 0 0 12px 12px; }
   .session-row.menu-open { position: relative; z-index: 25; }
-  .session-row-primary { flex: 1 1 auto; min-width: 0; }
+  .session-row-primary { flex: 1 1 0; min-width: 0; }
   .session-row-title-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
   .session-row-title {
     color: var(--text-primary); font-weight: 600; font-size: 14px; min-width: 0;
@@ -789,7 +789,7 @@ export const DASHBOARD_CSS = `
   .session-chip-todos { color: var(--text-tertiary); background: var(--neutral-bg); border-color: var(--neutral-border); font-variant-numeric: tabular-nums; }
   .session-row-subline { margin-top: 1px; }
   .session-row-meta {
-    margin-left: auto; display: flex; align-items: center; gap: 16px; flex-shrink: 0;
+    margin-left: auto; margin-top: -2px; display: flex; align-items: center; gap: 16px; flex-shrink: 0;
     font-variant-numeric: tabular-nums;
   }
   .session-row-env {
@@ -815,7 +815,7 @@ export const DASHBOARD_CSS = `
     width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
     background: var(--text-tertiary); border: 0; padding: 0;
   }
-  .session-row .session-status-dot { background: currentColor; }
+  .session-row .session-status-dot { background: currentColor; margin-top: 6px; }
   .session-status-dot.is-pulsing { animation: session-status-pulse 1.6s ease-in-out infinite; }
   @keyframes session-status-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
   @media (prefers-reduced-motion: reduce) {
@@ -825,6 +825,7 @@ export const DASHBOARD_CSS = `
     width: 26px;
     height: 26px;
     min-height: 26px;
+    margin-top: -3px;
     padding: 0;
     flex-shrink: 0;
     border-color: transparent;
