@@ -271,6 +271,7 @@ test("store migration: pre-ENC-1013 tables gain repo and diff_base columns, old 
       assert.equal(store.getEnvironment("t1", "old-env")!.repo, null, "old env row reads repo null");
       assert.equal(store.foldEnvironmentState("t1", "old-env")!.repo, null, "folded env reads repo null");
       assert.equal(store.getSessionRecord("t1", "old-session")!.diff_base, null, "old session diff_base null");
+      assert.equal(store.getSessionRecord("t1", "old-session")!.head_branch, null, "old session head_branch null");
       store.upsertEnvironment("t1", "bound-env", "local", null, null, SLUG);
       assert.equal(store.getEnvironment("t1", "bound-env")!.repo, SLUG);
       assert.equal(store.foldEnvironmentState("t1", "bound-env")!.repo, SLUG, "fold seeds repo from the registry row");
@@ -289,6 +290,7 @@ test("store migration: pre-ENC-1013 tables gain repo and diff_base columns, old 
     check.close();
     assert.ok(envCols.some((c) => c.name === "repo"), "repo column migrated in");
     assert.ok(sessCols.some((c) => c.name === "diff_base"), "diff_base column migrated in");
+    assert.ok(sessCols.some((c) => c.name === "head_branch"), "head_branch column migrated in");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

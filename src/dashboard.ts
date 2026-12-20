@@ -86,6 +86,7 @@ import { handleDashboardGitHub, handleGitHubOAuthCallbackRoute, handleGitHubWebh
 import { handleDashboardAdmin } from "./dashboard-admin.js";
 import { handleDashboardEnvironments } from "./dashboard-environments.js";
 import { handleDashboardSessions } from "./dashboard-sessions.js";
+import { handleDashboardSessionPullRequests } from "./dashboard-session-prs.js";
 import { handleDashboardWake } from "./dashboard-wake.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, getDashboardBundle, sendLoginPage } from "./dashboard-client.js";
@@ -879,6 +880,21 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         // and environment routes. ----
         if (
           await handleDashboardSessions({
+            daemon,
+            principal,
+            req,
+            res,
+            path,
+            url,
+            sendJson,
+            readRequestBody,
+            parseJsonObject,
+          })
+        ) {
+          return;
+        }
+        if (
+          await handleDashboardSessionPullRequests({
             daemon,
             principal,
             req,
