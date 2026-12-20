@@ -132,7 +132,7 @@ void test("entitlement down denies tenant create, setup, publish, and exec", { t
     await new Promise((r) => setTimeout(r, 5));
     await assert.rejects(daemon.createSession({ principal: TENANT }), /entitlement check unavailable/);
     await assert.rejects(daemon.startSetupSession({ environment: "ent-env", principal: TENANT }), /entitlement check unavailable/);
-    await assert.rejects(daemon.agentFor(created.session_id, TENANT), /entitlement check unavailable/);
+    await assert.rejects(daemon.withLiveAgent(created.session_id, TENANT), /entitlement check unavailable/);
     answer = "entitled";
     await new Promise((r) => setTimeout(r, 5));
     const setupId = await approveAndReadyPublish(daemon, TENANT, "ent-pub");
@@ -153,7 +153,7 @@ void test("lost heartbeat hold stops the tenant session and denies further exec"
   await withDaemon({ ledger: gate }, async (daemon) => {
     const created = await daemon.createSession({ principal: TENANT, project: "hb" });
     await new Promise((r) => setTimeout(r, 35));
-    await assert.rejects(daemon.agentFor(created.session_id, TENANT), /shared usage pool is empty/);
+    await assert.rejects(daemon.withLiveAgent(created.session_id, TENANT), /shared usage pool is empty/);
     assert.equal(daemon.getState(created.session_id, TENANT)?.status, "stopped");
   });
 });
@@ -192,7 +192,7 @@ void test("expired hold with ledger down stops the session instead of exec", { t
     const created = await daemon.createSession({ principal: TENANT, project: "exp" });
     await new Promise((r) => setTimeout(r, 50));
     ledgerClient.failWith = new UsageLedgerError("unavailable", null);
-    await assert.rejects(daemon.agentFor(created.session_id, TENANT), /shared usage pool is empty/);
+    await assert.rejects(daemon.withLiveAgent(created.session_id, TENANT), /shared usage pool is empty/);
     assert.equal(daemon.getState(created.session_id, TENANT)?.status, "stopped");
   });
 });

@@ -38,7 +38,7 @@ test("dashboard management API: session stop, reconcile, archive/unarchive, even
 
     // 1. Live session -> stop via dashboard -> archive -> unarchive
     const s1 = await daemon.createSession({ principal: ownerBreakglassPrincipal(daemon.tenantId), environment: "default", project: "alpha" });
-    const agent1 = await daemon.agentFor(s1.session_id, ownerBreakglassPrincipal(daemon.tenantId));
+    const agent1 = daemon.agentFor(s1.session_id, ownerBreakglassPrincipal(daemon.tenantId));
     agent1.setTodos([
       { text: "step 1", status: "done" },
       { text: "step 2", status: "in_progress" },

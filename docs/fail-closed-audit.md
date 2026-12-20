@@ -12,7 +12,7 @@ ENC-811 (`e395367`) and ENC-1044.
 | `session.create` | `provider.createSession` | Entitlement, then ledger reserve in `withLedgerReservation` | Reserve, or owner break-glass |
 | `env.setup_start` | `provider.createSession` | Same as create | Reserve, or owner break-glass |
 | `env.publish` verify VM | `provider.createSession` with `purpose: "verify"` | Entitlement (added in this pass), then ledger reserve | Reserve, or owner break-glass |
-| `session.exec` and other live-session tools | Exec on an already reserved VM | Entitlement re-check, live hold required, heartbeat extend | Continues only while the hold stays live |
+| `session.exec` and other live-session tools | Exec on an already reserved VM | MCP dispatch calls `withLiveAgent`: entitlement re-check, live hold, heartbeat extend | Continues only while the hold stays live |
 | Sprite orphan reconciler | Destroy only | None | No new spend |
 | Boot sweep of verify VMs | Destroy only | None | No new spend |
 | `cac-doctor` / `cac-setup` | List or operator provisioning | Operator CLI | Owner-only |
@@ -41,15 +41,20 @@ Proof: `test/fail-closed-audit.test.ts`, plus the ENC-811 wire matrix in
 1. An absent ledger gate now denies tenant and operator spend. The
    previous skip was fail-open.
 2. `publishEnvironment` re-checks entitlement before the verify VM.
-3. Live-session tools await heartbeat extension. A lost hold stops the
-   VM. Complete, fail, waiting, and setup tools use the same check.
-4. The lifetime-cap sweeper stops the VM even when settle fails, then
+3. Live-session tools go through `withLiveAgent` and await heartbeat
+   extension. A lost hold stops the VM. Complete, fail, waiting, and
+   setup tools use the same check. Diff capture on complete and fail
+   re-checks spend before it execs git on the VM.
+4. `SpendLedger` owns break-glass bypass and absent-gate policy for
+   reserve, live tools, settle, release, and sweep.
+5. The lifetime-cap sweeper stops the VM even when settle fails, then
    retries accounting.
-5. The ledger sweeper has its own timer, independent of sprite reaping.
-6. A create or setup failure after reserve releases or settles the hold.
-7. Heartbeat extension is serialized per hold. An expired hold whose
+6. The ledger sweeper has its own timer, independent of sprite reaping.
+7. Create, setup, and publish verification share one reservation
+   cleanup path after a successful provider create.
+8. Heartbeat extension is serialized per hold. An expired hold whose
    release fails is treated as lost.
-8. Provisioning heartbeats the hold while tool calls stay refused.
+9. Provisioning heartbeats the hold while tool calls stay refused.
 
 ## Abuse review
 

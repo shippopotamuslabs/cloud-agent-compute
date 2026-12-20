@@ -168,7 +168,7 @@ test("env.publish_failed keeps environment approved and exposes last_publish_err
     await appRes.text();
 
     // Simulate a persisted env.publish_failed event on the setup session
-    const agent = await daemon.agentFor(sid, ownerBreakglassPrincipal(daemon.tenantId));
+    const agent = daemon.agentFor(sid, ownerBreakglassPrincipal(daemon.tenantId));
     agent.emitEvent("env.publish_failed", {
       environment: "err-env",
       provider: "local",

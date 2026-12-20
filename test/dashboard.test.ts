@@ -27,7 +27,7 @@ test("dashboard: token auth, folds served, intent note appends exactly one event
     // dashboard shows must come from the persisted log alone.
     const created = await daemon.createSession({ principal: ownerBreakglassPrincipal(daemon.tenantId), environment: "default", project: "dash-proj" });
     const sid = created.session_id;
-    const agent = await daemon.agentFor(sid, ownerBreakglassPrincipal(daemon.tenantId));
+    const agent = daemon.agentFor(sid, ownerBreakglassPrincipal(daemon.tenantId));
     agent.setTodos([
       { text: "do it", status: "done" },
       { text: "ship it", status: "pending" },

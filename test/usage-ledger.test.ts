@@ -111,7 +111,7 @@ test("heartbeat: extension swaps an expiring hold for a fresh one", async () => 
   const hold = await gate.reserve({ key: "s1", uid: "u1", tenantId: "u1", provider: "local", card: CARD });
   assert.equal(hold.expiresAtMillis, 1000);
   now = 900;
-  assert.equal(await gate.extendOnActivity("s1", CARD), "extended");
+  assert.equal(await gate.extendOnActivity("s1", CARD), true);
   const after = gate.getHold("s1")!;
   assert.equal(after.extensions, 1);
   assert.match(after.reservationId, /-x1$/);
@@ -136,8 +136,8 @@ void test("heartbeat: concurrent extensions join one release and reserve", async
     gate.extendOnActivity("s1", CARD),
     gate.extendOnActivity("s1", CARD),
   ]);
-  assert.equal(a, "extended");
-  assert.equal(b, "extended");
+  assert.equal(a, true);
+  assert.equal(b, true);
   assert.equal(releaseCalls, 1);
   assert.equal(gate.getHold("s1")?.extensions, 1);
   assert.equal(ledger.holds.size, 1);
@@ -151,7 +151,7 @@ void test("heartbeat: expired hold with a failed release is lost", async () => {
   await gate.reserve({ key: "s1", uid: "u1", tenantId: "u1", provider: "local", card: CARD });
   now = 1000;
   ledger.failWith = new UsageLedgerError("unavailable", null);
-  assert.equal(await gate.extendOnActivity("s1", CARD), "lost");
+  assert.equal(await gate.extendOnActivity("s1", CARD), false);
   assert.ok(gate.getHold("s1"), "failed release keeps the hold for retry");
 });
 
