@@ -342,32 +342,171 @@ test("legacy session sprite for a -verify tenant is listed; new-scheme verify na
   }
 });
 
-test("listVerificationVms matches new and legacy prefixes for the tenant only (cross-tenant negative)", { timeout: 30_000 }, async () => {
-  const sid = "12345678-abcd-4abc-8abc-0123456789ab";
-  const A = "alice-tenant-0001";
-  const B = "bob-tenant-0000002";
-  const names = [
-    spriteNameFor({ tenant_id: A, session_id: sid, environment: "default", project: "x", purpose: "verify" }),
-    `cac-${legacyTenantSegment(A)}-verify-aaaaaaaaaaaaaaaa`,
-    spriteNameFor({ tenant_id: B, session_id: sid, environment: "default", project: "x", purpose: "verify" }),
-    `cac-${legacyTenantSegment(B)}-verify-bbbbbbbbbbbbbbbb`,
-    spriteNameFor({ tenant_id: A, session_id: sid, environment: "default", project: "x" }),
-  ];
+const uniq16 = (sid: string): string => sid.replace(/[^a-f0-9]/gi, "").toLowerCase().slice(0, 16);
+const legacyVerifyName = (tenantId: string, sid: string): string =>
+  `cac-${legacyTenantSegment(tenantId)}-verify-${uniq16(sid)}`;
+const SID_A = "12345678-abcd-4abc-8abc-0123456789ab";
+const SID_B = "22345678-abcd-4abc-8abc-0123456789ab";
+
+async function withListedSprites<T>(
+  sprites: unknown[],
+  fn: (p: SpritesProvider) => Promise<T>,
+  opts: { warn?: (msg: string) => void } = {},
+): Promise<T> {
   const server: Server = createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ sprites: names.map((name) => ({ name })), org: { name: "test-org" } }));
+    res.end(JSON.stringify({ sprites, org: { name: "test-org" } }));
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const port = (server.address() as { port: number }).port;
   try {
-    const p = new SpritesProvider({ token: "test-token", baseUrl: `http://127.0.0.1:${port}` });
-    const forA = (await p.listVerificationVms(A)).map((v) => v.provider_ref).sort();
-    assert.deepEqual(forA, [names[0], names[1]].sort(), "A lists exactly its new + legacy verify VMs");
-    const forB = (await p.listVerificationVms(B)).map((v) => v.provider_ref).sort();
-    assert.deepEqual(forB, [names[2], names[3]].sort(), "B lists exactly its new + legacy verify VMs");
+    const p = new SpritesProvider({ token: "test-token", baseUrl: `http://127.0.0.1:${port}`, warn: opts.warn });
+    return await fn(p);
+  } finally {
+    server.close();
+  }
+}
+
+// ENC-1121: the Sprites API has no tenancy metadata, so enumeration by
+// name is candidacy only. A verify sprite lists for a tenant only when
+// its name derives from a verify session id recorded for that tenant.
+void test("listVerificationVms lists only sprites derived from recorded verify sessions (ENC-1121)", { timeout: 30_000 }, async () => {
+  const A = "alice-tenant-0001";
+  const B = "bob-tenant-0000002";
+  const aNew = spriteNameFor({ tenant_id: A, session_id: SID_A, environment: "default", project: "x", purpose: "verify" });
+  const aLegacy = legacyVerifyName(A, SID_A);
+  const bNew = spriteNameFor({ tenant_id: B, session_id: SID_B, environment: "default", project: "x", purpose: "verify" });
+  const bLegacy = legacyVerifyName(B, SID_B);
+  const aSession = spriteNameFor({ tenant_id: A, session_id: SID_A, environment: "default", project: "x" });
+  const sprites = [aNew, aLegacy, bNew, bLegacy, aSession].map((name) => ({ name }));
+  await withListedSprites(sprites, async (p) => {
+    const forA = (await p.listVerificationVms(A, new Set([SID_A]))).map((v) => v.provider_ref).sort();
+    assert.deepEqual(forA, [aNew, aLegacy].sort(), "A lists exactly its recorded new + legacy verify sprites");
+    const forB = (await p.listVerificationVms(B, new Set([SID_B]))).map((v) => v.provider_ref).sort();
+    assert.deepEqual(forB, [bNew, bLegacy].sort(), "B lists exactly its recorded new + legacy verify sprites");
+    assert.deepEqual(await p.listVerificationVms(A), [], "without records, names alone list nothing");
+    assert.deepEqual(await p.listVerificationVms(A, new Set()), [], "an empty record set lists nothing");
+    assert.deepEqual(await p.listVerificationVms(A, new Set([SID_B])), [], "another tenant's session id derives no names here");
     // Session sprites are listed separately and verify names excluded there.
     const sessions = (await p.listSessionVms()).map((s) => s.provider_ref);
-    assert.deepEqual(sessions, [names[4]], "only the session-scheme sprite is a session sprite");
+    assert.deepEqual(sessions, [aSession], "only the session-scheme sprite is a session sprite");
+  }, { warn: () => {} });
+});
+
+// ENC-1121 (a): the legacy-colliding tenant pair shares one legacy
+// prefix. Recorded session ids decide; neither sweep cross-lists.
+void test("listVerificationVms never cross-lists colliding legacy prefixes (ENC-1121)", { timeout: 30_000 }, async () => {
+  const A = "abcdefghijklmnopAtenant001";
+  const B = "abcdefghijklmnopBtenant001";
+  assert.equal(legacyTenantSegment(A), legacyTenantSegment(B), "legacy segments collide by construction");
+  assert.notEqual(tenantNameSegment(A), tenantNameSegment(B), "new segments stay distinct");
+  const aNew = spriteNameFor({ tenant_id: A, session_id: SID_A, environment: "default", project: "x", purpose: "verify" });
+  const bNew = spriteNameFor({ tenant_id: B, session_id: SID_B, environment: "default", project: "x", purpose: "verify" });
+  const aLegacy = legacyVerifyName(A, SID_A);
+  const bLegacy = legacyVerifyName(B, SID_B);
+  assert.equal(aLegacy.slice(0, aLegacy.length - 16), bLegacy.slice(0, bLegacy.length - 16), "legacy names share the colliding prefix");
+  const sprites = [aNew, bNew, aLegacy, bLegacy].map((name) => ({ name }));
+  await withListedSprites(sprites, async (p) => {
+    const forA = (await p.listVerificationVms(A, new Set([SID_A]))).map((v) => v.provider_ref).sort();
+    assert.deepEqual(forA, [aNew, aLegacy].sort(), "A's sweep lists only A's recorded sprites");
+    const forB = (await p.listVerificationVms(B, new Set([SID_B]))).map((v) => v.provider_ref).sort();
+    assert.deepEqual(forB, [bNew, bLegacy].sort(), "B's sweep lists only B's recorded sprites");
+  }, { warn: () => {} });
+});
+
+// ENC-1121 (b): name/record disagreement lists under the recorded
+// tenant only. A sprite named for B stays out of A's listing even when
+// the payload carries stray tenancy-looking fields, and an A-named
+// sprite with no A record lists nowhere.
+void test("listVerificationVms follows recorded sessions over names and payload fields (ENC-1121)", { timeout: 30_000 }, async () => {
+  const A = "alice-tenant-0001";
+  const B = "bob-tenant-0000002";
+  const aNew = spriteNameFor({ tenant_id: A, session_id: SID_A, environment: "default", project: "x", purpose: "verify" });
+  const bNew = spriteNameFor({ tenant_id: B, session_id: SID_B, environment: "default", project: "x", purpose: "verify" });
+  const sprites: unknown[] = [
+    { name: aNew },
+    { name: bNew, metadata: { cac_purpose: "verify", cac_tenant_id: A } },
+  ];
+  await withListedSprites(sprites, async (p) => {
+    const forA = (await p.listVerificationVms(A, new Set([SID_A]))).map((v) => v.provider_ref);
+    assert.deepEqual(forA, [aNew], "A lists its recorded sprite; B-named sprite excluded despite payload fields");
+    const forB = (await p.listVerificationVms(B, new Set([SID_B]))).map((v) => v.provider_ref);
+    assert.deepEqual(forB, [bNew], "B lists its recorded sprite; payload fields claiming A ignored");
+    const unrecorded = await p.listVerificationVms(A, new Set([SID_B]));
+    assert.deepEqual(unrecorded, [], "A-named sprite without an A record lists under no sweep");
+  }, { warn: () => {} });
+});
+
+// ENC-1121 (c): name-matching sprites with no record fail closed. They
+// list under no tenant and flag once per sprite per instance by sprite
+// name only, with no tenant values in the report.
+void test("listVerificationVms fails closed and flags unrecorded name-matching sprites (ENC-1121)", { timeout: 30_000 }, async () => {
+  const A = "alice-tenant-0001";
+  const B = "bob-tenant-0000002";
+  const aNew = spriteNameFor({ tenant_id: A, session_id: SID_A, environment: "default", project: "x", purpose: "verify" });
+  const aLegacy = legacyVerifyName(A, SID_A);
+  const sprites = [aNew, aLegacy].map((name) => ({ name }));
+  const warnings: string[] = [];
+  await withListedSprites(sprites, async (p) => {
+    assert.deepEqual(await p.listVerificationVms(A), [], "unrecorded sprites list under no tenant");
+    assert.deepEqual(await p.listVerificationVms(A, new Set()), [], "empty records still fail closed");
+    assert.deepEqual(await p.listVerificationVms(B), [], "other tenant sweep lists nothing either");
+    assert.deepEqual(await p.listVerificationVms(A), [], "repeat listing stays excluded");
+  }, { warn: (m) => warnings.push(m) });
+  const flagged = warnings.join("\n");
+  for (const name of [aNew, aLegacy]) {
+    assert.match(flagged, new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), `${name} flagged for operator cleanup`);
+    assert.equal(flagged.split(name).length - 1, 1, `${name} flagged once across repeated listings`);
+  }
+  assert.match(flagged, /no recorded tenancy proof/, "flag states the missing-proof shape");
+  assert.equal(flagged.includes(A), false, "flag carries no tenant value");
+  assert.equal(flagged.includes(B), false, "flag carries no other tenant value");
+});
+
+// ENC-1121 (d)+(e): creation keeps the {"name"} payload, and the created
+// sprite's name is exactly the name derived from the recorded verify
+// session id, so the boot sweep can still reap it as a proven orphan.
+void test("created verification sprite lists only with its session recorded (ENC-1121)", { timeout: 30_000 }, async () => {
+  const A = "alice-tenant-0001";
+  const B = "bob-tenant-0000002";
+  const created: string[] = [];
+  const createBodies: unknown[] = [];
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c as Buffer));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      const url = new URL(req.url!, "http://127.0.0.1");
+      if (req.method === "POST" && url.pathname === "/v1/sprites") {
+        const parsed = JSON.parse(body) as { name: string };
+        createBodies.push(parsed);
+        created.push(parsed.name);
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ id: "spr_test", name: parsed.name, status: "running", backend: "sprites_2" }));
+      } else if (req.method === "GET" && url.pathname === "/v1/sprites") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ sprites: created.map((name) => ({ name })), org: { name: "test-org" } }));
+      } else if (req.method === "POST" && url.pathname.endsWith("/exec")) {
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.end(framed({}, 0));
+      } else {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ error: "not found" }));
+      }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const p = new SpritesProvider({ token: "test-token", baseUrl: `http://127.0.0.1:${port}`, warn: () => {} });
+    const spec = { tenant_id: A, session_id: SID_A, environment: "default", project: "x", purpose: "verify" as const };
+    const session = await p.createSession(spec);
+    assert.deepEqual(createBodies, [{ name: session.provider_ref }], "create payload stays the documented name-only shape");
+    assert.equal(session.provider_ref, spriteNameFor(spec), "created name is the tenant+session derived verify name");
+    const recorded = (await p.listVerificationVms(A, new Set([SID_A]))).map((v) => v.provider_ref);
+    assert.deepEqual(recorded, [session.provider_ref], "recorded session proves the orphan for its tenant");
+    assert.deepEqual(await p.listVerificationVms(A), [], "name alone proves nothing without the record");
+    assert.deepEqual(await p.listVerificationVms(B, new Set([SID_A])), [], "the same session id derives no names for another tenant");
   } finally {
     server.close();
   }

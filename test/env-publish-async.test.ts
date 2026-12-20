@@ -17,6 +17,7 @@ import { ownerBreakglassPrincipal } from "../src/principal.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { sha256Hex } from "../src/store.js";
+import { tenantNameSegment } from "../src/providers/sprites.js";
 
 const DASH_TOKEN = "async-pub-dash-token";
 const MCP_TOKEN = "async-pub-mcp-token";
@@ -354,7 +355,9 @@ test("aborted MCP HTTP request mid-publish still finishes once with zero leaked 
 
 test("boot-time orphan sweep reaps orphaned verification VMs across providers, fails stuck publishing env, and supports post-restart publish", { timeout: 60_000 }, async () => {
   const liveSprites = new Map<string, boolean>([
-    ["cac-sean-verify-abcdef0123456789", true], // orphaned verify sprite
+    // Orphaned verify sprite: the exact name the crashed publish created,
+    // derived from its recorded verify session id (ENC-1121 proof).
+    [`cac-${tenantNameSegment("sean")}-verify-abcdef0123456789`, true],
     ["cac-sean-1111222233334444", true], // ordinary live sprite (must NOT be touched)
   ]);
   const liveMachines = new Map<string, { name: string; state: string; metadata?: Record<string, string> }>([
@@ -465,7 +468,9 @@ test("boot-time orphan sweep reaps orphaned verification VMs across providers, f
       target_version: 1,
       script_revision: 1,
       script_sha256: crashSha,
-      verify_session_id: "orphan-verify-sid",
+      // First 16 hex chars are abcdef0123456789, matching the seeded
+      // orphaned sprite name above (ENC-1121 derivation).
+      verify_session_id: "abcdef01-2345-6789-abcd-ef0123456789",
     });
     await crashAgent.flushEvents();
     await daemon1.flushEvents();

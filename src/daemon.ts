@@ -2876,16 +2876,30 @@ export class Daemon {
     // Boot sweep covers the owner tenant plus every tenant with rows in
     // the store (discovered from the store, never configured per tenant).
     // Tenancy proof is provider-specific: exact tenant metadata where the
-    // provider supports metadata, a tenant-scoped name or path otherwise.
-    // The reap stays per tenant.
+    // provider supports metadata, daemon-recorded verify sessions where it
+    // does not, a tenant-scoped path locally. The reap stays per tenant.
     const tenants = this.bootTenants();
     let reapedVms = 0;
     for (const tenantId of tenants) {
+      // ENC-1121: verify session ids the daemon persisted for this tenant:
+      // the stuck-publishing fold (`env.publish_started` records the id
+      // before the VM is created) plus settled verify metering records
+      // (covers a teardown destroy that failed). Providers with tenant
+      // metadata ignore the set.
+      const recordedVerifySessionIds = new Set<string>();
+      for (const envState of this.store.listEnvironmentStates(tenantId)) {
+        if (envState.publishing?.verify_session_id) {
+          recordedVerifySessionIds.add(envState.publishing.verify_session_id);
+        }
+      }
+      for (const rec of this.store.listMeteringRecords(tenantId)) {
+        if (rec.kind === "verify") recordedVerifySessionIds.add(rec.sessionId);
+      }
       for (const provider of this.providers.values()) {
         if (!provider.available() || !provider.listVerificationVms || !provider.destroyByRef) continue;
         let vms;
         try {
-          vms = await provider.listVerificationVms(tenantId);
+          vms = await provider.listVerificationVms(tenantId, recordedVerifySessionIds);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (!msg.includes("HTTP 404")) {

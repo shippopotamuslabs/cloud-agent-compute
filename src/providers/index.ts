@@ -114,10 +114,13 @@ export interface ComputeProvider {
   /**
    * List provider VMs marked as verification VMs for a tenant (for boot-time
    * orphan reaping). Tenancy proof is provider-specific: an exact tenant
-   * metadata match where the provider supports metadata, a tenant-scoped
-   * name or path otherwise.
+   * metadata match where the provider supports metadata, a join against
+   * daemon-recorded verification session ids for the tenant where it does
+   * not (name matching is candidacy only, never proof), a tenant-scoped
+   * path locally. `recordedVerifySessionIds` carries the daemon's persisted
+   * verify session ids for the tenant; metadata providers ignore it.
    */
-  listVerificationVms?(tenantId: string): Promise<ProviderVmRef[]>;
+  listVerificationVms?(tenantId: string, recordedVerifySessionIds?: ReadonlySet<string>): Promise<ProviderVmRef[]>;
   /**
    * List retained checkpoint source VMs org-wide (for sprite-quota
    * counting and the boot-time orphan checkpoint sweep). Each such VM
