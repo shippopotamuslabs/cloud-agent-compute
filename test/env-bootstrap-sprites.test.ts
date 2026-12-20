@@ -14,7 +14,9 @@ import { SessionAgent } from "../src/agent.js";
 import { LocalBroker } from "../src/broker.js";
 import { Outbox } from "../src/outbox.js";
 import { loadConfig, formatRedactedConfig } from "../src/config.js";
-import { DEFAULT_BOOTSTRAP_TIMEOUT_MS } from "../src/env-bootstrap.js";
+import { DEFAULT_BOOTSTRAP_TIMEOUT_MS, makeBootstrapFile, runBootstrapScript } from "../src/env-bootstrap.js";
+import { createHash } from "node:crypto";
+import type { ComputeProvider } from "../src/providers/index.js";
 import { LocalProvider } from "../src/providers/local.js";
 import { SpritesProvider } from "../src/providers/sprites.js";
 import { FlyMachinesProvider } from "../src/providers/fly-machines.js";
@@ -423,4 +425,36 @@ test("background exec tool_call.finished carries process_id and foreground exec 
     broker.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+void test("attached bootstrap reports a channel-side abort as a timeout, not an exec failure (ENC-1126)", async () => {
+  // The channel aborts the attached exec on its own side (its timer
+  // fired, or the provider's API cap killed the command and surfaced
+  // the kill as an abort): the run ended on a timeout, so the result
+  // takes the timedOut shape with exit code 124.
+  const script = "#!/bin/bash\necho hi\n";
+  const channel: ExecChannel = {
+    workdir: "/tmp",
+    run: (command: string): Promise<ExecResult> => {
+      if (command.includes("env -i")) {
+        return Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
+      }
+      return Promise.resolve({ stdout: "", stderr: "", exit_code: 0 });
+    },
+  };
+  const provider = { name: "stub", bootstrapStrategy: "attached" } as unknown as ComputeProvider;
+  const result = await runBootstrapScript({
+    provider,
+    providerSession: { provider_ref: "stub", channel, bootstrapFilesDelivered: true },
+    script,
+    expectedSha256: createHash("sha256").update(script, "utf8").digest("hex"),
+    bootstrapFile: makeBootstrapFile(script, "aborttest"),
+    nonce: "aborttest",
+    timeoutMs: 60_000,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.timedOut, true);
+  assert.equal(result.aborted, false);
+  assert.equal(result.exitCode, 124);
+  assert.match(result.error ?? "", /timed out/);
 });

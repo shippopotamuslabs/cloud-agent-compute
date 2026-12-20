@@ -20,6 +20,7 @@ import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { sha256Hex } from "../src/store.js";
 import { App } from "../src/web/App.js";
 import { setupReactDomEnv } from "./helpers/react-dom-env.js";
+import { ndjson } from "./helpers/mock-sprites.js";
 
 const TOKEN = "approval-test-token";
 
@@ -298,7 +299,7 @@ test("startSetupSession validates provider before writing any environment row an
       res.end(JSON.stringify({ name: "mock-sprite", backend: "sprites_2" }));
     } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
       res.setHeader("Content-Type", "application/x-ndjson");
-      res.end(JSON.stringify({ type: "exec", exit_status: 0 }) + "\n");
+      res.end(ndjson([{ type: "exec", exit_status: 0 }]));
     } else if (req.method === "DELETE") {
       res.statusCode = 204;
       res.end();

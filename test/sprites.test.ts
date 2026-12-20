@@ -12,11 +12,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
-import { applyExecFileDelivery, execShellFromBody, execTimeoutFromBody, ndjsonExec, startMockSpritesServer } from "./helpers/mock-sprites.js";
+import { applyExecFileDelivery, execShellFromBody, execTimeoutFromBody, ndjson, ndjsonExec, startMockSpritesServer } from "./helpers/mock-sprites.js";
 import {
   SpritesProvider,
   SpritesGenerationError,
   execApiTimeoutMs,
+  execClientTimerDelayMs,
   isSpritesGenerationError,
   legacyTenantSegment,
   parseCheckpointSpriteName,
@@ -106,6 +107,42 @@ void test("sprites exec event fold surfaces an API kill (exec_timeout) as exit 1
   assert.equal(out.stdout, "working\n");
   assert.equal(out.exit_code, 1);
   assert.match(out.stderr, /exec_timeout/);
+});
+
+void test("sprites exec event fold keeps partial output and fails on a malformed line", () => {
+  // A stream that ends mid-line (or carries one bad line) still folds:
+  // the output already received survives and the result reports
+  // failure instead of the fold throwing the stream away.
+  const out = parseSpritesExecEvents(
+    [
+      JSON.stringify({ type: "stdout", data: "partial out" }),
+      "{\"type\":\"stdout\",\"data\":\"truncated",
+      JSON.stringify({ type: "exec", exit_status: 0 }),
+    ].join("\n") + "\n",
+  );
+  assert.equal(out.stdout, "partial out");
+  assert.equal(out.exit_code, 1);
+  assert.match(out.stderr, /invalid NDJSON line/);
+});
+
+void test("sprites exec event fold fails when an error event rides a zero exit status", () => {
+  const out = parseSpritesExecEvents(ndjson([
+    { type: "error", error: { code: "stream_broken", message: "stream broke" } },
+    { type: "exec", exit_status: 0 },
+  ]));
+  assert.equal(out.exit_code, 1);
+  assert.match(out.stderr, /stream_broken/);
+});
+
+void test("sprites exec client timer delay stays setTimeout-safe", () => {
+  assert.equal(execClientTimerDelayMs(5_000), 5_000);
+  assert.equal(execClientTimerDelayMs(605_000), 605_000);
+  // Past the 2^31-1 ceiling the raw value would overflow Node's timer
+  // to about 1ms; the delay clamps instead.
+  assert.equal(execClientTimerDelayMs(3_000_000_000), 2_147_483_647);
+  // A non-finite request arms no client timer at all.
+  assert.equal(execClientTimerDelayMs(Number.POSITIVE_INFINITY), null);
+  assert.equal(execClientTimerDelayMs(Number.NaN), null);
 });
 
 void test("sprites exec timeout clamp keeps values in the API range and caps at 600000", () => {
@@ -322,6 +359,53 @@ void test("sprites exec survives the server cap when the caller sizes its timeou
     assert.ok(
       mock.seen.some((r) => r.method === "POST" && r.url.endsWith("/exec") && execTimeoutFromBody(r.body) === 600_000),
       "the sized run's request carried timeout_ms 600000",
+    );
+  } finally {
+    await mock.close();
+  }
+});
+
+// ENC-1126 review: an API cap kill that preempts a longer caller
+// timeout surfaces as an abort, so a timeout-aware caller takes its
+// timeout path. The mock kills every "doomed-install" at the granted
+// timeout_ms, like the real API cap.
+void test("sprites exec surfaces a cap kill that preempts a longer caller timeout as an abort (ENC-1126)", { timeout: 30_000 }, async () => {
+  const mock = await startMockSpritesServer({
+    extra: ({ req, res, body, parts }) => {
+      if (req.method === "POST" && parts[3] === "exec") {
+        res.setHeader("Content-Type", "application/x-ndjson");
+        if (execShellFromBody(body).includes("doomed-install")) {
+          const granted = execTimeoutFromBody(body) ?? 30_000;
+          res.end(ndjson([
+            { type: "exec_status", status: "running" },
+            { type: "error", error: { code: "exec_timeout", message: `command killed after ${granted}ms` } },
+          ]));
+        } else {
+          res.end(ndjsonExec({}, 0));
+        }
+        return true;
+      }
+      return false;
+    },
+  });
+  try {
+    const session = await mock.provider.createSession({
+      tenant_id: "sean",
+      session_id: "12345678-abcd-4abc-8abc-0123456789ab",
+      environment: "default",
+      project: "mock",
+    });
+    // Caller timeout inside the API cap: the kill is the caller's own
+    // timeout enforced server-side, returned as exit 1.
+    const ownCap = await session.channel.run("doomed-install", { timeout_ms: 30_000 });
+    assert.equal(ownCap.exit_code, 1);
+    assert.match(ownCap.stderr, /exec_timeout/);
+
+    // Caller timeout past the API cap: the kill preempts the caller's
+    // budget, so it surfaces as an abort (a timeout), not exit 1.
+    await assert.rejects(
+      () => session.channel.run("doomed-install", { timeout_ms: 900_000 }),
+      (err: unknown) => err instanceof DOMException && err.name === "AbortError",
     );
   } finally {
     await mock.close();
@@ -858,10 +942,8 @@ test("listQuotaVms partitions sessions and checkpoints in one listing fetch", { 
 // The server is the shared mock factory (test/helpers/mock-sprites.ts):
 // it owns the create response, the single-sprite read, and the request
 // log, so the generation surface has one definition. This suite adds
-// the checkpoint/fork/checkpoints/exec routes via `extra`.
-function ndjson(lines: unknown[]): string {
-  return lines.map((l) => JSON.stringify(l)).join("\n") + "\n";
-}
+// the checkpoint/fork/checkpoints/exec routes via `extra`. NDJSON
+// bodies come from the shared serializer in the same helper.
 
 async function startCheckpointMock(opts: { execExit?: number; createBackend?: string | null; createRawBody?: string; spriteBackends?: Record<string, string>; plain404Sources?: string[] } = {}) {
   const mock = await startMockSpritesServer({
