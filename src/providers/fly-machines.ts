@@ -26,6 +26,24 @@ import { shq } from "../agent.js";
 import type { ExecChannel } from "../channel.js";
 import type { ExecResult } from "../types.js";
 import type { BootstrapFile, ComputeProvider, OrphanVerifyVm, ProviderSession, SessionSpec } from "./index.js";
+import {
+  legacyTenantSegment as sharedLegacyTenantSegment,
+  nameMatchesVerifyPrefix,
+  providerVmNameFor,
+  tenantNameSegment,
+  verifyVmNamePrefixes,
+} from "./tenant-name.js";
+
+export { tenantNameSegment };
+
+/** Legacy tenant segment for a tenant id (matches machines created before ENC-987). */
+export function legacyTenantSegment(tenantId: string): string {
+  return sharedLegacyTenantSegment(tenantId, "default");
+}
+
+export function machineNameFor(spec: SessionSpec): string {
+  return providerVmNameFor(spec);
+}
 
 export interface FlyMachinesOptions {
   token?: string;
@@ -197,23 +215,6 @@ export class FlyMachinesExecChannel implements ExecChannel {
   }
 }
 
-function sanitizeTenant(tenantId: string): string {
-  return (
-    tenantId
-      .toLowerCase()
-      .replace(/[^a-z0-9-]/g, "-")
-      .replace(/-+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 16) || "default"
-  );
-}
-
-function machineNameFor(spec: SessionSpec): string {
-  const tenant = sanitizeTenant(spec.tenant_id);
-  const unique = spec.session_id.replace(/[^a-f0-9]/gi, "").toLowerCase().slice(0, 16);
-  return spec.purpose === "verify" ? `cac-${tenant}-verify-${unique}` : `cac-${tenant}-${unique}`;
-}
-
 export class FlyMachinesProvider implements ComputeProvider {
   readonly name = "fly-machines";
   readonly bootstrapStrategy = "detached" as const;
@@ -315,17 +316,19 @@ export class FlyMachinesProvider implements ComputeProvider {
 
   async listVerificationVms(tenantId: string): Promise<OrphanVerifyVm[]> {
     if (!this.api) throw new Error(this.reason ?? "fly-machines provider unavailable");
-    const prefix = `cac-${sanitizeTenant(tenantId)}-verify-`;
+    // ENC-987: match the new tenant segment and the legacy segment, so a
+    // mid-publish deploy still reaps verify VMs created before the deploy.
+    // Existing machines stay protected by provider_ref identity in the
+    // daemon sweep; the hashed new prefix keeps colliding tenants apart
+    // when exact-tenant metadata is absent.
+    const prefixes = verifyVmNamePrefixes(tenantId, "default");
     const machines = await this.api.listMachines();
     return machines
       .filter((m) => {
         if (!m.id || m.state === "destroyed") return false;
         const metaMatch =
           m.config?.metadata?.cac_purpose === "verify" && m.config?.metadata?.cac_tenant_id === tenantId;
-        const nameMatch =
-          typeof m.name === "string" &&
-          m.name.startsWith(prefix) &&
-          /^[a-f0-9]{16}$/.test(m.name.slice(prefix.length));
+        const nameMatch = typeof m.name === "string" && nameMatchesVerifyPrefix(m.name, prefixes);
         return metaMatch || nameMatch;
       })
       .map((m) => ({ provider_ref: m.id, label: m.name ?? m.id }));
