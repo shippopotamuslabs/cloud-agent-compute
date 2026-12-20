@@ -1,25 +1,49 @@
-// Always-open ledger fake for suites that exercise tenant spend without
-// asserting pool accounting. Production wiring uses the HTTP client.
+// Ledger fakes for suites that exercise tenant spend. Production wiring
+// uses the HTTP client.
 
-import { UsageLedgerGate, type ReserveResult, type UsageLedgerClient } from "../../src/usage-ledger.js";
+import {
+  UsageLedgerError,
+  UsageLedgerGate,
+  type ReserveResult,
+  type UsageLedgerClient,
+} from "../../src/usage-ledger.js";
 
-class AlwaysOpenLedger implements UsageLedgerClient {
+export class ControllableLedger implements UsageLedgerClient {
+  failWith: UsageLedgerError | null = null;
+  failReserveAfter = Number.POSITIVE_INFINITY;
+  reserves = 0;
+  holds = new Map<string, number>();
+  shortExpiry = false;
+  releaseDelayMs = 0;
+
   reserve(args: { uid: string; estimatedMicroUsd: number; reservationId: string }): Promise<ReserveResult> {
+    this.reserves += 1;
+    if (this.failWith) return Promise.reject(this.failWith);
+    if (this.reserves > this.failReserveAfter) {
+      return Promise.reject(new UsageLedgerError("allowance_exhausted", 402));
+    }
+    this.holds.set(args.reservationId, args.estimatedMicroUsd);
     return Promise.resolve({
       reservationId: args.reservationId,
-      periodKey: "test",
+      periodKey: "2026-12",
       reservedMicroUsd: args.estimatedMicroUsd,
-      expiresAtMillis: Date.now() + 3_600_000,
+      expiresAtMillis: this.shortExpiry ? Date.now() + 40 : Date.now() + 1_200_000,
     });
   }
-  settle(): Promise<void> {
+  settle(args: { reservationId: string }): Promise<void> {
+    if (this.failWith) return Promise.reject(this.failWith);
+    this.holds.delete(args.reservationId);
     return Promise.resolve();
   }
-  release(): Promise<void> {
-    return Promise.resolve();
+  async release(args: { reservationId: string }): Promise<void> {
+    if (this.releaseDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, this.releaseDelayMs));
+    }
+    if (this.failWith) throw this.failWith;
+    this.holds.delete(args.reservationId);
   }
 }
 
 export function alwaysOpenLedgerGate(): UsageLedgerGate {
-  return new UsageLedgerGate({ client: new AlwaysOpenLedger() });
+  return new UsageLedgerGate({ client: new ControllableLedger() });
 }

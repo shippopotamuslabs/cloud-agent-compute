@@ -27,11 +27,11 @@ tenant. They do not take the break-glass bypass.
 | Condition | Create / setup / publish | Live exec |
 |---|---|---|
 | Ledger unconfigured | Tenant and operator deny. Break-glass proceeds. | Tenant tools deny and the session stops. |
-| Ledger down, 401, 500, timeout, malformed | Deny. No VM is created. | Heartbeat release failure keeps the old hold. Heartbeat re-reserve failure drops the hold, stops the VM, and denies the tool. |
+| Ledger down, 401, 500, timeout, malformed | Deny. No VM is created. | An unexpired hold stays live if release fails. An expired hold with a failed release stops the VM and denies the tool. Heartbeat re-reserve failure drops the hold, stops the VM, and denies the tool. |
 | Pool empty (402) | Deny with the plain pool-empty reason. | Same as re-reserve failure: stop the VM. |
 | Entitlement down or not entitled | Deny before provider work. | Deny the tool. The VM stays up against the existing hold until stop, lifetime cap, or token-driven idle. |
 | MCP token revoked mid-session | Next `/mcp` call answers 401. | Exec never reaches the agent. The VM stays up against the existing hold until stop or the lifetime cap. |
-| Lifetime cap (default 4h) | n/a | Sweeper settles the hold and stops the session (or aborts publish verification). |
+| Lifetime cap (default 4h) | n/a | Sweeper stops the session (or aborts publish verification) even when settle fails, then retries accounting. |
 
 Proof: `test/fail-closed-audit.test.ts`, plus the ENC-811 wire matrix in
 `test/usage-ledger.test.ts` and the ENC-800 entitlement suite.
@@ -42,10 +42,14 @@ Proof: `test/fail-closed-audit.test.ts`, plus the ENC-811 wire matrix in
    previous skip was fail-open.
 2. `publishEnvironment` re-checks entitlement before the verify VM.
 3. Live-session tools await heartbeat extension. A lost hold stops the
-   VM.
-4. The lifetime-cap sweeper stops the session after it settles the hold.
-5. The ledger sweeper arms even when the sprite reaper is off.
+   VM. Complete, fail, waiting, and setup tools use the same check.
+4. The lifetime-cap sweeper stops the VM even when settle fails, then
+   retries accounting.
+5. The ledger sweeper has its own timer, independent of sprite reaping.
 6. A create or setup failure after reserve releases or settles the hold.
+7. Heartbeat extension is serialized per hold. An expired hold whose
+   release fails is treated as lost.
+8. Provisioning heartbeats the hold while tool calls stay refused.
 
 ## Abuse review
 

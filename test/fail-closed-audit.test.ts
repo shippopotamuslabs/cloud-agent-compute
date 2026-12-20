@@ -11,53 +11,16 @@ import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
 import { EntitlementGate, type EntitlementResult } from "../src/entitlement.js";
 import { ownerBreakglassPrincipal, tenantPrincipal, type Principal } from "../src/principal.js";
-import {
-  UsageLedgerError,
-  UsageLedgerGate,
-  type ReserveResult,
-  type UsageLedgerClient,
-} from "../src/usage-ledger.js";
+import { UsageLedgerError, UsageLedgerGate } from "../src/usage-ledger.js";
 import { McpServer } from "../src/mcp.js";
 import {
   cleanupTestHarness,
   makeTestHarness,
 } from "./helpers/dashboard-harness.js";
+import { ControllableLedger } from "./helpers/usage-ledger.js";
 
 const TENANT: Principal = tenantPrincipal("tenant-a");
 const SCRIPT = "#!/bin/bash\necho ready\n";
-
-class ControllableLedger implements UsageLedgerClient {
-  failWith: UsageLedgerError | null = null;
-  failReserveAfter = Number.POSITIVE_INFINITY;
-  reserves = 0;
-  holds = new Map<string, number>();
-  shortExpiry = false;
-
-  reserve(args: { uid: string; estimatedMicroUsd: number; reservationId: string }): Promise<ReserveResult> {
-    this.reserves += 1;
-    if (this.failWith) return Promise.reject(this.failWith);
-    if (this.reserves > this.failReserveAfter) {
-      return Promise.reject(new UsageLedgerError("allowance_exhausted", 402));
-    }
-    this.holds.set(args.reservationId, args.estimatedMicroUsd);
-    return Promise.resolve({
-      reservationId: args.reservationId,
-      periodKey: "2026-12",
-      reservedMicroUsd: args.estimatedMicroUsd,
-      expiresAtMillis: this.shortExpiry ? Date.now() + 40 : Date.now() + 1_200_000,
-    });
-  }
-  settle(args: { reservationId: string }): Promise<void> {
-    if (this.failWith) return Promise.reject(this.failWith);
-    this.holds.delete(args.reservationId);
-    return Promise.resolve();
-  }
-  release(args: { reservationId: string }): Promise<void> {
-    if (this.failWith) return Promise.reject(this.failWith);
-    this.holds.delete(args.reservationId);
-    return Promise.resolve();
-  }
-}
 
 function entitledGate(answer: EntitlementResult | (() => EntitlementResult) = "entitled"): EntitlementGate {
   return new EntitlementGate({
@@ -205,6 +168,45 @@ void test("lifetime-cap sweep stops the live tenant session", { timeout: 60_000 
     assert.deepEqual(swept.settled, [created.session_id]);
     const state = daemon.getState(created.session_id, TENANT);
     assert.equal(state?.status, "stopped");
+  });
+});
+
+void test("lifetime-cap sweep stops the VM even when settle fails", { timeout: 60_000 }, async () => {
+  const ledgerClient = new ControllableLedger();
+  const gate = new UsageLedgerGate({ client: ledgerClient, maxLifetimeMs: 30 });
+  await withDaemon({ ledger: gate }, async (daemon) => {
+    const created = await daemon.createSession({ principal: TENANT, project: "life-down" });
+    await new Promise((r) => setTimeout(r, 40));
+    ledgerClient.failWith = new UsageLedgerError("unavailable", null);
+    await daemon.sweepUsageLedger();
+    assert.equal(daemon.getState(created.session_id, TENANT)?.status, "stopped");
+    assert.ok(gate.getHold(created.session_id), "failed settle keeps the hold for retry");
+  });
+});
+
+void test("expired hold with ledger down stops the session instead of exec", { timeout: 60_000 }, async () => {
+  const ledgerClient = new ControllableLedger();
+  ledgerClient.shortExpiry = true;
+  const gate = new UsageLedgerGate({ client: ledgerClient, holdTtlMs: 40 });
+  await withDaemon({ ledger: gate }, async (daemon) => {
+    const created = await daemon.createSession({ principal: TENANT, project: "exp" });
+    await new Promise((r) => setTimeout(r, 50));
+    ledgerClient.failWith = new UsageLedgerError("unavailable", null);
+    await assert.rejects(daemon.agentFor(created.session_id, TENANT), /shared usage pool is empty/);
+    assert.equal(daemon.getState(created.session_id, TENANT)?.status, "stopped");
+  });
+});
+
+void test("complete and waiting deny after the hold is lost", { timeout: 60_000 }, async () => {
+  const ledgerClient = new ControllableLedger();
+  ledgerClient.shortExpiry = true;
+  ledgerClient.failReserveAfter = 1;
+  const gate = new UsageLedgerGate({ client: ledgerClient, holdTtlMs: 40 });
+  await withDaemon({ ledger: gate }, async (daemon) => {
+    const created = await daemon.createSession({ principal: TENANT, project: "done" });
+    await new Promise((r) => setTimeout(r, 35));
+    await assert.rejects(daemon.completeSession(created.session_id, TENANT, "done"), /shared usage pool is empty/);
+    assert.equal(daemon.getState(created.session_id, TENANT)?.status, "stopped");
   });
 });
 
