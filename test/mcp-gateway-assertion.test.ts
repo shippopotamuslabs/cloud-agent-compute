@@ -49,6 +49,7 @@ import {
   TEST_ASSERTION_SECRET_PREVIOUS,
   craftAssertion,
 } from "./helpers/tenant-assertion.js";
+import { alwaysOpenLedgerGate } from "./helpers/usage-ledger.js";
 
 const DASH = "test-dashboard-password";
 const MCP = "test-mcp-credential";
@@ -77,6 +78,7 @@ async function startRig(withKeyring: boolean): Promise<Rig> {
     dataDir,
     tenantId: "owner-tenant",
     entitlementGate: fakeGate("entitled"),
+    usageLedgerGate: alwaysOpenLedgerGate(),
   });
   daemon.start();
   const dash = await startDashboard(daemon, {
