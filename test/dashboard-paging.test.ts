@@ -87,7 +87,7 @@ test("dashboard paging (ENC-1010): sessions envelope, filters, sorts, facets, va
     const authed = { authorization: `Bearer ${TOKEN}` };
     const get = async (path: string) => {
       const res = await fetch(base + path, { headers: authed });
-      return { status: res.status, body: (await res.json()) as any };
+      return { status: res.status, body: (await res.json()) };
     };
     const ids = (rows: any[]): string[] => rows.map((r) => r.session_id);
 
@@ -276,7 +276,7 @@ test("dashboard paging (ENC-1010): wake legacy pending array and scoped envelope
 
     const getWake = async (path: string, headers = wakeAuthed) => {
       const res = await fetch(base + path, { headers });
-      return { status: res.status, body: (await res.json()) as any };
+      return { status: res.status, body: (await res.json()) };
     };
     const recordIds = (rows: any[]): number[] => rows.map((r) => r.id);
 

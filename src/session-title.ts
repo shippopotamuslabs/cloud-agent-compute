@@ -10,6 +10,7 @@ export const SESSION_TITLE_MAX_LENGTH = 80;
 // space. Each one becomes a space, so a newline or tab inside a title
 // reads as a word separator rather than surviving into the dashboard,
 // and bidi/format overrides cannot spoof the displayed label.
+// eslint-disable-next-line no-control-regex -- matching control characters to strip them is the point
 const CONTROL_CHARS = /[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
 
 /**

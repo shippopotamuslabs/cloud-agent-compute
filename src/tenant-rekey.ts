@@ -127,6 +127,7 @@ function validateTenantId(label: "source" | "target", value: string): void {
   if (value !== value.trim()) {
     throw new RekeyError(`${label} tenant id must not have surrounding whitespace: ${JSON.stringify(value)}`);
   }
+  // eslint-disable-next-line no-control-regex -- rejecting control characters in tenant ids is the point
   if (/[\u0000-\u001F\u007F]/.test(value)) {
     throw new RekeyError(`${label} tenant id must not contain control characters: ${JSON.stringify(value)}`);
   }

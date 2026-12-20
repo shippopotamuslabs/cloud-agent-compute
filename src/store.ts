@@ -79,7 +79,7 @@ export interface StorageBudgetOptions {
   maxEventBytes?: number;
 }
 
-export interface EventStoreOptions extends StorageBudgetOptions {}
+export type EventStoreOptions = StorageBudgetOptions;
 
 /**
  * Normalize one budget option at the store boundary: absent maps to

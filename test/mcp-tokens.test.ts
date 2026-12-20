@@ -38,13 +38,13 @@ async function mintToken(h: Harness, headers: Record<string, string>, label: str
     body: JSON.stringify({ label }),
   });
   const text = await res.text();
-  return { status: res.status, text, body: JSON.parse(text) as any };
+  return { status: res.status, text, body: JSON.parse(text) };
 }
 
 async function listTokens(h: Harness, headers: Record<string, string>) {
   const res = await fetch(h.base + "/api/mcp-tokens", { headers });
   const text = await res.text();
-  return { status: res.status, text, body: JSON.parse(text) as any };
+  return { status: res.status, text, body: JSON.parse(text) };
 }
 
 async function revokeToken(h: Harness, headers: Record<string, string>, id: string) {
@@ -70,7 +70,7 @@ async function mcpCall(h: Harness, credential: string | undefined, name: string)
     }),
   });
   const text = await res.text();
-  return { status: res.status, text, body: text ? (JSON.parse(text) as any) : null };
+  return { status: res.status, text, body: text ? (JSON.parse(text)) : null };
 }
 
 function listedSessionIds(result: { body: any }): string[] {
@@ -144,7 +144,7 @@ test("mcp tokens dashboard: lifecycle, digest-only storage, validation, cross-te
         body: JSON.stringify(bad),
       });
       assert.equal(res.status, 400, JSON.stringify(bad));
-      assert.equal(typeof ((await res.json()) as any).error, "string");
+      assert.equal(typeof ((await res.json())).error, "string");
     }
     const notJson = await fetch(h.base + "/api/mcp-tokens", {
       method: "POST",

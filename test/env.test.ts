@@ -136,7 +136,7 @@ test("phase 3: setup sessions, dashboard approval gate, publish, checkpoint rest
       body: JSON.stringify({ script_revision: req.script_revision, script_sha256: req.script_sha256 }),
     });
     assert.equal(approveRes.status, 201);
-    const approveBody = (await approveRes.json()) as any;
+    const approveBody = (await approveRes.json());
     assert.equal(approveBody.type, "env.approved");
     assert.equal(approveBody.script_revision, req.script_revision);
     assert.equal(approveBody.script_sha256, req.script_sha256);
@@ -219,7 +219,7 @@ test("phase 3: setup sessions, dashboard approval gate, publish, checkpoint rest
 
     const rejectRes = await fetch(`${base}/api/environments/reject-env/reject`, { method: "POST", headers: authed });
     assert.equal(rejectRes.status, 201);
-    assert.equal(((await rejectRes.json()) as any).type, "env.rejected");
+    assert.equal(((await rejectRes.json())).type, "env.rejected");
     assert.equal(envEvents("reject-env", "env.rejected").length, 1, "reject appended exactly one event");
     const rejected = await call("env.get", { environment: "reject-env" });
     assert.equal(rejected.status, "draft", "rejection returns the environment to draft");

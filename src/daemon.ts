@@ -18,7 +18,6 @@ import {
   type StorageBudgetOptions,
   type StorageStats,
 } from "./store.js";
-import { normalizeSessionTitle } from "./session-title.js";
 import { isFinishedStatus } from "./dashboard-format.js";
 import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
@@ -592,6 +591,7 @@ export class Daemon {
   private spritesLister(): (() => Promise<ProviderVmRef[]>) | null {
     const sprites = this.providers.get(SPRITES_PROVIDER_NAME);
     if (!sprites?.available()) return null;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- captured narrowed method, bound explicitly via .call below
     const { listSessionVms } = sprites;
     if (!listSessionVms) return null;
     return () => listSessionVms.call(sprites);
@@ -602,6 +602,7 @@ export class Daemon {
     const listSessionVms = this.spritesLister();
     if (!listSessionVms) return null;
     const sprites = this.providers.get(SPRITES_PROVIDER_NAME)!;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- captured narrowed method, bound explicitly via .call below
     const { destroyByRef } = sprites;
     if (!destroyByRef) return null;
     return {
@@ -2610,7 +2611,7 @@ export class Daemon {
     }
     if (!isVaultSecretName(name)) {
       throw new VaultValidationError(
-        `invalid vault secret name: ${name} (vault names carry the CAC_VAULT_ prefix, uppercase letters, digits, underscores)`,
+        `invalid vault secret name: ${String(name)} (vault names carry the CAC_VAULT_ prefix, uppercase letters, digits, underscores)`,
       );
     }
     const effectiveAlias = alias ?? name;
@@ -2657,7 +2658,7 @@ export class Daemon {
     if (!envState) throw new Error(`unknown environment ${environment}`);
     if (!isVaultSecretName(secretName)) {
       throw new VaultValidationError(
-        `invalid vault secret name: ${secretName} (vault names carry the CAC_VAULT_ prefix, uppercase letters, digits, underscores)`,
+        `invalid vault secret name: ${String(secretName)} (vault names carry the CAC_VAULT_ prefix, uppercase letters, digits, underscores)`,
       );
     }
     if (bound) {

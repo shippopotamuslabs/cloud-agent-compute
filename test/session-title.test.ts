@@ -48,14 +48,14 @@ test("normalizeSessionTitle: truncates by code point, not UTF-16 unit", () => {
   const astralAtBoundary = `${"a".repeat(79)}\u{1F600}${"b".repeat(10)}`;
   const out = normalizeSessionTitle(astralAtBoundary);
   assert.equal(out, `${"a".repeat(79)}\u{1F600}`);
-  assert.equal(Array.from(out!).length, SESSION_TITLE_MAX_LENGTH);
+  assert.equal(Array.from(out).length, SESSION_TITLE_MAX_LENGTH);
 });
 
 test("normalizeSessionTitle: truncates to 80 chars and trims again", () => {
   const long = "x".repeat(120);
   const out = normalizeSessionTitle(long);
   assert.equal(out, "x".repeat(SESSION_TITLE_MAX_LENGTH));
-  assert.equal(out!.length, 80);
+  assert.equal(out.length, 80);
   // Char 80 is a space after truncation: the second trim removes it.
   const withSpaceAtBoundary = `${"a".repeat(79)} ${"b".repeat(20)}`;
   assert.equal(normalizeSessionTitle(withSpaceAtBoundary), "a".repeat(79));
@@ -95,10 +95,10 @@ test("store migration: pre-title sessions table gains a nullable title column, o
     try {
       const record = store.getSessionRecord("t1", "old-session-1");
       assert.ok(record, "old row still readable after migration");
-      assert.equal(record!.title, null, "old row reads title null (no backfill)");
+      assert.equal(record.title, null, "old row reads title null (no backfill)");
       const folded = store.foldSessionState("t1", "old-session-1");
       assert.ok(folded);
-      assert.equal(folded!.title, null, "folded state reads title null");
+      assert.equal(folded.title, null, "folded state reads title null");
 
       const storedTitle = store.registerSession({
         tenant_id: "t1",
@@ -164,10 +164,10 @@ test("MCP session.create title flows to create result, list summary, detail, and
     // API detail summary (folded state spread).
     const detailRes = await fetch(`${h.base}/api/sessions/${named.session_id}`, { headers: h.asOwner });
     assert.equal(detailRes.status, 200);
-    const detail = (await detailRes.json()) as any;
+    const detail = (await detailRes.json());
     assert.equal(detail.title, "Fix the login page", "detail carries title");
     const unnamedDetailRes = await fetch(`${h.base}/api/sessions/${unnamed.session_id}`, { headers: h.asOwner });
-    const unnamedDetail = (await unnamedDetailRes.json()) as any;
+    const unnamedDetail = (await unnamedDetailRes.json());
     assert.equal(unnamedDetail.title, null, "detail reads null when unnamed");
 
     // MCP session.list mapping carries the title too.
