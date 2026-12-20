@@ -20,13 +20,30 @@
 // ACTIVATION GATE: this provider reports itself unavailable and makes zero
 // network calls unless both a token and CAC_FLY_MACHINES_APP are configured.
 
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { posix as pathPosix } from "node:path";
 import { shq } from "../agent.js";
 import type { ExecChannel } from "../channel.js";
 import type { ExecResult } from "../types.js";
 import type { BootstrapFile, ComputeProvider, OrphanVerifyVm, ProviderSession, SessionSpec } from "./index.js";
+import {
+  legacyTenantSegment as sharedLegacyTenantSegment,
+  nameMatchesVerifyPrefix,
+  providerVmNameFor,
+  tenantNameSegment,
+  verifyVmNamePrefixes,
+} from "./tenant-name.js";
+
+export { tenantNameSegment };
+
+/** Legacy tenant segment for a tenant id (matches machines created before ENC-987). */
+export function legacyTenantSegment(tenantId: string): string {
+  return sharedLegacyTenantSegment(tenantId, "default");
+}
+
+export function machineNameFor(spec: SessionSpec): string {
+  return providerVmNameFor(spec);
+}
 
 export interface FlyMachinesOptions {
   token?: string;
@@ -198,48 +215,6 @@ export class FlyMachinesExecChannel implements ExecChannel {
   }
 }
 
-function sanitizeTenantChars(tenantId: string): string {
-  return tenantId
-    .toLowerCase()
-    .replace(/[^a-z0-9-]/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-+|-+$/g, "");
-}
-
-/** Legacy tenant segment (pre-ENC-987 scheme), kept to match existing machines. */
-function sanitizeTenant(tenantId: string): string {
-  return sanitizeTenantChars(tenantId).slice(0, 16) || "default";
-}
-
-/** Legacy tenant segment for a tenant id (matches machines created before ENC-987). */
-export function legacyTenantSegment(tenantId: string): string {
-  return sanitizeTenant(tenantId);
-}
-
-/**
- * Tenant-safe name segment (ENC-987, mirroring ENC-809): a short readable
- * part plus the first 16 hex chars of sha256 over the RAW tenant id.
- * Hashing the raw id is what keeps tenants distinct when their sanitized
- * forms collide (same first 16 chars, case-only differences, "_" vs "-").
- * Fly machine names are DNS labels: lowercase letters, digits, and
- * hyphens, at most 63 characters. This segment plus the fixed affixes
- * stays within those bounds.
- */
-export function tenantNameSegment(tenantId: string): string {
-  const readable =
-    sanitizeTenantChars(tenantId)
-      .slice(0, 8)
-      .replace(/-+$/, "") || "t";
-  const hash = createHash("sha256").update(tenantId, "utf8").digest("hex").slice(0, 16);
-  return `${readable}-${hash}`;
-}
-
-export function machineNameFor(spec: SessionSpec): string {
-  const segment = tenantNameSegment(spec.tenant_id);
-  const unique = spec.session_id.replace(/[^a-f0-9]/gi, "").toLowerCase().slice(0, 16);
-  return spec.purpose === "verify" ? `cac-${segment}-verify-${unique}` : `cac-${segment}-${unique}`;
-}
-
 export class FlyMachinesProvider implements ComputeProvider {
   readonly name = "fly-machines";
   readonly bootstrapStrategy = "detached" as const;
@@ -346,22 +321,14 @@ export class FlyMachinesProvider implements ComputeProvider {
     // Existing machines stay protected by provider_ref identity in the
     // daemon sweep; the hashed new prefix keeps colliding tenants apart
     // when exact-tenant metadata is absent.
-    const prefixes = [
-      `cac-${tenantNameSegment(tenantId)}-verify-`,
-      `cac-${legacyTenantSegment(tenantId)}-verify-`,
-    ];
+    const prefixes = verifyVmNamePrefixes(tenantId, "default");
     const machines = await this.api.listMachines();
     return machines
       .filter((m) => {
         if (!m.id || m.state === "destroyed") return false;
         const metaMatch =
           m.config?.metadata?.cac_purpose === "verify" && m.config?.metadata?.cac_tenant_id === tenantId;
-        const name = m.name;
-        const nameMatch =
-          typeof name === "string" &&
-          prefixes.some(
-            (prefix) => name.startsWith(prefix) && /^[a-f0-9]{16}$/.test(name.slice(prefix.length)),
-          );
+        const nameMatch = typeof m.name === "string" && nameMatchesVerifyPrefix(m.name, prefixes);
         return metaMatch || nameMatch;
       })
       .map((m) => ({ provider_ref: m.id, label: m.name ?? m.id }));
