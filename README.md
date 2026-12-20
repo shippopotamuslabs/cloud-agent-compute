@@ -819,12 +819,15 @@ contains.
 Dashboard routes: `GET /`, `GET /sessions/<id>`, `GET /environments`,
 `GET /environments/<name>`, `GET /admin` (operator UI), and `GET /system` (UI), `GET /api/sessions`,
 `GET /api/sessions/<id>`, `GET /api/sessions/<id>/events`,
+`GET /api/sessions/<id>/pull-requests`,
+`GET /api/sessions/<id>/pull-requests/<number>`,
 `GET /api/environments`, `GET /api/environments/<name>`,
 `GET /api/system` (overview, providers, wakes, DLQ),
 `GET /api/admin/tenants|rate-card|vault-status|reconciler` and
 `POST /api/admin/budget` (operator admin surface), `GET /api/events` (SSE),
 `GET /api/vault/secrets` (vault secret names),
 management writes `POST /api/sessions/<id>/notes|stop|archive|unarchive`,
+`POST /api/sessions/<id>/pull-requests/<number>/merge`,
 `POST /api/environments/<name>/approve|reject|publish|archive|unarchive`, and
 `POST /api/environments/<name>/vault-secrets/bind|unbind` (vault scoping),
 the machine-only hook feed `GET /api/wake`, `POST /api/wake/<id>/delivered`,

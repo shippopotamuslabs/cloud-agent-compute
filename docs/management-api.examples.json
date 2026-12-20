@@ -362,13 +362,14 @@
       "checks": {
         "overall": "passing",
         "available": true,
+        "truncated": false,
         "runs": [{ "name": "Build and test", "status": "completed", "conclusion": "success" }]
       },
       "review": {
         "decision": "approved",
         "conversation_count": 1,
-        "unresolved_conversation_count": 1,
-        "reviews": [{ "author": "reviewer", "state": "APPROVED", "body": "LGTM" }]
+        "unresolved_conversation_count": 0,
+        "reviews": [{ "id": 1, "author": "reviewer", "state": "APPROVED", "body": "LGTM" }]
       },
       "truncated": false,
       "file_max_bytes": 65536,

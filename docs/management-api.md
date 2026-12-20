@@ -418,10 +418,11 @@ list route; 500 `{"error": "github request failed"}`.
 
 Merges a session-linked pull request with the tenant GitHub App
 installation token. GitHub branch protection stays in force. The
-daemon never sends an admin bypass. Body is optional JSON:
-`{"merge_method": "squash"}`. `merge_method` may be `merge`,
-`squash`, or `rebase` and defaults to `squash`. An empty body uses
-the default.
+daemon never sends an admin bypass. The merge PUT includes the
+`head_sha` inspected before the merge, so a moved head answers
+conflict. Body is optional JSON: `{"merge_method": "squash"}`.
+`merge_method` may be `merge`, `squash`, or `rebase` and defaults
+to `squash`. An empty body uses the default.
 
 200 with
 `{"ok": true, "merged": true, "sha": "<commit>", "message": "Pull Request successfully merged", "pull_request": { ...detail }}`.

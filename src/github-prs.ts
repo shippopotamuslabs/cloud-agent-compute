@@ -633,7 +633,7 @@ export async function mergeSessionPullRequest(
   }
   const { status, body } = await githubJson(opts, token, `/repos/${repo}/pulls/${number}/merge`, {
     method: "PUT",
-    body: { merge_method: mergeMethod },
+    body: { merge_method: mergeMethod, sha: before.head_sha },
   });
   if (status === 404) {
     throw new SessionPullRequestError("unknown_pull_request", "unknown pull request");
@@ -648,7 +648,12 @@ export async function mergeSessionPullRequest(
   if (status !== 200 || rec?.merged !== true) {
     throw new SessionPullRequestError("github_failed", "github request failed");
   }
-  const pull_request = await fetchSessionPullRequestDetail(opts, token, sessionId, repo, headBranch, number);
+  let pull_request: SessionPullRequestDetail;
+  try {
+    pull_request = await fetchSessionPullRequestDetail(opts, token, sessionId, repo, headBranch, number);
+  } catch {
+    pull_request = { ...before, state: "merged", merged: true, merge_block_reason: "already_merged" };
+  }
   return {
     ok: true,
     merged: true,

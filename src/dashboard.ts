@@ -86,6 +86,7 @@ import { handleDashboardGitHub, handleGitHubOAuthCallbackRoute, handleGitHubWebh
 import { handleDashboardAdmin } from "./dashboard-admin.js";
 import { handleDashboardEnvironments } from "./dashboard-environments.js";
 import { handleDashboardSessions } from "./dashboard-sessions.js";
+import { parseOptionalJsonObject as parseOptionalJsonObjectShared } from "./dashboard-handler-types.js";
 import { handleDashboardSessionPullRequests } from "./dashboard-session-prs.js";
 import { handleDashboardWake } from "./dashboard-wake.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
@@ -430,20 +431,14 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
   const parseOptionalJsonObject = (
     body: string,
     res: ServerResponse,
-  ): Record<string, unknown> | null => {
-    if (body.trim().length === 0) return {};
-    try {
-      const raw = JSON.parse(body);
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-        sendJson(res, 400, { error: "body must be a JSON object" });
-        return null;
-      }
-      return raw as Record<string, unknown>;
-    } catch {
-      sendJson(res, 400, { error: "body must be valid JSON" });
-      return null;
-    }
-  };
+  ): Record<string, unknown> | null =>
+    parseOptionalJsonObjectShared(
+      body,
+      res,
+      sendJson,
+      "body must be a JSON object",
+      "body must be valid JSON",
+    );
 
   const parseJsonObject = (
     body: string,
@@ -889,6 +884,8 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             sendJson,
             readRequestBody,
             parseJsonObject,
+            parseOptionalJsonObject: (body, res, errorMessage) =>
+              parseOptionalJsonObjectShared(body, res, sendJson, errorMessage),
           })
         ) {
           return;
@@ -904,6 +901,8 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             sendJson,
             readRequestBody,
             parseJsonObject,
+            parseOptionalJsonObject: (body, res, errorMessage) =>
+              parseOptionalJsonObjectShared(body, res, sendJson, errorMessage),
           })
         ) {
           return;
@@ -1011,6 +1010,8 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             sendJson,
             readRequestBody,
             parseJsonObject,
+            parseOptionalJsonObject: (body, res, errorMessage) =>
+              parseOptionalJsonObjectShared(body, res, sendJson, errorMessage),
           })
         ) {
           return;
@@ -1030,6 +1031,8 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             sendJson,
             readRequestBody,
             parseJsonObject,
+            parseOptionalJsonObject: (body, res, errorMessage) =>
+              parseOptionalJsonObjectShared(body, res, sendJson, errorMessage),
           })
         ) {
           return;
@@ -1049,6 +1052,8 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             sendJson,
             readRequestBody,
             parseJsonObject,
+            parseOptionalJsonObject: (body, res, errorMessage) =>
+              parseOptionalJsonObjectShared(body, res, sendJson, errorMessage),
           })
         ) {
           return;
@@ -1289,6 +1294,8 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             sendJson,
             readRequestBody,
             parseJsonObject,
+            parseOptionalJsonObject: (body, res, errorMessage) =>
+              parseOptionalJsonObjectShared(body, res, sendJson, errorMessage),
           })
         ) {
           return;
@@ -1306,6 +1313,8 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             sendJson,
             readRequestBody,
             parseJsonObject,
+            parseOptionalJsonObject: (body, res, errorMessage) =>
+              parseOptionalJsonObjectShared(body, res, sendJson, errorMessage),
           })
         ) {
           return;

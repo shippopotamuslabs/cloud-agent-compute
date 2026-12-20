@@ -3843,7 +3843,7 @@ export class Daemon {
       GITHUB_PR_MERGE_PERMISSIONS,
       GITHUB_PR_MERGE_FALLBACK_PERMISSIONS,
     );
-    return mergeSessionPullRequest(
+    const result = await mergeSessionPullRequest(
       this.githubPrClientOpts(),
       ctx.token,
       sessionId,
@@ -3852,6 +3852,20 @@ export class Daemon {
       number,
       mergeMethod,
     );
+    try {
+      this.store.appendAuditEvent(principal.tenantId, {
+        action: "session_pull_request_merged",
+        session_id: sessionId,
+        pull_request: number,
+        merge_method: mergeMethod,
+        sha: result.sha,
+        actor_tenant_id: principal.tenantId,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[cac] merge audit append failed (session ${sessionId}): ${msg}\n`);
+    }
+    return result;
   }
 
   private githubPrClientOpts(): { apiUrl?: string; fetchFn?: typeof fetch } {
@@ -3895,7 +3909,7 @@ export class Daemon {
   }
 
   /**
-   * Mint a read-only, repo-scoped token for pull-request reads.
+   * Mint a repo-scoped token for one pull-request operation.
    * Repo lookup inside minting is the installation-membership check.
    * Fallback retries only on HTTP 422. Failures log the status-only
    * mint reason; 404 maps to repository-inaccessible.

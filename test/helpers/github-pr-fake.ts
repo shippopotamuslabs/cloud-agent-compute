@@ -53,6 +53,7 @@ export interface FakeGitHubPrState {
   reviewThreads?: Record<number, { isResolved: boolean }[]>;
   mergeStatus?: Record<number, { status: number; body: unknown }>;
   denyChecksPermissions?: boolean;
+  failDetailAfterMerge?: boolean;
 }
 
 function json(status: number, body: unknown): Response {
@@ -143,6 +144,10 @@ export function fakeGitHubPrApi(calls: RecordedGitHubCall[], state: FakeGitHubPr
       if (planned) return json(planned.status, planned.body);
       const pr = state.pulls.find((item) => item.number === number);
       if (!pr) return json(404, { message: "Not Found" });
+      const requestedSha = typeof (body as { sha?: unknown } | null)?.sha === "string" ? (body as { sha: string }).sha : null;
+      if (requestedSha === null || requestedSha !== pr.head.sha) {
+        return json(409, { message: "Head branch was modified. Review and try the merge again." });
+      }
       if (pr.merged || pr.state === "closed" || pr.draft || pr.mergeable === false) {
         return json(405, { message: "Pull Request is not mergeable" });
       }
@@ -158,6 +163,7 @@ export function fakeGitHubPrApi(calls: RecordedGitHubCall[], state: FakeGitHubPr
     if (pullMatch) {
       const pr = state.pulls.find((item) => item.number === Number(pullMatch[2]));
       if (!pr || pullMatch[1] !== repo) return json(404, { message: "Not Found" });
+      if (state.failDetailAfterMerge && pr.merged) return json(500, { message: "detail unavailable" });
       return json(200, pr);
     }
     const vars = asGraphqlVars(body);
