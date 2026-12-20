@@ -1,6 +1,6 @@
-// Fake GitHub API for ENC-1069 pull-request list tests. Delegates
-// the ENC-808 minting handshake to the shared GitHub fake and
-// serves only the pull-request list route. Tokens are obvious fakes.
+// Fake GitHub API for ENC-1069 pull-request tests. Delegates the
+// ENC-808 minting handshake to the shared GitHub fake and serves
+// pull-request list/detail routes. Tokens are obvious fakes.
 
 import { fakeGitHubApi, type RecordedGitHubCall } from "./github-fake.js";
 
@@ -12,19 +12,59 @@ export interface FakePullRequest {
   draft?: boolean;
   merged?: boolean;
   merged_at?: string | null;
+  mergeable?: boolean | null;
+  mergeable_state?: string;
   user: { login: string };
   base: { ref: string; sha?: string };
   head: { ref: string; sha: string };
   html_url: string;
 }
 
+export interface FakePullFile {
+  filename: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  previous_filename?: string;
+  patch?: string;
+}
+
+export interface FakeCheckRun {
+  name: string;
+  status: string;
+  conclusion: string | null;
+}
+
+export interface FakeReview {
+  id?: number;
+  user: { login: string };
+  state: string;
+  body: string;
+}
+
 export interface FakeGitHubPrState {
   repo?: string;
   pulls: FakePullRequest[];
+  files?: Record<number, FakePullFile[]>;
+  checks?: Record<string, FakeCheckRun[]>;
+  combinedState?: Record<string, string>;
+  reviews?: Record<number, FakeReview[]>;
+  comments?: Record<number, { user: { login: string }; body: string }[]>;
+  reviewThreads?: Record<number, { isResolved: boolean }[]>;
+  denyChecksPermissions?: boolean;
 }
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+
+function pageOf<T>(items: T[], url: string): T[] {
+  const parsed = new URL(url);
+  const page = Number.parseInt(parsed.searchParams.get("page") ?? "1", 10);
+  const perPage = Number.parseInt(parsed.searchParams.get("per_page") ?? "30", 10);
+  const size = Number.isFinite(perPage) && perPage > 0 ? perPage : 30;
+  const start = (Number.isFinite(page) && page > 0 ? page - 1 : 0) * size;
+  return items.slice(start, start + size);
 }
 
 export function fakeGitHubPrApi(calls: RecordedGitHubCall[], state: FakeGitHubPrState): typeof fetch {
@@ -32,23 +72,94 @@ export function fakeGitHubPrApi(calls: RecordedGitHubCall[], state: FakeGitHubPr
   const base = fakeGitHubApi(calls);
   const impl = async (url: string | URL, init?: RequestInit): Promise<Response> => {
     const u = String(url);
-    const pullsList = u.match(/\/repos\/([^/]+\/[^/?]+)\/pulls\?/);
-    if (!pullsList) return base(url, init);
-
     const headers = (init?.headers ?? {}) as Record<string, string>;
-    calls.push({ url: u, method: init?.method ?? "GET", authorization: headers.authorization ?? null, body: null });
-    if (headers.authorization !== "Bearer fake-minted-token") return json(401, { message: "Bad credentials" });
-    if (pullsList[1] !== repo) return json(404, { message: "Not Found" });
-    const parsed = new URL(u);
-    const head = parsed.searchParams.get("head") ?? "";
-    const branch = head.includes(":") ? head.slice(head.indexOf(":") + 1) : head;
-    const page = Number.parseInt(parsed.searchParams.get("page") ?? "1", 10);
-    const perPage = Number.parseInt(parsed.searchParams.get("per_page") ?? "30", 10);
-    const matched = state.pulls.filter((pr) => pr.head.ref === branch);
-    const start = (Number.isFinite(page) && page > 0 ? page - 1 : 0) * (Number.isFinite(perPage) && perPage > 0 ? perPage : 30);
-    return json(200, matched.slice(start, start + (Number.isFinite(perPage) && perPage > 0 ? perPage : 30)));
+    const method = init?.method ?? "GET";
+
+    if (u.endsWith("/access_tokens") && state.denyChecksPermissions) {
+      let body: unknown = null;
+      if (typeof init?.body === "string") body = JSON.parse(init.body);
+      const perms = (body as { permissions?: Record<string, string> } | null)?.permissions ?? {};
+      if (perms.checks || perms.statuses) {
+        calls.push({ url: u, method, authorization: headers.authorization ?? null, body });
+        return json(422, { message: "permissions not granted" });
+      }
+    }
+
+    const pullsList = u.match(/\/repos\/([^/]+\/[^/?]+)\/pulls\?/);
+    const filesMatch = u.match(/\/repos\/([^/]+\/[^/?]+)\/pulls\/([0-9]+)\/files/);
+    const reviewsMatch = u.match(/\/repos\/([^/]+\/[^/?]+)\/pulls\/([0-9]+)\/reviews/);
+    const commentsMatch = u.match(/\/repos\/([^/]+\/[^/?]+)\/issues\/([0-9]+)\/comments/);
+    const reviewCommentsMatch = u.match(/\/repos\/([^/]+\/[^/?]+)\/pulls\/([0-9]+)\/comments/);
+    const checksMatch = u.match(/\/repos\/([^/]+\/[^/?]+)\/commits\/([^/]+)\/check-runs/);
+    const statusMatch = u.match(/\/repos\/([^/]+\/[^/?]+)\/commits\/([^/]+)\/status$/);
+    const pullMatch = u.match(/\/repos\/([^/]+\/[^/?]+)\/pulls\/([0-9]+)$/);
+    const graphql = u.endsWith("/graphql");
+    if (
+      !pullsList &&
+      !filesMatch &&
+      !reviewsMatch &&
+      !commentsMatch &&
+      !reviewCommentsMatch &&
+      !checksMatch &&
+      !statusMatch &&
+      !pullMatch &&
+      !graphql
+    ) {
+      return base(url, init);
+    }
+
+    let body: unknown = null;
+    if (typeof init?.body === "string") body = JSON.parse(init.body);
+    calls.push({ url: u, method, authorization: headers.authorization ?? null, body });
+    const minted = headers.authorization === "Bearer fake-minted-token";
+    if (!minted) return json(401, { message: "Bad credentials" });
+
+    if (pullsList) {
+      if (pullsList[1] !== repo) return json(404, { message: "Not Found" });
+      const parsed = new URL(u);
+      const head = parsed.searchParams.get("head") ?? "";
+      const branch = head.includes(":") ? head.slice(head.indexOf(":") + 1) : head;
+      return json(200, pageOf(state.pulls.filter((pr) => pr.head.ref === branch), u));
+    }
+    if (filesMatch) return json(200, pageOf(state.files?.[Number(filesMatch[2])] ?? [], u));
+    if (reviewsMatch) return json(200, pageOf(state.reviews?.[Number(reviewsMatch[2])] ?? [], u));
+    if (commentsMatch) return json(200, pageOf(state.comments?.[Number(commentsMatch[2])] ?? [], u));
+    if (reviewCommentsMatch) return json(200, []);
+    if (checksMatch) {
+      if (state.denyChecksPermissions) return json(403, { message: "Resource not accessible by integration" });
+      const runs = state.checks?.[checksMatch[2]] ?? [];
+      return json(200, { total_count: runs.length, check_runs: pageOf(runs, u) });
+    }
+    if (statusMatch) {
+      if (state.denyChecksPermissions) return json(403, { message: "Resource not accessible by integration" });
+      return json(200, { state: state.combinedState?.[statusMatch[2]] ?? "pending", statuses: [] });
+    }
+    if (pullMatch) {
+      const pr = state.pulls.find((item) => item.number === Number(pullMatch[2]));
+      if (!pr || pullMatch[1] !== repo) return json(404, { message: "Not Found" });
+      return json(200, pr);
+    }
+    const vars = asGraphqlVars(body);
+    const threads = state.reviewThreads?.[vars.number] ?? [];
+    return json(200, {
+      data: {
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              nodes: threads,
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        },
+      },
+    });
   };
   return impl as unknown as typeof fetch;
+}
+
+function asGraphqlVars(body: unknown): { number: number } {
+  const rec = typeof body === "object" && body !== null ? (body as { variables?: { number?: unknown } }) : null;
+  return { number: typeof rec?.variables?.number === "number" ? rec.variables.number : 0 };
 }
 
 export function samplePull(overrides: Partial<FakePullRequest> = {}): FakePullRequest {
@@ -60,6 +171,8 @@ export function samplePull(overrides: Partial<FakePullRequest> = {}): FakePullRe
     draft: false,
     merged: false,
     merged_at: null,
+    mergeable: true,
+    mergeable_state: "clean",
     user: { login: "tenant-a-bot" },
     base: { ref: "main", sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
     head: { ref: "cursor/session-work", sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
