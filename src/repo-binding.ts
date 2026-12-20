@@ -9,6 +9,7 @@
 
 import { shq } from "./agent.js";
 import type { ExecChannel } from "./channel.js";
+import { createGitCaptureBudget, isValidBaselineSha, truncateUtf8Head } from "./git-capture.js";
 import { redactSecrets } from "./script-safety.js";
 
 /** Byte cap on a captured settle diff; longer diffs truncate to this cap. */
@@ -119,7 +120,7 @@ export async function captureBaselineHead(channel: ExecChannel): Promise<string 
   const res = await channel.run("git rev-parse HEAD", { timeout_ms: SESSION_BASELINE_TIMEOUT_MS });
   if (res.exit_code !== 0) return null;
   const sha = res.stdout.trim();
-  return /^[0-9a-f]{7,64}$/.test(sha) ? sha : null;
+  return isValidBaselineSha(sha) ? sha : null;
 }
 
 export interface SessionDiffCapture {
@@ -141,30 +142,21 @@ export async function captureSessionDiff(
   base: string,
   opts?: { timeoutMs?: number },
 ): Promise<SessionDiffCapture> {
-  if (!/^[0-9a-f]{7,64}$/.test(base)) throw new Error(`invalid diff baseline: ${base}`);
+  if (!isValidBaselineSha(base)) throw new Error(`invalid diff baseline: ${base}`);
   const timeoutMs = opts?.timeoutMs ?? SESSION_DIFF_CAPTURE_TIMEOUT_MS;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const budget = createGitCaptureBudget(channel, timeoutMs);
   try {
-    const signal = controller.signal;
-    const remaining = () => Math.max(1, timeoutMs - (Date.now() - startedAt));
-    const startedAt = Date.now();
-    await channel.run("git add -A", { timeout_ms: remaining(), signal }).catch(() => undefined);
-    let res = await channel.run(`git diff --cached --no-color ${shq(base)}`, {
-      timeout_ms: remaining(),
-      signal,
-    });
+    await budget.run("git add -A").catch(() => undefined);
+    let res = await budget.run(`git diff --cached --no-color ${shq(base)}`);
     if (res.exit_code !== 0) {
-      res = await channel.run(`git diff --no-color ${shq(base)}`, { timeout_ms: remaining(), signal });
+      res = await budget.run(`git diff --no-color ${shq(base)}`);
     }
     if (res.exit_code !== 0) {
       throw new Error(`git diff failed (${res.exit_code}): ${errorText(res) || "no output"}`);
     }
-    const bytes = Buffer.from(res.stdout, "utf8");
-    const truncated = bytes.length > SESSION_DIFF_MAX_BYTES;
-    const text = (truncated ? bytes.subarray(0, SESSION_DIFF_MAX_BYTES).toString("utf8") : res.stdout);
-    return { base, diff: redactSecrets(text), truncated };
+    const cut = truncateUtf8Head(res.stdout, SESSION_DIFF_MAX_BYTES);
+    return { base, diff: redactSecrets(cut.text), truncated: cut.truncated || res.truncated === true };
   } finally {
-    clearTimeout(timer);
+    budget.close();
   }
 }

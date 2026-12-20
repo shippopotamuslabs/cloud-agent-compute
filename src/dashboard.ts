@@ -911,32 +911,6 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           sendJson(res, 200, enrichEnvironment(state, daemon.listSessionStates(principal), daemon, principal));
           return;
         }
-        const apiSessionEvents = path.match(/^\/api\/sessions\/([^/]+)\/events$/);
-        if (req.method === "GET" && apiSessionEvents) {
-          const sessionId = decodeURIComponent(apiSessionEvents[1]);
-          const events = daemon.getSessionEvents(sessionId, principal);
-          if (!events) {
-            sendJson(res, 404, { error: "unknown session" });
-            return;
-          }
-          sendJson(res, 200, {
-            session_id: sessionId,
-            events: events.map((e) => ({ seq: e.seq, type: e.type, ts: e.ts, payload: e.payload })),
-          });
-          return;
-        }
-        const apiSession = path.match(/^\/api\/sessions\/([^/]+)$/);
-        if (req.method === "GET" && apiSession) {
-          const sessionId = decodeURIComponent(apiSession[1]);
-          const state = daemon.getState(sessionId, principal);
-          if (!state) {
-            sendJson(res, 404, { error: "unknown session" });
-            return;
-          }
-          sendJson(res, 200, { ...state, live: daemon.isSessionLive(sessionId, principal) });
-          return;
-        }
-
         // ---- live updates: SSE over newly persisted events ----
         if (req.method === "GET" && path === "/api/events") {
           if (sseClients.size >= MAX_SSE_CLIENTS) {

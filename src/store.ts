@@ -972,7 +972,9 @@ export class EventStore {
 
   listSessions(tenantId: string): string[] {
     const rows = this.db
-      .prepare(`SELECT session_id FROM sessions WHERE tenant_id = ? ORDER BY created_at`)
+      // created_at is millisecond ISO; rowid keeps insertion order when
+      // two sessions share a timestamp, which the unpaged list promises.
+      .prepare(`SELECT session_id FROM sessions WHERE tenant_id = ? ORDER BY created_at, rowid`)
       .all(tenantId) as unknown as { session_id: string }[];
     return rows.map((r) => r.session_id);
   }

@@ -1,15 +1,15 @@
-// Sessions list route (ENC-1010), extracted from the dashboard
-// handler like the GitHub installation, MCP token, admin, and
-// environment routes: GET /api/sessions answers the legacy bare
-// array with no recognized paging/filter param, and the paged
-// envelope (totals, facets, filtered/sorted slice) when any paging
-// param is present. Pure facet/filter/sort computation lives in
+// Session GET routes, extracted from the dashboard handler like the
+// GitHub installation, MCP token, admin, and environment routes:
+// GET /api/sessions (list, ENC-1010), GET /api/sessions/:id,
+// GET /api/sessions/:id/events, and GET /api/sessions/:id/working-diff
+// (ENC-1066). Pure facet/filter/sort computation lives in
 // dashboard-format.ts; this handler is dispatch plus validation.
 // The dashboard handler dispatches here with one call and falls
 // through when this handler returns false.
 
 import type { Daemon } from "./daemon.js";
 import type { Principal } from "./principal.js";
+import { SessionWorkingDiffError, type SessionWorkingDiffErrorCode } from "./working-diff.js";
 import {
   SESSION_STATUS_CATEGORIES,
   deriveSessionFacets,
@@ -21,6 +21,22 @@ import {
 } from "./dashboard-format.js";
 import type { DashboardHandlerRequest } from "./dashboard-handler-types.js";
 import type { SessionState } from "./types.js";
+
+function workingDiffHttpStatus(code: SessionWorkingDiffErrorCode): number {
+  switch (code) {
+    case "unknown_session":
+      return 404;
+    case "workspace_unavailable":
+    case "no_baseline":
+      return 409;
+    case "git_failed":
+      return 500;
+    default: {
+      const exhaustive: never = code;
+      return exhaustive;
+    }
+  }
+}
 
 export type { DashboardParseJsonObject, DashboardReadRequestBody, DashboardSendJson } from "./dashboard-handler-types.js";
 export type DashboardSessionsRequest = DashboardHandlerRequest;
@@ -50,6 +66,14 @@ function sessionSummary(s: SessionState, daemon: Daemon, principal: Principal): 
   };
 }
 
+function decodeSessionId(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function splitCsvParam(raw: string): string[] {
   return raw
     .split(",")
@@ -57,9 +81,66 @@ function splitCsvParam(raw: string): string[] {
     .filter((part) => part.length > 0);
 }
 
-/** Returns true when the request was the sessions list route and was handled. */
+/** Returns true when the request was a session GET route and was handled. */
 export async function handleDashboardSessions(request: DashboardSessionsRequest): Promise<boolean> {
   const { daemon, principal, req, res, path, url, sendJson } = request;
+
+  const workingDiff = path.match(/^\/api\/sessions\/([^/]+)\/working-diff$/);
+  if (req.method === "GET" && workingDiff) {
+    const sessionId = decodeSessionId(workingDiff[1]);
+    if (sessionId === null) {
+      sendJson(res, 404, { error: "unknown session" });
+      return true;
+    }
+    try {
+      const diff = await daemon.getSessionWorkingDiff(sessionId, principal);
+      sendJson(res, 200, diff);
+    } catch (err) {
+      if (err instanceof SessionWorkingDiffError) {
+        sendJson(res, workingDiffHttpStatus(err.code), { error: err.message });
+        return true;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[cac] working-diff failed (session ${sessionId}): ${msg}\n`);
+      sendJson(res, 500, { error: "git diff failed" });
+    }
+    return true;
+  }
+
+  const apiSessionEvents = path.match(/^\/api\/sessions\/([^/]+)\/events$/);
+  if (req.method === "GET" && apiSessionEvents) {
+    const sessionId = decodeSessionId(apiSessionEvents[1]);
+    if (sessionId === null) {
+      sendJson(res, 404, { error: "unknown session" });
+      return true;
+    }
+    const events = daemon.getSessionEvents(sessionId, principal);
+    if (!events) {
+      sendJson(res, 404, { error: "unknown session" });
+      return true;
+    }
+    sendJson(res, 200, {
+      session_id: sessionId,
+      events: events.map((e) => ({ seq: e.seq, type: e.type, ts: e.ts, payload: e.payload })),
+    });
+    return true;
+  }
+
+  const apiSession = path.match(/^\/api\/sessions\/([^/]+)$/);
+  if (req.method === "GET" && apiSession) {
+    const sessionId = decodeSessionId(apiSession[1]);
+    if (sessionId === null) {
+      sendJson(res, 404, { error: "unknown session" });
+      return true;
+    }
+    const state = daemon.getState(sessionId, principal);
+    if (!state) {
+      sendJson(res, 404, { error: "unknown session" });
+      return true;
+    }
+    sendJson(res, 200, { ...state, live: daemon.isSessionLive(sessionId, principal) });
+    return true;
+  }
 
   if (req.method !== "GET" || path !== "/api/sessions") return false;
 

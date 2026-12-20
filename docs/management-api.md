@@ -79,7 +79,7 @@ tokens only.
 | 401 | Unauthenticated: no credential, an expired or invalid Firebase token, or a credential from another domain (MCP token, wake token) |
 | 404 | Unknown route, unknown object, or another tenant's object. The body is byte-identical in all three cases |
 | 405 | Method not allowed on this route. Includes any attempt to create a session through this API (`POST /api/sessions`) |
-| 409 | Conflict with current state: session already stopped or archived, stale approval revision or hash, environment not in the required state |
+| 409 | Conflict with current state: session already stopped or archived, stale approval revision or hash, environment not in the required state, or a working diff that cannot be read because the workspace is gone or the session has no git baseline |
 | 413 | Request body larger than 16384 bytes |
 | 500 | Internal failure while handling the request |
 | 503 | Event stream limit reached (`GET /api/events` only) |
@@ -283,6 +283,68 @@ and a `live` flag. `diff` is null until settle-time capture lands for
 a repository-bound session, then `{base, diff, truncated}`; the list
 summary never carries diff text. Errors: 401; 404 `{"error": "unknown session"}` for an
 unknown id or another tenant's session, byte-identical either way.
+
+#### GET /api/sessions/:id/working-diff
+
+200 with the session's live working diff against its recorded git
+baseline, read from the session workspace (ENC-1066). This is the
+pre-PR view: unpushed work that GitHub does not have. The daemon
+never sources this payload from GitHub, and never falls back to the
+settle-time `diff` on `GET /api/sessions/:id`. Tenant identity comes
+from the verified Bearer token only; a `tenantId` query parameter is
+ignored.
+
+```json
+{
+  "session_id": "example-session-id",
+  "base_ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "clean": false,
+  "truncated": false,
+  "file_max_bytes": 65536,
+  "total_max_bytes": 524288,
+  "files": [
+    {
+      "path": "app.txt",
+      "old_path": null,
+      "status": "modified",
+      "additions": 1,
+      "deletions": 0,
+      "binary": false,
+      "diff": "diff --git a/app.txt b/app.txt\n...",
+      "truncated": false
+    }
+  ]
+}
+```
+
+`base_sha` is the baseline commit recorded when the session started.
+`base_ref` is that same SHA: the daemon stores no separate branch
+name for the comparison. `head_sha` is the workspace HEAD at read
+time. `clean` is true only when `files` is empty. Each file carries
+`path`, `status` (`added`, `deleted`, or `modified`), `additions`,
+`deletions`, `binary`, the per-file unified `diff`, and `truncated`.
+`old_path` is the previous path on a rename and `null` otherwise.
+Untracked files appear as `added`. The payload includes tracked
+changes versus the baseline whether or not they are committed.
+
+Size caps: each file `diff` truncates at `file_max_bytes` (65536)
+and the sum of file diffs truncates at `total_max_bytes` (524288).
+A truncated file sets that file's `truncated` to true. Any truncated
+file sets the top-level `truncated` to true. Files still appear in
+`files` after the total cap; their `diff` is empty and the daemon
+runs no further per-file git reads for those rows.
+
+Errors: 401; 404 `{"error": "unknown session"}` for an unknown id,
+a malformed id, or another tenant's session, byte-identical either
+way; 409 `{"error": "session workspace is unavailable"}` when the
+workspace cannot be reached or has no `.git`; 409
+`{"error": "session has no git baseline"}` when the session has no
+recorded baseline; 500 `{"error": "git diff failed"}` when git
+cannot produce the diff, including when a git listing or diff is
+cut by the channel output cap. A failure never answers 200 with an
+empty `files` list.
 
 #### GET /api/sessions/:id/events
 

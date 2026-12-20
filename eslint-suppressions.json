@@ -49,11 +49,6 @@
       "count": 1
     }
   },
-  "src/dashboard-sessions.ts": {
-    "@typescript-eslint/require-await": {
-      "count": 1
-    }
-  },
   "src/dashboard-wake.ts": {
     "@typescript-eslint/require-await": {
       "count": 1
