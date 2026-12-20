@@ -116,7 +116,7 @@ export class SecretManagerClient implements SecretManagerLike {
         });
       } catch (err) {
         if (err instanceof TokenExchangeError) {
-          throw new Error(err.status !== null ? `secret store token exchange failed: HTTP ${err.status}` : "secret store unavailable");
+          throw new Error(err.status !== null ? `secret store token exchange failed: HTTP ${err.status}` : "secret store unavailable", { cause: err });
         }
         throw err;
       }

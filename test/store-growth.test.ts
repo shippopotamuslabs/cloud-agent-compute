@@ -546,8 +546,8 @@ test("getStorageStats: per-tenant counts/bytes, database pages, file sizes; :mem
     assert.ok(stats.database.bytes > 0, "page_count * page_size");
     assert.ok(stats.database.freelistBytes >= 0);
     assert.ok(stats.files !== null, "file-backed store reports file sizes");
-    assert.equal(stats.files!.eventsDbBytes, statSync(path).size);
-    assert.ok(stats.files!.eventsDbWalBytes >= 0);
+    assert.equal(stats.files.eventsDbBytes, statSync(path).size);
+    assert.ok(stats.files.eventsDbWalBytes >= 0);
     store.close();
 
     const mem = new EventStore(":memory:");
@@ -581,7 +581,7 @@ test("GET /api/system carries storage for the operator and stays 404 for tenant 
 
     const ownerRes = await fetch(h.base + "/api/system", { headers: h.asOwner });
     assert.equal(ownerRes.status, 200);
-    const body = (await ownerRes.json()) as any;
+    const body = (await ownerRes.json());
     assert.ok(body.storage, "storage block present for operator");
     assert.deepEqual(
       body.storage.tenants.find((t: any) => t.tenantId === "tenant-a"),

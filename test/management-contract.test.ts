@@ -57,7 +57,7 @@ function assertStructural(expected: unknown, actual: unknown, path = "$"): void 
     return;
   }
   if (expected !== null && typeof expected === "object") {
-    const expectedKeys = Object.keys(expected as Record<string, unknown>).sort();
+    const expectedKeys = Object.keys(expected).sort();
     const actualKeys = Object.keys(actual as Record<string, unknown>).sort();
     assert.deepEqual(actualKeys, expectedKeys, `${path}: key set drift (fixture and doc must change with the API)`);
     for (const key of expectedKeys) {

@@ -56,7 +56,7 @@ test("callback: state verified and consumed before exchange; happy path binds an
     const op = await fetch(h.base + "/api/account/github/connect", { method: "POST", headers: h.asOwner });
     assert.equal(op.status, 400); assert.deepEqual(await op.json(), { error: "github installation registration is tenant-only" });
 
-    const forged = (await connectState(h, h.asA)); const tampered = forged.slice(0, -2) + (forged.endsWith("A") ? "B" : "A") + forged.slice(-1);
+    const forged = (await connectState(h, h.asA)); const tampered = forged.slice(0, -2) + (forged.at(-2) === "A" ? "B" : "A") + forged.slice(-1);
     let res = await callback(h, `code=code-555&state=${encodeURIComponent(tampered)}`);
     assert.equal(res.status, 400); assert.match(await res.text(), /could not be completed/); assert.equal(exchanges, 0, "forged state: no exchange");
 

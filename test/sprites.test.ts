@@ -318,7 +318,7 @@ test("legacy session sprite for a -verify tenant is listed; new-scheme verify na
   const port = (server.address() as { port: number }).port;
   try {
     const p = new SpritesProvider({ token: "test-token", baseUrl: `http://127.0.0.1:${port}` });
-    const sessions = (await p.listSessionVms!()).map((s) => s.provider_ref);
+    const sessions = (await p.listSessionVms()).map((s) => s.provider_ref);
     assert.deepEqual(sessions, [legacyVerifyTenant], "only the legacy session sprite is listed");
   } finally {
     server.close();
@@ -349,7 +349,7 @@ test("listVerificationVms matches new and legacy prefixes for the tenant only (c
     const forB = (await p.listVerificationVms(B)).map((v) => v.provider_ref).sort();
     assert.deepEqual(forB, [names[2], names[3]].sort(), "B lists exactly its new + legacy verify VMs");
     // Session sprites are listed separately and verify names excluded there.
-    const sessions = (await p.listSessionVms!()).map((s) => s.provider_ref);
+    const sessions = (await p.listSessionVms()).map((s) => s.provider_ref);
     assert.deepEqual(sessions, [names[4]], "only the session-scheme sprite is a session sprite");
   } finally {
     server.close();

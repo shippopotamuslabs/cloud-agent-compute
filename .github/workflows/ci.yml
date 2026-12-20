@@ -4,6 +4,8 @@ name: CI
 # fast suite):
 #   - pull_request runs are the merge gate: "Build and test" is a
 #     required status check on main alongside the Chomp review.
+#   - The Lint job is signal-only until the suppressed ESLint
+#     baseline burns down; then it joins the required checks.
 #   - push runs on main validate the merged tree.
 #   - Deploy to Fly keeps its own build+test verify job before
 #     deploying, so production stays gated even if this workflow is
@@ -43,3 +45,18 @@ jobs:
       - uses: ./.github/actions/setup-node
 
       - uses: ./.github/actions/verify
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: ./.github/actions/setup-node
+
+      - name: Lint
+        run: |
+          npm ci
+          npm run lint

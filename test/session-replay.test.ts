@@ -291,7 +291,7 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
         flyCreates += 1;
         const id = `mach_${++machineSeq}`;
         const files = new Map<string, string>();
-        for (const f of (body as any).config?.files ?? []) {
+        for (const f of (body).config?.files ?? []) {
           files.set(f.guest_path, Buffer.from(f.raw_value, "base64").toString("utf8"));
         }
         liveMachines.set(id, { files, cleaned: false });
@@ -302,7 +302,7 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
         res.end(JSON.stringify({ ok: true, state: "started" }));
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
         const id = decodeURIComponent(u.pathname.split("/")[5]);
-        const cmd = ((body as any).command ?? [])[2] ?? "";
+        const cmd = ((body).command ?? [])[2] ?? "";
         const m = liveMachines.get(id);
         if (cmd.includes("setsid bash -c")) {
           res.end(JSON.stringify({ stdout: "7007\n", stderr: "", exit_code: 0 }));

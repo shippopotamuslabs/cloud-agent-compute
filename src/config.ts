@@ -600,7 +600,7 @@ function readTokenFile(filePath: string | undefined, throwOnError: boolean): str
     return nonEmpty(readFileSync(filePath, "utf8").trim());
   } catch (err) {
     if (throwOnError) {
-      throw new Error(`failed to read token file ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+      throw new Error(`failed to read token file ${filePath}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     }
     return undefined;
   }
@@ -645,6 +645,7 @@ function readServiceAccountKeyFile(filePath: string | undefined): ServiceAccount
   } catch (err) {
     throw new Error(
       `failed to read GCP service account key file ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
     );
   }
   return parseServiceAccountMaterial(content, `service account key file ${filePath}`);
@@ -683,6 +684,7 @@ export function loadConfig(opts?: {
     } catch (err) {
       throw new Error(
         `config error: invalid JSON in ${configFile}: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
       );
     }
     file = parseConfigFile(parsed, configFile);
@@ -782,7 +784,7 @@ export function loadConfig(opts?: {
 
   const entitlementOverrideUids =
     nonEmpty(env.CAC_ENTITLEMENT_OVERRIDE_UIDS) !== undefined
-      ? parseOverrideUids(env.CAC_ENTITLEMENT_OVERRIDE_UIDS as string, "CAC_ENTITLEMENT_OVERRIDE_UIDS")
+      ? parseOverrideUids(env.CAC_ENTITLEMENT_OVERRIDE_UIDS, "CAC_ENTITLEMENT_OVERRIDE_UIDS")
       : (file.entitlement?.overrideUids !== undefined
           ? parseOverrideUids(file.entitlement.overrideUids, "entitlement.overrideUids")
           : []);

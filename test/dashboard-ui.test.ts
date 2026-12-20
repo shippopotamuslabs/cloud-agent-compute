@@ -1803,7 +1803,7 @@ test("system hooks: wake feed labels, session links, per-record mark delivered, 
     assert.ok((rows[2].textContent || "").includes("Environment published"), "delivered record after pending records");
     const sessionLink = view.container.querySelector('a[href="/sessions/22222222-bbbb-4ccc-8ddd-eeeeeeeeeeee"]');
     assert.ok(sessionLink, "session cell links to the session");
-    assert.ok((sessionLink!.textContent || "").includes("22222222"), "session link shows the short id");
+    assert.ok((sessionLink.textContent || "").includes("22222222"), "session link shows the short id");
 
     const markButtons = Array.from(view.container.querySelectorAll("button")).filter(
       (b) => b.textContent === "Mark delivered",
@@ -1883,7 +1883,7 @@ test("system hooks: mark all delivered posts each pending record and reports par
     );
     const markAll = Array.from(view.container.querySelectorAll("button")).find((b) => b.textContent === "Mark all delivered");
     assert.ok(markAll, "mark all button rendered");
-    dom.fireEvent.click(markAll!);
+    dom.fireEvent.click(markAll);
     await dom.flush(30);
     assert.deepEqual(
       posts,
@@ -1942,7 +1942,7 @@ test("system hooks: counts come from daemon totals when the wake feed fails and 
       (b) => b.textContent === "Mark all delivered",
     );
     assert.ok(markAll, "mark all button rendered");
-    assert.equal((markAll as HTMLButtonElement).disabled, true, "Mark all is disabled while the pending feed is unavailable");
+    assert.equal((markAll).disabled, true, "Mark all is disabled while the pending feed is unavailable");
   } finally {
     await dom.cleanup();
   }
@@ -1999,7 +1999,7 @@ test("system hooks: Mark all delivered is disabled while a per-row mark is in fl
     assert.ok(markAllInFlight, "mark all button rendered while a per-row mark is in flight");
     assert.equal(markAllInFlight.disabled, true, "Mark all is disabled while a per-row mark is in flight");
     assert.ok(releaseRef.fn, "per-row POST is in flight");
-    releaseRef.fn!();
+    releaseRef.fn();
     await dom.flush(30);
   } finally {
     await dom.cleanup();
@@ -2194,8 +2194,8 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     await dom.flush(30);
     const navAdmin = view.container.querySelector("#nav-admin");
     assert.ok(navAdmin, "operator sees the Admin row in the Settings popup");
-    assert.equal(navAdmin!.getAttribute("href"), "/admin");
-    assert.equal(navAdmin!.classList.contains("active"), true);
+    assert.equal(navAdmin.getAttribute("href"), "/admin");
+    assert.equal(navAdmin.classList.contains("active"), true);
     assert.ok(view.container.querySelector("#mnav-admin"), "mobile Admin nav rendered");
     assert.equal(dom.win.document.title, "CAC: Admin");
     assert.deepEqual(sectionTitles(), ["Tenants & budgets", "Rate card", "Vault & Secret Manager", "Dead-letter queue", "Reconciler"]);
@@ -2219,7 +2219,7 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
       (el.textContent || "").includes("Zombie sessions reaped"),
     );
     assert.ok(zombieRow, "zombie count row element present");
-    assert.ok((zombieRow!.textContent || "").includes("2"), "zombie count value rendered");
+    assert.ok((zombieRow.textContent || "").includes("2"), "zombie count value rendered");
     assert.ok(mainText.includes("cac-sean-zombie"), "recent zombie reap sprite listed");
     assert.ok(mainText.includes("no sprite"), "zombie reap without a sprite says no sprite");
     assert.ok(mainText.includes("48h"), "zombie age humanized in hours");
@@ -2972,13 +2972,13 @@ test("sidebar tree rows trail relative time; zombie rows keep No live VM before 
     const liveRow = view.container.querySelector('a[href="/sessions/aaaa11112222"]')!;
     const liveTime = liveRow.querySelector(".sidebar-tree-time");
     assert.ok(liveTime, "live row trails a time span");
-    assert.match(liveTime!.textContent || "", /^\d+m ago$/, "live row shows minutes ago");
+    assert.match(liveTime.textContent || "", /^\d+m ago$/, "live row shows minutes ago");
 
     const zombieRow = view.container.querySelector('a[href="/sessions/cccc33334444"]')!;
     assert.ok(zombieRow.textContent?.includes("No live VM"), "zombie row keeps the No live VM label");
     const zombieTime = zombieRow.querySelector(".sidebar-tree-time");
     assert.ok(zombieTime, "zombie row trails a time span");
-    assert.equal(zombieTime!.textContent, "2d ago", "zombie row shows days ago");
+    assert.equal(zombieTime.textContent, "2d ago", "zombie row shows days ago");
     const childClasses = Array.from(zombieRow.children).map((el) => el.className);
     assert.ok(
       childClasses.indexOf("sidebar-tree-zombie") < childClasses.indexOf("sidebar-tree-time"),
@@ -3857,7 +3857,7 @@ test("session detail Processes tab (ENC-1015 pass 7): status pills, cd-trimmed r
     await dom.flush(10);
     const drawer = panel.querySelector(".wb-proc-drawer");
     assert.ok(drawer, "drawer renders on expand");
-    const drawerText = drawer!.textContent || "";
+    const drawerText = drawer.textContent || "";
     for (const label of ["Command", "Start", "End", "Duration", "PID", "Exit code"]) {
       assert.ok(drawerText.includes(label), `drawer shows the ${label} label`);
     }
@@ -5222,7 +5222,7 @@ test("sessions page paged fetch (ENC-1010): envelope totals and facets, load-mor
     // Load more appends the next offset, deduped by session_id.
     const loadMore = Array.from(view.container.querySelectorAll("button")).find((b) => b.textContent === "Load more");
     assert.ok(loadMore, "load more button shows while loaded < total");
-    dom.fireEvent.click(loadMore!);
+    dom.fireEvent.click(loadMore);
     await dom.flush(30);
     assert.ok(gets.some((g) => g.includes("offset=2")), "load more fetches offset=loaded count");
     assert.deepEqual(rowHrefs(), ["/sessions/aaaa11112222", "/sessions/bbbb22223333", "/sessions/cccc33334444"], "append dedupes the shifted duplicate");
@@ -5243,12 +5243,12 @@ test("sessions page paged fetch (ENC-1010): envelope totals and facets, load-mor
       (b) => b.textContent === "Archive finished (2)",
     );
     assert.ok(archiveBtn, "archive finished button carries the envelope archivable_total");
-    dom.fireEvent.click(archiveBtn!);
+    dom.fireEvent.click(archiveBtn);
     await dom.flush(10);
     assert.ok((view.container.textContent || "").includes("Archive 2 finished sessions?"), "confirm prompt carries the count");
     const confirmBtn = Array.from(view.container.querySelectorAll("button")).find((b) => b.textContent === "Archive all");
     assert.ok(confirmBtn, "archive all confirm button renders");
-    dom.fireEvent.click(confirmBtn!);
+    dom.fireEvent.click(confirmBtn);
     await dom.flush(30);
     assert.deepEqual(posts, ["/api/sessions/archive-finished"], "bulk archive posts the archive-finished endpoint once");
     assert.ok(
@@ -5382,14 +5382,14 @@ test("system hooks paged fetch (ENC-1010): load more appends, exact totals, mark
 
     const loadMore = Array.from(view.container.querySelectorAll("button")).find((b) => b.textContent === "Load more");
     assert.ok(loadMore, "hooks load more shows while loaded < total");
-    dom.fireEvent.click(loadMore!);
+    dom.fireEvent.click(loadMore);
     await dom.flush(30);
     assert.ok(gets.some((g) => g.includes("scope=all") && g.includes("offset=2")), "hooks load more fetches the next offset");
     assert.equal(view.container.querySelectorAll(".system-table tbody tr").length, 4, "load more appends the second page");
 
     const markAll = Array.from(view.container.querySelectorAll("button")).find((b) => b.textContent === "Mark all delivered");
     assert.ok(markAll, "mark all button renders");
-    dom.fireEvent.click(markAll!);
+    dom.fireEvent.click(markAll);
     await dom.flush(60);
     assert.deepEqual(
       posts,
