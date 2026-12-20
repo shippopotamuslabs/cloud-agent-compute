@@ -412,7 +412,7 @@ test("background exec tool_call.finished carries process_id and foreground exec 
     const finished = deliveries.map((d) => d.message).filter((m) => m.type === "tool_call.finished");
     const bgFinished = finished.find((m) => m.payload.process_id === bg.process_id);
     assert.ok(bgFinished, "background tool_call.finished payload carries process_id");
-    assert.equal(bgFinished!.payload.tool, "session.exec");
+    assert.equal(bgFinished.payload.tool, "session.exec");
     const fgFinished = finished.find((m) => m.payload.process_id === undefined && m.payload.duration_ms !== undefined);
     const fgPayloads = finished.filter((m) => !("process_id" in m.payload));
     assert.ok(fgPayloads.length >= 1, "foreground tool_call.finished payload omits process_id");

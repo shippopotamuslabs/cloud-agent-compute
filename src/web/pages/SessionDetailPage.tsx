@@ -186,15 +186,6 @@ function writeDetailRailCollapsed(collapsed: boolean): void {
   }
 }
 
-/** Event payload as text; missing or unserializable payloads render empty. */
-function eventPayloadText(payload: unknown, pretty: boolean): string {
-  try {
-    const text = pretty ? JSON.stringify(payload, null, 2) : JSON.stringify(payload);
-    return text ?? "";
-  } catch {
-    return "";
-  }
-}
 
 /** Message card timestamp: relative hint, short absolute date past 30 days. */
 function MessageTimestamp({ iso }: { iso: string }) {
@@ -818,7 +809,6 @@ export function SessionDetailPage({
     } catch {
       return;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, tcFilter, tcTypeFilter, evFilter, msgFilter, fileQuery, procQuery, procStatus, focusState?.id]);
 
   useEffect(() => {
@@ -925,7 +915,6 @@ export function SessionDetailPage({
     highlightTimerRef.current = setTimeout(() => {
       setFocusHighlightId((cur) => (cur === id ? null : cur));
     }, 2500);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [st, events, activeTab, focusState?.id, urlSearch]);
 
   useEffect(() => {
@@ -1458,7 +1447,7 @@ export function SessionDetailPage({
   return (
     <div
       className="session-workbench"
-      style={{ ["--detail-rail-width" as string]: `${railWidth}px` } as CSSProperties}
+      style={{ ["--detail-rail-width" as string]: `${railWidth}px` }}
     >
       <header className="wb-header">
         <div className="wb-header-left">

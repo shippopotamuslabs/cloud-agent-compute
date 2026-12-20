@@ -302,3 +302,50 @@ test("sprite reaper config: file form, env overrides, validation, and redacted p
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+test("googleOidc resolves env over file, defaults the redirect URI, and masks the secret", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "cac-cfg-oidc-"));
+  try {
+    // Unconfigured: no id or secret, production redirect default.
+    const bare = loadConfig({ cwd, env: {} });
+    assert.equal(bare.googleOidc.clientId, undefined);
+    assert.equal(bare.googleOidc.clientSecret, undefined);
+    assert.equal(bare.googleOidc.redirectUri, "https://cac.enclave-app.com/auth/google/callback");
+
+    writeFileSync(
+      join(cwd, "cac.json"),
+      JSON.stringify({
+        googleOidc: {
+          clientId: "file-client-id",
+          clientSecret: "file-client-secret",
+          redirectUri: "https://staging.example.test/auth/google/callback",
+        },
+      }),
+    );
+    const fromFile = loadConfig({ cwd, env: {} });
+    assert.equal(fromFile.googleOidc.clientId, "file-client-id");
+    assert.equal(fromFile.googleOidc.clientSecret, "file-client-secret");
+    assert.equal(fromFile.googleOidc.redirectUri, "https://staging.example.test/auth/google/callback");
+
+    const overridden = loadConfig({
+      cwd,
+      env: { CAC_GOOGLE_OIDC_CLIENT_ID: "env-client-id", CAC_GOOGLE_OIDC_CLIENT_SECRET: "env-client-secret" },
+    });
+    assert.equal(overridden.googleOidc.clientId, "env-client-id");
+    assert.equal(overridden.googleOidc.clientSecret, "env-client-secret");
+
+    // The redacted print carries the public id and masks the secret.
+    const redacted = formatRedactedConfig(overridden) as any;
+    assert.equal(redacted.googleOidc.clientId, "env-client-id");
+    assert.equal(redacted.googleOidc.clientSecret, "***");
+    assert.doesNotMatch(JSON.stringify(redacted), /env-client-secret/);
+
+    // A non-https redirect URI (beyond loopback) is a config error.
+    assert.throws(
+      () => loadConfig({ cwd, env: { CAC_GOOGLE_OIDC_REDIRECT_URI: "http://evil.example.test/cb" } }),
+      /config error: googleOidc redirectUri/,
+    );
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});

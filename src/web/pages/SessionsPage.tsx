@@ -10,7 +10,6 @@ import {
   isFinishedStatus,
   isZombieSession,
   sessionDisplayName,
-  sessionStatusCategory,
   sortSessions,
   sortSessionsByActivity,
   type SessionTreeGroupBy,

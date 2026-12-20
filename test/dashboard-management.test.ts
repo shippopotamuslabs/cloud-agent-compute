@@ -53,12 +53,12 @@ test("dashboard management API: session stop, reconcile, archive/unarchive, even
     assert.equal(list1[0].archived, false);
     assert.deepEqual(list1[0].todo_progress, { done: 1, total: 2 });
 
-    const detail1 = (await (await fetch(`${base}/api/sessions/${s1.session_id}`, { headers: authed })).json()) as any;
+    const detail1 = (await (await fetch(`${base}/api/sessions/${s1.session_id}`, { headers: authed })).json());
     assert.equal(detail1.live, true);
 
     const eventsRes = await fetch(`${base}/api/sessions/${s1.session_id}/events`, { headers: authed });
     assert.equal(eventsRes.status, 200);
-    const eventsBody = (await eventsRes.json()) as any;
+    const eventsBody = (await eventsRes.json());
     assert.equal(eventsBody.session_id, s1.session_id);
     assert.ok(eventsBody.events.length >= 2);
 
@@ -91,7 +91,7 @@ test("dashboard management API: session stop, reconcile, archive/unarchive, even
       headers: authed,
     });
     assert.equal(stopRes.status, 200);
-    const stopBody = (await stopRes.json()) as any;
+    const stopBody = (await stopRes.json());
     assert.equal(stopBody.ok, true);
     assert.equal(stopBody.was_live, true);
     assert.equal(stopBody.status, "stopped");
@@ -160,7 +160,7 @@ test("dashboard management API: session stop, reconcile, archive/unarchive, even
       headers: authed,
     });
     assert.equal(reconcileRes.status, 200);
-    const recBody = (await reconcileRes.json()) as any;
+    const recBody = (await reconcileRes.json());
     assert.equal(recBody.was_live, false);
     assert.equal(recBody.status, "stopped");
     assert.equal(daemon.getState("stale-orphaned-sess", ownerBreakglassPrincipal(daemon.tenantId))?.status, "stopped");
@@ -173,7 +173,7 @@ test("dashboard management API: session stop, reconcile, archive/unarchive, even
     // Enriched /api/system includes version, broker, providers, counts, wakes
     const sysRes = await fetch(`${base}/api/system`, { headers: authed });
     assert.equal(sysRes.status, 200);
-    const sys = (await sysRes.json()) as any;
+    const sys = (await sysRes.json());
     assert.equal(sys.version, "0.9.9-test");
     assert.equal(sys.broker, "local");
     assert.equal(sys.dlq_count, 0);
@@ -258,7 +258,7 @@ test("dashboard management API: environment publish, archive/unarchive, and crea
       body: JSON.stringify({ script_revision: setRes.script_revision, script_sha256: setRes.script_sha256 }),
     });
     assert.equal(okPub.status, 202);
-    const okPubBody = (await okPub.json()) as any;
+    const okPubBody = (await okPub.json());
     assert.equal(okPubBody.status, "publishing");
 
     for (let i = 0; i < 200; i++) {
@@ -286,7 +286,7 @@ test("dashboard management API: environment publish, archive/unarchive, and crea
     assert.equal(daemon.getEnvironmentState("mgmt-env", ownerBreakglassPrincipal(daemon.tenantId))?.archived, true);
 
     // Enriched /api/environments/:name includes session_count, live_session_count, setup_session_live
-    const envDetail = (await (await fetch(`${base}/api/environments/mgmt-env`, { headers: authed })).json()) as any;
+    const envDetail = (await (await fetch(`${base}/api/environments/mgmt-env`, { headers: authed })).json());
     assert.equal(envDetail.archived, true);
     assert.equal(envDetail.session_count, 1);
     assert.equal(envDetail.live_session_count, 0);
@@ -340,7 +340,7 @@ test("dashboard environment enrichment derives curated_default from the ENC-806 
     assert.equal(own.curated_default, false, "operator-private env is never a curated default");
     assert.equal(own.display_name, null, "operator-private env keeps a null display name");
 
-    const detail = (await (await fetch(`${base}/api/environments/node-typescript`, { headers: authed })).json()) as any;
+    const detail = (await (await fetch(`${base}/api/environments/node-typescript`, { headers: authed })).json());
     // node-typescript was never set up here, so the detail route 404s; the
     // list assertion above is the enrichment contract.
     assert.equal(detail.error, "unknown environment");
@@ -422,7 +422,7 @@ test("dashboard reap: zombie reaped with sprite destroy, live/young/terminal/unk
     failDestroy = true;
     const flakyReap = await reap("flaky-zombie");
     assert.equal(flakyReap.status, 400);
-    const flakyBody = (await flakyReap.json()) as any;
+    const flakyBody = (await flakyReap.json());
     assert.match(flakyBody.error, /destroy boom/);
     assert.equal(daemon.getSessionEvents("flaky-zombie", owner)!.length, 1, "destroy failure appends nothing");
     assert.notEqual(daemon.getState("flaky-zombie", owner)?.status, "stopped");
@@ -438,7 +438,7 @@ test("dashboard reap: zombie reaped with sprite destroy, live/young/terminal/unk
     registerStale("zombie-sess", twoDaysAgo, "/tmp/zombie-ref");
     const zombieReap = await reap("zombie-sess");
     assert.equal(zombieReap.status, 200);
-    const zombieBody = (await zombieReap.json()) as any;
+    const zombieBody = (await zombieReap.json());
     assert.equal(zombieBody.ok, true);
     assert.equal(zombieBody.session_id, "zombie-sess");
     assert.equal(zombieBody.reaped, true);
@@ -548,7 +548,7 @@ test("dashboard reap: configured zombie threshold drives the conflict message an
     const authed = { authorization: `Bearer ${pass}` };
     const sysRes = await fetch(`http://127.0.0.1:${dash.port}/api/system`, { headers: authed });
     assert.equal(sysRes.status, 200);
-    const sys = (await sysRes.json()) as any;
+    const sys = (await sysRes.json());
     assert.equal(sys.zombie_stale_ms, fortyEightHours, "system payload carries the configured threshold");
 
     const owner = ownerBreakglassPrincipal(daemon.tenantId);
@@ -799,7 +799,7 @@ test("dashboard management API: /api/system enrichments carry sprite quota holde
     const sysRes = await fetch(`${base}/api/system`, { headers: authed });
     assert.equal(sysRes.status, 200);
     const rawText = await sysRes.text();
-    const sys = JSON.parse(rawText) as any;
+    const sys = JSON.parse(rawText);
     assert.deepEqual(sys.sprites_quota, {
       limit: 3,
       in_use: 2,
@@ -818,7 +818,7 @@ test("dashboard management API: /api/system enrichments carry sprite quota holde
     const listingsAfterFirst = spriteListings;
     const sysRes2 = await fetch(`${base}/api/system`, { headers: authed });
     assert.equal(sysRes2.status, 200);
-    const sys2 = (await sysRes2.json()) as any;
+    const sys2 = (await sysRes2.json());
     assert.deepEqual(sys2.sprites_quota, sys.sprites_quota);
     assert.equal(spriteListings, listingsAfterFirst, "second poll does not relist Sprites");
   } finally {

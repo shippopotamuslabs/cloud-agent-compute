@@ -326,7 +326,7 @@ test("aborted MCP HTTP request mid-publish still finishes once with zero leaked 
         params: { name: "env.publish", arguments: { session_id: setup.session_id } },
       }),
     });
-    const dupJson = (await dupRes.json()) as any;
+    const dupJson = (await dupRes.json());
     assert.equal(dupJson.result.isError, true);
     assert.match(dupJson.result.content[0].text, /already publishing/);
     assert.equal(verifyCreateCount, 1);

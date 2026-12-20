@@ -356,7 +356,7 @@ export function Sidebar({
       className="sidebar"
       data-collapsed={collapsed ? "true" : "false"}
       aria-label="Sidebar"
-      style={{ ["--sidebar-width" as string]: `${sidebarWidth}px` } as CSSProperties}
+      style={{ ["--sidebar-width" as string]: `${sidebarWidth}px` }}
     >
       <div className="sidebar-head">
         <div className="sidebar-brand">

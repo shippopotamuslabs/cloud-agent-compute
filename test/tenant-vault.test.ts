@@ -289,7 +289,7 @@ test("daemon tenant flow: label-unsafe explicit aliases rejected, re-upload refr
         (err: unknown) => {
           assert.ok(err instanceof VaultValidationError);
           assert.equal(
-            (err as Error).message,
+            (err).message,
             "vault secret alias must use lowercase letters, digits, '-' or '_' (max 63 characters)",
           );
           return true;

@@ -446,7 +446,7 @@ test("metering810 boot sweep settles orphaned verify with publish_started starte
     assert.equal(rec.startedAt, startedTs, "startedAt is the publish_started ts");
     const failedEv = daemon.store.getEvents(tenant, "setup-sweep-1").find((e) => e.type === "env.publish_failed");
     assert.ok(failedEv, "sweep emitted publish_failed");
-    assert.equal(rec.stoppedAt, failedEv!.ts, "stoppedAt is the publish_failed ts");
+    assert.equal(rec.stoppedAt, failedEv.ts, "stoppedAt is the publish_failed ts");
     assert.equal(rec.attribution?.setupSessionId, "setup-sweep-1");
     assert.equal(rec.attribution?.targetVersion, 1);
     assert.equal(rec.attribution?.scriptRevision, 1);

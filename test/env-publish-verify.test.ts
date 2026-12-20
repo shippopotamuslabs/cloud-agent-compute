@@ -218,7 +218,7 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
       if (req.method === "POST" && u.pathname === "/v1/apps/cac-app/machines") {
         const id = `mach_${++machineSeq}`;
         const files = new Map<string, string>();
-        for (const f of (body as any).config?.files ?? []) {
+        for (const f of (body).config?.files ?? []) {
           files.set(f.guest_path, Buffer.from(f.raw_value, "base64").toString("utf8"));
         }
         liveMachines.set(id, { files, cleaned: false });
@@ -229,7 +229,7 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
         res.end(JSON.stringify({ ok: true, state: "started" }));
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
         const id = decodeURIComponent(u.pathname.split("/")[4]);
-        const cmd = ((body as any).command ?? [])[2] ?? "";
+        const cmd = ((body).command ?? [])[2] ?? "";
         const mach = liveMachines.get(id);
         if (cmd.includes("setsid bash -c")) {
           res.end(JSON.stringify({ stdout: "5555\n", stderr: "", exit_code: 0 }));

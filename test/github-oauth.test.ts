@@ -1,0 +1,125 @@
+// ENC-1023 P2-A: signed single-use state binds the callback tenant;
+// forged/expired/replayed state never reaches the token exchange;
+// taken installations fail uniformly; refresh rotation persists and
+// refresh failure flips to disconnected with an MCP connect URL only.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHmac, randomBytes } from "node:crypto";
+import { McpServer } from "../src/mcp.js";
+import { tenantPrincipal } from "../src/principal.js";
+import { decryptGitHubOAuthTokens, encryptGitHubOAuthTokens, GITHUB_OAUTH_TOKENS_SECRET } from "../src/github-oauth.js";
+import { GITHUB_APP_KEY_SECRET } from "../src/vault.js";
+import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
+import { fakeGitHubApi } from "./helpers/github-fake.js";
+import { InMemorySecretManager, makeKeypair } from "./helpers/tenant-vault.js";
+
+const STATE_SECRET = "test-state-secret", FAIL = "github connection could not be completed";
+let exchanges = 0, failRefresh = false;
+const tokenJson = (a: string, r: string, inst?: number) => new Response(JSON.stringify({ access_token: a, refresh_token: r, expires_in: 3600, refresh_token_expires_in: 7776000, token_type: "bearer", ...(inst ? { installation_id: inst } : {}) }), { status: 200, headers: { "content-type": "application/json" } });
+
+async function makeHarness() {
+  exchanges = 0; failRefresh = false;
+  const api = fakeGitHubApi([]);
+  const fetchFn = (async (url: unknown, init?: RequestInit) => {
+    const u = String(url);
+    if (u.includes("/user/installations")) return new Response(JSON.stringify({ installations: [{ id: 555 }, { id: 666 }, { id: 987 }] }), { status: 200 });
+    if (!u.includes("/login/oauth/access_token")) return api(u, init);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    exchanges += 1;
+    if (body.grant_type === "refresh_token") return failRefresh ? new Response("{}", { status: 400 }) : tokenJson("gho_access_rotated", "gho_refresh_rotated");
+    return tokenJson("gho_access_1", "gho_refresh_1", Number(String(body.code ?? "").replace(/^code-/, "") || "555"));
+  }) as unknown as typeof fetch;
+  const { privatePem } = makeKeypair();
+  const sm = new InMemorySecretManager();
+  const h = await makeTestHarness({ dataDirPrefix: "cac-enc1023-", secretManager: sm, vaultEnv: { [GITHUB_APP_KEY_SECRET]: privatePem },
+    github: { appId: "6089607", installationId: "987", apiUrl: "https://github.fake", fetchFn, oauthClientId: "Iv-test-client", oauthClientSecret: "test-client-secret", oauthStateSecret: STATE_SECRET, oauthCallbackOrigin: "https://cac.enclave-app.com" } });
+  return { h, sm };
+}
+
+async function connectState(h: Awaited<ReturnType<typeof makeHarness>>["h"], headers: Record<string, string>): Promise<string> {
+  const res = await fetch(h.base + "/api/account/github/connect", { method: "POST", headers });
+  assert.equal(res.status, 201);
+  const url = ((await res.json()) as { url: string }).url;
+  assert.ok(url.startsWith("https://github.com/login/oauth/authorize?client_id=Iv-test-client&redirect_uri=https%3A%2F%2Fcac.enclave-app.com%2Fauth%2Fgithub%2Fcallback&state="), url);
+  return new URL(url).searchParams.get("state")!;
+}
+const callback = (h: Awaited<ReturnType<typeof makeHarness>>["h"], qs: string) => fetch(`${h.base}/auth/github/callback?${qs}`);
+function signedState(payload: Record<string, unknown>): string {
+  const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  return `${body}.${createHmac("sha256", STATE_SECRET).update(body).digest("base64url")}`;
+}
+
+test("callback: state verified and consumed before exchange; happy path binds and vaults tokens", { timeout: 120_000 }, async () => {
+  const { h, sm } = await makeHarness();
+  try {
+    assert.equal((await fetch(h.base + "/api/account/github/connect", { method: "POST" })).status, 401, "unauthenticated connect");
+    const op = await fetch(h.base + "/api/account/github/connect", { method: "POST", headers: h.asOwner });
+    assert.equal(op.status, 400); assert.deepEqual(await op.json(), { error: "github installation registration is tenant-only" });
+
+    const forged = (await connectState(h, h.asA)); const tampered = forged.slice(0, -2) + (forged.at(-2) === "A" ? "B" : "A") + forged.slice(-1);
+    let res = await callback(h, `code=code-555&state=${encodeURIComponent(tampered)}`);
+    assert.equal(res.status, 400); assert.match(await res.text(), /could not be completed/); assert.equal(exchanges, 0, "forged state: no exchange");
+
+    const nonce = randomBytes(24).toString("base64url"); const past = new Date(Date.now() - 1000).toISOString();
+    h.daemon.store.putGitHubOAuthState(nonce, "tenant-a", past, new Date().toISOString());
+    res = await callback(h, `code=code-555&state=${encodeURIComponent(signedState({ t: "tenant-a", n: nonce, e: Date.now() - 1000 }))}`);
+    assert.equal(res.status, 400); assert.equal(exchanges, 0, "expired state: no exchange");
+
+    res = await callback(h, "code=code-555"); assert.equal(res.status, 400); assert.equal(exchanges, 0, "no state: no exchange");
+    res = await callback(h, `state=${encodeURIComponent(await connectState(h, h.asA))}`); assert.equal(res.status, 400); assert.equal(exchanges, 0, "no code: no exchange");
+
+    const state = await connectState(h, h.asA);
+    res = await callback(h, `code=code-555&state=${encodeURIComponent(state)}`);
+    const okText = await res.text();
+    assert.equal(res.status, 200); assert.equal(exchanges, 1);
+    assert.ok(!okText.includes("gho_") && !okText.includes("555") && !okText.includes("tenant-a"), "confirmation carries no tokens/ids");
+    assert.equal(h.daemon.store.getGitHubInstallation("tenant-a")?.installationId, "555");
+    assert.deepEqual(h.daemon.store.getGitHubOAuthConnection("tenant-a"), { installationId: "555", login: "tenant-a-org", status: "connected", updatedAt: h.daemon.store.getGitHubOAuthConnection("tenant-a")!.updatedAt });
+    const stored = await sm.getCiphertext("tenant-a", GITHUB_OAUTH_TOKENS_SECRET);
+    assert.equal(decryptGitHubOAuthTokens(STATE_SECRET, stored!.bytes).accessToken, "gho_access_1");
+    assert.ok(!(await h.daemon.listVaultSecretNamesFor(tenantPrincipal("tenant-a"))).includes(GITHUB_OAUTH_TOKENS_SECRET), "token secret stays out of the catalog");
+
+    res = await callback(h, `code=code-555&state=${encodeURIComponent(state)}`);
+    assert.equal(res.status, 400); assert.equal(exchanges, 1, "replayed state: no second exchange");
+  } finally { await cleanupTestHarness(h); }
+});
+
+test("taken installation uniform + intact; refresh rotates; refresh failure flips state and MCP returns URL only", { timeout: 120_000 }, async () => {
+  const { h, sm } = await makeHarness();
+  const d = h.daemon, a = tenantPrincipal("tenant-a");
+  try {
+    let res = await callback(h, `code=code-555&state=${encodeURIComponent(await connectState(h, h.asA))}`); assert.equal(res.status, 200); await res.text();
+    res = await callback(h, `code=code-555&state=${encodeURIComponent(await connectState(h, h.asB))}`);
+    assert.equal(res.status, 400); assert.match(await res.text(), /could not be completed/);
+    assert.equal(d.store.getGitHubInstallation("tenant-a")?.installationId, "555", "original row intact");
+    assert.equal(d.store.getGitHubInstallation("tenant-b"), null); assert.equal(d.store.getGitHubOAuthConnection("tenant-b"), null);
+
+    const expired = { accessToken: "gho_access_1", refreshToken: "gho_refresh_1", accessExpiresAt: new Date(Date.now() - 1000).toISOString(), refreshExpiresAt: null };
+    await sm.putCiphertext("tenant-a", GITHUB_OAUTH_TOKENS_SECRET, GITHUB_OAUTH_TOKENS_SECRET, encryptGitHubOAuthTokens(STATE_SECRET, expired));
+    assert.equal(await d.getFreshGitHubAccessToken("tenant-a"), "gho_access_rotated");
+    const rotated = decryptGitHubOAuthTokens(STATE_SECRET, (await sm.getCiphertext("tenant-a", GITHUB_OAUTH_TOKENS_SECRET))!.bytes);
+    assert.deepEqual([rotated.accessToken, rotated.refreshToken], ["gho_access_rotated", "gho_refresh_rotated"], "rotation persisted");
+
+    failRefresh = true;
+    await sm.putCiphertext("tenant-a", GITHUB_OAUTH_TOKENS_SECRET, GITHUB_OAUTH_TOKENS_SECRET, encryptGitHubOAuthTokens(STATE_SECRET, { ...expired, refreshToken: "gho_refresh_rotated" }));
+    await assert.rejects(() => d.getFreshGitHubAccessToken("tenant-a"), /github sign-in required/);
+    assert.equal(d.store.getGitHubOAuthConnection("tenant-a")?.status, "disconnected");
+
+    // Same-tenant reconnect reuses the existing installation row.
+    res = await callback(h, `code=code-555&state=${encodeURIComponent(await connectState(h, h.asA))}`);
+    assert.equal(res.status, 200); await res.text();
+    assert.equal(d.store.getGitHubOAuthConnection("tenant-a")?.status, "connected");
+    assert.equal(d.unregisterGitHubInstallation(a), true);
+    assert.equal(d.store.getGitHubOAuthConnection("tenant-a")?.status, "disconnected", "unregister disconnects OAuth sign-in");
+
+    const mcp = new McpServer(d);
+    for (const principal of [a, tenantPrincipal("tenant-b")]) {
+      const out = JSON.stringify(await mcp.callTool("env.setup_start", { environment: "x-env", repo: "owner/repo" }, principal));
+      assert.ok(out.includes("connect_url") && out.includes("github.com/login/oauth/authorize?client_id="), out);
+      assert.ok(!out.includes("gho_access") && !out.includes("gho_refresh") && !out.includes("test-client-secret"), "MCP payload carries no token material");
+    }
+    const origPut = sm.putCiphertext.bind(sm); sm.putCiphertext = async () => { throw new Error("vault unavailable"); };
+    res = await callback(h, `code=code-666&state=${encodeURIComponent(await connectState(h, h.asB))}`); assert.equal(res.status, 400); await res.text(); sm.putCiphertext = origPut;
+    assert.equal(d.store.getGitHubInstallation("tenant-b"), null, "vault write failure rolls back the new registration"); assert.equal(d.store.getGitHubOAuthConnection("tenant-b"), null);
+  } finally { await cleanupTestHarness(h); }
+});

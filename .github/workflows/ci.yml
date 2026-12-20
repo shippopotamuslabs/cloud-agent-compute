@@ -1,0 +1,62 @@
+name: CI
+
+# CI gate (mirrors Enclave's gate model, scaled to this repo's single
+# fast suite):
+#   - pull_request runs are the merge gate: "Build and test" is a
+#     required status check on main alongside the Chomp review.
+#   - The Lint job is signal-only until the suppressed ESLint
+#     baseline burns down; then it joins the required checks.
+#   - push runs on main validate the merged tree.
+#   - Deploy to Fly keeps its own build+test verify job before
+#     deploying, so production stays gated even if this workflow is
+#     bypassed; the overlap is one extra suite run per merge.
+# There are no per-path legs: the whole suite runs in about a minute,
+# so path filtering would save less than it risks. Setup and verify
+# steps are single-sourced in .github/actions/ (local composites;
+# jobs keep their own checkout step, which must run before a local
+# action can be read from the workspace).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# A newer run for the same event and ref supersedes the older one:
+# PR runs and push runs validate trees, not individual commits, so a
+# superseded tree's result can never matter.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: ./.github/actions/setup-node
+
+      - uses: ./.github/actions/verify
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: ./.github/actions/setup-node
+
+      - name: Lint
+        run: |
+          npm ci
+          npm run lint

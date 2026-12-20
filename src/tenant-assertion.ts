@@ -184,7 +184,7 @@ export function verifyTenantAssertion(
     return { ok: false, code: "malformed" };
   }
 
-  const key = lookupKey(keyring, header.kid as string);
+  const key = lookupKey(keyring, header.kid);
   if (!key) {
     return { ok: false, code: "unknown_kid" };
   }
@@ -209,8 +209,8 @@ export function verifyTenantAssertion(
   // window or a future-dated iat breaks the documented contract
   // (assertions are short-lived, rotation overlap is at most
   // CAC_ASSERTION_TTL_MS), so both read as malformed.
-  const iat = payload.iat as number;
-  const exp = payload.exp as number;
+  const iat = payload.iat;
+  const exp = payload.exp;
   if (iat > nowMs + CAC_ASSERTION_CLOCK_SKEW_MS || exp - iat > CAC_ASSERTION_TTL_MS) {
     return { ok: false, code: "malformed" };
   }
@@ -221,11 +221,11 @@ export function verifyTenantAssertion(
 
   // Replay is checked last, and only here: a token that failed any
   // earlier check must not burn its jti.
-  if (!replayCache.checkAndRecord(payload.jti as string, payload.exp as number, nowMs)) {
+  if (!replayCache.checkAndRecord(payload.jti, payload.exp, nowMs)) {
     return { ok: false, code: "replayed" };
   }
 
-  return { ok: true, tenantUid: payload.sub as string, jti: payload.jti as string };
+  return { ok: true, tenantUid: payload.sub, jti: payload.jti };
 }
 
 /** A ready-to-inject verifier closure: keyring + replay cache + clock. */

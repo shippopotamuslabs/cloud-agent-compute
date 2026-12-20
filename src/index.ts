@@ -22,9 +22,11 @@ import { startDashboard, type RunningDashboard } from "./dashboard.js";
 import { CloudflareQueuesBroker } from "./cf-broker.js";
 import { formatRedactedConfig, loadConfig, type CacConfig } from "./config.js";
 import { FirebaseIdTokenVerifier } from "./firebase-auth.js";
+import { FirebaseIdpExchanger, GoogleOidcFlow } from "./google-oidc.js";
 import { assertionKeyringFromConfig } from "./tenant-assertion.js";
 import { EntitlementGate, HttpEntitlementClient } from "./entitlement.js";
 import { SecretManagerClient, type SecretManagerLike } from "./secret-manager.js";
+import { HttpUsageLedgerClient, ServiceAccountIdTokenProvider, UsageLedgerGate } from "./usage-ledger.js";
 import type { Broker } from "./broker.js";
 
 function buildBroker(cfg: CacConfig): { broker: Broker | undefined; label: string } {
@@ -68,6 +70,25 @@ const localProviderEnabled = !cfg.noStdio || process.env.CAC_ENABLE_LOCAL_PROVID
 // (tenants stay unentitled until CAC_ENTITLEMENT_URL is set); the owner
 // break-glass paths (stdio, dashboard password, MCP bearer) are unchanged.
 const firebaseVerifier = new FirebaseIdTokenVerifier({ projectId: cfg.firebase.projectId });
+// ENC-1045: server-side Google sign-in. The flow exists only when the
+// OAuth client id and secret both resolve (production carries them in
+// Fly secrets); unconfigured, the OIDC routes 404 and the dashboard
+// keeps the password and Firebase exchange paths. The IdP exchanger
+// uses the registered web app's API key, a public identifier.
+const googleOidc =
+  cfg.googleOidc.clientId && cfg.googleOidc.clientSecret
+    ? new GoogleOidcFlow({
+        clientId: cfg.googleOidc.clientId,
+        clientSecret: cfg.googleOidc.clientSecret,
+        redirectUri: cfg.googleOidc.redirectUri,
+        firebaseVerifier,
+        exchanger: new FirebaseIdpExchanger({
+          apiKey: cfg.firebase.webApiKey,
+          requestUri: new URL(cfg.googleOidc.redirectUri).origin,
+        }),
+      })
+    : undefined;
+process.stderr.write(`[cac] dashboard google sign-in: ${googleOidc ? "server-side OIDC configured" : "unconfigured"}\n`);
 const entitlementGate = new EntitlementGate({
   client: cfg.entitlement.url
     ? new HttpEntitlementClient(cfg.entitlement.url, {
@@ -93,6 +114,34 @@ if (telemetry.enabled) {
   telemetry.start(cfg.telemetry.exportIntervalMs);
   process.stderr.write(`[cac] telemetry: OTLP export to ${cfg.telemetry.endpoint} every ${cfg.telemetry.exportIntervalMs}ms\n`);
 }
+// ENC-811: the ledger gate wires only when URL, caller email, and the
+// ledger service-account key all resolve. Partial config stays unwired and
+// ENC-1040 completes the production sign-in configuration.
+const ledgerUrl = cfg.usageLedger.url;
+const ledgerCallerEmail = cfg.usageLedger.callerEmail;
+const ledgerCallerKey = cfg.usageLedger.callerPrivateKeyPem;
+const ledgerTokenProvider =
+  ledgerUrl && ledgerCallerEmail && ledgerCallerKey
+    ? new ServiceAccountIdTokenProvider({
+        clientEmail: ledgerCallerEmail,
+        privateKeyPem: ledgerCallerKey,
+        audience: ledgerUrl,
+      })
+    : undefined;
+const usageLedgerGate =
+  ledgerUrl && ledgerTokenProvider
+    ? new UsageLedgerGate({
+        client: new HttpUsageLedgerClient({
+          url: ledgerUrl,
+          timeoutMs: cfg.usageLedger.timeoutMs,
+          tokenProvider: () => ledgerTokenProvider.getToken(),
+        }),
+        maxLivePerTenant: cfg.usageLedger.maxLivePerTenant,
+        maxLifetimeMs: cfg.usageLedger.maxLifetimeMs,
+        estimatedLifetimeMs: cfg.usageLedger.estimatedLifetimeMs,
+      })
+    : undefined;
+process.stderr.write(`[cac] usage ledger: ${usageLedgerGate ? "configured" : "unconfigured"}\n`);
 const daemon = new Daemon({
   telemetry,
   dataDir: cfg.dataDir,
@@ -129,11 +178,17 @@ const daemon = new Daemon({
     installationId: cfg.github.installationId,
     apiUrl: cfg.github.apiUrl,
     environmentRepos: cfg.github.environmentRepos,
+    oauthClientId: cfg.github.oauthClientId,
+    oauthClientSecret: cfg.github.oauthClientSecret,
+    oauthStateSecret: cfg.github.oauthStateSecret,
+    webhookSecret: cfg.github.webhookSecret,
+    oauthCallbackOrigin: cfg.github.oauthCallbackOrigin,
   },
   entitlementGate,
   secretManager,
   secretManagerProjectId: cfg.gcp.secretManagerProjectId,
   rateCard: cfg.metering,
+  usageLedgerGate,
   storage: cfg.storage,
 });
 daemon.start();
@@ -173,11 +228,13 @@ if (dashboardPassword || dashboardPasswordHash) {
       server: mcpServer,
       token: mcpPassword || undefined,
       assertionKeyring: assertionKeyringFromConfig(cfg.http),
+      breakglassBearerRetired: cfg.http.breakglassBearerMode === "retire",
     },
     brokerLabel,
     version: packageVersion,
     firebaseVerifier,
     telemetry,
+    googleOidc,
   });
   process.stderr.write(
     `[cac] dashboard: http://${host ?? "127.0.0.1"}:${dashboard.port}/ (${dashboardPasswordHash ? "login form (hashed password)" : "password auth"}, session & environment management)\n`,
@@ -188,6 +245,13 @@ if (dashboardPassword || dashboardPasswordHash) {
   // call refused, and the warning below says so.
   process.stderr.write(
     `[cac] mcp http: http://${host ?? "127.0.0.1"}:${dashboard.port}/mcp (bearer auth: per-user tokens${mcpPassword ? " and legacy owner break-glass" : ""}${cfg.http.assertionSecret && mcpPassword ? ", gateway tenant assertions" : ""})\n`,
+  );
+  // Break-glass bearer mode (ENC-1044): logged at boot so the live
+  // mode is visible in the daemon log. The default "allow" keeps the
+  // direct bearer path; "retire" means the bearer transports gateway
+  // assertions only.
+  process.stderr.write(
+    `[cac] mcp break-glass bearer mode: ${cfg.http.breakglassBearerMode}${cfg.http.breakglassBearerMode === "retire" ? " (gateway assertions only)" : " (direct bearer path live)"}\n`,
   );
   if (cfg.http.assertionSecret && !mcpPassword) {
     process.stderr.write(

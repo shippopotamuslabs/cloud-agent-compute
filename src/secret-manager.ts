@@ -6,8 +6,8 @@
 // secret values and vault keys never reach this module. Errors carry
 // HTTP status only, never response bodies, keys, or tokens.
 
-import { constants, createSign } from "node:crypto";
-import { isVaultSecretName, normalizePem } from "./vault.js";
+import { isVaultSecretName } from "./vault.js";
+import { CachedTokenSource, TokenExchangeError, exchangeServiceAccountJwt, signServiceAccountJwt } from "./service-account-token.js";
 
 export interface TenantCiphertext {
   bytes: Buffer;
@@ -84,10 +84,6 @@ export function tenantSecretId(uid: string, name: string): string {
   return `cac-${uid}-${name}`;
 }
 
-function base64urlJson(value: Record<string, unknown>): string {
-  return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
-}
-
 export class SecretManagerClient implements SecretManagerLike {
   readonly projectId: string;
   private readonly clientEmail: string;
@@ -96,9 +92,6 @@ export class SecretManagerClient implements SecretManagerLike {
   private readonly tokenUrl: string;
   private readonly fetchFn: typeof fetch;
   private readonly now: () => number;
-  private accessToken: string | null = null;
-  private tokenExpiresAt = 0;
-  private inflightToken: Promise<string> | null = null;
 
   constructor(opts: SecretManagerOptions) {
     if (!opts.projectId || !opts.clientEmail || !opts.privateKeyPem) {
@@ -111,6 +104,23 @@ export class SecretManagerClient implements SecretManagerLike {
     this.tokenUrl = opts.tokenUrl ?? DEFAULT_TOKEN_URL;
     this.fetchFn = opts.fetchFn ?? fetch;
     this.now = opts.now ?? (() => Date.now());
+    this.tokenSource = new CachedTokenSource(async () => {
+      const assertion = signServiceAccountJwt({
+        clientEmail: this.clientEmail, privateKeyPem: this.privateKeyPem,
+        tokenUrl: this.tokenUrl, claims: { scope: SCOPE }, nowMs: this.now(),
+      });
+      try {
+        return await exchangeServiceAccountJwt({
+          tokenUrl: this.tokenUrl, assertion, field: "access_token",
+          fetchFn: (url, init) => this.fetchWithTimeout(String(url), init ?? {}),
+        });
+      } catch (err) {
+        if (err instanceof TokenExchangeError) {
+          throw new Error(err.status !== null ? `secret store token exchange failed: HTTP ${err.status}` : "secret store unavailable", { cause: err });
+        }
+        throw err;
+      }
+    }, this.now, TOKEN_EXPIRY_MARGIN_MS);
   }
 
   private projectPath(): string {
@@ -129,54 +139,10 @@ export class SecretManagerClient implements SecretManagerLike {
     }
   }
 
-  private signServiceAccountJwt(): string {
-    const nowSec = Math.floor(this.now() / 1000);
-    const header = base64urlJson({ alg: "RS256", typ: "JWT" });
-    const payload = base64urlJson({
-      iss: this.clientEmail,
-      scope: SCOPE,
-      aud: this.tokenUrl,
-      iat: nowSec,
-      exp: nowSec + 3600,
-    });
-    const data = `${header}.${payload}`;
-    const signature = createSign("RSA-SHA256")
-      .update(data)
-      .sign({ key: normalizePem(this.privateKeyPem), padding: constants.RSA_PKCS1_PADDING })
-      .toString("base64url");
-    return `${data}.${signature}`;
-  }
-
-  private async exchangeToken(): Promise<string> {
-    const assertion = this.signServiceAccountJwt();
-    const body = new URLSearchParams({
-      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-      assertion,
-    }).toString();
-    const res = await this.fetchWithTimeout(this.tokenUrl, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body,
-    });
-    if (res.status !== 200) throw new Error(`secret store token exchange failed: HTTP ${res.status}`);
-    const parsed = (await res.json()) as { access_token?: unknown; expires_in?: unknown };
-    if (typeof parsed.access_token !== "string" || parsed.access_token === "") {
-      throw new Error("secret store token exchange returned an unexpected shape");
-    }
-    const expiresInSec = typeof parsed.expires_in === "number" && parsed.expires_in > 0 ? parsed.expires_in : 3600;
-    this.accessToken = parsed.access_token;
-    this.tokenExpiresAt = this.now() + expiresInSec * 1000 - TOKEN_EXPIRY_MARGIN_MS;
-    return this.accessToken;
-  }
+  private readonly tokenSource: CachedTokenSource;
 
   private async bearerToken(): Promise<string> {
-    if (this.accessToken && this.tokenExpiresAt > this.now()) return this.accessToken;
-    if (!this.inflightToken) {
-      this.inflightToken = this.exchangeToken().finally(() => {
-        this.inflightToken = null;
-      });
-    }
-    return this.inflightToken;
+    return this.tokenSource.getToken();
   }
 
   private async api(path: string, init: RequestInit = {}): Promise<Response> {

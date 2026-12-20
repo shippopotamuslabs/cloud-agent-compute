@@ -140,6 +140,8 @@ test("register: happy path stores the verified account; every failure mode answe
       accountLogin: null,
       accountId: null,
       registeredAt: null,
+      repositories: [],
+      connected: false,
     });
     assert.equal(t.daemon.unregisterGitHubInstallation(b), false);
 
@@ -376,6 +378,8 @@ test("no Secret Manager and no DEK: registration alone binds, lists, mints; unre
       accountLogin: null,
       accountId: null,
       registeredAt: null,
+      repositories: [],
+      connected: false,
     });
     assert.deepEqual(await daemon.listVaultSecretNamesFor(a), []);
     const before = calls.length;
@@ -410,7 +414,7 @@ test("account HTTP: register/read/unregister shapes, tenant scoping, operator pl
   try {
     const jsonA = { ...h.asA, "content-type": "application/json" };
     const jsonB = { ...h.asB, "content-type": "application/json" };
-    const nullShape = { installationId: null, accountLogin: null, accountId: null, registeredAt: null };
+    const nullShape = { installationId: null, accountLogin: null, accountId: null, registeredAt: null, repositories: [], connected: false };
 
     let res = await fetch(h.base + "/api/account/github-installation", { headers: h.asA });
     assert.equal(res.status, 200);

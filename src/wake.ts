@@ -50,13 +50,22 @@ export function signWakePayload(rawBody: string, secret: string): string {
   return `sha256=${createHmac("sha256", secret).update(rawBody, "utf8").digest("hex")}`;
 }
 
+/**
+ * Verify a `sha256=<hex>` HMAC-SHA256 header against a raw body in
+ * constant time. The one verifier behind the wake signature and the
+ * GitHub webhook signature (each caller keeps its own header-shape
+ * strictness at its boundary).
+ */
+export function verifyHmacSha256Hex(secret: string, rawBody: Buffer | string, header: unknown): boolean {
+  if (typeof header !== "string" || !secret) return false;
+  const expected = Buffer.from(`sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`, "utf8");
+  const presented = Buffer.from(header, "utf8");
+  return presented.length === expected.length && timingSafeEqual(presented, expected);
+}
+
 /** Verify an `X-CAC-Signature` header against a raw request body in constant time. */
 export function verifyWakeSignature(rawBody: string, signatureHeader: string | undefined, secret: string): boolean {
-  if (!signatureHeader || !secret) return false;
-  const expected = signWakePayload(rawBody, secret);
-  const a = Buffer.from(signatureHeader, "utf8");
-  const b = Buffer.from(expected, "utf8");
-  return a.length === b.length && timingSafeEqual(a, b);
+  return verifyHmacSha256Hex(secret, rawBody, signatureHeader);
 }
 
 export class WakeEngine {

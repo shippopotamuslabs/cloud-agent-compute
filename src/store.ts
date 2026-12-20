@@ -41,6 +41,14 @@ export interface McpTokenSummary {
   revokedAt: string | null;
 }
 
+/** Durable GitHub OAuth signed-in state (ENC-1023); no token material. */
+export interface GitHubOAuthConnectionRecord {
+  installationId: string | null;
+  login: string | null;
+  status: "connected" | "disconnected";
+  updatedAt: string;
+}
+
 /** One tenant's registered GitHub App installation (ENC-808). */
 export interface GitHubInstallationRecord {
   installationId: string;
@@ -71,7 +79,7 @@ export interface StorageBudgetOptions {
   maxEventBytes?: number;
 }
 
-export interface EventStoreOptions extends StorageBudgetOptions {}
+export type EventStoreOptions = StorageBudgetOptions;
 
 /**
  * Normalize one budget option at the store boundary: absent maps to
@@ -203,6 +211,28 @@ export class EventStore {
         account_login TEXT,
         account_id  TEXT NOT NULL,
         created_at  TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS github_oauth_states (
+        nonce_hash  TEXT PRIMARY KEY,
+        tenant_id   TEXT NOT NULL,
+        expires_at  TEXT NOT NULL,
+        consumed_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS github_oauth_connections (
+        tenant_id   TEXT PRIMARY KEY,
+        installation_id TEXT,
+        login       TEXT,
+        status      TEXT NOT NULL,
+        updated_at  TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS github_installation_repositories (
+        tenant_id TEXT NOT NULL,
+        full_name TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, full_name)
+      );
+      CREATE TABLE IF NOT EXISTS github_webhook_deliveries (
+        delivery_id TEXT PRIMARY KEY,
+        received_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS metering_records (
         tenant_id   TEXT NOT NULL,
@@ -848,7 +878,88 @@ export class EventStore {
     const res = this.db
       .prepare(`DELETE FROM github_installations WHERE tenant_id = ?`)
       .run(tenantId);
+    // The tracked repo set belongs to the registration: drop it with the
+    // row so a later re-registration cannot resurrect the old set.
+    this.db.prepare(`DELETE FROM github_installation_repositories WHERE tenant_id = ?`).run(tenantId);
     return Number(res.changes) === 1;
+  }
+
+  // ---- GitHub OAuth connect state (ENC-1023): single-use nonces are
+  // stored hashed; consumption is durable so a replay after restart
+  // still fails. Connections carry identifiers/status only.
+
+  putGitHubOAuthState(nonce: string, tenantId: string, expiresAt: string, nowIso: string): void {
+    this.db.prepare(`DELETE FROM github_oauth_states WHERE expires_at <= ?`).run(nowIso);
+    this.db.prepare(`INSERT INTO github_oauth_states (nonce_hash, tenant_id, expires_at) VALUES (?, ?, ?)`).run(sha256Hex(nonce), tenantId, expiresAt);
+  }
+
+  /** Consume a nonce once; returns its tenant only when fresh and unconsumed. */
+  consumeGitHubOAuthState(nonce: string, nowIso: string): string | null {
+    const hash = sha256Hex(nonce);
+    const row = this.db.prepare(`SELECT tenant_id, expires_at, consumed_at FROM github_oauth_states WHERE nonce_hash = ?`).get(hash) as { tenant_id: string; expires_at: string; consumed_at: string | null } | undefined;
+    if (!row || row.consumed_at !== null || row.expires_at <= nowIso) return null;
+    const res = this.db.prepare(`UPDATE github_oauth_states SET consumed_at = ? WHERE nonce_hash = ? AND consumed_at IS NULL`).run(nowIso, hash);
+    return Number(res.changes) === 1 ? row.tenant_id : null;
+  }
+
+  putGitHubOAuthConnection(tenantId: string, installationId: string | null, login: string | null, status: "connected" | "disconnected", updatedAt: string): void {
+    this.db.prepare(`INSERT INTO github_oauth_connections (tenant_id, installation_id, login, status, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant_id) DO UPDATE SET installation_id = excluded.installation_id, login = excluded.login, status = excluded.status, updated_at = excluded.updated_at`).run(tenantId, installationId, login, status, updatedAt);
+  }
+
+  getGitHubOAuthConnection(tenantId: string): GitHubOAuthConnectionRecord | null {
+    const row = this.db.prepare(`SELECT installation_id, login, status, updated_at FROM github_oauth_connections WHERE tenant_id = ?`).get(tenantId) as { installation_id: string | null; login: string | null; status: "connected" | "disconnected"; updated_at: string } | undefined;
+    return row ? { installationId: row.installation_id, login: row.login, status: row.status, updatedAt: row.updated_at } : null;
+  }
+
+  setGitHubOAuthConnectionStatus(tenantId: string, status: "connected" | "disconnected", updatedAt: string): void {
+    this.db.prepare(`UPDATE github_oauth_connections SET status = ?, updated_at = ? WHERE tenant_id = ?`).run(status, updatedAt, tenantId);
+  }
+
+  // ---- GitHub installation webhook state (ENC-1023 P2-B): the tenant
+  // bound to an installation id, account refresh on re-create, and the
+  // per-installation repository set the webhook keeps current. All
+  // writes are set-based so GitHub redelivery is idempotent.
+
+  /** The tenant bound to this installation id (github_installations is UNIQUE), or null. */
+  getTenantIdByGitHubInstallationId(installationId: string): string | null {
+    const row = this.db.prepare(`SELECT tenant_id FROM github_installations WHERE installation_id = ?`).get(installationId) as { tenant_id: string } | undefined;
+    return row?.tenant_id ?? null;
+  }
+
+  /** Refresh the verified account shape a bound installation row carries. */
+  updateGitHubInstallationAccount(tenantId: string, accountLogin: string | null, accountId: string): void {
+    this.db.prepare(`UPDATE github_installations SET account_login = ?, account_id = ? WHERE tenant_id = ?`).run(accountLogin, accountId, tenantId);
+  }
+
+  addGitHubInstallationRepositories(tenantId: string, fullNames: string[]): void {
+    const stmt = this.db.prepare(`INSERT OR IGNORE INTO github_installation_repositories (tenant_id, full_name) VALUES (?, ?)`);
+    for (const fullName of fullNames) stmt.run(tenantId, fullName);
+  }
+
+  /** True when this webhook delivery id was already processed (any tenant). */
+  hasGitHubWebhookDelivery(deliveryId: string): boolean {
+    return this.db.prepare(`SELECT 1 AS x FROM github_webhook_deliveries WHERE delivery_id = ?`).get(deliveryId) !== undefined;
+  }
+
+  /** Record a processed delivery id, pruning ids older than the cutoff. */
+  recordGitHubWebhookDelivery(deliveryId: string, nowIso: string, pruneBeforeIso: string): void {
+    this.db.prepare(`DELETE FROM github_webhook_deliveries WHERE received_at < ?`).run(pruneBeforeIso);
+    this.db.prepare(`INSERT OR IGNORE INTO github_webhook_deliveries (delivery_id, received_at) VALUES (?, ?)`).run(deliveryId, nowIso);
+  }
+
+  removeGitHubInstallationRepositories(tenantId: string, fullNames: string[]): void {
+    const stmt = this.db.prepare(`DELETE FROM github_installation_repositories WHERE tenant_id = ? AND full_name = ?`);
+    for (const fullName of fullNames) stmt.run(tenantId, fullName);
+  }
+
+  clearGitHubInstallationRepositories(tenantId: string): void {
+    this.db.prepare(`DELETE FROM github_installation_repositories WHERE tenant_id = ?`).run(tenantId);
+  }
+
+  /** The tenant's webhook-tracked repository full names, sorted. */
+  listGitHubInstallationRepositories(tenantId: string): string[] {
+    const rows = this.db.prepare(`SELECT full_name FROM github_installation_repositories WHERE tenant_id = ? ORDER BY full_name`).all(tenantId) as { full_name: string }[];
+    return rows.map((r) => r.full_name);
   }
 
   /** True when any tenant already owns this installation id. */

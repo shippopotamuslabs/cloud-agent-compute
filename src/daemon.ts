@@ -19,7 +19,6 @@ import {
   type StorageBudgetOptions,
   type StorageStats,
 } from "./store.js";
-import { normalizeSessionTitle } from "./session-title.js";
 import { isFinishedStatus } from "./dashboard-format.js";
 import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
@@ -54,6 +53,16 @@ import {
   type GitHubInstallationOptions,
   type GitHubInstallationSummary,
 } from "./github-installations.js";
+import {
+  createGitHubConnectUrl,
+  getFreshGitHubAccessToken, encryptGitHubOAuthTokens,
+  githubConnectUrlIfRequired,
+  handleGitHubOAuthCallback,
+  DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN,
+  GITHUB_OAUTH_TOKENS_SECRET,
+  type GitHubOAuthOptions,
+} from "./github-oauth.js";
+import { handleGitHubWebhook, type GitHubWebhookStatus } from "./github-webhook.js";
 import { isLabelSafeAlias, type SecretManagerLike, type TenantCiphertext } from "./secret-manager.js";
 import type { ExecChannel } from "./channel.js";
 import {
@@ -89,7 +98,8 @@ import {
   type PublishAttribution,
   type RateCard,
 } from "./metering.js";
-import { isOperatorPrincipal, isTenantPrincipal, type Principal } from "./principal.js";
+import { UsageLedgerGate } from "./usage-ledger.js";
+import { isDashboardOperator, isOwnerBreakglass, isTenantPrincipal, type Principal } from "./principal.js";
 import {
   CURATED_ENVIRONMENTS,
   isCuratedEnvironmentSlug,
@@ -176,6 +186,15 @@ export interface DaemonOptions {
     environmentRepos?: Record<string, string>;
     /** Fetch override for tests. */
     fetchFn?: typeof fetch;
+    /** GitHub App OAuth connect flow (ENC-1023); secrets stay Fly-side, never logged. */
+    oauthClientId?: string;
+    oauthClientSecret?: string;
+    oauthStateSecret?: string;
+    /** GitHub App webhook HMAC secret (ENC-1023 P2-B); secret, never logged. */
+    webhookSecret?: string;
+    oauthCallbackOrigin?: string;
+    oauthAuthorizeUrl?: string;
+    oauthTokenUrl?: string;
     /**
      * Repository clone runner override for tests (ENC-1013): receives
      * the session channel, bound slug, and minted token; the default
@@ -205,6 +224,14 @@ export interface DaemonOptions {
    * each citing the card version that priced it.
    */
   rateCard?: RateCard;
+  /**
+   * ENC-811: shared-pool ledger gate. When set, session create, setup
+   * create, and publish verification reserve before provider spend and
+   * deny on any ledger failure (fail closed). When absent, no ledger
+   * calls happen (operator-only and test setups keep prior behavior);
+   * production wiring sets it from CAC_USAGE_LEDGER_URL (ENC-1040).
+   */
+  usageLedgerGate?: UsageLedgerGate;
   /**
    * ENC-811 seam: notified once per sprite successfully reaped by the
    * orphan reconciler (shape only here; no billing or settlement events).
@@ -430,6 +457,7 @@ export class Daemon {
   private readonly entitlementGate: EntitlementGate;
   private readonly spendObserver?: SpendObserver;
   private readonly rateCard: RateCard;
+  private readonly usageLedgerGate?: UsageLedgerGate;
   private readonly onDeadSessionSettled?: DeadSessionSettledObserver;
   private readonly spriteReaperIntervalMs: number;
   private readonly zombieStaleMs: number;
@@ -465,6 +493,7 @@ export class Daemon {
     this.spendObserver = opts.spendObserver;
     this.rateCard = opts.rateCard ?? DEFAULT_RATE_CARD;
     this.telemetry = opts.telemetry ?? new Telemetry({serviceVersion: "0.0.0"});
+    this.usageLedgerGate = opts.usageLedgerGate;
     this.onDeadSessionSettled = opts.onDeadSessionSettled;
     this.spriteReaperIntervalMs = opts.spriteReaper?.intervalMs ?? 60_000;
     this.zombieStaleMs =
@@ -546,6 +575,7 @@ export class Daemon {
       this.spriteReaperIntervalMs > 0
     ) {
       this.spriteReaperTimer = setInterval(() => {
+        void this.sweepUsageLedger().catch(() => undefined);
         void this.reconcileSpritesOnce().catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
           process.stderr.write(`[cac] sprite reconciler: tick failed: ${msg}\n`);
@@ -570,6 +600,7 @@ export class Daemon {
   private spritesLister(): (() => Promise<ProviderVmRef[]>) | null {
     const sprites = this.providers.get(SPRITES_PROVIDER_NAME);
     if (!sprites?.available()) return null;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- captured narrowed method, bound explicitly via .call below
     const { listSessionVms } = sprites;
     if (!listSessionVms) return null;
     return () => listSessionVms.call(sprites);
@@ -580,6 +611,7 @@ export class Daemon {
     const listSessionVms = this.spritesLister();
     if (!listSessionVms) return null;
     const sprites = this.providers.get(SPRITES_PROVIDER_NAME)!;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- captured narrowed method, bound explicitly via .call below
     const { destroyByRef } = sprites;
     if (!destroyByRef) return null;
     return {
@@ -631,7 +663,10 @@ export class Daemon {
    * consults the override list, the definitive-only cache, and the
    * client exactly like a spend check, and mutates nothing beyond the
    * cache entries a definitive answer already records. Break-glass
-   * principals report "operator" and bypass the gate by design.
+   * principals report "operator" and bypass the gate by design. The
+   * Firebase dashboard operator kind reports kind "operator" with its
+   * own tenant entitlement verdict: the admin claim grants the
+   * operator surfaces, and the spend gate still applies to it.
    */
   async getAccount(principal: Principal): Promise<{
     tenantId: string;
@@ -639,11 +674,19 @@ export class Daemon {
     entitlement: EntitlementStatus;
     managementApiVersion: typeof MANAGEMENT_API_VERSION;
   }> {
-    if (isOperatorPrincipal(principal)) {
+    if (isOwnerBreakglass(principal)) {
       return {
         tenantId: principal.tenantId,
         kind: "operator",
         entitlement: "operator",
+        managementApiVersion: MANAGEMENT_API_VERSION,
+      };
+    }
+    if (isDashboardOperator(principal)) {
+      return {
+        tenantId: principal.tenantId,
+        kind: "operator",
+        entitlement: await this.entitlementGate.status(principal),
         managementApiVersion: MANAGEMENT_API_VERSION,
       };
     }
@@ -874,7 +917,7 @@ export class Daemon {
    * dashboard route additionally 404s tenant principals before calling.
    */
   getStorageStats(principal: Principal): StorageStats & { dataDirFreeBytes: number | null } {
-    if (!isOperatorPrincipal(principal)) {
+    if (!isDashboardOperator(principal)) {
       throw new Error("storage stats are operator-only");
     }
     let dataDirFreeBytes: number | null = null;
@@ -919,6 +962,48 @@ export class Daemon {
     }
   }
 
+  /** ENC-811: reserve before provider spend. Break-glass principals
+   * fund their own compute and skip the pool, matching the entitlement
+   * gate. Any ledger failure throws and denies the create. */
+  private async reserveLedger(args: { key: string; principal: Principal; provider: string }): Promise<void> {
+    if (!this.usageLedgerGate || isOwnerBreakglass(args.principal)) return;
+    const uid = args.principal.uid;
+    await this.usageLedgerGate.reserve({ key: args.key, uid, tenantId: args.principal.tenantId, provider: args.provider, card: this.rateCard });
+  }
+
+  /** ENC-811: one owned reserve protocol for every provider spend:
+   * reserve, run the create, release the hold when the create fails. */
+  private async withLedgerReservation<T>(args: {
+    key: string; principal: Principal; provider: string; create: () => Promise<T>;
+  }): Promise<T> {
+    await this.reserveLedger({ key: args.key, principal: args.principal, provider: args.provider });
+    try {
+      return await args.create();
+    } catch (err) {
+      this.releaseLedger(args.key);
+      throw err;
+    }
+  }
+
+  /** ENC-811: final ledger accounting from a metering record. Fire and
+   * forget: failures keep the hold for the gate sweeper, and a daemon
+   * crash leaves the server hold to expire on its TTL. */
+  private settleLedger(key: string, costMicros: number, outcome: "completed" | "aborted"): void {
+    if (!this.usageLedgerGate) return;
+    void this.usageLedgerGate.settle(key, costMicros, outcome).catch(() => undefined);
+  }
+
+  /** ENC-811: release a hold whose provider create never completed. */
+  private releaseLedger(key: string): void {
+    if (!this.usageLedgerGate) return;
+    void this.usageLedgerGate.release(key).catch(() => undefined);
+  }
+
+  /** ENC-811: lifetime-cap sweep, for the reaper interval and tests. */
+  async sweepUsageLedger(): Promise<{ settled: string[] }> {
+    return this.usageLedgerGate ? this.usageLedgerGate.sweep() : { settled: [] };
+  }
+
   /**
    * ENC-810 settlement seam (ENC-809 reconciler calls this with
    * source "reconcile"; nothing wires billing there yet): record one
@@ -935,19 +1020,19 @@ export class Daemon {
     try {
       const reg = this.store.getSessionRecord(tenantId, sessionId);
       if (!reg) return false;
-      const inserted = this.store.insertMeteringRecord(
-        buildMeteringRecord({
-          tenantId,
-          sessionId,
-          kind: reg.kind === "setup" ? "setup" : "session",
-          environment: reg.environment,
-          provider: reg.provider,
-          startedAt: reg.created_at,
-          stoppedAt: stoppedAtIso,
-          source,
-          card: this.rateCard,
-        }),
-      );
+      const record = buildMeteringRecord({
+        tenantId,
+        sessionId,
+        kind: reg.kind === "setup" ? "setup" : "session",
+        environment: reg.environment,
+        provider: reg.provider,
+        startedAt: reg.created_at,
+        stoppedAt: stoppedAtIso,
+        source,
+        card: this.rateCard,
+      });
+      const inserted = this.store.insertMeteringRecord(record);
+      if (inserted) this.settleLedger(sessionId, record.costMicros, source === "stop" ? "completed" : "aborted");
       return inserted;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -972,8 +1057,7 @@ export class Daemon {
     attribution: PublishAttribution;
   }): boolean {
     try {
-      return this.store.insertMeteringRecord(
-        buildMeteringRecord({
+      const verifyRecord = buildMeteringRecord({
           tenantId: args.tenantId,
           sessionId: args.attribution.verifySessionId,
           kind: "verify",
@@ -984,8 +1068,10 @@ export class Daemon {
           source: args.source,
           attribution: args.attribution,
           card: this.rateCard,
-        }),
-      );
+      });
+      const inserted = this.store.insertMeteringRecord(verifyRecord);
+      if (inserted) this.settleLedger(args.attribution.verifySessionId, verifyRecord.costMicros, "completed");
+      return inserted;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`[cac] metering settle failed (${args.source}, verify ${args.attribution.verifySessionId}): ${msg}\n`);
@@ -1241,12 +1327,15 @@ export class Daemon {
     const bootstrapFile =
       publishedScript !== null ? makeBootstrapFile(publishedScript, bootstrapNonce) : null;
     this.notifySpend({ kind: "session", tenantId, environment, provider: providerName });
-    const providerSession = await provider.createSession({
+    const providerSession = await this.withLedgerReservation({
+      key: session_id, principal, provider: providerName,
+      create: () => provider.createSession({
       tenant_id: tenantId,
       session_id,
       environment,
       project,
       ...(bootstrapFile ? { bootstrapFiles: [bootstrapFile] } : {}),
+      }),
     });
 
     const isAsyncBootstrap = publishedScript !== null && publishedSha !== null && bootstrapFile !== null;
@@ -1524,6 +1613,9 @@ export class Daemon {
   }
 
   agentFor(sessionId: string, principal: Principal): SessionAgent {
+    if (this.usageLedgerGate) {
+      void this.usageLedgerGate.extendOnActivity(sessionId, this.rateCard).catch(() => undefined);
+    }
     const live = this.live.get(principal.tenantId, sessionId);
     if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
     if (live.provisioning) {
@@ -1706,11 +1798,14 @@ export class Daemon {
 
     const session_id = randomUUID();
     this.notifySpend({ kind: "setup", tenantId, environment: name, provider: providerName });
-    const providerSession = await provider.createSession({
+    const providerSession = await this.withLedgerReservation({
+      key: session_id, principal: args.principal, provider: providerName,
+      create: () => provider.createSession({
       tenant_id: tenantId,
       session_id,
       environment: name,
       project: name,
+      }),
     });
     try {
       if (!existingEnv) {
@@ -1920,6 +2015,7 @@ export class Daemon {
     }
 
     activePublish.promise = this.runPublishVerification({
+      principal,
       tenantId,
       activePublish,
       name,
@@ -1948,6 +2044,7 @@ export class Daemon {
   }
 
   private async runPublishVerification(args: {
+    principal: Principal;
     tenantId: string;
     activePublish: ActivePublish;
     name: string;
@@ -1964,6 +2061,7 @@ export class Daemon {
     signal: AbortSignal;
   }): Promise<void> {
     const {
+      principal,
       tenantId,
       activePublish,
       name,
@@ -1995,7 +2093,10 @@ export class Daemon {
     // ENC-810: settle the verify lifetime after destroy, on either
     // outcome. No record when VM creation itself failed.
     const settleVerifyAtDestroy = (): void => {
-      if (!verifySession || !verifyStartedAt) return;
+      if (!verifySession || !verifyStartedAt) {
+        this.releaseLedger(verifySessionId);
+        return;
+      }
       this.settleVerify({
         tenantId,
         environment: name,
@@ -2053,13 +2154,16 @@ export class Daemon {
 
       this.notifySpend({ kind: "verify", tenantId, environment: name, provider: providerName });
       verifyStartedAt = new Date().toISOString();
-      verifySession = await provider.createSession({
+      verifySession = await this.withLedgerReservation({
+        key: verifySessionId, principal, provider: providerName,
+        create: () => provider.createSession({
         tenant_id: tenantId,
         session_id: verifySessionId,
         environment: name,
         project: `${name}-verify`,
         purpose: "verify",
         bootstrapFiles: [bootstrapFile],
+        }),
       });
       activePublish.verifyProviderRef = verifySession.provider_ref;
 
@@ -2414,13 +2518,16 @@ export class Daemon {
   }
 
   /**
-   * Vault-name catalog for one principal (ENC-807). Operator principals
-   * (and a tenant principal acting on the operator tenant) read the
-   * env-sourced catalog. Other tenants read their Secret Manager names
-   * through a 60s per-tenant cache; unconfigured reads empty.
+   * Vault-name catalog for one principal (ENC-807). Break-glass
+   * principals (and a tenant principal acting on the operator tenant)
+   * read the env-sourced catalog. Other tenants read their Secret
+   * Manager names through a 60s per-tenant cache; unconfigured reads
+   * empty. The Firebase dashboard operator kind reads its own tenant
+   * catalog here, like a tenant: env-sourced names stay break-glass
+   * only.
    */
   async listVaultSecretNamesFor(principal: Principal): Promise<string[]> {
-    if (isOperatorPrincipal(principal) || principal.tenantId === this.tenantId) {
+    if (isOwnerBreakglass(principal) || principal.tenantId === this.tenantId) {
       return this.listVaultSecretNames();
     }
     const smNames = this.secretManager ? await this.refreshVaultCatalog(principal.tenantId) : [];
@@ -2429,7 +2536,7 @@ export class Daemon {
 
   /** Synchronous catalog read for env payloads: serve the cache, refresh in the background. */
   private vaultSecretNamesFor(principal: Principal): string[] {
-    if (isOperatorPrincipal(principal) || principal.tenantId === this.tenantId) {
+    if (isOwnerBreakglass(principal) || principal.tenantId === this.tenantId) {
       return this.listVaultSecretNames();
     }
     let smNames: string[] = [];
@@ -2452,7 +2559,7 @@ export class Daemon {
    * bound, or decrypted as a tenant secret; minting owns the name).
    */
   private tenantVaultCatalogNames(tenantId: string, smNames: string[]): string[] {
-    const names = smNames.filter((name) => name !== GITHUB_APP_KEY_SECRET);
+    const names = smNames.filter((name) => name !== GITHUB_APP_KEY_SECRET && name !== GITHUB_OAUTH_TOKENS_SECRET);
     if (this.store.getGitHubInstallation(tenantId)) names.push(GITHUB_APP_KEY_SECRET);
     return names.sort();
   }
@@ -2541,7 +2648,7 @@ export class Daemon {
     }
     if (!isVaultSecretName(name)) {
       throw new VaultValidationError(
-        `invalid vault secret name: ${name} (vault names carry the CAC_VAULT_ prefix, uppercase letters, digits, underscores)`,
+        `invalid vault secret name: ${String(name)} (vault names carry the CAC_VAULT_ prefix, uppercase letters, digits, underscores)`,
       );
     }
     const effectiveAlias = alias ?? name;
@@ -2588,16 +2695,16 @@ export class Daemon {
     if (!envState) throw new Error(`unknown environment ${environment}`);
     if (!isVaultSecretName(secretName)) {
       throw new VaultValidationError(
-        `invalid vault secret name: ${secretName} (vault names carry the CAC_VAULT_ prefix, uppercase letters, digits, underscores)`,
+        `invalid vault secret name: ${String(secretName)} (vault names carry the CAC_VAULT_ prefix, uppercase letters, digits, underscores)`,
       );
     }
     if (bound) {
-      // Operator principals, and a tenant principal on the operator
+      // Break-glass principals, and a tenant principal on the operator
       // tenant, keep env-sourced semantics verbatim (ENC-807). Other
       // tenants bind only names present in their own Secret Manager
       // catalog, so a binding can never reference operator values or
       // another tenant's ciphertext.
-      const envSourced = isOperatorPrincipal(principal) || tenantId === this.tenantId;
+      const envSourced = isOwnerBreakglass(principal) || tenantId === this.tenantId;
       if (envSourced) {
         const value = this.vaultEnv[secretName];
         if (typeof value !== "string" || value === "") {
@@ -3109,7 +3216,46 @@ export class Daemon {
 
   /** Remove the caller's registration. True only when a row was removed. */
   unregisterGitHubInstallation(principal: Principal): boolean {
-    return unregisterGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal);
+    const removed = unregisterGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal);
+    // ENC-1023: unregister disconnects OAuth sign-in and overwrites the token ciphertext.
+    if (removed) this.store.setGitHubOAuthConnectionStatus(principal.tenantId, "disconnected", new Date().toISOString());
+    const oauthSecret = this.githubOAuthOpts().oauthStateSecret;
+    if (removed && this.secretManager && oauthSecret) void this.secretManager.putCiphertext(principal.tenantId, GITHUB_OAUTH_TOKENS_SECRET, GITHUB_OAUTH_TOKENS_SECRET, encryptGitHubOAuthTokens(oauthSecret, { accessToken: "", refreshToken: "", accessExpiresAt: new Date(0).toISOString(), refreshExpiresAt: null })).catch(() => undefined);
+    return removed;
+  }
+
+  private githubOAuthOpts(): GitHubOAuthOptions {
+    const g = this.githubOpts;
+    return {
+      ...this.githubInstallationOpts(), oauthClientId: g.oauthClientId, oauthClientSecret: g.oauthClientSecret,
+      oauthStateSecret: g.oauthStateSecret, oauthCallbackOrigin: g.oauthCallbackOrigin ?? DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN,
+      authorizeUrl: g.oauthAuthorizeUrl, tokenUrl: g.oauthTokenUrl,
+    };
+  }
+
+  /** Fresh GitHub authorize URL for a tenant principal (ENC-1023 connect entry). */
+  createGitHubConnectUrl(principal: Principal): string {
+    return createGitHubConnectUrl(this.store, this.githubOAuthOpts(), principal);
+  }
+
+  /** Complete the unauthenticated OAuth callback; tenant resolved only from verified state. */
+  async handleGitHubOAuthCallback(input: { code: unknown; state: unknown; installationId: unknown }): Promise<{ tenantId: string; login: string | null }> {
+    return handleGitHubOAuthCallback(this.store, this.secretManager, this.githubOAuthOpts(), input);
+  }
+
+  /** Fresh user access token for a tenant (refresh persists rotation; failure flips state). */
+  async getFreshGitHubAccessToken(tenantId: string): Promise<string> {
+    return getFreshGitHubAccessToken(this.store, this.secretManager, this.githubOAuthOpts(), tenantId);
+  }
+
+  /** One GitHub App webhook delivery (ENC-1023 P2-B): signature verified over raw bytes inside. */
+  handleGitHubWebhook(input: { rawBody: Buffer; signature: unknown; event: unknown; delivery?: unknown }): GitHubWebhookStatus {
+    return handleGitHubWebhook(this.store, { webhookSecret: this.githubOpts.webhookSecret }, input.rawBody, input.signature, input.event, input.delivery);
+  }
+
+  /** Connect URL when the acting tenant must (re)connect for a GitHub-bound create, else null. */
+  async githubConnectUrlIfRequired(principal: Principal): Promise<string | null> {
+    return githubConnectUrlIfRequired(this.store, this.secretManager, this.githubOAuthOpts(), principal);
   }
 
   /**

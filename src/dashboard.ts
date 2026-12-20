@@ -73,20 +73,23 @@ import {
   principalFromFirebaseClaims,
   type FirebaseIdTokenVerifierLike,
 } from "./firebase-auth.js";
-import { isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
+import { isOwnerBreakglass, isTenantPrincipal, ownerBreakglassPrincipal, type Principal } from "./principal.js";
+import type { GoogleOidcFlowLike } from "./google-oidc.js";
+import { handleDashboardGoogleOidc } from "./dashboard-google-oidc.js";
 import {
   createTenantAssertionVerifier,
   type AssertionKeyring,
   type TenantAssertionVerifier,
 } from "./tenant-assertion.js";
 import { handleDashboardMcpTokens } from "./dashboard-mcp-tokens.js";
-import { handleDashboardGitHub } from "./dashboard-github.js";
+import { handleDashboardGitHub, handleGitHubOAuthCallbackRoute, handleGitHubWebhookRoute } from "./dashboard-github.js";
 import { handleDashboardAdmin } from "./dashboard-admin.js";
 import { handleDashboardEnvironments } from "./dashboard-environments.js";
 import { handleDashboardSessions } from "./dashboard-sessions.js";
 import { handleDashboardWake } from "./dashboard-wake.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
-import { buildDashboardPage, buildLoginPage, getDashboardBundle } from "./dashboard-client.js";
+import { buildDashboardPage, getDashboardBundle, sendLoginPage } from "./dashboard-client.js";
+import { cookieValue } from "./cookies.js";
 import { curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
 
@@ -129,6 +132,12 @@ export interface DashboardOptions {
      * When unset, a presented assertion fails closed.
      */
     assertionKeyring?: AssertionKeyring | null;
+    /**
+     * Break-glass retirement (ENC-1044): when true, the MCP transport
+     * refuses the legacy bearer presented with no tenant assertion.
+     * Defaults false (current behavior).
+     */
+    breakglassBearerRetired?: boolean;
   };
   /** Broker label shown on the System page (e.g. "cloudflare-queues" or "local"). */
   brokerLabel?: string;
@@ -143,6 +152,16 @@ export interface DashboardOptions {
    */
   firebaseVerifier?: FirebaseIdTokenVerifierLike;
   telemetry?: Telemetry;
+  /**
+   * Server-side Google sign-in flow (ENC-1045). When set, the two
+   * unauthenticated OIDC routes answer: GET /auth/google/start begins
+   * a transaction and redirects to Google, GET /auth/google/callback
+   * completes it and binds the resulting principal to a cookie
+   * session, the same session the Firebase exchange binds. When
+   * omitted, both routes 404 and Google sign-in stays unavailable
+   * until the flow is configured.
+   */
+  googleOidc?: GoogleOidcFlowLike;
 }
 
 interface DashboardSession {
@@ -160,8 +179,9 @@ export interface RunningDashboard {
    * credential. Null means unauthenticated. This is the same resolution
    * the HTTP gate uses; it exists as a seam so tests (and later
    * per-request tenant threading, ENC-801) can observe the binding.
-   * Note the gate applies one extra rule on top: tenant principals are
-   * refused on the wake routes.
+   * Note the gate applies one extra rule on top: the wake routes are
+   * an allowlist, and every principal short of owner break-glass is
+   * refused there.
    */
   resolvePrincipal(req: IncomingMessage, url?: URL | string): Promise<Principal | null>;
 }
@@ -240,29 +260,54 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
    */
   const loginSessions = new Map<string, DashboardSession>();
 
-  const cookieValue = (req: IncomingMessage): string | null => {
-    const cookie = req.headers.cookie;
-    if (!cookie) return null;
-    for (const part of cookie.split(";")) {
-      const [k, ...rest] = part.trim().split("=");
-      if (k === COOKIE_NAME) {
-        try {
-          return decodeURIComponent(rest.join("="));
-        } catch {
-          return rest.join("=");
-        }
-      }
-    }
-    return null;
+  /**
+   * Bind a principal to a fresh login session; returns the session
+   * id. The one construction site for cookie sessions: password login
+   * (owner break-glass), the Firebase exchange, and the Google OIDC
+   * callback all bind through here, so the session shape and TTL
+   * cannot drift between sign-in paths.
+   */
+  const bindLoginSession = (principal: Principal): string => {
+    const sid = randomBytes(32).toString("hex");
+    loginSessions.set(sid, { principal, expiresAt: Date.now() + SESSION_TTL_MS });
+    return sid;
   };
+
+  /**
+   * The session cookie attribute suffix, shared by the set and clear
+   * headers so the two can never drift apart.
+   * Lax, not Strict: the Google OIDC callback binds the session on a
+   * redirect chain that began cross-site at Google, and browsers
+   * withhold Strict cookies on such chains, so the landing request
+   * would arrive with no cookie at all (ENC-1045).
+   */
+  const sessionCookieAttributes = "HttpOnly; Secure; Path=/; SameSite=Lax";
+
+  /** The session Set-Cookie header value for a session id. */
+  const sessionCookieHeader = (sid: string): string =>
+    `${COOKIE_NAME}=${sid}; ${sessionCookieAttributes}; Max-Age=${SESSION_TTL_MS / 1000}`;
+
+  /** The session clear header for logout: same cookie, empty and expired. */
+  const clearSessionCookieHeader = `${COOKIE_NAME}=; ${sessionCookieAttributes}; Max-Age=0`;
+
+  /**
+   * The legacy ?token= exchange cookie. It shares COOKIE_NAME with the
+   * session cookie but keeps its own historical attributes (Strict, no
+   * Max-Age) on purpose: legacy mode predates the session cookie
+   * policy, and the divergence is confined to this one named helper.
+   */
+  const legacyTokenCookieHeader = (token: string): string =>
+    `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Secure; Path=/; SameSite=Strict`;
 
   /**
    * Request principal resolution, in deterministic order:
    * 1. Cookie session (password login or Firebase exchange), when fresh.
    * 2. Bearer: when the value is JWT-shaped (three dotted parts) and a
    *    Firebase verifier is configured, Firebase verification is tried
-   *    first; success yields a tenant principal built only from verified
-   *    claims. A JWT-shaped value that fails verification falls through
+   *    first; success yields a principal built only from verified
+   *    claims: the dashboard operator principal when the claims carry
+   *    the admin custom claim (ENC-1044), a tenant principal otherwise.
+   *    A JWT-shaped value that fails verification falls through
    *    to the legacy credential check, so the legacy password-as-bearer
    *    keeps working exactly as before. A non-JWT Bearer never reaches
    *    the verifier.
@@ -274,7 +319,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     req: IncomingMessage,
     url: URL,
   ): Promise<Principal | null> => {
-    const sid = cookieValue(req);
+    const sid = cookieValue(req, COOKIE_NAME);
     if (sid) {
       const session = loginSessions.get(sid);
       if (session && session.expiresAt > Date.now()) return session.principal;
@@ -287,7 +332,8 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       if (opts.firebaseVerifier && looksLikeJwt(bearer)) {
         try {
           const claims = await opts.firebaseVerifier.verify(bearer);
-          // Tenant principal: constructed only from verified Firebase claims.
+          // Principal constructed only from verified Firebase claims:
+          // operator when the admin claim is set, tenant otherwise.
           return principalFromFirebaseClaims(claims);
         } catch {
           // Fall through to the legacy credential check (step 3). The
@@ -314,7 +360,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         // Break-glass: dashboard legacy token (?token=) success.
         return ownerBreakglassPrincipal(daemon.tenantId);
       }
-      const cookie = cookieValue(req);
+      const cookie = cookieValue(req, COOKIE_NAME);
       if (cookie && tokenMatches(cookie, opts.token!)) {
         // Break-glass: dashboard legacy token (cookie) success.
         return ownerBreakglassPrincipal(daemon.tenantId);
@@ -435,9 +481,12 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         await handleMcpHttpRequest(opts.mcp.server, opts.mcp.token ?? null, req, res, throttle, {
           resolveTokenPrincipal: (presented) => daemon.resolveMcpTokenPrincipal(presented),
           verifyTenantAssertion: assertionVerifier,
+          breakglassBearerRetired: opts.mcp.breakglassBearerRetired ?? false,
           ...(opts.telemetry ? { onAuthEvent: (ev: {outcome:"ok"|"refused"; auth:string; reason?:string}) => {
-            opts.telemetry!.counter("cac_mcp_requests_total", {outcome: ev.outcome, auth: ev.auth});
-            if (ev.outcome === "refused") opts.telemetry!.counter("cac_mcp_auth_refusals_total", {reason: ev.reason ?? "unauthorized"});
+            const telemetry = opts.telemetry;
+            if (!telemetry) return;
+            telemetry.counter("cac_mcp_requests_total", {outcome: ev.outcome, auth: ev.auth});
+            if (ev.outcome === "refused") telemetry.counter("cac_mcp_auth_refusals_total", {reason: ev.reason ?? "unauthorized"});
           }} : {}),
         });
         return;
@@ -450,8 +499,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           res.end();
           return;
         }
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(buildLoginPage());
+        sendLoginPage(res, 200, { googleSignIn: !!opts.googleOidc });
         return;
       }
       if (hashMode && path === "/login" && req.method === "POST") {
@@ -475,37 +523,67 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         }
         if (password && (await verifyPassword(password, opts.passwordHash!))) {
           throttle.recordSuccess(clientKey(req, "login"));
-          const sid = randomBytes(32).toString("hex");
           // Break-glass: password-login session binds the owner principal.
-          loginSessions.set(sid, {
-            principal: ownerBreakglassPrincipal(daemon.tenantId),
-            expiresAt: Date.now() + SESSION_TTL_MS,
-          });
+          const sid = bindLoginSession(ownerBreakglassPrincipal(daemon.tenantId));
           res.writeHead(302, {
-            "set-cookie": `${COOKIE_NAME}=${sid}; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}`,
+            "set-cookie": sessionCookieHeader(sid),
             location: "/",
           });
           res.end();
           return;
         }
         await sleep(throttle.recordFailure(clientKey(req, "login")));
-        res.writeHead(401, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(buildLoginPage("Wrong password. Try again."));
+        sendLoginPage(res, 401, { error: "Wrong password. Try again.", googleSignIn: !!opts.googleOidc });
         return;
       }
       if (hashMode && path === "/logout" && req.method === "POST") {
-        const sid = cookieValue(req);
+        const sid = cookieValue(req, COOKIE_NAME);
         if (sid) loginSessions.delete(sid);
         res.writeHead(302, {
-          "set-cookie": `${COOKIE_NAME}=; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=0`,
+          "set-cookie": clearSessionCookieHeader,
           location: "/login",
         });
         res.end();
         return;
       }
 
-      // ---- Firebase exchange (ENC-800): verified ID token -> tenant-bound
-      // cookie session. Unauthenticated like the login form; throttled like
+      // ---- Google sign-in, server-side OIDC (ENC-1045): extracted
+      // handler (dashboard-google-oidc.ts). Unauthenticated like the
+      // login page; the handler binds the flow-built principal to a
+      // cookie session through bindLoginSession. ----
+      if (
+        hashMode &&
+        (path === "/auth/google/start" || path === "/auth/google/callback") &&
+        (await handleDashboardGoogleOidc(req, res, url, {
+          flow: opts.googleOidc,
+          throttle,
+          bindLoginSession,
+          sessionCookieHeader,
+        }))
+      ) {
+        return;
+      }
+
+      // ---- GitHub OAuth callback (ENC-1023): unauthenticated like the
+      // Google callback; the tenant resolves only from verified signed
+      // state. Extracted handler in dashboard-github.ts. ----
+      if (path === "/auth/github/callback" && req.method === "GET") {
+        await handleGitHubOAuthCallbackRoute(daemon, res, url);
+        return;
+      }
+
+      // ---- GitHub App webhook (ENC-1023 P2-B): unauthenticated by
+      // design like the callback; authenticity is the HMAC over the
+      // raw body, verified in dashboard-github.ts before any parse. ----
+      if (path === "/auth/github/webhook" && req.method === "POST") {
+        await handleGitHubWebhookRoute(daemon, req, res);
+        return;
+      }
+
+      // ---- Firebase exchange (ENC-800): verified ID token -> cookie
+      // session bound to the claims-built principal (tenant, or the
+      // dashboard operator principal when the admin claim is set,
+      // ENC-1044). Unauthenticated like the login form; throttled like
       // other auth failures. This route exists only when a verifier is
       // configured. Failures carry the verifier reason only, never token
       // material. Data routes below run under the resolved principal's
@@ -522,15 +600,17 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         }
         try {
           const claims = await opts.firebaseVerifier.verify(idToken);
-          // Tenant principal: constructed only from verified Firebase claims.
+          // Principal constructed only from verified Firebase claims:
+          // operator when the admin claim is set (ENC-1044), tenant
+          // otherwise. The session cookie binds that principal, so an
+          // admin-claim sign-in carries operator access for the session.
           const principal = principalFromFirebaseClaims(claims);
           throttle.recordSuccess(clientKey(req, "firebase-auth"));
-          const sid = randomBytes(32).toString("hex");
-          loginSessions.set(sid, { principal, expiresAt: Date.now() + SESSION_TTL_MS });
+          const sid = bindLoginSession(principal);
           res.writeHead(200, {
             "content-type": "application/json",
             "cache-control": "no-store",
-            "set-cookie": `${COOKIE_NAME}=${sid}; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}`,
+            "set-cookie": sessionCookieHeader(sid),
           });
           res.end(JSON.stringify({ tenantId: principal.tenantId }));
           return;
@@ -600,14 +680,16 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       }
 
       // ---- auth: every other route, no exceptions ----
-      // The wake routes keep their own credential domain: a tenant
-      // principal (Firebase Bearer or Firebase cookie session) never
-      // passes here. The wake token itself, and legacy dashboard
-      // credentials (break-glass principals), keep today's behavior.
+      // The wake routes keep their own credential domain, gated as an
+      // allowlist: the wake token itself, or a legacy dashboard
+      // credential (owner break-glass principal), passes. Every other
+      // principal kind is refused here, tenant and dashboard operator
+      // alike, so a Firebase sign-in (Bearer or cookie session, admin
+      // claim or not) never unlocks the wake feed.
       const requestPrincipal = wakeAuthed ? null : await resolvePrincipal(req, url);
-      const tenantOnWakeRoute =
-        isWakeRoute && requestPrincipal?.kind === "tenant";
-      if (!wakeAuthed && (tenantOnWakeRoute || requestPrincipal === null)) {
+      const nonBreakglassOnWakeRoute =
+        isWakeRoute && requestPrincipal !== null && !isOwnerBreakglass(requestPrincipal);
+      if (!wakeAuthed && (nonBreakglassOnWakeRoute || requestPrincipal === null)) {
         // Diagnostic (kept deliberately): never log credential values, only
         // the shape of what was PRESENTED — which channels carried something
         // and how long it was. The expected credential's shape is never
@@ -644,7 +726,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
       // the URL is cleaned, so the token does not linger in the address bar.
       if (!hashMode && url.searchParams.has("token") && isDashboardHtmlPath(path)) {
         res.writeHead(302, {
-          "set-cookie": `${COOKIE_NAME}=${encodeURIComponent(opts.token!)}; HttpOnly; Secure; Path=/; SameSite=Strict`,
+          "set-cookie": legacyTokenCookieHeader(opts.token!),
           location: path,
         });
         res.end();

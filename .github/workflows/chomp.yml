@@ -1,14 +1,26 @@
 name: Chomp Review
 
 # Chomp consolidated code review caller. Wires the chomp-reviewer
-# reusable workflow pinned at v2.7.1; bump both pins (the `uses:`
+# reusable workflow pinned at v2.8.2; bump both pins (the `uses:`
 # tag and `chomp_ref`) together to upgrade. Only the declared
 # secrets are passed by name, never `secrets: inherit`.
+#
+# Model config (CHOMP-105): the model / reasoning_effort inputs
+# below are fed from the CHOMP_MODEL / CHOMP_REASONING_EFFORT
+# org variables, the same wiring Enclave's caller uses; v2.8.1
+# reads them, older pins silently fell back to Chomp's small
+# default model and reviews died in synthesis (ENC-1044). Each
+# input carries no fallback (CHOMP-107): an unset org variable
+# reaches Chomp empty and v2.8.2 fails the run, in the open.
 #
 # Requires repo or org secrets OPENROUTER_API_KEY and
 # FORGE_APP_PRIVATE_KEY (the same Shippopotamus Chomp GitHub App
 # used on Enclave; the app must be installed on this repo, passed
 # here as CHOMP_APP_PRIVATE_KEY). LINEAR_API_KEY is optional.
+# Requires the org variables CHOMP_MODEL and
+# CHOMP_REASONING_EFFORT to be set and accessible to this
+# repository; they carry the review model, so a missing variable
+# fails every review on this repo.
 
 on:
   pull_request:
@@ -20,10 +32,12 @@ permissions:
 
 jobs:
   chomp-review:
-    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.7.1
+    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.8.2
     with:
-      chomp_ref: v2.7.1
+      chomp_ref: v2.8.2
       chomp_agent: "on"
+      model: ${{ vars.CHOMP_MODEL }}
+      reasoning_effort: ${{ vars.CHOMP_REASONING_EFFORT }}
     secrets:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       CHOMP_APP_PRIVATE_KEY: ${{ secrets.FORGE_APP_PRIVATE_KEY }}

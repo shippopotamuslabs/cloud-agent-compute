@@ -29,6 +29,15 @@
 // per-user token (b) resolves, the call is refused outright rather
 // than silently run as the token owner's tenant; when nothing
 // resolves, the (c) refusal logs a security event.
+//
+// Break-glass retirement (ENC-1044): when the retirement flag is set
+// (CAC_BREAKGLASS_BEARER_MODE=retire), the legacy bearer with NO
+// assertion header is refused before any tool runs: the shared bearer
+// keeps exactly one job, transporting gateway assertions as the
+// service credential. Bearer-plus-assertion calls and per-user token
+// calls are untouched. The flag defaults off, so the direct break-glass
+// path stays live until the operator flips it after the dashboard
+// admin sign-in and the gateway-assertion cutover are both verified.
 
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -51,6 +60,13 @@ export interface McpHttpAuthOptions {
    */
   verifyTenantAssertion?: TenantAssertionVerifier;
   onAuthEvent?: (event: McpAuthEvent) => void;
+  /**
+   * Break-glass retirement (ENC-1044): when true, the legacy bearer
+   * presented with no assertion header is refused instead of resolving
+   * to the owner break-glass principal. Defaults false (current
+   * behavior: the direct break-glass path stays live).
+   */
+  breakglassBearerRetired?: boolean;
 }
 export interface McpAuthEvent { outcome: "ok" | "refused"; auth: "legacy" | "assertion" | "token" | "none"; reason?: string }
 function emitAuth(opts: McpHttpAuthOptions | undefined, ev: McpAuthEvent): void { try { opts?.onAuthEvent?.(ev); } catch { /* must not break auth */ } }
@@ -143,6 +159,17 @@ export async function handleMcpHttpRequest(
       process.stderr.write(
         `[cac] mcp gateway call: service=legacy-bearer tenant=${verified.tenantUid} jti=${verified.jti}\n`,
       );
+    } else if (authOptions?.breakglassBearerRetired) {
+      // Retirement flag set (ENC-1044): the shared bearer transports
+      // gateway assertions only. A bearer call with no assertion is the
+      // retired break-glass path, refused here before any tool runs.
+      process.stderr.write(
+        "[cac] mcp security: breakglass_bearer_retired (legacy bearer presented with no tenant assertion, retirement flag set)\n",
+      );
+      emitAuth(authOptions, {outcome:"refused", auth:"legacy", reason:"breakglass_bearer_retired"});
+      if (throttle) await sleep(throttle.recordFailure(clientKey(req, "mcp")));
+      sendJson(res, 401, { error: "breakglass_bearer_retired" });
+      return;
     } else {
       actingPrincipal = mcp.defaultPrincipal();
     }

@@ -57,7 +57,7 @@ function assertStructural(expected: unknown, actual: unknown, path = "$"): void 
     return;
   }
   if (expected !== null && typeof expected === "object") {
-    const expectedKeys = Object.keys(expected as Record<string, unknown>).sort();
+    const expectedKeys = Object.keys(expected).sort();
     const actualKeys = Object.keys(actual as Record<string, unknown>).sort();
     assert.deepEqual(actualKeys, expectedKeys, `${path}: key set drift (fixture and doc must change with the API)`);
     for (const key of expectedKeys) {
@@ -323,7 +323,7 @@ test("management contract805: documented GETs match the fixture; account carries
     // read back, unregister carry the documented shapes.
     const ghBefore = await call(h, "GET", "/api/account/github-installation", { headers: h.asA });
     assert.equal(ghBefore.status, 200);
-    assert.deepEqual(ghBefore.body, { installationId: null, accountLogin: null, accountId: null, registeredAt: null });
+    assert.deepEqual(ghBefore.body, { installationId: null, accountLogin: null, accountId: null, registeredAt: null, repositories: [], connected: false });
 
     const ghRegister = await call(h, "POST", "/api/account/github-installation", {
       headers: json,

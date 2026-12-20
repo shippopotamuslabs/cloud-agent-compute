@@ -240,7 +240,7 @@ test("tenant threading MCP HTTP: bearer acts as owner break-glass tenant only", 
       }),
     });
     assert.equal(res.status, 200);
-    const body = (await res.json()) as any;
+    const body = (await res.json());
     const listed = JSON.parse(body.result.content[0].text) as any[];
     assert.deepEqual(
       listed.map((s) => s.session_id),
@@ -468,7 +468,7 @@ test("tenant threading dashboard: lists, objects, notes, management, wake feed, 
       body: "{}",
     });
     assert.equal(pull.status, 200);
-    assert.equal(((await pull.json()) as any).session_id, sidB1);
+    assert.equal(((await pull.json())).session_id, sidB1);
     const exchangeAgain = await fetch(base + "/api/vault/exchange", {
       method: "POST",
       headers: { "content-type": "application/json" },

@@ -21,6 +21,8 @@ import {
   makeTokenWithClaims,
   testJwk,
 } from "./helpers/firebase-auth.js";
+import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
+import { loginContentSecurityPolicy } from "../src/dashboard-client.js";
 
 const UID = "uid-tenant-1";
 const MCP_TOKEN = "test-mcp-credential";
@@ -62,7 +64,7 @@ test("dashboard firebase: exchange binds a tenant cookie session; bearer and pas
     assert.match(setCookie, /cac_token=[a-f0-9]{64}/);
     assert.match(setCookie, /HttpOnly/);
     assert.match(setCookie, /Secure/);
-    assert.match(setCookie, /SameSite=Strict/);
+    assert.match(setCookie, /SameSite=Lax/);
     assert.match(setCookie, /Max-Age=604800/);
     const cookie = setCookie.split(";")[0];
 
@@ -145,6 +147,56 @@ test("dashboard firebase: exchange binds a tenant cookie session; bearer and pas
     await daemon.shutdown();
     rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+test("dashboard login page hides the Google link when OIDC is unconfigured, password form intact", { timeout: 60_000 }, async () => {
+  const h = await makeTestHarness({
+    dataDirPrefix: "cac-dash-login-sso-",
+    tenantId: "test-tenant",
+    mcpToken: MCP_TOKEN,
+  });
+  try {
+    const res = await fetch(h.base + "/login");
+    assert.equal(res.status, 200);
+    // The login page CSP (ENC-1045) is pinned exactly: the page runs
+    // no script of its own, talks only to its own origin, and names
+    // no third-party origin anywhere. The two allowances the
+    // Firebase popup flow needed (script-src https://apis.google.com
+    // for the gapi loader, frame-src for the auth iframe, PR #78
+    // under ENC-1044) are gone; this pin keeps them from drifting
+    // back silently.
+    const csp = res.headers.get("content-security-policy") ?? "";
+    assert.equal(csp, loginContentSecurityPolicy());
+    assert.doesNotMatch(csp, /apis\.google\.com/);
+    assert.doesNotMatch(csp, /frame-src/);
+    assert.doesNotMatch(csp, /gstatic/);
+    assert.doesNotMatch(csp, /\*/);
+    const html = await res.text();
+    // This harness configures no OIDC flow, so the Google link is
+    // hidden: rendering it would send the user to the flow's 404.
+    // The configured rendering is pinned in google-oidc.test.ts.
+    // No Firebase SDK, no Google script, no inline script of any
+    // kind on the page either way.
+    assert.doesNotMatch(html, /google-signin/);
+    assert.doesNotMatch(html, /auth\/google\/start/);
+    assert.doesNotMatch(html, /<script/);
+    assert.doesNotMatch(html, /firebase/);
+    assert.doesNotMatch(html, /signInWithPopup/);
+    assert.doesNotMatch(html, /googleapis/);
+    // The password fallback stays on the same page.
+    assert.match(html, /<form method="post" action="\/login"/);
+    assert.match(html, /name="password"/);
+  } finally {
+    await cleanupTestHarness(h);
+  }
+});
+
+test("login CSP is the exact pinned policy with no third-party origin", () => {
+  assert.equal(
+    loginContentSecurityPolicy(),
+    "default-src 'none'; script-src 'self'; connect-src 'self'; " +
+      "style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  );
 });
 
 test("dashboard firebase: credential separation holds on wake, mcp, and vault", { timeout: 60_000 }, async () => {

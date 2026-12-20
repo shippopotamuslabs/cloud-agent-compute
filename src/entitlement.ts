@@ -26,7 +26,7 @@
 // Override uids (operator allowlist) are consulted before the client and
 // the cache and never expire.
 
-import { isOperatorPrincipal, type Principal } from "./principal.js";
+import { isOwnerBreakglass, type Principal } from "./principal.js";
 
 export type EntitlementResult = "entitled" | "not-entitled" | "unavailable";
 
@@ -147,11 +147,14 @@ export class EntitlementGate {
 
   /**
    * Throws EntitlementDeniedError unless the principal may spend:
-   * owner-breakglass (operator path, bypasses the spend gate by design),
-   * an override uid, or a definitive entitled answer (live or cached).
+   * owner-breakglass (the legacy path, bypasses the spend gate by
+   * design), an override uid, or a definitive entitled answer (live or
+   * cached). The Firebase dashboard operator kind evaluates as its own
+   * tenant here: the admin claim grants the operator surfaces, and
+   * spend stays gated exactly like a tenant's.
    */
   async assertEntitled(principal: Principal): Promise<void> {
-    if (isOperatorPrincipal(principal)) return;
+    if (isOwnerBreakglass(principal)) return;
     const result = await this.evaluateTenant(principal);
     if (result === "entitled") return;
     throw new EntitlementDeniedError(result, result === "unavailable" && !this.client ? "not configured" : undefined);
@@ -162,14 +165,17 @@ export class EntitlementGate {
    * the same override list, definitive-only cache, and client as
    * assertEntitled, and caches only definitive answers, so a status read
    * grants nothing beyond what a spend check would already record.
-   * Break-glass principals report "operator" and never reach the client.
+   * Break-glass principals report "operator" and never reach the client;
+   * dashboard operator principals evaluate as their own tenant.
    */
   async status(principal: Principal): Promise<EntitlementStatus> {
-    if (isOperatorPrincipal(principal)) return "operator";
+    if (isOwnerBreakglass(principal)) return "operator";
     return this.evaluateTenant(principal);
   }
 
-  private async evaluateTenant(principal: Extract<Principal, { kind: "tenant" }>): Promise<EntitlementResult> {
+  private async evaluateTenant(
+    principal: Extract<Principal, { kind: "tenant" | "operator" }>,
+  ): Promise<EntitlementResult> {
     const { uid, tenantId } = principal;
     if (this.overrideUids.has(uid)) return "entitled";
     if (!this.client) return "unavailable";

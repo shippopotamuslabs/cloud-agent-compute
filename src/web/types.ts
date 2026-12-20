@@ -5,7 +5,7 @@ import type { EnvironmentState, SessionDiffInfo, SessionState } from "../types.j
 
 export interface SessionSummary {
   session_id: string;
-  kind?: "run" | "setup" | string;
+  kind?: string;
   status: string;
   live?: boolean;
   archived?: boolean;

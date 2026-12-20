@@ -400,9 +400,9 @@ test("baseline + complete/stop capture: detail state carries the diff once, list
     const atComplete = t.daemon.getState(sid, principal)!;
     assert.equal(atComplete.status, "done");
     assert.ok(atComplete.diff, "diff captured at agent-terminal complete");
-    assert.equal(atComplete.diff!.base, record.diff_base);
-    assert.match(atComplete.diff!.diff, /\+changed by agent/);
-    assert.equal(atComplete.diff!.truncated, false);
+    assert.equal(atComplete.diff.base, record.diff_base);
+    assert.match(atComplete.diff.diff, /\+changed by agent/);
+    assert.equal(atComplete.diff.truncated, false);
 
     await t.daemon.stopSession(sid, principal);
     const events = t.daemon.store.getEvents(TENANT, sid);
@@ -546,7 +546,7 @@ test("dashboard POST /api/environments: repo validation 400s are plain, success 
         headers: { ...headers, "content-type": "application/json" },
         body: JSON.stringify(body),
       });
-      return { status: res.status, body: (await res.json()) as any };
+      return { status: res.status, body: (await res.json()) };
     };
 
     const badSlug = await post(h.asA, { environment: "dash-bad", repo: "bad slug" });
@@ -573,7 +573,7 @@ test("dashboard POST /api/environments: repo validation 400s are plain, success 
     const list = (await listRes.json()) as any[];
     assert.equal(list.find((e) => e.name === "dash-bound")!.repo, SLUG, "list summary carries repo");
     const detailRes = await fetch(`${h.base}/api/environments/dash-bound`, { headers: h.asA });
-    assert.equal(((await detailRes.json()) as any).repo, SLUG, "detail carries repo");
+    assert.equal(((await detailRes.json())).repo, SLUG, "detail carries repo");
   } finally {
     await cleanupTestHarness(h);
   }

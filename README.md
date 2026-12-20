@@ -461,7 +461,11 @@ runtime.
 | `CAC_ASSERTION_SECRET_PREVIOUS` | `http.assertionSecretPrevious` | Previous assertion HMAC secret, verify-only during rotation (secret) | unset |
 | `CAC_ASSERTION_KID` | `http.assertionKid` | Key id of the current assertion secret; matches the gateway's `CAC_ASSERTION_KID` | `k1` |
 | `CAC_ASSERTION_KID_PREVIOUS` | `http.assertionKidPrevious` | Key id of the previous assertion secret | `k0` |
+| `CAC_BREAKGLASS_BEARER_MODE` | `http.breakglassBearerMode` | Break-glass bearer mode on `/mcp` (ENC-1044): `allow` keeps the legacy bearer as the owner break-glass path; `retire` makes the bearer a gateway-assertion transport only, and a bearer call with no assertion is refused. Flip to `retire` only after the dashboard admin sign-in and the gateway-assertion MCP cutover are both verified | `allow` |
 | `CAC_FIREBASE_PROJECT_ID` | `firebase.projectId` | Firebase project id: expected ID-token audience and issuer | `enclave-497101` |
+| `CAC_GOOGLE_OIDC_CLIENT_ID` | `googleOidc.clientId` | OAuth 2.0 web client id for server-side Google sign-in (ENC-1045); a public identifier. The sign-in flow is enabled only when the id and the secret are both set | unset |
+| `CAC_GOOGLE_OIDC_CLIENT_SECRET` | `googleOidc.clientSecret` | OAuth client secret for the code exchange (secret); production carries it in Fly secrets only | unset |
+| `CAC_GOOGLE_OIDC_REDIRECT_URI` | `googleOidc.redirectUri` | Redirect URI registered on the OAuth client; the daemon's callback route | `https://cac.enclave-app.com/auth/google/callback` |
 | `CAC_ENTITLEMENT_URL` | `entitlement.url` | Enclave entitlement endpoint (POST `{uid, tenantId}`); unset keeps tenant spend closed | unset |
 | `CAC_ENTITLEMENT_TOKEN` | `entitlement.token` | Bearer token for the entitlement endpoint (secret) | unset |
 | `CAC_ENTITLEMENT_OVERRIDE_UIDS` | `entitlement.overrideUids` | Comma-separated uids that are always entitled | unset |
@@ -481,9 +485,21 @@ runtime.
 | `CAC_OTLP_PASSWORD` | `telemetry.password` | OTLP basic-auth password (Grafana Cloud API token) (secret) | unset |
 | `CAC_OTLP_EXPORT_INTERVAL_MS` | `telemetry.exportIntervalMs` | Telemetry flush interval (ms) | `30000` |
 | `CAC_GITHUB_APP_ID` | `github.appId` | GitHub App id for vault token minting | unset |
+| `CAC_GITHUB_OAUTH_CLIENT_ID` | `github.oauthClientId` | GitHub App OAuth client id for the tenant connect flow (ENC-1023); a public identifier | unset |
+| `CAC_GITHUB_OAUTH_CLIENT_SECRET` | `github.oauthClientSecret` | GitHub App OAuth client secret for the code exchange (secret); production carries it in Fly secrets only | unset |
+| `CAC_GITHUB_OAUTH_STATE_SECRET` | `github.oauthStateSecret` | HMAC secret signing connect state (secret); Fly secrets only in production | unset |
+| `CAC_GITHUB_WEBHOOK_SECRET` | `github.webhookSecret` | HMAC secret verifying `POST /auth/github/webhook` deliveries (secret); Fly secrets only in production. Unset fails the route closed (503) | unset |
+| `CAC_GITHUB_OAUTH_CALLBACK_ORIGIN` | `github.oauthCallbackOrigin` | Public origin for the fixed `/auth/github/callback` route (ENC-1025 swaps the host) | `https://cac.enclave-app.com` |
 | `CAC_GITHUB_APP_INSTALLATION_ID` | `github.installationId` | GitHub App installation id for vault token minting (operator tenant only; tenants register their own via `POST /api/account/github-installation`) | unset |
 | `CAC_GITHUB_API_URL` | `github.apiUrl` | GitHub API base URL (tests) | `https://api.github.com` |
 | `CAC_GITHUB_ENV_REPOS` | `github.environmentRepos` | JSON object mapping environment or project names to `owner/repo` slugs for minted tokens | `{}` |
+| `CAC_USAGE_LEDGER_URL` | `usageLedger.url` | ENC-811 shared-pool ledger endpoint (Enclave `usageLedgerApi`); the gate wires only when this, `CAC_USAGE_LEDGER_CALLER_EMAIL`, and the ledger caller key (`CAC_USAGE_LEDGER_CALLER_PRIVATE_KEY_PEM`) all resolve, and then session, setup, and publish-verify creation reserve before provider spend and deny on any ledger failure | unset |
+| `CAC_USAGE_LEDGER_CALLER_PRIVATE_KEY_PEM` | `usageLedger.callerPrivateKeyPem` | private key for the ledger caller service account (secret); a dedicated credential for the ledger surface only | unset |
+| — | `usageLedger.maxLivePerTenant` | per-tenant live-session cap enforced by the ledger gate (ENC-811) | `3` |
+| — | `usageLedger.maxLifetimeMs` | lifetime cap per session hold; the reaper-interval sweeper settles holds past it | `14400000` (4h) |
+| — | `usageLedger.estimatedLifetimeMs` | session lifetime estimate used to size each reserve | `3600000` (60min) |
+| — | `usageLedger.timeoutMs` | ledger request timeout in ms; a timeout denies the create (fail closed) | `5000` |
+| `CAC_USAGE_LEDGER_CALLER_EMAIL` | `usageLedger.callerEmail` | service-account email that mints the OIDC ID token for the ledger call; the caller service account has its own key (`CAC_USAGE_LEDGER_CALLER_PRIVATE_KEY_PEM`) | unset |
 | `CAC_RATE_CARD_JSON` | `metering` | whole metering rate card as JSON: `{"version": "...", "currency": "USD", "perMinuteMicros": {"sprites": 123}}` (integer micro-USD per minute, >= 0); replaces the `cac.json` `metering` section when set | zero-price default card (`v0-unmetered`) |
 | `CAC_TENANT_EVENT_BUDGET_BYTES` | `storage.tenantEventBudgetBytes` | per-tenant stored event payload byte budget (integer >= 1); new events past the budget throw and dead-letter (redeliveries of stored events still ack as duplicates; `session.archived`/`session.unarchived` always pass and still count). Ships off: set a value only after reading the `storage` block on `GET /api/system` | unset (unlimited) |
 | `CAC_MAX_EVENT_BYTES` | `storage.maxEventBytes` | per-event payload byte cap (integer >= 1); larger payloads dead-letter (stored-event redeliveries still ack) | unset (no cap) |
@@ -529,7 +545,21 @@ The dashboard accepts Firebase ID tokens from the configured project
 token for the same HttpOnly cookie session the password login sets,
 bound to a tenant principal whose tenant id is the verified uid
 (`sub`). A JWT-shaped `Authorization: Bearer` value on dashboard API
-routes resolves the same tenant principal. Verification has zero
+routes resolves the same tenant principal. Verified claims carrying
+the admin custom claim (`admin: true`) resolve the dashboard operator
+principal instead (ENC-1044). The login page offers both paths: "Sign
+in with Google" is a plain link into the daemon's server-side OIDC
+flow (ENC-1045: `GET /auth/google/start` and `GET
+/auth/google/callback`, authorization code with PKCE, in
+`src/google-oidc.ts`), which verifies the Google ID token, exchanges
+it for a Firebase ID token through Identity Toolkit, and binds the
+same cookie session the exchange route binds; the dashboard
+password form remains as the fallback. The login page loads no
+Firebase SDK and no Google script. The operator views (the Admin section,
+`GET /api/system`) serve that principal, tenant principals receive
+the 404 answer an unknown route receives on those surfaces, and the
+operator principal lives on the dashboard surface only, so it never
+presents on `/mcp`. Verification has zero
 runtime dependencies: RS256 signatures check against Google's
 securetoken JWKS with `node:crypto`, expiry is strict, and rejections
 carry a machine-readable reason only, never token material.
@@ -591,6 +621,12 @@ it, then revoke the previous token.
 that bearer resolves the owner tenant exactly as before, and per-user
 tokens resolve their owning tenant. A Firebase ID token stays a
 dashboard credential and presents on dashboard routes only.
+`CAC_BREAKGLASS_BEARER_MODE=retire` (ENC-1044) retires that direct
+path: the bearer then transports gateway tenant assertions only, and
+a bearer call with no assertion header is refused before any tool
+runs. The mode defaults to `allow`, so the direct path stays live
+until the operator flips it after the dashboard admin sign-in and the
+gateway-assertion MCP cutover are both verified working.
 
 ### Per-request tenant scoping
 

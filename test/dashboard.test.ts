@@ -88,7 +88,7 @@ test("dashboard: token auth, folds served, intent note appends exactly one event
     await detailRes.text();
 
     // ---- session detail fold ----
-    const detail = (await (await fetch(`${base}/api/sessions/${sid}`, { headers: authed })).json()) as any;
+    const detail = (await (await fetch(`${base}/api/sessions/${sid}`, { headers: authed })).json());
     assert.equal(detail.status, "stopped");
     assert.deepEqual(detail.todos, [
       { text: "do it", status: "done" },
@@ -124,7 +124,7 @@ test("dashboard: token auth, folds served, intent note appends exactly one event
       body: JSON.stringify({ text: "please also check the flaky test" }),
     });
     assert.equal(noteRes.status, 201);
-    const noteBody = (await noteRes.json()) as any;
+    const noteBody = (await noteRes.json());
     assert.equal(noteBody.ok, true);
     assert.equal(noteBody.type, "intent.note_left");
 

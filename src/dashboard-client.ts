@@ -4,6 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import type { ServerResponse } from "node:http";
 import { DASHBOARD_CSS, THEME_CSS } from "./dashboard-styles.js";
 
 function escapeHtml(s: string): string {
@@ -31,7 +32,52 @@ export function getDashboardBundle(): DashboardBundle {
   return cachedBundle;
 }
 
-export function buildLoginPage(error?: string): string {
+// Content-Security-Policy for the login page (ENC-1045). The page
+// carries no script of its own at all: Google sign-in is a plain link
+// into the daemon's server-side OIDC flow, and the password form is a
+// plain form post. Scripts and connections stay same-origin, frames
+// fall under default-src 'none', and no third-party origin appears
+// anywhere. The two allowances the Firebase popup flow needed
+// (script-src https://apis.google.com for the gapi loader, frame-src
+// for the auth iframe, PR #78 under ENC-1044) are gone because
+// nothing on this page loads either any more; the regression test
+// pins this exact policy so they cannot drift back silently.
+export function loginContentSecurityPolicy(): string {
+  return (
+    `default-src 'none'; ` +
+    `script-src 'self'; ` +
+    `connect-src 'self'; ` +
+    `style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`
+  );
+}
+
+/**
+ * Write the login page response: the one place the login response
+ * headers are set, shared by the login GET, the failed password
+ * POST, and the failed OIDC callback so the three sites cannot drift.
+ */
+export function sendLoginPage(
+  res: ServerResponse,
+  status: number,
+  opts?: { error?: string; setCookie?: string | string[]; googleSignIn?: boolean },
+): void {
+  res.writeHead(status, {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    ...(opts?.setCookie ? { "set-cookie": opts.setCookie } : {}),
+    "content-security-policy": loginContentSecurityPolicy(),
+  });
+  res.end(buildLoginPage({ error: opts?.error, googleSignIn: opts?.googleSignIn }));
+}
+
+export function buildLoginPage(opts?: { error?: string; googleSignIn?: boolean }): string {
+  // Google sign-in is a plain link to the OIDC start route
+  // (ENC-1045): the daemon runs the authorization-code flow
+  // server-side and the callback binds the same session cookie the
+  // password form sets, bound to the principal the verified claims
+  // produce (tenant, or dashboard operator with the admin claim).
+  // The page loads no Firebase SDK and no Google script.
+  const error = opts?.error;
   return (
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width, initial-scale=1">` +
@@ -39,10 +85,14 @@ export function buildLoginPage(error?: string): string {
     `<style>${THEME_CSS}</style></head>` +
     `<body><main class="login-shell"><div class="login-card">` +
     `<div><div class="login-brand">CAC</div><h1>CAC dashboard</h1></div>` +
+    (opts?.googleSignIn
+      ? `<a class="btn-google" id="google-signin" href="/auth/google/start">Sign in with Google</a>` +
+        `<div class="login-divider"><span>or use the dashboard password</span></div>`
+      : "") +
     `<form method="post" action="/login" class="login-form">` +
     (error ? `<p role="alert" class="login-error">${escapeHtml(error)}</p>` : "") +
     `<label class="login-field">Password` +
-    `<input type="password" name="password" autocomplete="current-password" required autofocus></label>` +
+    `<input type="password" name="password" autocomplete="current-password" required></label>` +
     `<button type="submit" class="btn-primary">Log in</button>` +
     `</form></div></main></body></html>`
   );
