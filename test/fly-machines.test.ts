@@ -8,7 +8,12 @@ import { createServer, type Server } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FlyMachinesProvider } from "../src/providers/fly-machines.js";
+import {
+  FlyMachinesProvider,
+  legacyTenantSegment,
+  machineNameFor,
+  tenantNameSegment,
+} from "../src/providers/fly-machines.js";
 import { formatRedactedConfig, loadConfig } from "../src/config.js";
 
 test("fly-machines provider is unavailable without token or app", () => {
@@ -113,6 +118,15 @@ test("fly-machines provider speaks the live-verified API shape (mock server)", {
     const createReq = seen.find((r) => r.method === "POST" && r.url === "/v1/apps/cac-app/machines");
     assert.ok(createReq);
     assert.equal(createReq.auth, "Bearer fly-test-token");
+    assert.equal(
+      (createReq.body as { name?: string }).name,
+      machineNameFor({
+        tenant_id: "default",
+        session_id: "12345678-abcd-4abc-8abc-0123456789ab",
+        environment: "default",
+        project: "mock",
+      }),
+    );
     assert.deepEqual((createReq.body as any).config.init, { cmd: ["sleep", "infinity"] });
     assert.equal((createReq.body as any).config.auto_destroy, false);
     assert.equal((createReq.body as any).region, "iad");
@@ -192,6 +206,169 @@ test("fly-machines provider cleans up machine if wait fails during createSession
       /wait started mach_orphan failed/,
     );
     assert.deepEqual(deleted, ["/v1/apps/cac-app/machines/mach_orphan?force=true"]);
+  } finally {
+    server.close();
+  }
+});
+
+// ENC-987 naming: tenant-safe segments, shape invariants, and the
+// cross-tenant verify sweep negative (mirrors ENC-809).
+void test("tenant name segments stay distinct for adversarial tenant pairs", () => {
+  const pairs: [string, string][] = [
+    // Differ only after char 16: collided under the legacy scheme.
+    ["abcdefghijklmnopAtenant001", "abcdefghijklmnopBtenant001"],
+    // Case-only difference.
+    ["AbCtenant000000000001x", "abctenant000000000001x"],
+    // "_" vs "-" (and any punctuation) collapsed to "-" under the legacy scheme.
+    ["Abc_defgh00000000001x", "abc-defgh00000000001x"],
+    ["tenant-one-000000001xx", "tenant_one_000000001xx"],
+  ];
+  for (const [a, b] of pairs) {
+    assert.notEqual(tenantNameSegment(a), tenantNameSegment(b), `segments differ for ${a} vs ${b}`);
+    const sid = "12345678-abcd-4abc-8abc-0123456789ab";
+    assert.notEqual(
+      machineNameFor({ tenant_id: a, session_id: sid, environment: "default", project: "x" }),
+      machineNameFor({ tenant_id: b, session_id: sid, environment: "default", project: "x" }),
+    );
+  }
+  // The char-16 pair really did collide on the old code (regression pin).
+  assert.equal(legacyTenantSegment(pairs[0][0]), legacyTenantSegment(pairs[0][1]));
+});
+
+void test("machine names satisfy the Fly DNS-label shape invariants", () => {
+  const tenants = ["sean", "a", "x".repeat(100), "___", "!!!", "-leading-and-trailing-", "AbC_Def-123", ""];
+  for (let i = 0; i < 200; i++) tenants.push(`tenant-${i}-_${i % 7}-Uid${i}`);
+  for (const [idx, tenant] of tenants.entries()) {
+    const sid = `00000000-0000-4000-8000-${String(idx).padStart(12, "0")}`;
+    const session = machineNameFor({ tenant_id: tenant, session_id: sid, environment: "default", project: "x" });
+    const verify = machineNameFor({
+      tenant_id: tenant,
+      session_id: sid,
+      environment: "default",
+      project: "x",
+      purpose: "verify",
+    });
+    for (const name of [session, verify]) {
+      assert.match(name, /^[a-z0-9]+(?:-[a-z0-9]+)*$/, `${name} uses only lowercase alnum/hyphen groups`);
+      assert.ok(!name.includes("--"), `${name} has no double hyphen`);
+      assert.ok(Buffer.byteLength(name, "utf8") <= 63, `${name} is at most 63 bytes`);
+      assert.ok(name.startsWith("cac-"), `${name} starts with cac-`);
+      assert.match(name, /[a-z0-9]$/, `${name} ends alphanumeric`);
+    }
+    assert.match(session, /^cac-[a-z0-9-]+-[a-f0-9]{16}$/);
+    assert.match(verify, /^cac-[a-z0-9-]+-verify-[a-f0-9]{16}$/);
+    assert.notEqual(session, verify);
+    assert.equal(
+      machineNameFor({ tenant_id: tenant, session_id: sid, environment: "default", project: "x" }),
+      session,
+    );
+  }
+  assert.ok(tenantNameSegment("___").startsWith("t-"));
+  assert.ok(tenantNameSegment("").startsWith("t-"));
+  assert.equal(legacyTenantSegment(""), "default");
+  assert.equal(legacyTenantSegment("___"), "default");
+});
+
+void test("listVerificationVms matches new and legacy prefixes for the tenant only", { timeout: 30_000 }, async () => {
+  const sid = "12345678-abcd-4abc-8abc-0123456789ab";
+  const A = "alice-tenant-0001";
+  const B = "bob-tenant-0000002";
+  const machines = [
+    {
+      id: "mach_a_new",
+      name: machineNameFor({ tenant_id: A, session_id: sid, environment: "default", project: "x", purpose: "verify" }),
+      state: "started",
+    },
+    {
+      id: "mach_a_legacy",
+      name: `cac-${legacyTenantSegment(A)}-verify-aaaaaaaaaaaaaaaa`,
+      state: "started",
+    },
+    {
+      id: "mach_b_new",
+      name: machineNameFor({ tenant_id: B, session_id: sid, environment: "default", project: "x", purpose: "verify" }),
+      state: "started",
+    },
+    {
+      id: "mach_b_legacy",
+      name: `cac-${legacyTenantSegment(B)}-verify-bbbbbbbbbbbbbbbb`,
+      state: "started",
+    },
+    {
+      id: "mach_a_session",
+      name: machineNameFor({ tenant_id: A, session_id: sid, environment: "default", project: "x" }),
+      state: "started",
+    },
+    {
+      id: "mach_destroyed",
+      name: machineNameFor({ tenant_id: A, session_id: sid, environment: "default", project: "x", purpose: "verify" }),
+      state: "destroyed",
+    },
+  ];
+  const server: Server = createServer((req, res) => {
+    const u = new URL(req.url!, "http://127.0.0.1");
+    res.setHeader("Content-Type", "application/json");
+    if (req.method === "GET" && u.pathname === "/v1/apps/cac-app/machines") {
+      res.end(JSON.stringify(machines));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: "not found" }));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const p = new FlyMachinesProvider({ token: "tok", app: "cac-app", baseUrl: `http://127.0.0.1:${port}` });
+    const forA = (await p.listVerificationVms(A)).map((v) => v.provider_ref).sort();
+    assert.deepEqual(forA, ["mach_a_legacy", "mach_a_new"].sort(), "A lists exactly its new + legacy verify VMs");
+    const forB = (await p.listVerificationVms(B)).map((v) => v.provider_ref).sort();
+    assert.deepEqual(forB, ["mach_b_legacy", "mach_b_new"].sort(), "B lists exactly its new + legacy verify VMs");
+  } finally {
+    server.close();
+  }
+});
+
+void test("listVerificationVms never lists a colliding-prefix tenant's verify VM", { timeout: 30_000 }, async () => {
+  const sid = "12345678-abcd-4abc-8abc-0123456789ab";
+  // Colliding-prefix pair: identical under the legacy 16-char sanitize.
+  // Names only, no exact-tenant metadata, so the sweep is nameMatch alone.
+  const A = "abcdefghijklmnopAtenant001";
+  const B = "abcdefghijklmnopBtenant001";
+  assert.equal(legacyTenantSegment(A), legacyTenantSegment(B));
+  assert.notEqual(tenantNameSegment(A), tenantNameSegment(B));
+
+  const machines = [
+    {
+      id: "mach_a_verify",
+      name: machineNameFor({ tenant_id: A, session_id: sid, environment: "default", project: "x", purpose: "verify" }),
+      state: "started",
+    },
+    {
+      id: "mach_b_verify",
+      name: machineNameFor({ tenant_id: B, session_id: sid, environment: "default", project: "x", purpose: "verify" }),
+      state: "started",
+    },
+  ];
+  const server: Server = createServer((req, res) => {
+    const u = new URL(req.url!, "http://127.0.0.1");
+    res.setHeader("Content-Type", "application/json");
+    if (req.method === "GET" && u.pathname === "/v1/apps/cac-app/machines") {
+      res.end(JSON.stringify(machines));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: "not found" }));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const p = new FlyMachinesProvider({ token: "tok", app: "cac-app", baseUrl: `http://127.0.0.1:${port}` });
+    const forA = (await p.listVerificationVms(A)).map((v) => v.provider_ref);
+    assert.deepEqual(forA, ["mach_a_verify"], "A's sweep lists A's verify VM");
+    assert.equal(forA.includes("mach_b_verify"), false, "A's sweep never lists B's verify VM");
+    const forB = (await p.listVerificationVms(B)).map((v) => v.provider_ref);
+    assert.deepEqual(forB, ["mach_b_verify"], "B's sweep lists B's verify VM");
+    assert.equal(forB.includes("mach_a_verify"), false, "B's sweep never lists A's verify VM");
   } finally {
     server.close();
   }
