@@ -386,6 +386,7 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
     const spFailRun = parseTool(await mcp.callTool("session.create", { environment: "sp-replay" }));
     const spFailState = await waitForSessionTerminalOrRunning(mcp, spFailRun.session_id);
     assert.equal(spFailState.status, "failed");
+    // session.failed is persisted before bootstrap-failure teardown DELETEs the sprite.
     await waitFor("failed replay destroys sprite", () => liveSprites.size === 0, 15_000);
     assert.ok(daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId)).some((w) => w.session_id === spFailRun.session_id && w.condition === "session.failed"));
     failSpriteRunReplay = false;
