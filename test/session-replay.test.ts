@@ -15,6 +15,7 @@ import { Daemon } from "../src/daemon.js";
 import { ownerBreakglassPrincipal } from "../src/principal.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
+import { waitFor } from "./helpers/dashboard-harness.js";
 
 const TOKEN = "replay-test-token";
 
@@ -74,6 +75,7 @@ test("async session.create replay: non-blocking provisioning, tool guard, draft 
     dash = await startDashboard(daemon, { token: TOKEN, port: 0 });
     const base = `http://127.0.0.1:${dash.port}`;
     const headers = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
+    const sessionsDir = join(dataDir, "workspaces", "tenants", "test-tenant", "sessions");
 
     // 1. Async non-blocking replay + draft-after-publish isolation + temp cleanup
     const setup = parseTool(await mcp.callTool("env.setup_start", { environment: "async-env" }));
@@ -119,7 +121,7 @@ test("async session.create replay: non-blocking provisioning, tool guard, draft 
     assert.equal(noV2.exit_code, 0, "draft v2 never leaked into run session");
 
     // Verify temp bootstrap script and scratch dir are deleted from the session folder
-    const sessionParentDir = join(dataDir, "workspaces", "tenants", "test-tenant", "sessions", created.session_id);
+    const sessionParentDir = join(sessionsDir, created.session_id);
     assert.deepEqual(readdirSync(sessionParentDir), ["workspace"], "temp script file and runDir deleted after replay");
 
     await mcp.callTool("session.stop", { session_id: created.session_id });
@@ -164,9 +166,7 @@ test("async session.create replay: non-blocking provisioning, tool guard, draft 
     );
 
     // VM destroyed: session dir must not exist
-    const failedDir = join(dataDir, "workspaces", "tenants", "test-tenant", "sessions", failedRun.session_id);
-    assert.equal(readdirSync(join(dataDir, "workspaces", "tenants", "test-tenant", "sessions")).includes(failedRun.session_id), false);
-    assert.equal(failedDir.length > 0 && readdirSync(join(dataDir, "workspaces", "tenants", "test-tenant", "sessions")).includes(failedRun.session_id), false);
+    await waitFor("failed replay VM destroyed", () => !readdirSync(sessionsDir).includes(failedRun.session_id), 15_000);
 
     // Wake fired through WakeEngine
     const wakes = daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId));
@@ -205,11 +205,7 @@ test("async session.create replay: non-blocking provisioning, tool guard, draft 
       daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId)).some((w) => w.session_id === toRun.session_id && w.condition === "session.failed"),
       "wake fires on replay timeout",
     );
-    assert.equal(
-      readdirSync(join(dataDir, "workspaces", "tenants", "test-tenant", "sessions")).includes(toRun.session_id),
-      false,
-      "timed-out VM destroyed",
-    );
+    await waitFor("timed-out VM destroyed", () => !readdirSync(sessionsDir).includes(toRun.session_id), 15_000);
 
     await mcp.callTool("session.stop", { session_id: setup.session_id });
   } finally {
@@ -390,7 +386,8 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
     const spFailRun = parseTool(await mcp.callTool("session.create", { environment: "sp-replay" }));
     const spFailState = await waitForSessionTerminalOrRunning(mcp, spFailRun.session_id);
     assert.equal(spFailState.status, "failed");
-    assert.equal(liveSprites.size, 0, "failed replay destroys sprite");
+    // session.failed is persisted before bootstrap-failure teardown DELETEs the sprite.
+    await waitFor("failed replay destroys sprite", () => liveSprites.size === 0, 15_000);
     assert.ok(daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId)).some((w) => w.session_id === spFailRun.session_id && w.condition === "session.failed"));
     failSpriteRunReplay = false;
 

@@ -785,7 +785,7 @@
       "count": 2
     },
     "@typescript-eslint/no-unsafe-argument": {
-      "count": 17
+      "count": 15
     },
     "@typescript-eslint/no-unsafe-assignment": {
       "count": 39
@@ -794,7 +794,7 @@
       "count": 4
     },
     "@typescript-eslint/no-unsafe-member-access": {
-      "count": 90
+      "count": 88
     }
   },
   "test/session-title.test.ts": {
