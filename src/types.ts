@@ -238,6 +238,8 @@ export interface ExecResult {
   stdout: string;
   stderr: string;
   exit_code: number;
+  /** True when the channel dropped stdout or stderr past its capture cap. */
+  truncated?: boolean;
 }
 
 // ---- Phase 3: environments ----

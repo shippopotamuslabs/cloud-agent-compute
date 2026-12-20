@@ -245,6 +245,28 @@
     "live": false,
     "title": null
   },
+  "GET /api/sessions/:id/working-diff": {
+    "session_id": "example-session-id",
+    "base_ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "clean": false,
+    "truncated": false,
+    "file_max_bytes": 65536,
+    "total_max_bytes": 524288,
+    "files": [
+      {
+        "path": "app.txt",
+        "old_path": null,
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "binary": false,
+        "diff": "diff --git a/app.txt b/app.txt\n",
+        "truncated": false
+      }
+    ]
+  },
   "GET /api/sessions/:id/events": {
     "session_id": "example-session-id",
     "events": [
