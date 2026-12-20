@@ -267,6 +267,25 @@
       }
     ]
   },
+  "GET /api/sessions/:id/pull-requests": {
+    "session_id": "example-session-id",
+    "repo": "octocat/hello-world",
+    "head_branch": "cursor/session-work",
+    "pull_requests": [
+      {
+        "number": 12,
+        "title": "Add session PR viewer",
+        "state": "open",
+        "draft": false,
+        "merged": false,
+        "html_url": "https://github.com/octocat/hello-world/pull/12",
+        "author": "octocat",
+        "base_ref": "main",
+        "head_ref": "cursor/session-work",
+        "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    ]
+  },
   "GET /api/sessions/:id/events": {
     "session_id": "example-session-id",
     "events": [

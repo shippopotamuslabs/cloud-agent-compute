@@ -1,0 +1,293 @@
+// ENC-1069: session pull-request listing. HTTP tests cover tenant
+// scoping, missing installation, unbound sessions, and credential
+// domains. GitHub is a fake; no live network.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { tenantPrincipal, type Principal } from "../src/principal.js";
+import { GITHUB_APP_KEY_SECRET } from "../src/vault.js";
+import {
+  SessionPullRequestError,
+  listPullRequestsForHead,
+  summarizePullRequest,
+} from "../src/github-prs.js";
+import { captureHeadBranch, isValidHeadBranch } from "../src/repo-binding.js";
+import { LocalExecChannel } from "../src/channel.js";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { makeKeypair } from "./helpers/tenant-vault.js";
+import { fakeGitHubPrApi, samplePull, type FakeGitHubPrState } from "./helpers/github-pr-fake.js";
+import type { RecordedGitHubCall } from "./helpers/github-fake.js";
+import {
+  cleanupTestHarness,
+  makeTestHarness,
+  waitFor,
+  type TestDashboardHarness as Harness,
+} from "./helpers/dashboard-harness.js";
+
+const SLUG = "shippopotamuslabs/stratum";
+const TENANT_A = "tenant-a";
+const TENANT_B = "tenant-b";
+const HEAD = "cursor/session-work";
+const MCP_LEGACY = "legacy-mcp-credential";
+
+const GIT_SCRIPT = [
+  "#!/bin/bash",
+  "set -e",
+  "printf 'line1\\n' > app.txt",
+  "git init -q",
+  "git add -A",
+  "git -c user.email=test@example.com -c user.name=test commit -qm init",
+  "git checkout -q -b cursor/session-work",
+  "",
+].join("\n");
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" });
+}
+
+async function getJson(
+  h: Harness,
+  path: string,
+  headers: Record<string, string>,
+): Promise<{ status: number; body: unknown; text: string; cacheControl: string | null }> {
+  const res = await fetch(h.base + path, { headers });
+  const text = await res.text();
+  return {
+    status: res.status,
+    text,
+    body: JSON.parse(text) as unknown,
+    cacheControl: res.headers.get("cache-control"),
+  };
+}
+
+async function publishRepoEnv(h: Harness, principal: Principal, name: string): Promise<void> {
+  const daemon = h.daemon;
+  const setup = await daemon.startSetupSession({ environment: name, repo: SLUG, principal });
+  const scripted = await daemon.setEnvScript(setup.session_id, GIT_SCRIPT, principal);
+  await daemon.requestEnvApproval(setup.session_id, principal);
+  await daemon.appendEnvDecision(
+    name,
+    "approved",
+    { script_revision: scripted.script_revision, script_sha256: scripted.script_sha256 },
+    principal,
+  );
+  await daemon.publishEnvironment(setup.session_id, principal);
+  await waitFor(`publish of ${name}`, () => {
+    const s = daemon.store.foldEnvironmentState(principal.tenantId, name);
+    return s?.status === "published";
+  });
+  await daemon.stopSession(setup.session_id, principal).catch(() => undefined);
+}
+
+async function makeHarness(state: FakeGitHubPrState, calls: RecordedGitHubCall[] = []): Promise<Harness> {
+  const { privatePem } = makeKeypair();
+  return makeTestHarness({
+    dataDirPrefix: "cac-enc1069-list-",
+    tenantA: TENANT_A,
+    tenantB: TENANT_B,
+    mcpToken: MCP_LEGACY,
+    vaultEnv: { [GITHUB_APP_KEY_SECRET]: privatePem },
+    github: {
+      appId: "123456",
+      installationId: "987",
+      apiUrl: "https://github.fake",
+      fetchFn: fakeGitHubPrApi(calls, state),
+      cloneFn: () => Promise.resolve(),
+    },
+  });
+}
+
+function registerInstallation(h: Harness, tenantId: string, installationId: string): void {
+  const stored = h.daemon.store.registerGitHubInstallation(tenantId, {
+    installationId,
+    accountLogin: tenantId === TENANT_A ? "tenant-a-org" : "tenant-b-org",
+    accountId: tenantId === TENANT_A ? "777" : "888",
+    createdAt: new Date().toISOString(),
+  });
+  assert.equal(stored, true, "installation registration stored");
+}
+
+void test("summarizePullRequest maps draft, merged, and required fields", () => {
+  const open = summarizePullRequest(samplePull());
+  assert.equal(open?.state, "open");
+  assert.equal(summarizePullRequest(samplePull({ draft: true }))?.state, "draft");
+  assert.equal(summarizePullRequest(samplePull({ draft: true, state: "closed" }))?.state, "closed");
+  assert.equal(summarizePullRequest(samplePull({ merged: true, merged_at: "2026-12-20T00:00:00Z", state: "closed" }))?.state, "merged");
+});
+
+void test("captureHeadBranch reads a named branch and rejects detached HEAD", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cac-head-branch-"));
+  try {
+    git(dir, ["init", "-q"]);
+    git(dir, ["config", "user.email", "test@example.com"]);
+    git(dir, ["config", "user.name", "test"]);
+    writeFileSync(join(dir, "app.txt"), "x\n");
+    git(dir, ["add", "-A"]);
+    git(dir, ["commit", "-qm", "init"]);
+    git(dir, ["checkout", "-q", "-b", HEAD]);
+    const channel = new LocalExecChannel(dir);
+    assert.equal(await captureHeadBranch(channel), HEAD);
+    git(dir, ["checkout", "-q", "--detach"]);
+    assert.equal(await captureHeadBranch(channel), null);
+    assert.equal(isValidHeadBranch(HEAD), true);
+    assert.equal(isValidHeadBranch("HEAD"), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+void test("listPullRequestsForHead keeps only the session head branch", async () => {
+  const pulls = await listPullRequestsForHead(
+    {
+      apiUrl: "https://github.fake",
+      fetchFn: fakeGitHubPrApi([], {
+        pulls: [samplePull(), samplePull({ number: 13, head: { ref: "other", sha: "dddddddddddddddddddddddddddddddddddddddd" } })],
+      }),
+    },
+    "fake-minted-token",
+    SLUG,
+    HEAD,
+  );
+  assert.equal(pulls.length, 1);
+  assert.equal(pulls[0].number, 12);
+});
+
+void test("listPullRequestsForHead follows GitHub pages past the first 100", async () => {
+  const pulls = Array.from({ length: 101 }, (_, i) => samplePull({ number: i + 1 }));
+  const listed = await listPullRequestsForHead(
+    { apiUrl: "https://github.fake", fetchFn: fakeGitHubPrApi([], { pulls }) },
+    "fake-minted-token",
+    SLUG,
+    HEAD,
+  );
+  assert.equal(listed.length, 101);
+  assert.equal(listed[100].number, 101);
+});
+
+void test("GET session pull-requests: happy path, isolation, missing installation, unbound repo", { timeout: 180_000 }, async () => {
+  const calls: RecordedGitHubCall[] = [];
+  const state: FakeGitHubPrState = { pulls: [samplePull()] };
+  const h = await makeHarness(state, calls);
+  const principalA = tenantPrincipal(TENANT_A);
+  const principalB = tenantPrincipal(TENANT_B);
+  try {
+    registerInstallation(h, TENANT_A, "555");
+    registerInstallation(h, TENANT_B, "666");
+    await publishRepoEnv(h, principalA, "pr-env-a");
+    await publishRepoEnv(h, principalB, "pr-env-b");
+
+    const createdA = await h.daemon.createSession({ environment: "pr-env-a", project: "alpha", principal: principalA });
+    const sidA = createdA.session_id;
+    await waitFor("session A running", () => h.daemon.getState(sidA, principalA)?.status === "running");
+    assert.equal(h.daemon.store.getSessionRecord(TENANT_A, sidA)?.head_branch ?? null, null);
+
+    const listed = await getJson(h, `/api/sessions/${sidA}/pull-requests`, h.asA);
+    assert.equal(h.daemon.store.getSessionRecord(TENANT_A, sidA)?.head_branch, HEAD);
+    await h.daemon.stopSession(sidA, principalA);
+    await waitFor("session A stopped", () => {
+      const status = h.daemon.getState(sidA, principalA)?.status;
+      return status === "stopped" || status === "done" || status === "failed";
+    });
+    assert.equal(h.daemon.store.getSessionRecord(TENANT_A, sidA)?.head_branch, HEAD);
+    const listedAfterStop = await getJson(h, `/api/sessions/${sidA}/pull-requests`, h.asA);
+    assert.equal(listedAfterStop.status, 200);
+    assert.equal((listedAfterStop.body as { head_branch: string }).head_branch, HEAD);
+    assert.equal(listed.status, 200);
+    assert.equal(listed.cacheControl, "no-store");
+    const body = listed.body as {
+      session_id: string;
+      repo: string;
+      head_branch: string;
+      pull_requests: { number: number; title: string; head_ref: string }[];
+    };
+    assert.equal(body.session_id, sidA);
+    assert.equal(body.repo, SLUG);
+    assert.equal(body.head_branch, HEAD);
+    assert.equal(body.pull_requests.length, 1);
+    assert.equal(body.pull_requests[0].number, 12);
+    assert.equal(listed.text.includes("fake-minted-token"), false);
+    assert.equal(listed.text.includes("fake-broad-token"), false);
+    for (const call of calls) {
+      assert.equal((call.authorization ?? "").includes("BEGIN"), false);
+    }
+    const listMints = calls.filter(
+      (call) =>
+        call.url.endsWith("/access_tokens") &&
+        (call.body as { repository_ids?: unknown; permissions?: { pull_requests?: string } } | null)?.repository_ids !==
+          undefined &&
+        (call.body as { permissions?: { pull_requests?: string } }).permissions?.pull_requests === "read",
+    );
+    assert.ok(listMints.length >= 1, "list mints a pull_requests:read token");
+    for (const call of listMints) {
+      assert.deepEqual((call.body as { permissions?: unknown }).permissions, { pull_requests: "read" });
+    }
+
+    const ignoredTenant = await getJson(h, `/api/sessions/${sidA}/pull-requests?tenantId=${TENANT_B}`, h.asA);
+    assert.equal(ignoredTenant.status, 200);
+
+    const createdB = await h.daemon.createSession({ environment: "pr-env-b", project: "beta", principal: principalB });
+    const sidB = createdB.session_id;
+    await waitFor("session B running", () => h.daemon.getState(sidB, principalB)?.status === "running");
+
+    const unknown = await getJson(h, "/api/sessions/no-such-session/pull-requests", h.asA);
+    const cross = await getJson(h, `/api/sessions/${sidB}/pull-requests`, h.asA);
+    assert.equal(unknown.status, 404);
+    assert.equal(cross.status, 404);
+    assert.deepEqual(unknown.body, { error: "unknown session" });
+    assert.equal(cross.text, unknown.text, "cross-tenant pull-requests 404 matches unknown session");
+
+    const malformed = await getJson(h, "/api/sessions/%E0%A4%A/pull-requests", h.asA);
+    assert.equal(malformed.status, 404);
+    assert.deepEqual(malformed.body, { error: "unknown session" });
+
+    const unbound = await h.daemon.createSession({ environment: "default", project: "plain", principal: principalA });
+    await waitFor("unbound running", () => h.daemon.getState(unbound.session_id, principalA)?.status === "running");
+    const noRepo = await getJson(h, `/api/sessions/${unbound.session_id}/pull-requests`, h.asA);
+    assert.equal(noRepo.status, 409);
+    assert.deepEqual(noRepo.body, { error: "session has no bound repository" });
+
+    const unauth = await fetch(`${h.base}/api/sessions/${sidA}/pull-requests`);
+    assert.equal(unauth.status, 401);
+    const mcp = await getJson(h, `/api/sessions/${sidA}/pull-requests`, { authorization: `Bearer ${MCP_LEGACY}` });
+    assert.equal(mcp.status, 401);
+    assert.deepEqual(mcp.body, { error: "unauthorized: dashboard auth required" });
+    const wake = await getJson(h, `/api/sessions/${sidA}/pull-requests`, h.asWake);
+    assert.equal(wake.status, 401);
+    assert.deepEqual(wake.body, { error: "unauthorized: dashboard auth required" });
+  } finally {
+    await cleanupTestHarness(h);
+  }
+});
+
+void test("GET session pull-requests: missing GitHub installation answers 409", { timeout: 180_000 }, async () => {
+  const h = await makeHarness({ pulls: [samplePull()] });
+  const principalA = tenantPrincipal(TENANT_A);
+  try {
+    registerInstallation(h, TENANT_A, "555");
+    await publishRepoEnv(h, principalA, "pr-env-missing");
+    const created = await h.daemon.createSession({ environment: "pr-env-missing", project: "alpha", principal: principalA });
+    await waitFor("session running", () => h.daemon.getState(created.session_id, principalA)?.status === "running");
+    h.daemon.store.unregisterGitHubInstallation(TENANT_A);
+    const missing = await getJson(h, `/api/sessions/${created.session_id}/pull-requests`, h.asA);
+    assert.equal(missing.status, 409);
+    assert.deepEqual(missing.body, { error: "no github app installation is registered for this tenant" });
+  } finally {
+    await cleanupTestHarness(h);
+  }
+});
+
+void test("listPullRequestsForHead: GitHub failure is github_failed", async () => {
+  await assert.rejects(
+    () =>
+      listPullRequestsForHead(
+        { apiUrl: "https://github.fake", fetchFn: fakeGitHubPrApi([], { pulls: [] }) },
+        "wrong-token",
+        SLUG,
+        HEAD,
+      ),
+    (err: unknown) => err instanceof SessionPullRequestError && err.code === "github_failed",
+  );
+});
