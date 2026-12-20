@@ -237,6 +237,8 @@
     "waiting": null,
     "completion": null,
     "failure": null,
+    "bootstrap_duration_ms": null,
+    "bootstrap_stages": null,
     "diff": null,
     "archived": false,
     "archived_at": null,
@@ -523,6 +525,7 @@
       "published_provider": null,
       "published_strategy": null,
       "published_verification_duration_ms": null,
+      "published_verification_stages": null,
       "last_publish_error": null,
       "publishing": null,
       "script_history": [
@@ -571,6 +574,7 @@
     "published_provider": null,
     "published_strategy": null,
     "published_verification_duration_ms": null,
+    "published_verification_stages": null,
     "last_publish_error": null,
     "publishing": null,
     "script_history": [

@@ -28,6 +28,7 @@ import {
 } from "./types.js";
 import type { MeteringRecord } from "./metering.js";
 import { FoldCache, applySessionEvent, materializeSession, type SessionFoldAcc } from "./fold-cache.js";
+import { sanitizeStageTimings } from "./bootstrap-stages.js";
 import { normalizeSessionTitle } from "./session-title.js";
 
 export { normalizeTodo } from "./fold-cache.js";
@@ -1361,6 +1362,8 @@ export class EventStore {
       waiting: null,
       completion: null,
       failure: null,
+      bootstrap_duration_ms: null,
+      bootstrap_stages: null,
       // Settle-time diff capture (ENC-1013) folds from the
       // session.diff_captured event; null until one lands.
       diff: null,
@@ -1600,6 +1603,7 @@ export class EventStore {
       published_provider: null,
       published_strategy: null,
       published_verification_duration_ms: null,
+      published_verification_stages: null,
       last_publish_error: null,
       publishing: null,
       script_history: [],
@@ -1724,6 +1728,7 @@ export class EventStore {
             script_sha256: typeof p.script_sha256 === "string" ? p.script_sha256 : null,
             exit_code: typeof p.exit_code === "number" ? p.exit_code : null,
             duration_ms: typeof p.duration_ms === "number" ? p.duration_ms : null,
+            stages: sanitizeStageTimings(p.stages),
             at: ev.ts,
           };
           break;
@@ -1748,6 +1753,12 @@ export class EventStore {
           if (typeof p.strategy === "string") state.published_strategy = p.strategy;
           if (typeof p.verification_duration_ms === "number") {
             state.published_verification_duration_ms = p.verification_duration_ms;
+          }
+          // ENC-1079: stages ride under the unified `stages` key;
+          // `verification_stages` is the legacy key from the first cut.
+          const verificationStages = sanitizeStageTimings(p.stages ?? p.verification_stages);
+          if (verificationStages !== null) {
+            state.published_verification_stages = verificationStages;
           }
           state.last_publish_error = null;
           state.publishing = null;

@@ -299,6 +299,24 @@ replayed asynchronously when run sessions start:
 The `default` environment is implicitly published (empty workspace), so
 none of this is required to start.
 
+**Stage timings.** A setup script can delimit provisioning stages with
+inert comment markers, one per stage, in the form `# cac-stage: <name>`
+(name: letters, digits, `-`, `_`). Keep markers at the top level of the
+script: a marker-shaped line inside a heredoc body, a string, or a
+function body is data or definition text, not a stage boundary (the
+runner's scanner skips heredoc bodies and function definitions on a
+best-effort basis, but top-level markers are the supported form). The replay runner times each stage as
+the script executes and records the breakdown next to the total:
+`published_verification_stages` on the environment (latest publish, or
+`last_publish_error.stages` after a failed publish) and
+`bootstrap_duration_ms` / `bootstrap_stages` on the session record,
+readable through `env.get` and `session.get_state`. Stage durations sum
+to the recorded total within a few seconds. A script without markers
+replays as a single stage named `script`, and commands before the first
+marker form the `preamble` stage. Markers are plain comments, so they
+change the script hash like any other edit and ride the normal approval
+flow.
+
 Curated environments (ENC-806) are the operator-published environments
 every tenant may read and run: `python-documents-data` and
 `node-typescript` (allowlist in `src/curated-envs.ts`, operator setup
