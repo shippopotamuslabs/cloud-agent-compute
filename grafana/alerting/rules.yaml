@@ -1,0 +1,27 @@
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: cac-provisioning
+    folder: CAC
+    interval: 1m
+    rules:
+      - uid: cac-provisioning-failures
+        title: CAC environment provisioning failures sustained
+        condition: A
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            # Literal uid of the stack's hosted Prometheus datasource.
+            # Grafana Cloud stacks ship it as grafanacloud-prom; if this
+            # stack's uid differs, replace it at import time (see
+            # grafana/README.md). File provisioning does not expand
+            # dashboard template variables here.
+            datasourceUid: grafanacloud-prom
+            model:
+              expr: sum(increase(cac_provisioning_failures_total[10m])) > 0
+              refId: A
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "CAC provisioning failures sustained for 10m"
+          description: "Provisioning failures are occurring. Triage fields on cac_provisioning_failures_total and the ERROR logs: environment, exit_code, stage, script_revision."

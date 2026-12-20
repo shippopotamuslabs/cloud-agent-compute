@@ -59,6 +59,7 @@ export interface McpHttpAuthOptions {
    * presented assertion then fails closed.
    */
   verifyTenantAssertion?: TenantAssertionVerifier;
+  onAuthEvent?: (event: McpAuthEvent) => void;
   /**
    * Break-glass retirement (ENC-1044): when true, the legacy bearer
    * presented with no assertion header is refused instead of resolving
@@ -67,6 +68,8 @@ export interface McpHttpAuthOptions {
    */
   breakglassBearerRetired?: boolean;
 }
+export interface McpAuthEvent { outcome: "ok" | "refused"; auth: "legacy" | "assertion" | "token" | "none"; reason?: string }
+function emitAuth(opts: McpHttpAuthOptions | undefined, ev: McpAuthEvent): void { try { opts?.onAuthEvent?.(ev); } catch { /* must not break auth */ } }
 
 /**
  * The presented assertion, or null when the header is absent. Presence
@@ -133,6 +136,7 @@ export async function handleMcpHttpRequest(
         process.stderr.write(
           "[cac] mcp security: assertion_unconfigured (tenant assertion presented, no assertion secret configured)\n",
         );
+        emitAuth(authOptions, {outcome:"refused", auth:"assertion", reason:"assertion_unconfigured"});
         if (throttle) await sleep(throttle.recordFailure(clientKey(req, "mcp")));
         sendJson(res, 401, { error: "assertion_unconfigured" });
         return;
@@ -142,11 +146,13 @@ export async function handleMcpHttpRequest(
         process.stderr.write(
           `[cac] mcp security: assertion_${verified.code} (gateway tenant assertion refused)\n`,
         );
+        emitAuth(authOptions, {outcome:"refused", auth:"assertion", reason:`assertion_${verified.code}`});
         if (throttle) await sleep(throttle.recordFailure(clientKey(req, "mcp")));
         sendJson(res, 401, { error: `assertion_${verified.code}` });
         return;
       }
       actingPrincipal = tenantPrincipal(verified.tenantUid);
+      emitAuth(authOptions, {outcome:"ok", auth:"assertion"});
       // Audit: a gateway-forwarded call carries both identities, the
       // service credential that transported it and the asserted tenant
       // it acts as.
@@ -160,6 +166,7 @@ export async function handleMcpHttpRequest(
       process.stderr.write(
         "[cac] mcp security: breakglass_bearer_retired (legacy bearer presented with no tenant assertion, retirement flag set)\n",
       );
+      emitAuth(authOptions, {outcome:"refused", auth:"legacy", reason:"breakglass_bearer_retired"});
       if (throttle) await sleep(throttle.recordFailure(clientKey(req, "mcp")));
       sendJson(res, 401, { error: "breakglass_bearer_retired" });
       return;
@@ -178,9 +185,18 @@ export async function handleMcpHttpRequest(
       process.stderr.write(
         "[cac] mcp security: assertion_without_service_credential (tenant assertion presented with a per-user token, service credential invalid or absent)\n",
       );
+      emitAuth(authOptions, {outcome:"refused", auth:"token", reason:"assertion_without_service_credential"});
       if (throttle) await sleep(throttle.recordFailure(clientKey(req, "mcp")));
       sendJson(res, 401, { error: "assertion_without_service_credential" });
       return;
+    }
+  }
+  if (actingPrincipal) {
+    // Distinguish legacy vs token success when no assertion was involved.
+    // Assertion ok already emitted above; avoid double emit by checking assertion.
+    if (assertion === null) {
+      const isLegacy = token && bearerMatches(req, token);
+      emitAuth(authOptions, {outcome:"ok", auth: isLegacy ? "legacy" : "token"});
     }
   }
   if (!actingPrincipal) {
@@ -198,6 +214,7 @@ export async function handleMcpHttpRequest(
     process.stderr.write(
       `[cac] mcp 401: auth=${header ? `present len${header.length} fp${fp(header)}` : "absent"}\n`,
     );
+    emitAuth(authOptions, {outcome:"refused", auth: assertion!==null ? "assertion" : "none", ...(assertion!==null ? {reason:"assertion_without_service_credential"} : {})});
     if (throttle) await sleep(throttle.recordFailure(clientKey(req, "mcp")));
     sendJson(res, 401, { error: "unauthorized: mcp token required" });
     return;

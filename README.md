@@ -480,6 +480,10 @@ runtime.
 | `CAC_GCP_SERVICE_ACCOUNT_KEY_JSON` | `gcp.serviceAccountKeyJson` | Secret Manager service account JSON (secret); loadable from a Fly secret | unset |
 | `CAC_GCP_SERVICE_ACCOUNT_KEY_FILE` | `gcp.serviceAccountKeyFile` | path to a service account JSON (or PEM) file | unset |
 | `CAC_GCP_SERVICE_ACCOUNT_PRIVATE_KEY_PEM` | — | Secret Manager service account private key PEM (secret) | unset |
+| `CAC_OTLP_ENDPOINT` | `telemetry.endpoint` | Grafana Cloud OTLP base URL (ENC-1035); the daemon appends `/v1/metrics` and `/v1/logs`. Unset = telemetry export off; every metric and log call becomes a no-op | unset |
+| `CAC_OTLP_USERNAME` | `telemetry.username` | OTLP basic-auth username (Grafana Cloud instance ID) | unset |
+| `CAC_OTLP_PASSWORD` | `telemetry.password` | OTLP basic-auth password (Grafana Cloud API token) (secret) | unset |
+| `CAC_OTLP_EXPORT_INTERVAL_MS` | `telemetry.exportIntervalMs` | Telemetry flush interval (ms) | `30000` |
 | `CAC_GITHUB_APP_ID` | `github.appId` | GitHub App id for vault token minting | unset |
 | `CAC_GITHUB_OAUTH_CLIENT_ID` | `github.oauthClientId` | GitHub App OAuth client id for the tenant connect flow (ENC-1023); a public identifier | unset |
 | `CAC_GITHUB_OAUTH_CLIENT_SECRET` | `github.oauthClientSecret` | GitHub App OAuth client secret for the code exchange (secret); production carries it in Fly secrets only | unset |

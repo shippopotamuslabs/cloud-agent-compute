@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { statfsSync } from "node:fs";
 import { join } from "node:path";
 import { SessionAgent } from "./agent.js";
+import { Telemetry } from "./telemetry.js";
 import { LocalBroker, type Broker, type DlqEntry } from "./broker.js";
 import { Outbox } from "./outbox.js";
 import { EventPump } from "./pump.js";
@@ -275,6 +276,7 @@ export interface DaemonOptions {
    * sets a per-tenant budget from the /api/system storage numbers.
    */
   storage?: StorageBudgetOptions;
+  telemetry?: Telemetry;
 }
 
 /** One impending provider spend (ENC-811 seam; see DaemonOptions.spendObserver). */
@@ -475,6 +477,7 @@ export class Daemon {
   private readonly secretManager?: SecretManagerLike;
   private readonly secretManagerProjectId: string | null;
   private readonly vaultDekTtlMs: number;
+  readonly telemetry: Telemetry;
   /** Unlocked tenant DEKs in memory only, zeroized on expiry or replacement (ENC-807). */
   private vaultDeks = new Map<string, { dek: Buffer; expiresAt: number }>();
   private vaultCatalogCache = new Map<string, { names: string[]; expiresAt: number }>();
@@ -489,6 +492,7 @@ export class Daemon {
     this.entitlementGate = opts.entitlementGate ?? new EntitlementGate({});
     this.spendObserver = opts.spendObserver;
     this.rateCard = opts.rateCard ?? DEFAULT_RATE_CARD;
+    this.telemetry = opts.telemetry ?? new Telemetry({serviceVersion: "0.0.0"});
     this.usageLedgerGate = opts.usageLedgerGate;
     this.onDeadSessionSettled = opts.onDeadSessionSettled;
     this.spriteReaperIntervalMs = opts.spriteReaper?.intervalMs ?? 60_000;
@@ -521,7 +525,12 @@ export class Daemon {
       opts.localProviderEnabled ?? true,
     );
     this.providers.set(local.name, local);
-    const sprites = new SpritesProvider(opts.sprites);
+    const sprites = new SpritesProvider({
+      ...opts.sprites,
+      onApiResult: opts.sprites?.onApiResult ?? ((info) => {
+        this.telemetry.counter("cac_provider_requests_total", {provider:"sprites", outcome: info.outcome, status: String(info.status ?? "none")});
+      }),
+    });
     this.providers.set(sprites.name, sprites);
     const flyMachines = new FlyMachinesProvider(opts.flyMachines);
     this.providers.set(flyMachines.name, flyMachines);
@@ -1366,6 +1375,7 @@ export class Daemon {
       onBackgroundProcessesUpdated: () => {
         void this.pump.drain().catch(() => undefined);
       },
+      onToolFinished: this.toolFinishedHook(),
     });
     const abortController = isAsyncBootstrap ? new AbortController() : undefined;
     const liveEntry: LiveSession = {
@@ -1411,6 +1421,7 @@ export class Daemon {
       });
     }
 
+    this.telemetry.counter("cac_sessions_created_total", {environment, provider: providerName});
     return {
       session_id,
       environment,
@@ -1504,6 +1515,7 @@ export class Daemon {
       if (signal.aborted || result?.aborted) return;
 
       if (result?.ok) {
+        this.telemetry.histogram("cac_provisioning_duration_ms", result.durationMs, {environment, outcome:"success"});
         if (this.live.get(live.tenantId, sessionId) !== live) return;
         // Refresh the settle baseline now that provisioning commits
         // are in: the captured diff then covers session work only
@@ -1539,6 +1551,14 @@ export class Daemon {
 
       const reason =
         cloneError ?? result?.error ?? `environment ${environment} bootstrap exited ${result?.exitCode ?? "unknown"}`;
+      {
+        const stage = cloneError ? "clone" : result?.timedOut ? "timeout" : result?.aborted ? "aborted" : result ? "script" : "error";
+        const exitCode = String(result?.exitCode ?? "none");
+        this.telemetry.counter("cac_provisioning_failures_total", {environment, script_revision: String(scriptRevision), exit_code: exitCode, stage});
+        if (result?.durationMs !== undefined && result?.durationMs !== null) this.telemetry.histogram("cac_provisioning_duration_ms", result.durationMs, {environment, outcome:"failure"});
+        const tail = result?.stderrTail ? redactSecrets(result.stderrTail).slice(0,500) : "";
+        this.telemetry.log("ERROR", `provisioning failed environment=${environment} stage=${stage} exit_code=${exitCode} reason=${redactSecrets(reason).slice(0,500)}${tail ? ` stderr=${tail}` : ""}`, {environment, stage, exit_code: exitCode, script_revision: String(scriptRevision)});
+      }
       live.provisioning = false;
       live.agent.emitEvent("session.failed", {
         error: reason,
@@ -1560,6 +1580,8 @@ export class Daemon {
     } catch (err) {
       if (signal.aborted) return;
       const reason = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
+      this.telemetry.counter("cac_provisioning_failures_total", {environment, script_revision: String(scriptRevision), exit_code: "none", stage: "error"});
+      this.telemetry.log("ERROR", `provisioning failed environment=${environment} stage=error exit_code=none reason=${reason.slice(0,500)}`, {environment, stage:"error", exit_code:"none", script_revision: String(scriptRevision)});
       live.provisioning = false;
       live.agent.emitEvent("session.failed", {
         error: reason,
@@ -1579,6 +1601,15 @@ export class Daemon {
       await live.provider.destroySession(live.providerSession).catch(() => undefined);
       if (this.live.get(live.tenantId, sessionId) === live) this.live.delete(live.tenantId, sessionId);
     }
+  }
+
+
+  private toolFinishedHook() {
+    return (info: { tool: string; durationMs: number; ok: boolean }) => {
+      const outcome = info.ok ? "success" : "error";
+      this.telemetry.counter("cac_tool_calls_total", {tool: info.tool, outcome});
+      if (info.tool === "session.exec") this.telemetry.histogram("cac_exec_duration_ms", info.durationMs, {outcome});
+    };
   }
 
   agentFor(sessionId: string, principal: Principal): SessionAgent {
@@ -1796,6 +1827,7 @@ export class Daemon {
         onBackgroundProcessesUpdated: () => {
           void this.pump.drain().catch(() => undefined);
         },
+        onToolFinished: this.toolFinishedHook(),
       });
       this.live.set(tenantId, session_id, { tenantId, agent, provider, providerSession, kind: "setup", environment: name });
       agent.emitCreated({ environment: name, project: name, provider: providerName, kind: "setup" });
@@ -2090,6 +2122,9 @@ export class Daemon {
     }): Promise<void> => {
       if (outcomeEmitted) return;
       outcomeEmitted = true;
+      this.telemetry.counter("cac_env_publish_total", {environment: name, result:"failure"});
+      this.telemetry.log("ERROR", `env publish failed environment=${name} error=${redactSecrets(detail.error).slice(0,500)} exit_code=${String(detail.exitCode ?? "none")}`, {environment: name, exit_code: String(detail.exitCode ?? "none")});
+      if (verifyStartedAt) { const d = Date.now() - Date.parse(verifyStartedAt); if (Number.isFinite(d)) this.telemetry.histogram("cac_env_publish_duration_ms", d, {environment: name, result:"failure"}); }
       await destroyVerifySessionOnce();
       settleVerifyAtDestroy();
       releaseLock();
@@ -2186,6 +2221,8 @@ export class Daemon {
 
       if (outcomeEmitted) return;
       outcomeEmitted = true;
+      this.telemetry.counter("cac_env_publish_total", {environment: name, result:"success"});
+      if (verifyStartedAt) { const d = Date.now() - Date.parse(verifyStartedAt); if (Number.isFinite(d)) this.telemetry.histogram("cac_env_publish_duration_ms", d, {environment: name, result:"success"}); }
       await destroyVerifySessionOnce();
       settleVerifyAtDestroy();
       releaseLock();
@@ -3638,6 +3675,7 @@ export class Daemon {
       }
       if (!this.live.has(live.tenantId, sessionId)) return;
     }
+    this.telemetry.counter("cac_sessions_stopped_total", {environment: live.environment});
     await live.agent.close();
     live.agent.emitState("stopped");
     await live.agent.flushEvents();
