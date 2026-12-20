@@ -397,6 +397,21 @@ when minting is unconfigured; 500
 PRs; 500 with a repository-inaccessible message when the bound
 slug is outside the caller's installation.
 
+#### GET /api/sessions/:id/pull-requests/:number
+
+200 with the pull request detail the in-app viewer needs: title,
+body, state, refs, author, checks rollup, review summary, merge
+block reason, and per-file patches. The PR must belong to the
+session's bound repository and head branch; any other number
+answers 404 `{"error": "unknown pull request"}`. File patches use
+the working-diff caps: `file_max_bytes` 65536 and `total_max_bytes`
+524288. The body truncates at `body_max_bytes` 65536. Tenant
+identity comes from the verified Bearer token only.
+
+Errors: 401; 404 unknown session or unknown pull request; 409 for
+the same missing repository, branch, or installation cases as the
+list route; 500 `{"error": "github request failed"}`.
+
 #### GET /api/sessions/:id/events
 
 200 with `{"session_id": "...", "events": [...]}`. Each event carries

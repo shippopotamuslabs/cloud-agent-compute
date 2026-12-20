@@ -80,9 +80,12 @@ import {
   type SessionWorkingDiff,
 } from "./working-diff.js";
 import {
+  GITHUB_PR_DETAIL_PERMISSIONS,
   GITHUB_PR_READ_PERMISSIONS,
   SessionPullRequestError,
+  fetchSessionPullRequestDetail,
   listPullRequestsForHead,
+  type SessionPullRequestDetail,
   type SessionPullRequestList,
 } from "./github-prs.js";
 
@@ -3790,7 +3793,7 @@ export class Daemon {
    * reachable with the caller's own installation.
    */
   async listSessionPullRequests(sessionId: string, principal: Principal): Promise<SessionPullRequestList> {
-    const ctx = await this.sessionPullRequestContext(sessionId, principal);
+    const ctx = await this.sessionPullRequestContext(sessionId, principal, GITHUB_PR_READ_PERMISSIONS);
     const pull_requests = await listPullRequestsForHead(this.githubPrClientOpts(), ctx.token, ctx.repo, ctx.headBranch);
     return {
       session_id: sessionId,
@@ -3798,6 +3801,23 @@ export class Daemon {
       head_branch: ctx.headBranch,
       pull_requests,
     };
+  }
+
+  /** Full pull-request detail for the in-app viewer, including capped file patches. */
+  async getSessionPullRequest(
+    sessionId: string,
+    number: number,
+    principal: Principal,
+  ): Promise<SessionPullRequestDetail> {
+    const ctx = await this.sessionPullRequestContext(sessionId, principal, GITHUB_PR_DETAIL_PERMISSIONS, GITHUB_PR_READ_PERMISSIONS);
+    return fetchSessionPullRequestDetail(
+      this.githubPrClientOpts(),
+      ctx.token,
+      sessionId,
+      ctx.repo,
+      ctx.headBranch,
+      number,
+    );
   }
 
   private githubPrClientOpts(): { apiUrl?: string; fetchFn?: typeof fetch } {
@@ -3812,6 +3832,8 @@ export class Daemon {
   private async sessionPullRequestContext(
     sessionId: string,
     principal: Principal,
+    permissions: Record<string, string>,
+    fallbackPermissions?: Record<string, string>,
   ): Promise<{ tenantId: string; repo: string; headBranch: string; token: string }> {
     const tenantId = principal.tenantId;
     if (!this.store.sessionExists(tenantId, sessionId)) {
@@ -3834,18 +3856,24 @@ export class Daemon {
     if (!headBranch) {
       throw new SessionPullRequestError("no_head_branch", "session has no head branch");
     }
-    const token = await this.mintPullRequestTokenForTenant(tenantId, repo);
+    const token = await this.mintPullRequestTokenForTenant(tenantId, repo, permissions, fallbackPermissions);
     return { tenantId, repo, headBranch, token };
   }
 
   /**
-   * Mint a read-only, repo-scoped token for pull-request listing.
+   * Mint a read-only, repo-scoped token for pull-request reads.
    * Repo lookup inside minting is the installation-membership check.
-   * Failures log the status-only mint reason; 404 maps to
-   * repository-inaccessible, other statuses to github_failed.
+   * Fallback retries only on HTTP 422. Failures log the status-only
+   * mint reason; 404 maps to repository-inaccessible.
    */
-  private async mintPullRequestTokenForTenant(tenantId: string, repository: string): Promise<string> {
-    return this.mintTenantRepoToken(tenantId, repository, GITHUB_PR_READ_PERMISSIONS, {
+  private async mintPullRequestTokenForTenant(
+    tenantId: string,
+    repository: string,
+    permissions: Record<string, string>,
+    fallbackPermissions?: Record<string, string>,
+  ): Promise<string> {
+    return this.mintTenantRepoToken(tenantId, repository, permissions, {
+      fallbackPermissions,
       onUnavailable: (err) =>
         new SessionPullRequestError(
           err.kind === "unconfigured" ? "minting_unconfigured" : "no_installation",
