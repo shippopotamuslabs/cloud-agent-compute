@@ -46,6 +46,15 @@ async function waitForSessionTerminalOrRunning(mcp: McpServer, sessionId: string
   throw new Error(`session ${sessionId} stayed in provisioning past ${timeoutMs}ms`);
 }
 
+async function waitUntil(fn: () => boolean, timeoutMs = 15_000, msg = "condition"): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fn()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`timed out waiting for ${msg}`);
+}
+
 async function waitForEnvPublished(mcp: McpServer, environment: string, timeoutMs = 15_000): Promise<any> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -164,9 +173,9 @@ test("async session.create replay: non-blocking provisioning, tool guard, draft 
     );
 
     // VM destroyed: session dir must not exist
-    const failedDir = join(dataDir, "workspaces", "tenants", "test-tenant", "sessions", failedRun.session_id);
-    assert.equal(readdirSync(join(dataDir, "workspaces", "tenants", "test-tenant", "sessions")).includes(failedRun.session_id), false);
-    assert.equal(failedDir.length > 0 && readdirSync(join(dataDir, "workspaces", "tenants", "test-tenant", "sessions")).includes(failedRun.session_id), false);
+    const sessionsDir = join(dataDir, "workspaces", "tenants", "test-tenant", "sessions");
+    await waitUntil(() => !readdirSync(sessionsDir).includes(failedRun.session_id), 15_000, "failed replay VM destroyed");
+    assert.equal(readdirSync(sessionsDir).includes(failedRun.session_id), false);
 
     // Wake fired through WakeEngine
     const wakes = daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId));
@@ -204,6 +213,11 @@ test("async session.create replay: non-blocking provisioning, tool guard, draft 
     assert.ok(
       daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId)).some((w) => w.session_id === toRun.session_id && w.condition === "session.failed"),
       "wake fires on replay timeout",
+    );
+    await waitUntil(
+      () => !readdirSync(join(dataDir, "workspaces", "tenants", "test-tenant", "sessions")).includes(toRun.session_id),
+      15_000,
+      "timed-out VM destroyed",
     );
     assert.equal(
       readdirSync(join(dataDir, "workspaces", "tenants", "test-tenant", "sessions")).includes(toRun.session_id),
@@ -390,6 +404,7 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
     const spFailRun = parseTool(await mcp.callTool("session.create", { environment: "sp-replay" }));
     const spFailState = await waitForSessionTerminalOrRunning(mcp, spFailRun.session_id);
     assert.equal(spFailState.status, "failed");
+    await waitUntil(() => liveSprites.size === 0, 15_000, "failed replay destroys sprite");
     assert.equal(liveSprites.size, 0, "failed replay destroys sprite");
     assert.ok(daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId)).some((w) => w.session_id === spFailRun.session_id && w.condition === "session.failed"));
     failSpriteRunReplay = false;
