@@ -2879,13 +2879,17 @@ export class Daemon {
     // provider supports metadata, daemon-recorded verify sessions where it
     // does not, a tenant-scoped path locally. The reap stays per tenant.
     const tenants = this.bootTenants();
-    let reapedVms = 0;
+    // ENC-1121: verify session ids the daemon persisted per tenant: the
+    // stuck-publishing fold (`env.publish_started` records the id before
+    // the VM is created) plus settled verify metering records (covers a
+    // teardown destroy that failed). Every tenant's set is built up
+    // front: each sweep receives its own tenant's set as the listing
+    // proof and every other tenant's set so a name-join provider can
+    // stay silent on a sprite recorded under a tenant that shares this
+    // tenant's legacy segment. Providers with tenant metadata ignore
+    // both sets.
+    const recordedByTenant = new Map<string, Set<string>>();
     for (const tenantId of tenants) {
-      // ENC-1121: verify session ids the daemon persisted for this tenant:
-      // the stuck-publishing fold (`env.publish_started` records the id
-      // before the VM is created) plus settled verify metering records
-      // (covers a teardown destroy that failed). Providers with tenant
-      // metadata ignore the set.
       const recordedVerifySessionIds = new Set<string>();
       for (const envState of this.store.listEnvironmentStates(tenantId)) {
         if (envState.publishing?.verify_session_id) {
@@ -2895,11 +2899,24 @@ export class Daemon {
       for (const rec of this.store.listMeteringRecords(tenantId)) {
         if (rec.kind === "verify") recordedVerifySessionIds.add(rec.sessionId);
       }
+      recordedByTenant.set(tenantId, recordedVerifySessionIds);
+    }
+    let reapedVms = 0;
+    for (const tenantId of tenants) {
+      const recordedVerifySessionIds = recordedByTenant.get(tenantId) ?? new Set<string>();
+      const otherTenantsRecordedVerifySessionIds = new Map<string, ReadonlySet<string>>();
+      for (const [otherTenantId, otherSessionIds] of recordedByTenant) {
+        if (otherTenantId !== tenantId) otherTenantsRecordedVerifySessionIds.set(otherTenantId, otherSessionIds);
+      }
       for (const provider of this.providers.values()) {
         if (!provider.available() || !provider.listVerificationVms || !provider.destroyByRef) continue;
         let vms;
         try {
-          vms = await provider.listVerificationVms(tenantId, recordedVerifySessionIds);
+          vms = await provider.listVerificationVms(
+            tenantId,
+            recordedVerifySessionIds,
+            otherTenantsRecordedVerifySessionIds,
+          );
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (!msg.includes("HTTP 404")) {

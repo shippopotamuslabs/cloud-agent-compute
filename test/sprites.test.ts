@@ -438,11 +438,11 @@ void test("listVerificationVms follows recorded sessions over names and payload 
 });
 
 // ENC-1121 (c): name-matching sprites with no record fail closed. They
-// list under no tenant. The warning fires only on an exact new-scheme
-// segment match, once per sprite per instance, by sprite name only,
-// with no tenant values in the report. A legacy segment match alone
-// carries no warning: the provider cannot attribute a colliding legacy
-// name to the swept tenant (see the colliding-pair test below).
+// list under no tenant. The warning fires once per sprite per instance,
+// by sprite name only, with no tenant values in the report. This test
+// passes no cross-tenant records, so only the new-scheme prefix flags:
+// a legacy match stays silent until the caller supplies the other
+// tenants' records (see the cross-tenant tests below).
 void test("listVerificationVms fails closed and flags unrecorded name-matching sprites (ENC-1121)", { timeout: 30_000 }, async () => {
   const A = "alice-tenant-0001";
   const B = "bob-tenant-0000002";
@@ -459,7 +459,7 @@ void test("listVerificationVms fails closed and flags unrecorded name-matching s
   const flagged = warnings.join("\n");
   assert.match(flagged, new RegExp(aNew.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), `${aNew} flagged for operator cleanup`);
   assert.equal(flagged.split(aNew).length - 1, 1, `${aNew} flagged once across repeated listings`);
-  assert.equal(flagged.includes(aLegacy), false, "unrecorded legacy name stays excluded with no warning");
+  assert.equal(flagged.includes(aLegacy), false, "without cross-tenant records, unrecorded legacy name stays silent");
   assert.match(flagged, /no recorded tenancy proof/, "flag states the missing-proof shape");
   assert.equal(flagged.includes(A), false, "flag carries no tenant value");
   assert.equal(flagged.includes(B), false, "flag carries no other tenant value");
@@ -469,7 +469,8 @@ void test("listVerificationVms fails closed and flags unrecorded name-matching s
 // session sprite (the unstripped `<seg>-verify` segment is itself a
 // valid legacy segment, at most 16 chars, and session wins ties). The
 // recorded-name proof runs before the parse-kind gate, so the recorded
-// orphan still lists for its tenant. Unrecorded, it fails closed.
+// orphan still lists for its tenant. Unrecorded, it fails closed and
+// flags on its legacy prefix once cross-tenant records ride along.
 void test("listVerificationVms lists recorded legacy verify sprites for short tenants (ENC-1121)", { timeout: 30_000 }, async () => {
   const T = "sean";
   assert.ok(legacyTenantSegment(T).length <= 9, "short legacy segment by construction");
@@ -483,17 +484,29 @@ void test("listVerificationVms lists recorded legacy verify sprites for short te
     assert.deepEqual(recorded, [fresh, legacy].sort(), "recorded short-tenant legacy verify sprite lists beside the new-scheme one");
     assert.equal(warnings.length, 0, "recorded sprites stay silent");
     assert.deepEqual(await p.listVerificationVms(T), [], "unrecorded short-tenant sprites list nowhere");
-    const flagged = warnings.join("\n");
+    let flagged = warnings.join("\n");
     assert.match(flagged, new RegExp(fresh.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "unrecorded new-scheme sprite flags");
-    assert.equal(flagged.includes(legacy), false, "unrecorded legacy sprite fails closed with no warning");
+    assert.equal(flagged.includes(legacy), false, "without cross-tenant records, unrecorded legacy sprite stays silent");
+    // With cross-tenant records supplied (here stating that no other
+    // tenant holds a record), the legacy prefix flags by prefix alone,
+    // even though the name parses as a session sprite.
+    assert.deepEqual(await p.listVerificationVms(T, new Set(), new Map()), [], "unrecorded short-tenant sprites list nowhere with cross-tenant records");
+    flagged = warnings.join("\n");
+    assert.equal(flagged.split(fresh).length - 1, 1, "new-scheme sprite flagged once across listings");
+    assert.match(flagged, new RegExp(legacy.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "unrecorded legacy sprite flags on prefix match with cross-tenant records");
+    assert.equal(flagged.split(legacy).length - 1, 1, "legacy sprite flagged once");
+    assert.deepEqual(await p.listVerificationVms(T, new Set(), new Map()), [], "repeat listing stays excluded");
+    assert.equal(warnings.join("\n").split(legacy).length - 1, 1, "legacy sprite stays flagged once across repeats");
     assert.deepEqual(await p.listVerificationVms("bob-tenant-0000002", new Set([SID_A])), [], "another tenant's sweep lists neither sprite");
   }, { warn: (m) => warnings.push(m) });
 });
 
 // ENC-1121: on a legacy-colliding pair, a sprite recorded for B must
-// stay silent during A's sweep. A legacy segment match alone proves
-// nothing about the swept tenant, so it never warns; B's own sweep
-// still lists (and the daemon still reaps) its recorded sprite.
+// stay silent during A's sweep. The daemon supplies every tenant's
+// recorded ids, so B's recorded names suppress the warning under A's
+// legacy prefix; B's own sweep still lists (and the daemon still reaps)
+// its recorded sprite. Without the cross-tenant map the legacy prefix
+// stays silent as well.
 void test("listVerificationVms does not warn on another tenant's recorded legacy sprite (ENC-1121)", { timeout: 30_000 }, async () => {
   const A = "abcdefghijklmnopAtenant001";
   const B = "abcdefghijklmnopBtenant001";
@@ -508,7 +521,48 @@ void test("listVerificationVms does not warn on another tenant's recorded legacy
     assert.equal(warnings.join("\n").includes(bLegacy), false, "B's recorded sprite stays silent during A's sweep");
     const forB = (await p.listVerificationVms(B, new Set([SID_B]))).map((v) => v.provider_ref);
     assert.deepEqual(forB, [bLegacy], "B lists its recorded legacy sprite");
+    // With cross-tenant records supplied, each sweep still lists only
+    // its own recorded sprite and the other's stays silent.
+    const forAWithB = (await p.listVerificationVms(A, new Set([SID_A]), new Map([[B, new Set([SID_B])]]))).map((v) => v.provider_ref);
+    assert.deepEqual(forAWithB, [aLegacy], "A with B's records still lists only A's recorded sprite");
+    const forBWithA = (await p.listVerificationVms(B, new Set([SID_B]), new Map([[A, new Set([SID_A])]]))).map((v) => v.provider_ref);
+    assert.deepEqual(forBWithA, [bLegacy], "B with A's records still lists only B's recorded sprite");
     assert.deepEqual(warnings, [], "no false unrecorded warnings across the colliding pair");
+  }, { warn: (m) => warnings.push(m) });
+});
+
+// ENC-1121: legacy prefix warnings ride on the cross-tenant map. Absent
+// the map, legacy matches stay silent (the earlier behavior) while the
+// new-scheme prefix still flags. With the map supplied, a sprite
+// recorded under another tenant stays silent during this sweep, an
+// unrecorded legacy sprite flags once, and listing stays scoped to the
+// swept tenant's own records.
+void test("listVerificationVms warns on legacy prefixes only with cross-tenant records (ENC-1121)", { timeout: 30_000 }, async () => {
+  const A = "abcdefghijklmnopAtenant001";
+  const B = "abcdefghijklmnopBtenant001";
+  assert.equal(legacyTenantSegment(A), legacyTenantSegment(B), "legacy segments collide by construction");
+  const bLegacy = legacyVerifyName(B, SID_B);
+  const unrecordedLegacy = legacyVerifyName(A, SID_A);
+  const aNew = spriteNameFor({ tenant_id: A, session_id: SID_A, environment: "default", project: "x", purpose: "verify" });
+  const sprites = [bLegacy, unrecordedLegacy, aNew].map((name) => ({ name }));
+  const warnings: string[] = [];
+  await withListedSprites(sprites, async (p) => {
+    assert.deepEqual(await p.listVerificationVms(A, new Set()), [], "absent cross-tenant records lists nothing");
+    let flagged = warnings.join("\n");
+    assert.match(flagged, new RegExp(aNew.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "new-scheme sprite flags without cross-tenant records");
+    assert.equal(flagged.includes(bLegacy), false, "legacy sprites stay silent without cross-tenant records");
+    assert.equal(flagged.includes(unrecordedLegacy), false, "unrecorded legacy sprite stays silent without cross-tenant records");
+    const withBRecords = new Map([[B, new Set([SID_B])]]);
+    assert.deepEqual(await p.listVerificationVms(A, new Set(), withBRecords), [], "cross-tenant records list nothing for A");
+    flagged = warnings.join("\n");
+    assert.equal(flagged.includes(bLegacy), false, "B's recorded sprite stays silent during A's sweep with cross-tenant records");
+    assert.equal(flagged.split(unrecordedLegacy).length - 1, 1, "unrecorded legacy sprite flags once with cross-tenant records");
+    assert.equal(flagged.split(aNew).length - 1, 1, "new-scheme sprite stays flagged once");
+    assert.deepEqual(await p.listVerificationVms(A, new Set(), withBRecords), [], "repeat listing stays excluded");
+    assert.equal(warnings.join("\n").split(unrecordedLegacy).length - 1, 1, "legacy sprite stays flagged once across repeats");
+    const forB = (await p.listVerificationVms(B, new Set([SID_B]), new Map([[A, new Set()]]))).map((v) => v.provider_ref);
+    assert.deepEqual(forB, [bLegacy], "B lists its recorded sprite with cross-tenant records supplied");
+    assert.equal(warnings.join("\n").includes(bLegacy), false, "recorded sprite never flags");
   }, { warn: (m) => warnings.push(m) });
 });
 

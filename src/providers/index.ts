@@ -118,9 +118,25 @@ export interface ComputeProvider {
    * daemon-recorded verification session ids for the tenant where it does
    * not (name matching is candidacy only, never proof), a tenant-scoped
    * path locally. `recordedVerifySessionIds` carries the daemon's persisted
-   * verify session ids for the tenant; metadata providers ignore it.
+   * verify session ids for the tenant; metadata and path providers ignore
+   * both record sets.
+   *
+   * `otherTenantsRecordedVerifySessionIds` carries the same persisted ids
+   * keyed by every other boot tenant. Name-join providers use it for one
+   * thing: suppressing the unrecorded warning for a sprite recorded under
+   * another tenant, since a shared legacy segment can make that sprite
+   * carry this tenant's prefix. The daemon always passes it (an empty map
+   * states that no other tenant holds a record). Omitting it keeps the
+   * older legacy-silent warning behavior: new-scheme prefix matches still
+   * warn, legacy prefix matches stay silent until the caller supplies
+   * cross-tenant records. Listing stays scoped to the swept tenant either
+   * way.
    */
-  listVerificationVms?(tenantId: string, recordedVerifySessionIds?: ReadonlySet<string>): Promise<ProviderVmRef[]>;
+  listVerificationVms?(
+    tenantId: string,
+    recordedVerifySessionIds?: ReadonlySet<string>,
+    otherTenantsRecordedVerifySessionIds?: ReadonlyMap<string, ReadonlySet<string>>,
+  ): Promise<ProviderVmRef[]>;
   /**
    * List retained checkpoint source VMs org-wide (for sprite-quota
    * counting and the boot-time orphan checkpoint sweep). Each such VM
