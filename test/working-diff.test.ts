@@ -232,8 +232,8 @@ void test("captureWorkingDiff: skips unified diffs after the total cap", async (
     assert.equal(diff.files[0].truncated, true);
     assert.equal(diff.files[1].diff, "");
     assert.equal(diff.files[1].truncated, true);
-    const untrackedDiffs = commands.filter((cmd) => cmd.includes("--no-index") && cmd.includes("--no-color"));
-    assert.equal(untrackedDiffs.length, 1, "second untracked unified diff is skipped after the total cap");
+    const untrackedReads = commands.filter((cmd) => cmd.includes("--no-index"));
+    assert.equal(untrackedReads.length, 1, "second untracked file runs no git after the total cap");
   } finally {
     rmSync(repo.dir, { recursive: true, force: true });
   }

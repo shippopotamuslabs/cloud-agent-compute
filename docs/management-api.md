@@ -333,7 +333,8 @@ Size caps: each file `diff` truncates at `file_max_bytes` (65536)
 and the sum of file diffs truncates at `total_max_bytes` (524288).
 A truncated file sets that file's `truncated` to true. Any truncated
 file sets the top-level `truncated` to true. Files still appear in
-`files` after the total cap; their `diff` may be empty.
+`files` after the total cap; their `diff` is empty and the daemon
+runs no further per-file git reads for those rows.
 
 Errors: 401; 404 `{"error": "unknown session"}` for an unknown id,
 a malformed id, or another tenant's session, byte-identical either

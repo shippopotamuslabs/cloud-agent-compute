@@ -306,16 +306,10 @@ export async function captureWorkingDiff(
       let raw = "";
       const remainingTotal = Math.max(0, totalMaxBytes - usedBytes);
       if (remainingTotal === 0) {
-        if (entry.untracked) {
-          const stats = await run(
-            `${GIT} diff --no-ext-diff --no-textconv --numstat --no-index -- /dev/null ${shq(entry.path)}`,
-          );
-          if (stats.exit_code !== 0 && stats.exit_code !== 1) {
-            throw new WorkingDiffCaptureError("git_failed", "git diff failed");
-          }
-          counts = parseNumstatZ(stats.stdout.endsWith("\0") ? stats.stdout : `${stats.stdout}\0`).get(entry.path)
-            ?? counts;
-        }
+        // Tracked counts already came from the upfront numstat pass.
+        // Untracked files keep zero counts here: another per-file git
+        // exec after the cap can exhaust the shared timeout on remote
+        // channels and turn a truncated 200 into 500.
         files.push({
           path: entry.path,
           old_path: entry.oldPath,
