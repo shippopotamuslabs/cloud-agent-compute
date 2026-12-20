@@ -32,6 +32,7 @@ import {
   formatBytes,
   formatMinutes,
   formatCostMicros,
+  environmentPublishLabel,
   environmentRefLabel,
   formatDuration,
   formatListTimestamp,
@@ -812,6 +813,14 @@ function collectWebSources(dir: string): string[] {
   }
   return files;
 }
+
+test("environmentPublishLabel lets published-by-status win over version 0 (ENC-1136)", () => {
+  // The default environment: the fold forces status published at version 0.
+  assert.deepEqual(environmentPublishLabel({ status: "published", version: 0 }), { meta: "published" });
+  assert.deepEqual(environmentPublishLabel({ status: "published", version: 2 }), { meta: "v2 published" });
+  assert.deepEqual(environmentPublishLabel({ status: "draft", version: 0 }), { meta: "unpublished" });
+  assert.deepEqual(environmentPublishLabel(null), { meta: "unpublished" });
+});
 
 test("envPublishStep derives all five statuses plus draft script/no-script branches (ENC-1003)", () => {
   const labels = ["Setup", "Script set", "Approve", "Publish (verify)", "Published"];

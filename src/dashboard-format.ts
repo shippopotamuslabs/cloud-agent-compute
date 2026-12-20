@@ -1290,6 +1290,24 @@ export interface PublishStepEnvironment {
   last_publish_error?: { message?: string | null } | null;
 }
 
+/**
+ * ENC-1136: the single publish label shared by the status pill and the
+ * card meta. The fold forces status "published" for the default
+ * environment while version stays 0, so published-by-status wins over
+ * the version check: version>0 reads "v<n> published", a published
+ * status without a version reads "published", anything else is
+ * "unpublished".
+ */
+export function environmentPublishLabel(env: {
+  status?: string | null;
+  version?: number | null;
+} | null | undefined): { meta: string } {
+  const e = env || {};
+  if (typeof e.version === "number" && e.version > 0) return { meta: `v${e.version} published` };
+  if (e.status === "published") return { meta: "published" };
+  return { meta: "unpublished" };
+}
+
 export type EnvPublishStepState = "done" | "current" | "todo";
 
 export interface EnvPublishStep {

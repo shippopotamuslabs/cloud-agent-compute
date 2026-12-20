@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   computeEnvironmentCounts,
   dedupeEnvironments,
   environmentDisplayName,
+  environmentPublishLabel,
   filterEnvironments,
   formatDuration,
   isCuratedDefaultEnvironment,
@@ -154,23 +155,66 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
   // detail page (Details link, Show script toggle, Copy script there).
   function renderEnvCard(env: EnvironmentView) {
     const histLen = Array.isArray(env.script_history) ? env.script_history.length : 0;
-    const metaParts: string[] = [
-      env.provider || "",
-      env.version > 0 ? `v${env.version} published` : "unpublished",
-      env.script_revision ? `script rev ${env.script_revision} of ${histLen}` : "",
-    ];
-    if (typeof env.published_verification_duration_ms === "number") {
-      const vd = formatDuration(env.published_verification_duration_ms);
-      if (vd) metaParts.push(`verified in ${vd}`);
-    }
     const envTs = env.updated_at || env.created_at;
+    const verifiedDuration =
+      typeof env.published_verification_duration_ms === "number"
+        ? formatDuration(env.published_verification_duration_ms)
+        : "";
     const sessLabel =
       typeof env.session_count === "number"
         ? `${env.session_count}${env.session_count === 1 ? " session" : " sessions"}${
             (env.live_session_count || 0) > 0 ? ` (${env.live_session_count} live)` : ""
           }`
         : null;
-    const hasMetaText = metaParts.some(Boolean);
+    // ENC-1136: labelled meta fields, one flex item per field so the row
+    // wraps between fields, never mid-phrase. Repository always renders.
+    const metaItems: Array<{ label: string; value: ReactNode; muted?: boolean }> = [
+      { label: "Provider:", value: env.provider || "not set", muted: !env.provider },
+      {
+        label: "Repository:",
+        value: env.repo ? <GitHubRepoMark repo={env.repo} /> : "not bound",
+        muted: !env.repo,
+      },
+      { label: "Published:", value: environmentPublishLabel(env).meta },
+    ];
+    if (env.script_revision) {
+      metaItems.push({
+        label: "Script:",
+        value: `rev ${env.script_revision} of ${histLen}`,
+      });
+    }
+    if (verifiedDuration) {
+      metaItems.push({ label: "Verified:", value: `verified in ${verifiedDuration}` });
+    }
+    if (envTs) {
+      metaItems.push({
+        label: env.updated_at ? "Updated:" : "Created:",
+        value: <TimeDisplay iso={envTs} includeRelative />,
+      });
+    }
+    if (sessLabel) {
+      metaItems.push({
+        label: "Sessions:",
+        value: (
+          <a className="env-meta-link" href={`/?env=${encodeURIComponent(env.name)}`}>
+            {sessLabel}
+          </a>
+        ),
+      });
+    }
+    if (env.setup_session_id) {
+      metaItems.push({
+        label: "Setup:",
+        value: (
+          <a
+            className="env-meta-link"
+            href={`/sessions/${encodeURIComponent(env.setup_session_id)}`}
+          >
+            {env.setup_session_live ? "Setup session (live)" : "Setup session"}
+          </a>
+        ),
+      });
+    }
     return (
       <div key={env.name} className="call env-card">
         <div className="env-card-head">
@@ -183,31 +227,16 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
               {isCuratedDefaultEnvironment(env) && <CuratedBadge />}
               {env.archived && <span className="tag tag-archived">Archived</span>}
             </div>
-            {env.repo && <GitHubRepoMark repo={env.repo} />}
             <div className="env-card-meta">
-              {metaParts.filter(Boolean).join(" · ")}
-              {envTs && hasMetaText ? " · " : null}
-              {envTs && (
-                <>
-                  {env.updated_at ? "updated " : "created "}
-                  <TimeDisplay iso={envTs} includeRelative />
-                </>
-              )}
-              {(sessLabel || env.setup_session_id) && (hasMetaText || envTs) ? " · " : null}
-              {sessLabel && (
-                <a className="env-meta-link" href={`/?env=${encodeURIComponent(env.name)}`}>
-                  {sessLabel}
-                </a>
-              )}
-              {sessLabel && env.setup_session_id ? " · " : null}
-              {env.setup_session_id && (
-                <a
-                  className="env-meta-link"
-                  href={`/sessions/${encodeURIComponent(env.setup_session_id)}`}
+              {metaItems.map((item) => (
+                <span
+                  key={item.label}
+                  className={`env-meta-item${item.muted ? " is-muted" : ""}`}
                 >
-                  {env.setup_session_live ? "Setup session (live)" : "Setup session"}
-                </a>
-              )}
+                  <span className="env-meta-label">{item.label}</span>{" "}
+                  <span className="env-meta-value">{item.value}</span>
+                </span>
+              ))}
             </div>
           </div>
           <div className="env-card-actions">
@@ -341,35 +370,41 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
               .finally(() => setCreateBusy(false));
           }}
         >
-          <label htmlFor="env-create-name">Environment name</label>
-          <input
-            id="env-create-name"
-            type="text"
-            value={newEnvName}
-            onChange={(e) => setNewEnvName(e.target.value)}
-            placeholder="my-environment"
-          />
-          <label htmlFor="env-create-provider">Provider</label>
-          <input
-            id="env-create-provider"
-            type="text"
-            value={newEnvProvider}
-            onChange={(e) => setNewEnvProvider(e.target.value)}
-            placeholder="Optional"
-          />
-          <label htmlFor="env-create-repo">Repository</label>
-          <input
-            id="env-create-repo"
-            type="text"
-            value={newEnvRepo}
-            onChange={(e) => setNewEnvRepo(e.target.value)}
-            placeholder="owner/name"
-          />
-          <p className="muted small">
-            Optional. Connect GitHub on the Account page first, then bind one repository like owner/name. Sessions clone it at
-            start.
-          </p>
-          <button type="submit" className="btn-ghost btn-sm" disabled={createBusy || !newEnvName.trim()}>
+          <div className="env-create-field">
+            <label htmlFor="env-create-name">Environment name</label>
+            <input
+              id="env-create-name"
+              type="text"
+              value={newEnvName}
+              onChange={(e) => setNewEnvName(e.target.value)}
+              placeholder="my-environment"
+            />
+          </div>
+          <div className="env-create-field">
+            <label htmlFor="env-create-provider">Provider</label>
+            <input
+              id="env-create-provider"
+              type="text"
+              value={newEnvProvider}
+              onChange={(e) => setNewEnvProvider(e.target.value)}
+              placeholder="Optional"
+            />
+          </div>
+          <div className="env-create-field">
+            <label htmlFor="env-create-repo">Repository</label>
+            <input
+              id="env-create-repo"
+              type="text"
+              value={newEnvRepo}
+              onChange={(e) => setNewEnvRepo(e.target.value)}
+              placeholder="owner/name"
+            />
+            <p className="env-create-helper">
+              Optional. Connect GitHub on the Account page first, then bind one repository like owner/name. Sessions clone it at
+              start.
+            </p>
+          </div>
+          <button type="submit" className="btn-primary" disabled={createBusy || !newEnvName.trim()}>
             Create environment
           </button>
           {createError && <p className="err">{createError}</p>}
