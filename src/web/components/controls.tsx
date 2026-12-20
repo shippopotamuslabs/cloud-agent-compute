@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { CopyButton } from "./CopyButton.js";
 
 /**
  * Shared toolbar controls (ENC-1135): one system across Sessions,
@@ -34,6 +35,48 @@ export function ChevronDownIcon() {
         strokeLinejoin="round"
       />
     </svg>
+  );
+}
+
+export interface IdWithCopyProps {
+  id: string;
+  href?: string;
+  shortLen?: number;
+}
+
+/** Mono short id (full id in title) followed by a Copy button; a link when href is given. */
+export function IdWithCopy({ id, href, shortLen = 8 }: IdWithCopyProps) {
+  const short = id.length > shortLen ? `${id.slice(0, shortLen)}…` : id;
+  return (
+    <span className="id-with-copy">
+      {href ? (
+        <a className="mono small" href={href} title={id}>
+          {short}
+        </a>
+      ) : (
+        <span className="mono small" title={id}>
+          {short}
+        </span>
+      )}
+      <CopyButton text={id} label="Copy" ariaLabel={`Copy ID ${id}`} />
+    </span>
+  );
+}
+
+export interface EmptyStateProps {
+  title: string;
+  hint?: string;
+  action?: ReactNode;
+}
+
+/** Centered muted empty block with no border box. */
+export function EmptyState({ title, hint, action }: EmptyStateProps) {
+  return (
+    <div className="empty-state">
+      <p className="empty-state-title">{title}</p>
+      {hint && <p className="empty-state-hint">{hint}</p>}
+      {action && <div className="empty-state-action">{action}</div>}
+    </div>
   );
 }
 

@@ -102,6 +102,65 @@ export function formatListTimestamp(
 }
 
 /**
+ * Event timestamp for dense event surfaces: clock time with seconds on
+ * the same calendar day as now ("4:32:05 PM"), otherwise the relative
+ * hint when under 30 days, otherwise a short absolute date with time
+ * and seconds. Returns "" for empty input and the raw string for
+ * unparseable input.
+ */
+export function formatEventTimestamp(
+  iso: string | null | undefined,
+  nowMs?: number,
+  opts?: { locale?: string; timeZone?: string },
+): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return String(iso);
+  const now = typeof nowMs === "number" ? nowMs : Date.now();
+  const locale = opts && opts.locale ? opts.locale : undefined;
+  const timeZone = opts && opts.timeZone ? opts.timeZone : undefined;
+  const sameDay = (a: number, b: number): boolean => {
+    const da = new Date(a);
+    const db = new Date(b);
+    if (timeZone) {
+      const parts = (d: Date) =>
+        new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "numeric", day: "numeric" })
+          .format(d);
+      return parts(da) === parts(db);
+    }
+    return da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate();
+  };
+  if (sameDay(ms, now)) {
+    const clockOpts: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit", second: "2-digit" };
+    if (timeZone) clockOpts.timeZone = timeZone;
+    return new Intl.DateTimeFormat(locale, clockOpts).format(new Date(ms)).replace(/\u202f/g, " ");
+  }
+  const relative = formatRelativeTime(iso, now);
+  if (relative) return relative;
+  const dateOpts: Intl.DateTimeFormatOptions = {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+  };
+  if (timeZone) dateOpts.timeZone = timeZone;
+  return new Intl.DateTimeFormat(locale, dateOpts).format(new Date(ms)).replace(/\u202f/g, " ");
+}
+
+/**
+ * Disambiguating label for an environment reference: the built-in
+ * environment is named "default" (always published, reserved), so its
+ * label says so; every other name renders as itself. Use in title
+ * attributes where the bare name displays; visible slugs stay "default".
+ */
+export function environmentRefLabel(name: string | null | undefined): string {
+  if (name === "default") return "default (built-in)";
+  return typeof name === "string" ? name : "";
+}
+
+/**
  * Format a timestamp for display: keeps the absolute local time visible,
  * preserves the exact ISO string in title for hover inspection, and appends
  * a relative hint when includeRelative is true.

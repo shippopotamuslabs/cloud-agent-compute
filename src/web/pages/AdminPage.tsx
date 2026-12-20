@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { formatBytes, formatCostMicros, formatDuration, formatMinutes, shortId } from "../../dashboard-format.js";
 import { api } from "../api.js";
+import { EmptyState, IdWithCopy } from "../components/controls.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
 import { useDashboardActions } from "../context.js";
@@ -94,7 +95,7 @@ function TenantsPanel({
       <h2>Tenants & budgets</h2>
       <div className="body">
         {payload.tenants.length === 0 ? (
-          <p className="muted small">No tenants yet.</p>
+          <EmptyState title="No tenants yet." />
         ) : (
           <table className="system-table">
             <thead>
@@ -110,8 +111,8 @@ function TenantsPanel({
             <tbody>
               {payload.tenants.map((row) => (
                 <tr key={row.tenant_id}>
-                  <td className="mono" title={row.tenant_id}>
-                    {shortId(row.tenant_id)}
+                  <td className="mono">
+                    <IdWithCopy id={row.tenant_id} shortLen={12} />
                   </td>
                   <td className="system-num mono">{row.events}</td>
                   <td className="system-num mono">{formatBytes(row.payload_bytes)}</td>

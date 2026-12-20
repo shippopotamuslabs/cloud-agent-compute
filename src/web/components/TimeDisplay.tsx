@@ -1,4 +1,4 @@
-import { formatListTimestamp, formatTimestamp } from "../../dashboard-format.js";
+import { formatEventTimestamp, formatListTimestamp, formatTimestamp } from "../../dashboard-format.js";
 import { useNow } from "../context.js";
 
 export interface TimeDisplayProps {
@@ -25,11 +25,20 @@ export function TimeDisplay({ iso, includeRelative = false, className }: TimeDis
   );
 }
 
-export function ListTimestamp({ iso }: { iso: string }) {
+export function ListTimestamp({ iso, className }: { iso: string; className?: string }) {
   const now = useNow();
   return (
-    <time dateTime={iso} title={iso}>
+    <time dateTime={iso} title={iso} className={className}>
       {formatListTimestamp(iso, now || undefined)}
+    </time>
+  );
+}
+
+export function EventTimestamp({ iso, className }: { iso: string; className?: string }) {
+  const now = useNow();
+  return (
+    <time dateTime={iso} title={iso} className={className}>
+      {formatEventTimestamp(iso, now || undefined)}
     </time>
   );
 }
