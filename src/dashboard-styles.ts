@@ -209,7 +209,7 @@ export const THEME_CSS = `
   @media (pointer: coarse) {
     button { min-height: 48px; }
     .btn-sm { min-height: 40px; padding: 6px 14px; }
-    .row-expand-btn { width: 36px; height: 36px; min-height: 36px; padding: 0; }
+    .row-expand-btn { --row-expand-btn-size: 36px; padding: 0; }
     .row-menu-trigger { width: 36px; height: 36px; min-height: 36px; padding: 0; }
     .row-menu-item { min-height: 40px; }
   }
@@ -771,6 +771,9 @@ export const DASHBOARD_CSS = `
   .session-group-card.is-flat .session-group-rows { border-radius: 12px; }
   .session-row-wrap:last-child { border-radius: 0 0 12px 12px; }
   .session-row {
+    /* Siblings centre on the title (first) line: margin-top derives from first-line-height minus the sibling height, halved. */
+    --session-row-first-line-height: 20px;
+    --row-expand-btn-size: 26px;
     display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap;
     padding: 12px 16px; cursor: pointer;
   }
@@ -789,7 +792,8 @@ export const DASHBOARD_CSS = `
   .session-chip-todos { color: var(--text-tertiary); background: var(--neutral-bg); border-color: var(--neutral-border); font-variant-numeric: tabular-nums; }
   .session-row-subline { margin-top: 1px; }
   .session-row-meta {
-    margin-left: auto; margin-top: -2px; display: flex; align-items: center; gap: 16px; flex-shrink: 0;
+    margin-left: auto; margin-top: calc((var(--session-row-first-line-height) - 24px) / 2);
+    display: flex; align-items: center; gap: 16px; flex-shrink: 0;
     font-variant-numeric: tabular-nums;
   }
   .session-row-env {
@@ -815,22 +819,24 @@ export const DASHBOARD_CSS = `
     width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
     background: var(--text-tertiary); border: 0; padding: 0;
   }
-  .session-row .session-status-dot { background: currentColor; margin-top: 6px; }
+  .session-row .session-status-dot { background: currentColor; margin-top: calc((var(--session-row-first-line-height) - 8px) / 2); }
   .session-status-dot.is-pulsing { animation: session-status-pulse 1.6s ease-in-out infinite; }
   @keyframes session-status-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
   @media (prefers-reduced-motion: reduce) {
     .session-status-dot.is-pulsing { animation: none; }
   }
   .row-expand-btn {
-    width: 26px;
-    height: 26px;
-    min-height: 26px;
-    margin-top: -3px;
+    width: var(--row-expand-btn-size, 26px);
+    height: var(--row-expand-btn-size, 26px);
+    min-height: var(--row-expand-btn-size, 26px);
     padding: 0;
     flex-shrink: 0;
     border-color: transparent;
     background: transparent;
     color: var(--text-tertiary);
+  }
+  .session-row .row-expand-btn {
+    margin-top: calc((var(--session-row-first-line-height) - var(--row-expand-btn-size)) / 2);
   }
   .row-expand-btn:hover:not(:disabled) {
     background: var(--surface-3);
@@ -2379,7 +2385,7 @@ export const DASHBOARD_CSS = `
   @media (max-width: 760px) {
     .sessions-page-inner { padding-inline: 12px; }
     .session-row { gap: 10px; padding: 12px 12px; }
-    .session-row-meta { margin-left: 0; width: 100%; flex-wrap: wrap; gap: 8px 12px; padding-left: 56px; }
+    .session-row-meta { margin-left: 0; margin-top: 0; width: 100%; flex-wrap: wrap; gap: 8px 12px; padding-left: 56px; }
     .session-detail-row { padding: 0 12px 12px 12px; }
   }
   @media (max-width: 640px) {
