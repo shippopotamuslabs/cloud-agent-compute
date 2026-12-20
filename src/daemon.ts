@@ -73,7 +73,8 @@ import {
   normalizeRepoSlug,
 } from "./repo-binding.js";
 import {
-  WorkingDiffError,
+  SessionWorkingDiffError,
+  WorkingDiffCaptureError,
   captureWorkingDiff,
   type SessionWorkingDiff,
 } from "./working-diff.js";
@@ -3384,8 +3385,7 @@ export class Daemon {
     // never throws); the VM itself is left for the reconciler.
     const rec = this.store.getSessionRecord(tenantId, sessionId);
     if (rec?.provider_ref) {
-      const provider = this.providers.get(rec.provider);
-      const channel = provider?.channelForRef?.(rec.provider_ref, rec.workdir);
+      const channel = this.channelForSession(tenantId, sessionId, rec);
       if (channel) await this.captureSessionDiffNow(tenantId, sessionId, channel);
     }
     const ev: SessionEvent = {
@@ -3526,7 +3526,13 @@ export class Daemon {
         .listSessionProviderRefs(providerName)
         .find((r) => r.tenant_id === tenantId && r.session_id === sessionId);
       const provider = this.providers.get(providerName);
-      const channel = row ? provider?.channelForRef?.(row.provider_ref, rec?.workdir ?? null) : undefined;
+      const channel = row
+        ? this.channelForSession(tenantId, sessionId, {
+            provider: providerName,
+            provider_ref: row.provider_ref,
+            workdir: rec?.workdir ?? null,
+          })
+        : null;
       // Skip capture when a prior reap attempt already landed the diff
       // event (its destroy may have failed, leaving the session
       // reappable): exactly one diff_captured per session. A prior
@@ -3715,24 +3721,42 @@ export class Daemon {
   async getSessionWorkingDiff(sessionId: string, principal: Principal): Promise<SessionWorkingDiff> {
     const tenantId = principal.tenantId;
     if (!this.store.sessionExists(tenantId, sessionId)) {
-      throw new WorkingDiffError("unknown_session", "unknown session");
+      throw new SessionWorkingDiffError("unknown_session", "unknown session");
     }
     const rec = this.store.getSessionRecord(tenantId, sessionId);
-    const live = this.live.get(tenantId, sessionId);
-    let channel: ExecChannel | null = null;
-    if (live && !live.provisioning) {
-      channel = live.providerSession.channel;
-    } else if (!live && rec?.provider) {
-      const provider = this.providers.get(rec.provider);
-      channel = provider?.channelForRef?.(rec.provider_ref ?? "", rec.workdir) ?? null;
-    }
+    const channel = this.channelForSession(tenantId, sessionId, rec);
     if (!channel) {
-      throw new WorkingDiffError("workspace_unavailable", "session workspace is unavailable");
+      throw new SessionWorkingDiffError("workspace_unavailable", "session workspace is unavailable");
     }
     if (!rec?.diff_base) {
-      throw new WorkingDiffError("no_baseline", "session has no git baseline");
+      throw new SessionWorkingDiffError("no_baseline", "session has no git baseline");
     }
-    return await captureWorkingDiff(channel, rec.diff_base, sessionId);
+    try {
+      return await captureWorkingDiff(channel, rec.diff_base, sessionId);
+    } catch (err) {
+      if (err instanceof WorkingDiffCaptureError) {
+        throw new SessionWorkingDiffError(err.code, err.message);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Live channel for a non-provisioning session, else a rebuilt
+   * channelForRef channel when the workspace may still be reachable.
+   */
+  private channelForSession(
+    tenantId: string,
+    sessionId: string,
+    rec: { provider: string; provider_ref: string | null; workdir: string | null } | null,
+  ): ExecChannel | null {
+    const live = this.live.get(tenantId, sessionId);
+    if (live && !live.provisioning) return live.providerSession.channel;
+    if (live) return null;
+    if (!rec?.provider) return null;
+    const provider = this.providers.get(rec.provider);
+    if (!rec.provider_ref && !rec.workdir) return null;
+    return provider?.channelForRef?.(rec.provider_ref ?? "", rec.workdir) ?? null;
   }
 
   listSessions(principal: Principal): string[] {

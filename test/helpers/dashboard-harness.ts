@@ -110,3 +110,17 @@ export async function cleanupTestHarness(h: TestDashboardHarness): Promise<void>
   await h.daemon.shutdown();
   rmSync(h.dataDir, { recursive: true, force: true });
 }
+
+/** Poll until `check` is true, or throw after `timeoutMs`. */
+export async function waitFor(
+  label: string,
+  check: () => Promise<boolean> | boolean,
+  timeoutMs = 30_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}

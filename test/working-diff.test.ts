@@ -8,16 +8,17 @@ import { mkdtempSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { LocalExecChannel } from "../src/channel.js";
+import { LocalExecChannel, type ExecChannel } from "../src/channel.js";
 import {
   WORKING_DIFF_FILE_MAX_BYTES,
   WORKING_DIFF_TOTAL_MAX_BYTES,
-  WorkingDiffError,
+  WorkingDiffCaptureError,
   captureWorkingDiff,
   parseNameStatusZ,
   type SessionWorkingDiff,
   type SessionWorkingDiffFile,
 } from "../src/working-diff.js";
+import type { ExecResult } from "../src/types.js";
 import { tenantPrincipal, type Principal } from "../src/principal.js";
 import { GITHUB_APP_KEY_SECRET } from "../src/vault.js";
 import { fakeGitHubApi } from "./helpers/github-fake.js";
@@ -25,6 +26,7 @@ import { makeKeypair } from "./helpers/tenant-vault.js";
 import {
   cleanupTestHarness,
   makeTestHarness,
+  waitFor,
   type TestDashboardHarness as Harness,
 } from "./helpers/dashboard-harness.js";
 
@@ -58,15 +60,6 @@ function initRepo(): { dir: string; base: string; channel: LocalExecChannel } {
   git(dir, ["commit", "-qm", "init"]);
   const base = git(dir, ["rev-parse", "HEAD"]).trim();
   return { dir, base, channel: new LocalExecChannel(dir) };
-}
-
-async function waitFor(label: string, check: () => Promise<boolean> | boolean, timeoutMs = 30_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await check()) return;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error(`timed out waiting for ${label}`);
 }
 
 async function getJson(
@@ -163,11 +156,97 @@ void test("captureWorkingDiff: missing git fails closed", async () => {
     rmSync(join(repo.dir, ".git"), { recursive: true, force: true });
     await assert.rejects(
       () => captureWorkingDiff(repo.channel, repo.base, "sess-nogit"),
-      (err: unknown) => err instanceof WorkingDiffError && err.code === "git_failed",
+      (err: unknown) => err instanceof WorkingDiffCaptureError && err.code === "workspace_unavailable",
     );
   } finally {
     rmSync(repo.dir, { recursive: true, force: true });
   }
+});
+
+class FakeChannel implements ExecChannel {
+  readonly workdir = "/fake/workspace";
+  commands: string[] = [];
+  constructor(private handler: (command: string) => ExecResult | Promise<ExecResult>) {}
+  async run(command: string): Promise<ExecResult> {
+    this.commands.push(command);
+    return this.handler(command);
+  }
+}
+
+void test("captureWorkingDiff: oversized remote listing fails closed", async () => {
+  const sha = "a".repeat(40);
+  const channel = new FakeChannel((cmd) => {
+    if (cmd.includes("test -d .")) return { stdout: "", stderr: "", exit_code: 0 };
+    if (cmd.includes("is-inside-work-tree")) return { stdout: "true\n", stderr: "", exit_code: 0 };
+    if (cmd.includes("rev-parse HEAD")) return { stdout: `${sha}\n`, stderr: "", exit_code: 0 };
+    if (cmd.includes("cat-file")) return { stdout: "", stderr: "", exit_code: 0 };
+    if (cmd.includes("--name-status")) {
+      return { stdout: `M\0${"x".repeat(1_000_001)}\0`, stderr: "", exit_code: 0 };
+    }
+    return { stdout: "", stderr: "", exit_code: 0 };
+  });
+  await assert.rejects(
+    () => captureWorkingDiff(channel, sha, "sess-huge"),
+    (err: unknown) => err instanceof WorkingDiffCaptureError && err.code === "git_failed",
+  );
+});
+
+void test("captureWorkingDiff: truncated listing fails closed", async () => {
+  const sha = "a".repeat(40);
+  const channel = new FakeChannel((cmd) => {
+    if (cmd.includes("test -d .")) return { stdout: "", stderr: "", exit_code: 0 };
+    if (cmd.includes("is-inside-work-tree")) return { stdout: "true\n", stderr: "", exit_code: 0 };
+    if (cmd.includes("rev-parse HEAD")) return { stdout: `${sha}\n`, stderr: "", exit_code: 0 };
+    if (cmd.includes("cat-file")) return { stdout: "", stderr: "", exit_code: 0 };
+    if (cmd.includes("--name-status")) {
+      return { stdout: "M\0app.txt\0", stderr: "", exit_code: 0, truncated: true };
+    }
+    return { stdout: "", stderr: "", exit_code: 0 };
+  });
+  await assert.rejects(
+    () => captureWorkingDiff(channel, sha, "sess-cut"),
+    (err: unknown) => err instanceof WorkingDiffCaptureError && err.code === "git_failed",
+  );
+});
+
+void test("captureWorkingDiff: skips unified diffs after the total cap", async () => {
+  const repo = initRepo();
+  try {
+    writeFileSync(join(repo.dir, "one.txt"), `${"a".repeat(200)}\n`);
+    writeFileSync(join(repo.dir, "two.txt"), `${"b".repeat(200)}\n`);
+    const commands: string[] = [];
+    const inner = repo.channel;
+    const wrapped: ExecChannel = {
+      workdir: inner.workdir,
+      run: async (command, opts) => {
+        commands.push(command);
+        return inner.run(command, opts);
+      },
+    };
+    const diff = await captureWorkingDiff(wrapped, repo.base, "sess-cap", {
+      fileMaxBytes: 80,
+      totalMaxBytes: 80,
+    });
+    assert.equal(diff.truncated, true);
+    assert.equal(diff.files.length, 2);
+    assert.equal(diff.files[0].truncated, true);
+    assert.equal(diff.files[1].diff, "");
+    assert.equal(diff.files[1].truncated, true);
+    const untrackedDiffs = commands.filter((cmd) => cmd.includes("--no-index") && cmd.includes("--no-color"));
+    assert.equal(untrackedDiffs.length, 1, "second untracked unified diff is skipped after the total cap");
+  } finally {
+    rmSync(repo.dir, { recursive: true, force: true });
+  }
+});
+
+void test("captureWorkingDiff: probe transport failure is workspace_unavailable", async () => {
+  const channel = new FakeChannel(() => {
+    throw new Error("sprite exec failed: network");
+  });
+  await assert.rejects(
+    () => captureWorkingDiff(channel, "a".repeat(40), "sess-transport"),
+    (err: unknown) => err instanceof WorkingDiffCaptureError && err.code === "workspace_unavailable",
+  );
 });
 
 void test("captureWorkingDiff: missing workspace fails closed", async () => {
@@ -176,7 +255,7 @@ void test("captureWorkingDiff: missing workspace fails closed", async () => {
   const channel = new LocalExecChannel(missing);
   await assert.rejects(
     () => captureWorkingDiff(channel, "a".repeat(40), "sess-missing"),
-    (err: unknown) => err instanceof WorkingDiffError && err.code === "workspace_unavailable",
+    (err: unknown) => err instanceof WorkingDiffCaptureError && err.code === "workspace_unavailable",
   );
 });
 
@@ -299,11 +378,21 @@ void test("GET working-diff: clean, dirty files, tenant isolation, unknown sessi
     assert.equal(truncatedBody.truncated, true);
     assert.equal(fileByPath(truncatedBody, "big.txt").truncated, true);
 
-    await agent.exec("rm -rf .git");
+    await agent.exec("printf 'not-a-head\\n' > .git/HEAD");
     await h.daemon.flushEvents();
     const gitFailed = await getJson(h, `/api/sessions/${sidA}/working-diff`, h.asA);
     assert.equal(gitFailed.status, 500);
     assert.deepEqual(gitFailed.body, { error: "git diff failed" });
+
+    await agent.exec("rm -rf .git");
+    await h.daemon.flushEvents();
+    const gitGone = await getJson(h, `/api/sessions/${sidA}/working-diff`, h.asA);
+    assert.equal(gitGone.status, 409);
+    assert.deepEqual(gitGone.body, { error: "session workspace is unavailable" });
+
+    const malformed = await getJson(h, "/api/sessions/%E0%A4%A/working-diff", h.asA);
+    assert.equal(malformed.status, 404);
+    assert.deepEqual(malformed.body, { error: "unknown session" });
 
     await h.daemon.stopSession(sidB, principalB);
     const missing = await getJson(h, `/api/sessions/${sidB}/working-diff`, h.asB);

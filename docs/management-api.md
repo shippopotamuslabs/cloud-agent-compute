@@ -335,13 +335,15 @@ A truncated file sets that file's `truncated` to true. Any truncated
 file sets the top-level `truncated` to true. Files still appear in
 `files` after the total cap; their `diff` may be empty.
 
-Errors: 401; 404 `{"error": "unknown session"}` for an unknown id
-or another tenant's session, byte-identical either way; 409
-`{"error": "session workspace is unavailable"}` when the workspace
-cannot be reached; 409 `{"error": "session has no git baseline"}`
-when the session has no recorded baseline; 500
-`{"error": "git diff failed"}` when git cannot produce the diff.
-A failure never answers 200 with an empty `files` list.
+Errors: 401; 404 `{"error": "unknown session"}` for an unknown id,
+a malformed id, or another tenant's session, byte-identical either
+way; 409 `{"error": "session workspace is unavailable"}` when the
+workspace cannot be reached or has no `.git`; 409
+`{"error": "session has no git baseline"}` when the session has no
+recorded baseline; 500 `{"error": "git diff failed"}` when git
+cannot produce the diff, including when a git listing or diff is
+cut by the channel output cap. A failure never answers 200 with an
+empty `files` list.
 
 #### GET /api/sessions/:id/events
 
