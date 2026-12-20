@@ -49,6 +49,26 @@ function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" });
 }
 
+async function postJson(
+  h: Harness,
+  path: string,
+  headers: Record<string, string>,
+  body?: unknown,
+): Promise<{ status: number; body: unknown; text: string; cacheControl: string | null }> {
+  const res = await fetch(h.base + path, {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json" },
+    body: body === undefined ? "" : JSON.stringify(body),
+  });
+  const text = await res.text();
+  return {
+    status: res.status,
+    text,
+    body: JSON.parse(text) as unknown,
+    cacheControl: res.headers.get("cache-control"),
+  };
+}
+
 async function getJson(
   h: Harness,
   path: string,
@@ -370,6 +390,81 @@ void test("GET session pull-request detail: checks, reviews, files, truncation, 
     const badNumber = await getJson(h, `/api/sessions/${sidA}/pull-requests/0`, h.asA);
     assert.equal(badNumber.status, 404);
     assert.deepEqual(badNumber.body, { error: "unknown pull request" });
+  } finally {
+    await cleanupTestHarness(h);
+  }
+});
+
+void test("POST session pull-request merge: success, blocked, conflict, isolation", { timeout: 180_000 }, async () => {
+  const state: FakeGitHubPrState = {
+    pulls: [
+      samplePull(),
+      samplePull({
+        number: 14,
+        mergeable: false,
+        mergeable_state: "dirty",
+        html_url: "https://github.com/shippopotamuslabs/stratum/pull/14",
+      }),
+      samplePull({
+        number: 15,
+        html_url: "https://github.com/shippopotamuslabs/stratum/pull/15",
+      }),
+    ],
+    mergeStatus: {
+      15: { status: 409, body: { message: "Head branch was modified. Review and try the merge again." } },
+    },
+    files: { 12: [{ filename: "app.txt", status: "modified", additions: 1, deletions: 0, patch: "@@\n+ok\n" }] },
+    checks: {
+      bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb: [
+        { name: "Build and test", status: "completed", conclusion: "success" },
+      ],
+    },
+    combinedState: { bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb: "success" },
+  };
+  const h = await makeHarness(state);
+  const principalA = tenantPrincipal(TENANT_A);
+  const principalB = tenantPrincipal(TENANT_B);
+  try {
+    registerInstallation(h, TENANT_A, "555");
+    registerInstallation(h, TENANT_B, "666");
+    await publishRepoEnv(h, principalA, "pr-merge-a");
+    await publishRepoEnv(h, principalB, "pr-merge-b");
+    const createdA = await h.daemon.createSession({ environment: "pr-merge-a", project: "alpha", principal: principalA });
+    const sidA = createdA.session_id;
+    await waitFor("session A running", () => h.daemon.getState(sidA, principalA)?.status === "running");
+
+    const blocked = await postJson(h, `/api/sessions/${sidA}/pull-requests/14/merge`, h.asA, {});
+    assert.equal(blocked.status, 409);
+    assert.deepEqual(blocked.body, { error: "pull request is not mergeable" });
+
+    const conflict = await postJson(h, `/api/sessions/${sidA}/pull-requests/15/merge`, h.asA, { merge_method: "squash" });
+    assert.equal(conflict.status, 409);
+    assert.deepEqual(conflict.body, { error: "pull request merge conflict" });
+
+    const badMethod = await postJson(h, `/api/sessions/${sidA}/pull-requests/12/merge`, h.asA, { merge_method: "octopus" });
+    assert.equal(badMethod.status, 400);
+    assert.deepEqual(badMethod.body, { error: "merge_method must be merge, squash, or rebase" });
+
+    const merged = await postJson(h, `/api/sessions/${sidA}/pull-requests/12/merge`, h.asA);
+    assert.equal(merged.status, 200);
+    assert.equal(merged.cacheControl, "no-store");
+    const body = merged.body as { ok: boolean; merged: boolean; sha: string; pull_request: { state: string } };
+    assert.equal(body.ok, true);
+    assert.equal(body.merged, true);
+    assert.equal(body.sha, "cccccccccccccccccccccccccccccccccccccccc");
+    assert.equal(body.pull_request.state, "merged");
+    assert.equal(merged.text.includes("fake-minted-token"), false);
+
+    const createdB = await h.daemon.createSession({ environment: "pr-merge-b", project: "beta", principal: principalB });
+    await waitFor("session B running", () => h.daemon.getState(createdB.session_id, principalB)?.status === "running");
+    const unknown = await postJson(h, "/api/sessions/no-such-session/pull-requests/12/merge", h.asA, {});
+    const cross = await postJson(h, `/api/sessions/${createdB.session_id}/pull-requests/12/merge`, h.asA, {});
+    assert.equal(unknown.status, 404);
+    assert.equal(cross.text, unknown.text);
+    assert.deepEqual(unknown.body, { error: "unknown session" });
+
+    const mcp = await postJson(h, `/api/sessions/${sidA}/pull-requests/12/merge`, { authorization: `Bearer ${MCP_LEGACY}` }, {});
+    assert.equal(mcp.status, 401);
   } finally {
     await cleanupTestHarness(h);
   }

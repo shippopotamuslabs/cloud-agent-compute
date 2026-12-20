@@ -81,12 +81,17 @@ import {
 } from "./working-diff.js";
 import {
   GITHUB_PR_DETAIL_PERMISSIONS,
+  GITHUB_PR_MERGE_FALLBACK_PERMISSIONS,
+  GITHUB_PR_MERGE_PERMISSIONS,
   GITHUB_PR_READ_PERMISSIONS,
   SessionPullRequestError,
   fetchSessionPullRequestDetail,
   listPullRequestsForHead,
+  mergeSessionPullRequest,
+  type PullRequestMergeMethod,
   type SessionPullRequestDetail,
   type SessionPullRequestList,
+  type SessionPullRequestMergeResult,
 } from "./github-prs.js";
 
 /** How long an unlocked tenant vault key stays in daemon memory (ENC-807). */
@@ -3817,6 +3822,35 @@ export class Daemon {
       ctx.repo,
       ctx.headBranch,
       number,
+    );
+  }
+
+  /**
+   * Merge a session-linked pull request with the tenant installation
+   * token. GitHub branch protection stays in force: a blocked or
+   * conflicting pull request answers not_mergeable, never an admin
+   * bypass.
+   */
+  async mergeSessionPullRequest(
+    sessionId: string,
+    number: number,
+    mergeMethod: PullRequestMergeMethod,
+    principal: Principal,
+  ): Promise<SessionPullRequestMergeResult> {
+    const ctx = await this.sessionPullRequestContext(
+      sessionId,
+      principal,
+      GITHUB_PR_MERGE_PERMISSIONS,
+      GITHUB_PR_MERGE_FALLBACK_PERMISSIONS,
+    );
+    return mergeSessionPullRequest(
+      this.githubPrClientOpts(),
+      ctx.token,
+      sessionId,
+      ctx.repo,
+      ctx.headBranch,
+      number,
+      mergeMethod,
     );
   }
 

@@ -51,6 +51,7 @@ export interface FakeGitHubPrState {
   reviews?: Record<number, FakeReview[]>;
   comments?: Record<number, { user: { login: string }; body: string }[]>;
   reviewThreads?: Record<number, { isResolved: boolean }[]>;
+  mergeStatus?: Record<number, { status: number; body: unknown }>;
   denyChecksPermissions?: boolean;
 }
 
@@ -92,6 +93,7 @@ export function fakeGitHubPrApi(calls: RecordedGitHubCall[], state: FakeGitHubPr
     const reviewCommentsMatch = u.match(/\/repos\/([^/]+\/[^/?]+)\/pulls\/([0-9]+)\/comments/);
     const checksMatch = u.match(/\/repos\/([^/]+\/[^/?]+)\/commits\/([^/]+)\/check-runs/);
     const statusMatch = u.match(/\/repos\/([^/]+\/[^/?]+)\/commits\/([^/]+)\/status$/);
+    const mergeMatch = u.match(/\/repos\/([^/]+\/[^/?]+)\/pulls\/([0-9]+)\/merge$/);
     const pullMatch = u.match(/\/repos\/([^/]+\/[^/?]+)\/pulls\/([0-9]+)$/);
     const graphql = u.endsWith("/graphql");
     if (
@@ -102,6 +104,7 @@ export function fakeGitHubPrApi(calls: RecordedGitHubCall[], state: FakeGitHubPr
       !reviewCommentsMatch &&
       !checksMatch &&
       !statusMatch &&
+      !mergeMatch &&
       !pullMatch &&
       !graphql
     ) {
@@ -133,6 +136,24 @@ export function fakeGitHubPrApi(calls: RecordedGitHubCall[], state: FakeGitHubPr
     if (statusMatch) {
       if (state.denyChecksPermissions) return json(403, { message: "Resource not accessible by integration" });
       return json(200, { state: state.combinedState?.[statusMatch[2]] ?? "pending", statuses: [] });
+    }
+    if (mergeMatch && method === "PUT") {
+      const number = Number(mergeMatch[2]);
+      const planned = state.mergeStatus?.[number];
+      if (planned) return json(planned.status, planned.body);
+      const pr = state.pulls.find((item) => item.number === number);
+      if (!pr) return json(404, { message: "Not Found" });
+      if (pr.merged || pr.state === "closed" || pr.draft || pr.mergeable === false) {
+        return json(405, { message: "Pull Request is not mergeable" });
+      }
+      pr.merged = true;
+      pr.merged_at = "2026-12-20T00:00:00Z";
+      pr.state = "closed";
+      return json(200, {
+        sha: "cccccccccccccccccccccccccccccccccccccccc",
+        merged: true,
+        message: "Pull Request successfully merged",
+      });
     }
     if (pullMatch) {
       const pr = state.pulls.find((item) => item.number === Number(pullMatch[2]));

@@ -307,6 +307,9 @@ test("management contract805: documented GETs match the fixture; account carries
     const pullDetailOther = await call(h, "GET", "/api/sessions/sess-b/pull-requests/12", { headers: h.asA });
     assert.equal(pullDetailUnknown.status, 404);
     assert.equal(pullDetailOther.text, pullDetailUnknown.text, "cross-tenant pull-request detail 404 matches unknown id");
+    const pullMergeUnbound = await call(h, "POST", "/api/sessions/sess-a/pull-requests/12/merge", { headers: json, body: {} });
+    assert.equal(pullMergeUnbound.status, 409);
+    assert.deepEqual(pullMergeUnbound.body, { error: "session has no bound repository" });
 
     // Events: fixture lists exactly the seeded events, matched per index
     // because payload key sets legitimately vary by event type.

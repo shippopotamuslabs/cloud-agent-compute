@@ -899,7 +899,11 @@ Done once for the daemon; every repository after the first reuses it.
    owns the repositories: Settings → Developer settings → GitHub Apps
    → New GitHub App. Repository permissions: **Contents: Read and
    write**, **Pull requests: Read and write**, **Metadata: Read-only**
-   (mandatory). The webhook can stay disabled; CAC never receives one.
+   (mandatory). **Checks: Read-only** and **Commit statuses:
+   Read-only** let the session pull-request viewer fill per-check
+   status; without those two grants the viewer still opens and
+   reports checks as unavailable. The webhook can stay disabled; CAC
+   never receives one.
    Under "Where can this GitHub App be installed?", restrict it to the
    owning account. Note the **App ID** from the app's settings page.
 2. **Generate the private key.** On the same settings page, generate a
