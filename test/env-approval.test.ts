@@ -297,8 +297,8 @@ test("startSetupSession validates provider before writing any environment row an
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ name: "mock-sprite", backend: "sprites_2" }));
     } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
-      res.setHeader("Content-Type", "application/octet-stream");
-      res.end(Buffer.from([0x03, 0]));
+      res.setHeader("Content-Type", "application/x-ndjson");
+      res.end(JSON.stringify({ type: "exec", exit_status: 0 }) + "\n");
     } else if (req.method === "DELETE") {
       res.statusCode = 204;
       res.end();

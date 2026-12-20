@@ -1,25 +1,27 @@
 // Sprites provider tests: (1) the activation gate — without credentials the
 // provider reports unavailable and makes no network calls; (2) against a
-// local mock HTTP server, the provider issues the LIVE-VERIFIED API calls
-// (POST create with a JSON name body, exec with repeated `cmd` query params
-// and framed octet-stream responses, DELETE expecting 204, GET list) with
-// the bearer token; (3) the exec frame parser separates stdout/stderr and
-// surfaces nonzero exit codes. Shapes verified live on 2026-12-05 — see
-// ~/workspace/custom-connectors/custom.sprites/CONNECTOR.md. The live Fly
-// API is never touched here.
+// local mock HTTP server, the provider issues the API calls (POST create
+// with a JSON name body, exec with a JSON argv/timeout body and NDJSON
+// event responses, DELETE expecting 204, GET list) with the bearer token;
+// (3) the exec event fold separates stdout/stderr and surfaces nonzero
+// exit codes. Create/list/delete shapes verified live on 2026-12-05 — see
+// ~/workspace/custom-connectors/custom.sprites/CONNECTOR.md; the exec
+// shape is the Sprites 2 OpenAPI's (ENC-1126). The live Fly API is never
+// touched here.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
-import { applyExecFileDelivery, framedExec as framed, startMockSpritesServer } from "./helpers/mock-sprites.js";
+import { applyExecFileDelivery, execShellFromBody, execTimeoutFromBody, ndjsonExec, startMockSpritesServer } from "./helpers/mock-sprites.js";
 import {
   SpritesProvider,
   SpritesGenerationError,
+  execApiTimeoutMs,
   isSpritesGenerationError,
   legacyTenantSegment,
   parseCheckpointSpriteName,
   parseSessionSpriteName,
-  parseSpritesExecFrames,
+  parseSpritesExecEvents,
   spriteNameFor,
   tenantNameSegment,
 } from "../src/providers/sprites.js";
@@ -41,30 +43,79 @@ test("sprites provider is unavailable without credentials", () => {
   }
 });
 
-test("sprites exec frame parser separates stdout/stderr and reads the exit code", () => {
-  const out = parseSpritesExecFrames(framed({ stdout: "hello out\n", stderr: "oops err\n" }, 7));
+test("sprites exec event fold separates stdout/stderr and reads the exit status", () => {
+  const out = parseSpritesExecEvents(ndjsonExec({ stdout: "hello out\n", stderr: "oops err\n" }, 7));
   assert.equal(out.stdout, "hello out\n");
   assert.equal(out.stderr, "oops err\n");
   assert.equal(out.exit_code, 7);
 
-  const ok = parseSpritesExecFrames(framed({ stdout: "fine\n" }, 0));
+  const ok = parseSpritesExecEvents(ndjsonExec({ stdout: "fine\n" }, 0));
   assert.equal(ok.stdout, "fine\n");
   assert.equal(ok.stderr, "");
   assert.equal(ok.exit_code, 0);
 
-  // Multiple stdout chunks concatenate in order.
-  const multi = parseSpritesExecFrames(
-    Buffer.concat([Buffer.from([0x01]), Buffer.from("a"), Buffer.from([0x01]), Buffer.from("b"), Buffer.from([0x03, 0])]),
+  // Multiple stdout events concatenate in order; text-encoded events
+  // (no encoding field) fold as UTF-8.
+  const multi = parseSpritesExecEvents(
+    [
+      JSON.stringify({ type: "stdout", data: "a" }),
+      JSON.stringify({ type: "stdout", data: "b" }),
+      JSON.stringify({ type: "exec", exit_status: 0 }),
+    ].join("\n") + "\n",
   );
   assert.equal(multi.stdout, "ab");
   assert.equal(multi.exit_code, 0);
+
+  // Output bytes that are not valid UTF-8 survive through base64
+  // events, decoded per event.
+  const raw = parseSpritesExecEvents(
+    [
+      JSON.stringify({ type: "stdout", data: Buffer.from([0xff, 0xfe]).toString("base64"), encoding: "base64" }),
+      JSON.stringify({ type: "exec", exit_status: 0 }),
+    ].join("\n") + "\n",
+  );
+  assert.equal(raw.stdout, Buffer.from([0xff, 0xfe]).toString("utf8"));
+
+  // With no output events streamed, the final event's own copies are
+  // the output (they are the only ones a non-streaming reply carries).
+  const finalOnly = parseSpritesExecEvents(
+    JSON.stringify({ type: "exec", exit_status: 2, stdout: "from final\n", stderr: "err final\n" }) + "\n",
+  );
+  assert.equal(finalOnly.stdout, "from final\n");
+  assert.equal(finalOnly.stderr, "err final\n");
+  assert.equal(finalOnly.exit_code, 2);
 });
 
-test("sprites exec frame parser treats a missing exit frame as failure", () => {
-  const out = parseSpritesExecFrames(Buffer.concat([Buffer.from([0x01]), Buffer.from("partial")]));
+test("sprites exec event fold treats a missing final event as failure", () => {
+  const out = parseSpritesExecEvents(JSON.stringify({ type: "stdout", data: "partial" }) + "\n");
   assert.equal(out.stdout, "partial");
   assert.equal(out.exit_code, 1);
-  assert.match(out.stderr, /without an exit frame/);
+  assert.match(out.stderr, /without a final exec event/);
+});
+
+void test("sprites exec event fold surfaces an API kill (exec_timeout) as exit 1 with the error on stderr", () => {
+  // The Sprites 2 cap kill: the stream ends with an error event
+  // instead of the final exec event (ENC-1126).
+  const out = parseSpritesExecEvents(
+    [
+      JSON.stringify({ type: "exec_status", status: "running" }),
+      JSON.stringify({ type: "stdout", data: "working\n" }),
+      JSON.stringify({ type: "error", error: { code: "exec_timeout", message: "command killed after 30000ms" } }),
+    ].join("\n") + "\n",
+  );
+  assert.equal(out.stdout, "working\n");
+  assert.equal(out.exit_code, 1);
+  assert.match(out.stderr, /exec_timeout/);
+});
+
+void test("sprites exec timeout clamp keeps values in the API range and caps at 600000", () => {
+  assert.equal(execApiTimeoutMs(30_000), 30_000);
+  assert.equal(execApiTimeoutMs(45_500), 45_500);
+  assert.equal(execApiTimeoutMs(605_000), 600_000);
+  assert.equal(execApiTimeoutMs(10 * 60_000 + 5_000), 600_000);
+  assert.equal(execApiTimeoutMs(0), 1);
+  assert.equal(execApiTimeoutMs(Number.POSITIVE_INFINITY), 600_000);
+  assert.equal(execApiTimeoutMs(Number.NaN), 600_000);
 });
 
 test("sprites provider speaks the live-verified API shape (mock server)", { timeout: 30_000 }, async () => {
@@ -93,15 +144,14 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ sprites: [{ id: "spr_test", name: "cac-sean-x" }], org: { name: "test-org" } }));
       } else if (req.method === "POST" && url.pathname.endsWith("/exec")) {
-        const argv = url.searchParams.getAll("cmd");
-        const shell = argv[2] ?? "";
-        res.setHeader("Content-Type", "application/octet-stream");
+        const shell = execShellFromBody(body);
+        res.setHeader("Content-Type", "application/x-ndjson");
         if (shell.includes("echo hello")) {
-          res.end(framed({ stdout: "hello from sprite\n" }, 0));
+          res.end(ndjsonExec({ stdout: "hello from sprite\n" }, 0));
         } else if (shell.includes("exit 3")) {
-          res.end(framed({ stderr: "boom\n" }, 3));
+          res.end(ndjsonExec({ stderr: "boom\n" }, 3));
         } else {
-          res.end(framed({}, 0));
+          res.end(ndjsonExec({}, 0));
         }
       } else if (req.method === "DELETE" && url.pathname.startsWith("/v1/sprites/")) {
         res.statusCode = 204;
@@ -139,6 +189,11 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
     assert.equal(failing.exit_code, 3);
     assert.equal(failing.stderr, "boom\n");
 
+    // A caller-sized timeout rides along (ENC-1126): 605s is the
+    // attached bootstrap's ask (600s budget + 5s slack).
+    const longRun = await session.channel.run("echo hello", { timeout_ms: 605_000 });
+    assert.equal(longRun.exit_code, 0);
+
     const list = await p.listSprites();
     assert.equal(list.sprites.length, 1);
     assert.equal(list.sprites[0].name, "cac-sean-x");
@@ -164,20 +219,26 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
       "provider must not use the PUT create shape (404 live) or the fs/write API (ENC-1125)",
     );
 
-    // Exec: POST .../exec with repeated cmd query params (bash -c <shell>)
-    // and NO JSON command body.
+    // Exec: POST .../exec with the Sprites 2 JSON body — argv
+    // (bash -c <shell>), the caller's timeout as timeout_ms, and
+    // base64 output encoding (ENC-1126).
     const exec = seen.find((r) => {
       if (r.method !== "POST") return false;
       const u = new URL(r.url, "http://x");
-      return u.pathname.endsWith("/exec") && (u.searchParams.getAll("cmd")[2] ?? "").includes("echo hello");
+      return u.pathname.endsWith("/exec") && execShellFromBody(r.body).includes("echo hello");
     });
     assert.ok(exec, "exec called with the user command");
-    const execUrl = new URL(exec.url, "http://x");
-    const argv = execUrl.searchParams.getAll("cmd");
-    assert.equal(argv[0], "bash");
-    assert.equal(argv[1], "-c");
-    assert.match(argv[2], /echo hello/);
-    assert.equal(exec.body, "", "exec sends no JSON command body");
+    const execBody = JSON.parse(exec.body) as { argv: string[]; timeout_ms: number; output_encoding: string };
+    assert.equal(execBody.argv[0], "bash");
+    assert.equal(execBody.argv[1], "-c");
+    assert.match(execBody.argv[2], /echo hello/);
+    assert.equal(execBody.timeout_ms, 30_000, "a run with no caller timeout forwards the provider default");
+    assert.equal(execBody.output_encoding, "base64");
+
+    // The 605s run's body carries the API maximum, not the raw ask:
+    // the API refuses timeout_ms above 600000 (ENC-1126).
+    const longExec = seen.find((r) => r.method === "POST" && execTimeoutFromBody(r.body) === 600_000);
+    assert.ok(longExec, "the long run's timeout_ms is clamped to the API maximum");
 
     // Write (ENC-1125): the bootstrap file is delivered through the
     // exec channel as base64 chunks, never the fs/write API (whose
@@ -186,7 +247,7 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
     const delivered = new Map<string, string>();
     const execShells = seen
       .filter((r) => r.method === "POST" && new URL(r.url, "http://x").pathname.endsWith("/exec"))
-      .map((r) => new URL(r.url, "http://x").searchParams.getAll("cmd")[2] ?? "");
+      .map((r) => execShellFromBody(r.body));
     for (const shell of execShells) applyExecFileDelivery(delivered, shell);
     assert.equal(delivered.get("/tmp/.cac-bootstrap-test.sh"), "#!/bin/bash\necho hi\n");
     assert.ok(
@@ -207,6 +268,63 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
     }
   } finally {
     server.close();
+  }
+});
+
+// ENC-1126: the Sprites 2 server cap, simulated. The mock plays the
+// API's documented behavior back: a command that needs 120s of server
+// time is killed with an exec_timeout error event whenever the
+// request's timeout_ms falls short of the need, and completes when
+// the forwarded timeout covers it. This is the live publish failure
+// (bootstrap killed at the 30s default) reproduced against the mock.
+void test("sprites exec survives the server cap when the caller sizes its timeout (ENC-1126)", { timeout: 30_000 }, async () => {
+  const NEED_MS = 120_000;
+  const mock = await startMockSpritesServer({
+    extra: ({ req, res, body, parts }) => {
+      if (req.method === "POST" && parts[3] === "exec") {
+        res.setHeader("Content-Type", "application/x-ndjson");
+        if (execShellFromBody(body).includes("long-install")) {
+          const granted = execTimeoutFromBody(body) ?? 30_000;
+          if (granted < NEED_MS) {
+            res.end(ndjson([
+              { type: "exec_status", status: "running" },
+              { type: "error", error: { code: "exec_timeout", message: `command killed after ${granted}ms` } },
+            ]));
+          } else {
+            res.end(ndjsonExec({ stdout: "installed\n" }, 0));
+          }
+        } else {
+          res.end(ndjsonExec({}, 0));
+        }
+        return true;
+      }
+      return false;
+    },
+  });
+  try {
+    const session = await mock.provider.createSession({
+      tenant_id: "sean",
+      session_id: "12345678-abcd-4abc-8abc-0123456789ab",
+      environment: "default",
+      project: "mock",
+    });
+    // No caller timeout: the provider default (30s) is forwarded, the
+    // mock cap kills the command, and the failure names the cap.
+    const capped = await session.channel.run("long-install");
+    assert.equal(capped.exit_code, 1);
+    assert.match(capped.stderr, /exec_timeout/);
+
+    // The bootstrap's ask (605s) forwards clamped to the API maximum
+    // and the same command completes.
+    const sized = await session.channel.run("long-install", { timeout_ms: 605_000 });
+    assert.equal(sized.exit_code, 0);
+    assert.equal(sized.stdout, "installed\n");
+    assert.ok(
+      mock.seen.some((r) => r.method === "POST" && r.url.endsWith("/exec") && execTimeoutFromBody(r.body) === 600_000),
+      "the sized run's request carried timeout_ms 600000",
+    );
+  } finally {
+    await mock.close();
   }
 });
 
@@ -803,9 +921,9 @@ async function startCheckpointMock(opts: { execExit?: number; createBackend?: st
         return true;
       }
       if (req.method === "POST" && parts[3] === "exec") {
-        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Type", "application/x-ndjson");
         const exit = opts.execExit ?? 0;
-        res.end(exit === 0 ? framed({}, 0) : framed({ stderr: "mkdir failed\\n" }, exit));
+        res.end(exit === 0 ? ndjsonExec({}, 0) : ndjsonExec({ stderr: "mkdir failed\\n" }, exit));
         return true;
       }
       return false;
@@ -852,7 +970,7 @@ void test("checkpoint create/list/delete and fork happy path (mock server)", { t
     const forkExec = seen.find((r) => {
       if (r.method !== "POST") return false;
       const u = new URL(r.url, "http://x");
-      return u.pathname === `/v1/sprites/${expectedName}/exec` && (u.searchParams.getAll("cmd")[2] ?? "").includes("mkdir -p");
+      return u.pathname === `/v1/sprites/${expectedName}/exec` && execShellFromBody(r.body).includes("mkdir -p");
     });
     assert.ok(forkExec, "forked session workdir mkdir called");
 

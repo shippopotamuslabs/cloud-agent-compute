@@ -80,13 +80,45 @@ export function applyExecFileDelivery(files: Map<string, string>, shell: string)
   return true;
 }
 
-/** Build a framed exec response body: marker-prefixed chunks + exit frame. */
-export function framedExec(chunks: { stdout?: string; stderr?: string }, exitCode: number): Buffer {
-  const parts: Buffer[] = [];
-  if (chunks.stdout) parts.push(Buffer.from([0x01]), Buffer.from(chunks.stdout, "utf8"));
-  if (chunks.stderr) parts.push(Buffer.from([0x02]), Buffer.from(chunks.stderr, "utf8"));
-  parts.push(Buffer.from([0x03, exitCode]));
-  return Buffer.concat(parts);
+/**
+ * Build a Sprites 2 exec response body (NDJSON events): an
+ * exec_status event, one base64 output event per chunk, and the
+ * final exec event carrying the exit status (ENC-1126).
+ */
+export function ndjsonExec(chunks: { stdout?: string; stderr?: string }, exitCode: number): string {
+  const lines: string[] = [JSON.stringify({ type: "exec_status", status: "running" })];
+  if (chunks.stdout) {
+    lines.push(JSON.stringify({ type: "stdout", data: Buffer.from(chunks.stdout, "utf8").toString("base64"), encoding: "base64" }));
+  }
+  if (chunks.stderr) {
+    lines.push(JSON.stringify({ type: "stderr", data: Buffer.from(chunks.stderr, "utf8").toString("base64"), encoding: "base64" }));
+  }
+  lines.push(JSON.stringify({ type: "exec", exit_status: exitCode }));
+  return lines.join("\n") + "\n";
+}
+
+/**
+ * The shell an exec request body carries: argv[2] of the Sprites 2
+ * JSON body (["bash", "-c", shell]). Empty when the body does not
+ * parse or carries no shell.
+ */
+export function execShellFromBody(body: string): string {
+  try {
+    const parsed = JSON.parse(body) as { argv?: unknown };
+    return Array.isArray(parsed.argv) && typeof parsed.argv[2] === "string" ? parsed.argv[2] : "";
+  } catch {
+    return "";
+  }
+}
+
+/** The `timeout_ms` an exec request body carries, or null when absent/unparseable. */
+export function execTimeoutFromBody(body: string): number | null {
+  try {
+    const parsed = JSON.parse(body) as { timeout_ms?: unknown };
+    return typeof parsed.timeout_ms === "number" ? parsed.timeout_ms : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function startMockSpritesServer(opts: MockSpritesOptions = {}): Promise<MockSpritesServer> {

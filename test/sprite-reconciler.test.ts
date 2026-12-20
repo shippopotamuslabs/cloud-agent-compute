@@ -13,9 +13,10 @@ import { join } from "node:path";
 import { Daemon, type DeadSessionSettlement } from "../src/daemon.js";
 import { ownerBreakglassPrincipal } from "../src/principal.js";
 import { spriteNameFor } from "../src/providers/sprites.js";
+import { ndjsonExec } from "./helpers/mock-sprites.js";
 
-function framedExit0(): Buffer {
-  return Buffer.from([0x03, 0]);
+function execExit0(): string {
+  return ndjsonExec({}, 0);
 }
 
 interface MockSprites {
@@ -66,8 +67,8 @@ async function startMockSprites(): Promise<MockSprites> {
           }),
         );
       } else if (req.method === "POST" && url.pathname.endsWith("/exec")) {
-        res.setHeader("Content-Type", "application/octet-stream");
-        res.end(framedExit0());
+        res.setHeader("Content-Type", "application/x-ndjson");
+        res.end(execExit0());
       } else if (req.method === "DELETE" && url.pathname.startsWith("/v1/sprites/")) {
         const name = decodeURIComponent(url.pathname.slice("/v1/sprites/".length));
         mock.deletes.push(name);

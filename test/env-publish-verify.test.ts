@@ -13,7 +13,7 @@ import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { sha256Hex } from "../src/store.js";
 import { parseCheckpointSpriteName } from "../src/providers/sprites.js";
-import { applyExecFileDelivery } from "./helpers/mock-sprites.js";
+import { applyExecFileDelivery, execShellFromBody, ndjsonExec } from "./helpers/mock-sprites.js";
 
 const TOKEN = "pub-verify-token";
 
@@ -23,13 +23,7 @@ function parseTool(result: any): any {
   return JSON.parse(text);
 }
 
-function framed(chunks: { stdout?: string; stderr?: string }, exitCode: number): Buffer {
-  const parts: Buffer[] = [];
-  if (chunks.stdout) parts.push(Buffer.from([0x01]), Buffer.from(chunks.stdout, "utf8"));
-  if (chunks.stderr) parts.push(Buffer.from([0x02]), Buffer.from(chunks.stderr, "utf8"));
-  parts.push(Buffer.from([0x03, exitCode]));
-  return Buffer.concat(parts);
-}
+
 
 // The one polling policy for this file: check, then sleep 25ms, until the
 // deadline. Returns whether the condition held in time; callers keep
@@ -240,24 +234,24 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
         }
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
         const name = decodeURIComponent(u.pathname.split("/")[3]);
-        const shell = u.searchParams.getAll("cmd")[2] ?? "";
+        const shell = execShellFromBody(body);
         const sprite = liveSprites.get(name);
-        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Type", "application/x-ndjson");
         if (sprite && applyExecFileDelivery(sprite.files, shell)) {
-          res.end(framed({}, 0));
+          res.end(ndjsonExec({}, 0));
         } else if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) {
-          res.end(framed({}, failSpriteVerify ? 22 : 0));
+          res.end(ndjsonExec({}, failSpriteVerify ? 22 : 0));
         } else if (shell.includes("setsid bash -c")) {
-          res.end(framed({ stdout: "4321\n" }, 0));
+          res.end(ndjsonExec({ stdout: "4321\n" }, 0));
         } else if (shell.includes('echo "EXIT')) {
-          res.end(framed({ stdout: `EXIT ${failSpriteVerify ? 22 : 0}\n` }, 0));
+          res.end(ndjsonExec({ stdout: `EXIT ${failSpriteVerify ? 22 : 0}\n` }, 0));
         } else if (shell.includes("tail -c")) {
-          res.end(framed({ stdout: failSpriteVerify ? "mock sprite stderr failure\n" : "" }, 0));
+          res.end(ndjsonExec({ stdout: failSpriteVerify ? "mock sprite stderr failure\n" : "" }, 0));
         } else if (shell.includes("rm -rf --")) {
           if (sprite) sprite.cleaned = true;
-          res.end(framed({}, 0));
+          res.end(ndjsonExec({}, 0));
         } else {
-          res.end(framed({}, 0));
+          res.end(ndjsonExec({}, 0));
         }
       } else if (req.method === "DELETE" && u.pathname.startsWith("/v1/sprites/")) {
         const name = decodeURIComponent(u.pathname.split("/")[3]);

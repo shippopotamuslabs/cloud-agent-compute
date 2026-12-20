@@ -19,6 +19,7 @@ import { LocalProvider } from "../src/providers/local.js";
 import { SpritesProvider } from "../src/providers/sprites.js";
 import { FlyMachinesProvider } from "../src/providers/fly-machines.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
+import { execShellFromBody, execTimeoutFromBody, ndjsonExec } from "./helpers/mock-sprites.js";
 import type { ExecChannel } from "../src/channel.js";
 import type { ExecResult } from "../src/types.js";
 
@@ -34,13 +35,7 @@ function parseTool(result: any): any {
   }
 }
 
-function framed(chunks: { stdout?: string; stderr?: string }, exitCode: number): Buffer {
-  const parts: Buffer[] = [];
-  if (chunks.stdout) parts.push(Buffer.from([0x01]), Buffer.from(chunks.stdout, "utf8"));
-  if (chunks.stderr) parts.push(Buffer.from([0x02]), Buffer.from(chunks.stderr, "utf8"));
-  parts.push(Buffer.from([0x03, exitCode]));
-  return Buffer.concat(parts);
-}
+
 
 async function waitUntil(fn: () => Promise<boolean> | boolean, timeoutMs = 15_000, msg = "condition"): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -82,7 +77,7 @@ test("provider strategies and CAC_ENV_BOOTSTRAP_TIMEOUT_MS configuration", () =>
 
 test("sprites bootstrap runs through single attached exec (no setsid, no exit polling) for both publish and session replay, and enforces timeout/abort", { timeout: 60_000 }, async () => {
   const liveSprites = new Set<string>();
-  const execCalls: { sprite: string; shell: string; aborted: boolean; finished: boolean }[] = [];
+  const execCalls: { sprite: string; shell: string; timeoutMs: number | null; aborted: boolean; finished: boolean }[] = [];
   let mode: "hold-release" | "stall-timeout" | "stall-abort" = "hold-release";
   let releaseAttached: (() => void) | null = null;
   let attachedStartedCount = 0;
@@ -103,10 +98,10 @@ test("sprites bootstrap runs through single attached exec (no setsid, no exit po
         res.end(JSON.stringify({ sprites: [...liveSprites].map((name) => ({ name })), org: null }));
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
         const sprite = decodeURIComponent(u.pathname.split("/")[3]);
-        const shell = u.searchParams.getAll("cmd")[2] ?? "";
-        const rec = { sprite, shell, aborted: false, finished: false };
+        const shell = execShellFromBody(body);
+        const rec = { sprite, shell, timeoutMs: execTimeoutFromBody(body), aborted: false, finished: false };
         execCalls.push(rec);
-        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Type", "application/x-ndjson");
 
         if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) {
           attachedStartedCount += 1;
@@ -116,24 +111,25 @@ test("sprites bootstrap runs through single attached exec (no setsid, no exit po
               if (released || res.writableEnded) return;
               released = true;
               rec.finished = true;
-              res.end(framed({ stdout: ".\n" }, 0));
+              res.end(ndjsonExec({ stdout: ".\n" }, 0));
             };
             releaseAttached = finish;
             req.on("close", () => {
               if (!released) rec.aborted = true;
             });
           } else {
-            // Stall until client aborts due to timeout or session.stop
-            res.write(Buffer.from([0x01, 0x2e, 0x0a]));
+            // Stall until client aborts due to timeout or session.stop:
+            // the stream opens with its status event and never finishes.
+            res.write(JSON.stringify({ type: "exec_status", status: "running" }) + "\n");
             req.on("close", () => {
               if (!res.writableEnded) rec.aborted = true;
             });
           }
         } else if (shell.includes("tail -c")) {
-          res.end(framed({ stdout: mode === "stall-timeout" ? "apt-get stalled on mirror\n" : "" }, 0));
+          res.end(ndjsonExec({ stdout: mode === "stall-timeout" ? "apt-get stalled on mirror\n" : "" }, 0));
         } else {
           rec.finished = true;
-          res.end(framed({}, 0));
+          res.end(ndjsonExec({}, 0));
         }
       } else if (req.method === "DELETE" && u.pathname.startsWith("/v1/sprites/")) {
         const name = decodeURIComponent(u.pathname.split("/")[3]);
@@ -198,6 +194,13 @@ test("sprites bootstrap runs through single attached exec (no setsid, no exit po
       1,
       "exactly one attached exec runs the bootstrap script",
     );
+    // ENC-1126: the attached exec's request carries the bootstrap's
+    // own window to the API (this daemon's 400ms budget + the runner's
+    // 5s slack), not the API's 30s default — without the forward, the
+    // Sprites 2 server cap kills any run that crosses 30s. The clamp
+    // of an over-maximum ask to 600000 is covered in sprites.test.ts.
+    const attachedCall = verifyCalls.find((c) => c.shell.includes("bash -euo pipefail"));
+    assert.equal(attachedCall?.timeoutMs, 5_400, "attached bootstrap exec forwards its timeout to the API");
     assert.equal(verifyCalls.some((c) => c.shell.includes("setsid")), false, "no setsid detached runner on Sprites");
     assert.equal(verifyCalls.some((c) => c.shell.includes('echo "EXIT')), false, "no EXIT polling on Sprites");
     assert.ok(verifyCalls.some((c) => c.shell.includes("env -i") && c.shell.includes("DEBIAN_FRONTEND=noninteractive")));
