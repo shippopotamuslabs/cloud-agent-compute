@@ -9,7 +9,10 @@ name: CI
 #     deploying, so production stays gated even if this workflow is
 #     bypassed; the overlap is one extra suite run per merge.
 # There are no per-path legs: the whole suite runs in about a minute,
-# so path filtering would save less than it risks.
+# so path filtering would save less than it risks. Setup and verify
+# steps are single-sourced in .github/actions/ (local composites;
+# jobs keep their own checkout step, which must run before a local
+# action can be read from the workspace).
 
 on:
   pull_request:
@@ -37,14 +40,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: "22"
-          cache: npm
+      - uses: ./.github/actions/setup-node
 
-      - name: Install dependencies, build, and test
-        run: |
-          npm ci
-          npm run build
-          npm test
+      - uses: ./.github/actions/verify

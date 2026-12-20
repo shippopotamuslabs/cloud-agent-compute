@@ -11,15 +11,21 @@ on:
     types: [opened, edited, synchronize, reopened]
 
 permissions:
+  contents: read
   pull-requests: read
 
 jobs:
   pr-title:
     name: pr-title
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
+      # The pattern file is enforcement logic: read it from the base
+      # sha, never the PR head, so a PR cannot loosen the rule it is
+      # judged by. Legitimate prefix changes take effect after merge.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
       - name: Check PR title format
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
