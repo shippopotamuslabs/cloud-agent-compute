@@ -80,8 +80,7 @@ import {
   type SessionWorkingDiff,
 } from "./working-diff.js";
 import {
-  GITHUB_PR_FALLBACK_PERMISSIONS,
-  GITHUB_PR_PERMISSIONS,
+  GITHUB_PR_READ_PERMISSIONS,
   SessionPullRequestError,
   listPullRequestsForHead,
   type SessionPullRequestList,
@@ -3084,26 +3083,56 @@ export class Daemon {
    * token itself never enters logs or events.
    */
   private async mintRepoTokenForTenant(tenantId: string, repository: string): Promise<string> {
+    return this.mintTenantRepoToken(tenantId, repository, undefined, {
+      onUnavailable: (err) =>
+        new RepoBindingValidationError(
+          err.kind === "unconfigured"
+            ? "github app minting is not configured on the daemon"
+            : "Connect GitHub on the Account page before binding a repository to an environment",
+        ),
+      onMintFailed: (err) => {
+        if (err instanceof RepoBindingValidationError || err instanceof VaultValidationError) return err;
+        return new RepoBindingValidationError(
+          `repository ${repository} is not accessible with the connected GitHub App installation`,
+        );
+      },
+    });
+  }
+
+  /**
+   * Shared tenant mint: resolve the installation minter, mint a
+   * repo-scoped token, and map failures through the caller's
+   * factories. Optional fallback permissions retry only on HTTP 422.
+   */
+  private async mintTenantRepoToken(
+    tenantId: string,
+    repository: string,
+    permissions: Record<string, string> | undefined,
+    map: {
+      onUnavailable: (err: GitHubMintingUnavailableError) => Error;
+      onMintFailed: (err: unknown) => Error;
+      fallbackPermissions?: Record<string, string>;
+    },
+  ): Promise<string> {
     let minter: GitHubAppMinter;
     try {
       minter = this.installationMinterFor(tenantId);
     } catch (err) {
-      if (err instanceof GitHubMintingUnavailableError) {
-        throw new RepoBindingValidationError(
-          err.kind === "unconfigured"
-            ? "github app minting is not configured on the daemon"
-            : "Connect GitHub on the Account page before binding a repository to an environment",
-        );
-      }
+      if (err instanceof GitHubMintingUnavailableError) throw map.onUnavailable(err);
       throw err;
     }
     try {
-      return (await minter.mintRepoToken(repository)).token;
+      return (await minter.mintRepoToken(repository, permissions)).token;
     } catch (err) {
-      if (err instanceof RepoBindingValidationError || err instanceof VaultValidationError) throw err;
-      throw new RepoBindingValidationError(
-        `repository ${repository} is not accessible with the connected GitHub App installation`,
-      );
+      const msg = err instanceof Error ? err.message : "";
+      if (map.fallbackPermissions && msg.includes("HTTP 422")) {
+        try {
+          return (await minter.mintRepoToken(repository, map.fallbackPermissions)).token;
+        } catch (fallbackErr) {
+          throw map.onMintFailed(fallbackErr);
+        }
+      }
+      throw map.onMintFailed(err);
     }
   }
 
@@ -3151,8 +3180,6 @@ export class Daemon {
     try {
       const base = await captureBaselineHead(channel);
       if (base) this.store.setSessionDiffBase(tenantId, sessionId, base);
-      const branch = await captureHeadBranch(channel);
-      if (branch) this.store.setSessionHeadBranch(tenantId, sessionId, branch);
     } catch (err) {
       const msg = redactSecrets(err instanceof Error ? err.message : String(err));
       process.stderr.write(`[cac] diff baseline capture failed (session ${sessionId}): ${msg}\n`);
@@ -3184,6 +3211,10 @@ export class Daemon {
   private async captureSessionDiffNowInner(tenantId: string, sessionId: string, channel: ExecChannel): Promise<void> {
     try {
       const reg = this.store.getSessionRecord(tenantId, sessionId);
+      if (reg?.diff_base) {
+        const branch = await captureHeadBranch(channel).catch(() => null);
+        if (branch) this.store.setSessionHeadBranch(tenantId, sessionId, branch);
+      }
       if (!reg || reg.kind !== "run" || !reg.diff_base) return;
       if (this.store.hasEventType(tenantId, sessionId, "session.diff_captured")) return;
       const captured = await captureGitDiff(channel, reg.diff_base);
@@ -3769,7 +3800,7 @@ export class Daemon {
     };
   }
 
-  githubPrClientOpts(): { apiUrl?: string; fetchFn?: typeof fetch } {
+  private githubPrClientOpts(): { apiUrl?: string; fetchFn?: typeof fetch } {
     return { apiUrl: this.githubOpts.apiUrl, fetchFn: this.githubOpts.fetchFn };
   }
 
@@ -3778,7 +3809,7 @@ export class Daemon {
    * one session. Cross-tenant and unknown ids share the unknown
    * session error. The token never leaves this daemon.
    */
-  async sessionPullRequestContext(
+  private async sessionPullRequestContext(
     sessionId: string,
     principal: Principal,
   ): Promise<{ tenantId: string; repo: string; headBranch: string; token: string }> {
@@ -3808,37 +3839,30 @@ export class Daemon {
   }
 
   /**
-   * Mint a repo-scoped token for pull-request reads and merges.
-   * Tries checks/statuses read on top of pull-requests write, then
-   * falls back to the App's original permission set when GitHub
-   * rejects the extra grants. Repo lookup inside minting is the
-   * installation-membership check.
+   * Mint a read-only, repo-scoped token for pull-request listing.
+   * Repo lookup inside minting is the installation-membership check.
+   * Failures log the status-only mint reason; 404 maps to
+   * repository-inaccessible, other statuses to github_failed.
    */
   private async mintPullRequestTokenForTenant(tenantId: string, repository: string): Promise<string> {
-    let minter: GitHubAppMinter;
-    try {
-      minter = this.installationMinterFor(tenantId);
-    } catch (err) {
-      if (err instanceof GitHubMintingUnavailableError) {
-        throw new SessionPullRequestError(
+    return this.mintTenantRepoToken(tenantId, repository, GITHUB_PR_READ_PERMISSIONS, {
+      onUnavailable: (err) =>
+        new SessionPullRequestError(
           err.kind === "unconfigured" ? "minting_unconfigured" : "no_installation",
           err.message,
-        );
-      }
-      throw err;
-    }
-    try {
-      return (await minter.mintRepoToken(repository, GITHUB_PR_PERMISSIONS)).token;
-    } catch {
-      try {
-        return (await minter.mintRepoToken(repository, GITHUB_PR_FALLBACK_PERMISSIONS)).token;
-      } catch {
-        throw new SessionPullRequestError(
-          "github_failed",
-          `repository ${repository} is not accessible with the connected GitHub App installation`,
-        );
-      }
-    }
+        ),
+      onMintFailed: (err) => {
+        const msg = err instanceof Error ? err.message : "github request failed";
+        process.stderr.write(`[cac] github mint failed: ${msg}\n`);
+        if (msg.includes("HTTP 404")) {
+          return new SessionPullRequestError(
+            "github_failed",
+            `repository ${repository} is not accessible with the connected GitHub App installation`,
+          );
+        }
+        return new SessionPullRequestError("github_failed", "github request failed");
+      },
+    });
   }
 
   /**

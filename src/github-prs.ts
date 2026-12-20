@@ -1,32 +1,23 @@
-// GitHub pull-request proxy helpers (ENC-1069). The daemon mints a
+// GitHub pull-request list helpers (ENC-1069). The daemon mints a
 // repository-scoped installation token, calls GitHub, and returns
 // tenant-safe JSON. Tokens, Authorization headers, and GitHub error
 // bodies never leave this module.
 
 import { redactSecrets } from "./script-safety.js";
-import { isRepositorySlug } from "./vault.js";
+import { githubApiHeaders, isRepositorySlug, normalizeGitHubApiUrl, resolveGitHubFetchFn } from "./vault.js";
 
-export const GITHUB_PR_PERMISSIONS: Record<string, string> = {
-  contents: "read",
-  pull_requests: "write",
-  checks: "read",
-  statuses: "read",
-};
-
-export const GITHUB_PR_FALLBACK_PERMISSIONS: Record<string, string> = {
-  contents: "read",
-  pull_requests: "write",
+/** Read-only grants for listing pull requests. Merge uses a separate write mint. */
+export const GITHUB_PR_READ_PERMISSIONS: Record<string, string> = {
+  pull_requests: "read",
 };
 
 export type SessionPullRequestErrorCode =
   | "unknown_session"
-  | "unknown_pull_request"
   | "no_repository"
   | "no_installation"
   | "minting_unconfigured"
   | "no_head_branch"
-  | "github_failed"
-  | "not_mergeable";
+  | "github_failed";
 
 export class SessionPullRequestError extends Error {
   readonly code: SessionPullRequestErrorCode;
@@ -64,26 +55,7 @@ export interface GitHubPrClientOptions {
   fetchFn?: typeof fetch;
 }
 
-interface GitHubJson {
-  status: number;
-  body: unknown;
-}
-
-function apiUrlOf(opts: GitHubPrClientOptions): string {
-  return (opts.apiUrl ?? "https://api.github.com").replace(/\/$/, "");
-}
-
-function fetchOf(opts: GitHubPrClientOptions): typeof fetch {
-  return opts.fetchFn ?? fetch;
-}
-
-function githubHeaders(token: string): Record<string, string> {
-  return {
-    authorization: "Bearer " + token,
-    accept: "application/vnd.github+json",
-    "x-github-api-version": "2022-11-28",
-  };
-}
+const LIST_PAGE_CAP = 10;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -104,15 +76,11 @@ function loginOf(user: unknown): string {
   return asString(rec?.login) ?? "";
 }
 
-export function parsePullRequestNumber(raw: string): number | null {
-  if (!/^[1-9][0-9]{0,8}$/.test(raw)) return null;
-  return Number.parseInt(raw, 10);
-}
-
 export function pullRequestStateOf(pr: Record<string, unknown>): PullRequestState {
   if (pr.merged === true || (typeof pr.merged_at === "string" && pr.merged_at !== "")) return "merged";
+  if (pr.state === "closed") return "closed";
   if (pr.draft === true) return "draft";
-  return pr.state === "closed" ? "closed" : "open";
+  return "open";
 }
 
 export function summarizePullRequest(raw: unknown): SessionPullRequestSummary | null {
@@ -151,21 +119,12 @@ export function pullRequestBelongsToSession(
   return summary.head_ref === headBranch;
 }
 
-async function githubJson(
-  opts: GitHubPrClientOptions,
-  token: string,
-  path: string,
-  init?: { method?: string; body?: unknown },
-): Promise<GitHubJson> {
-  const fetchFn = fetchOf(opts);
-  const headers = githubHeaders(token);
-  if (init?.body !== undefined) headers["content-type"] = "application/json";
+async function githubJson(opts: GitHubPrClientOptions, token: string, path: string): Promise<{ status: number; body: unknown }> {
+  const fetchFn = resolveGitHubFetchFn(opts.fetchFn);
   let res: Response;
   try {
-    res = await fetchFn(`${apiUrlOf(opts)}${path}`, {
-      method: init?.method ?? "GET",
-      headers,
-      body: init?.body === undefined ? undefined : JSON.stringify(init.body),
+    res = await fetchFn(`${normalizeGitHubApiUrl(opts.apiUrl)}${path}`, {
+      headers: githubApiHeaders(token),
     });
   } catch {
     throw new SessionPullRequestError("github_failed", "github request failed");
@@ -193,35 +152,21 @@ export async function listPullRequestsForHead(
   }
   const owner = repo.split("/")[0];
   const head = encodeURIComponent(`${owner}:${headBranch}`);
-  const { status, body } = await githubJson(
-    opts,
-    token,
-    `/repos/${repo}/pulls?state=all&head=${head}&per_page=100`,
-  );
-  if (status !== 200 || !Array.isArray(body)) {
-    throw new SessionPullRequestError("github_failed", "github request failed");
-  }
   const out: SessionPullRequestSummary[] = [];
-  for (const item of body) {
-    const summary = summarizePullRequest(item);
-    if (summary && pullRequestBelongsToSession(summary, repo, headBranch)) out.push(summary);
+  for (let page = 1; page <= LIST_PAGE_CAP; page++) {
+    const { status, body } = await githubJson(
+      opts,
+      token,
+      `/repos/${repo}/pulls?state=all&head=${head}&per_page=100&page=${page}`,
+    );
+    if (status !== 200 || !Array.isArray(body)) {
+      throw new SessionPullRequestError("github_failed", "github request failed");
+    }
+    for (const item of body) {
+      const summary = summarizePullRequest(item);
+      if (summary && pullRequestBelongsToSession(summary, repo, headBranch)) out.push(summary);
+    }
+    if (body.length < 100) break;
   }
   return out;
-}
-
-export async function fetchPullRequestRaw(
-  opts: GitHubPrClientOptions,
-  token: string,
-  repo: string,
-  number: number,
-): Promise<Record<string, unknown>> {
-  const { status, body } = await githubJson(opts, token, `/repos/${repo}/pulls/${number}`);
-  if (status === 404) {
-    throw new SessionPullRequestError("unknown_pull_request", "unknown pull request");
-  }
-  const rec = asRecord(body);
-  if (status !== 200 || !rec) {
-    throw new SessionPullRequestError("github_failed", "github request failed");
-  }
-  return rec;
 }

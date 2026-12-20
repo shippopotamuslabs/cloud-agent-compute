@@ -66,7 +66,7 @@ function sessionSummary(s: SessionState, daemon: Daemon, principal: Principal): 
   };
 }
 
-function decodeSessionId(raw: string): string | null {
+export function decodeSessionId(raw: string): string | null {
   try {
     return decodeURIComponent(raw);
   } catch {

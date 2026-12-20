@@ -9,7 +9,6 @@ import { GITHUB_APP_KEY_SECRET } from "../src/vault.js";
 import {
   SessionPullRequestError,
   listPullRequestsForHead,
-  parsePullRequestNumber,
   summarizePullRequest,
 } from "../src/github-prs.js";
 import { captureHeadBranch, isValidHeadBranch } from "../src/repo-binding.js";
@@ -115,10 +114,8 @@ void test("summarizePullRequest maps draft, merged, and required fields", () => 
   const open = summarizePullRequest(samplePull());
   assert.equal(open?.state, "open");
   assert.equal(summarizePullRequest(samplePull({ draft: true }))?.state, "draft");
+  assert.equal(summarizePullRequest(samplePull({ draft: true, state: "closed" }))?.state, "closed");
   assert.equal(summarizePullRequest(samplePull({ merged: true, merged_at: "2026-12-20T00:00:00Z", state: "closed" }))?.state, "merged");
-  assert.equal(parsePullRequestNumber("12"), 12);
-  assert.equal(parsePullRequestNumber("0"), null);
-  assert.equal(parsePullRequestNumber("12a"), null);
 });
 
 void test("captureHeadBranch reads a named branch and rejects detached HEAD", async () => {
@@ -158,6 +155,18 @@ void test("listPullRequestsForHead keeps only the session head branch", async ()
   assert.equal(pulls[0].number, 12);
 });
 
+void test("listPullRequestsForHead follows GitHub pages past the first 100", async () => {
+  const pulls = Array.from({ length: 101 }, (_, i) => samplePull({ number: i + 1 }));
+  const listed = await listPullRequestsForHead(
+    { apiUrl: "https://github.fake", fetchFn: fakeGitHubPrApi([], { pulls }) },
+    "fake-minted-token",
+    SLUG,
+    HEAD,
+  );
+  assert.equal(listed.length, 101);
+  assert.equal(listed[100].number, 101);
+});
+
 void test("GET session pull-requests: happy path, isolation, missing installation, unbound repo", { timeout: 180_000 }, async () => {
   const calls: RecordedGitHubCall[] = [];
   const state: FakeGitHubPrState = { pulls: [samplePull()] };
@@ -173,9 +182,19 @@ void test("GET session pull-requests: happy path, isolation, missing installatio
     const createdA = await h.daemon.createSession({ environment: "pr-env-a", project: "alpha", principal: principalA });
     const sidA = createdA.session_id;
     await waitFor("session A running", () => h.daemon.getState(sidA, principalA)?.status === "running");
-    await waitFor("session A head branch", () => h.daemon.store.getSessionRecord(TENANT_A, sidA)?.head_branch === HEAD);
+    assert.equal(h.daemon.store.getSessionRecord(TENANT_A, sidA)?.head_branch ?? null, null);
 
     const listed = await getJson(h, `/api/sessions/${sidA}/pull-requests`, h.asA);
+    assert.equal(h.daemon.store.getSessionRecord(TENANT_A, sidA)?.head_branch, HEAD);
+    await h.daemon.stopSession(sidA, principalA);
+    await waitFor("session A stopped", () => {
+      const status = h.daemon.getState(sidA, principalA)?.status;
+      return status === "stopped" || status === "done" || status === "failed";
+    });
+    assert.equal(h.daemon.store.getSessionRecord(TENANT_A, sidA)?.head_branch, HEAD);
+    const listedAfterStop = await getJson(h, `/api/sessions/${sidA}/pull-requests`, h.asA);
+    assert.equal(listedAfterStop.status, 200);
+    assert.equal((listedAfterStop.body as { head_branch: string }).head_branch, HEAD);
     assert.equal(listed.status, 200);
     assert.equal(listed.cacheControl, "no-store");
     const body = listed.body as {
@@ -193,6 +212,17 @@ void test("GET session pull-requests: happy path, isolation, missing installatio
     assert.equal(listed.text.includes("fake-broad-token"), false);
     for (const call of calls) {
       assert.equal((call.authorization ?? "").includes("BEGIN"), false);
+    }
+    const listMints = calls.filter(
+      (call) =>
+        call.url.endsWith("/access_tokens") &&
+        (call.body as { repository_ids?: unknown; permissions?: { pull_requests?: string } } | null)?.repository_ids !==
+          undefined &&
+        (call.body as { permissions?: { pull_requests?: string } }).permissions?.pull_requests === "read",
+    );
+    assert.ok(listMints.length >= 1, "list mints a pull_requests:read token");
+    for (const call of listMints) {
+      assert.deepEqual((call.body as { permissions?: unknown }).permissions, { pull_requests: "read" });
     }
 
     const ignoredTenant = await getJson(h, `/api/sessions/${sidA}/pull-requests?tenantId=${TENANT_B}`, h.asA);

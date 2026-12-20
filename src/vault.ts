@@ -146,15 +146,15 @@ export interface GitHubMintResult {
  * verifier: one place encodes the apiUrl trailing-slash
  * normalization, the fetch default, and the GitHub API header shape.
  */
-function normalizeGitHubApiUrl(apiUrl?: string): string {
+export function normalizeGitHubApiUrl(apiUrl?: string): string {
   return (apiUrl ?? "https://api.github.com").replace(/\/$/, "");
 }
 
-function resolveGitHubFetchFn(fetchFn?: typeof fetch): typeof fetch {
+export function resolveGitHubFetchFn(fetchFn?: typeof fetch): typeof fetch {
   return fetchFn ?? fetch;
 }
 
-function githubApiHeaders(bearerToken: string, opts?: { jsonContentType?: boolean }): Record<string, string> {
+export function githubApiHeaders(bearerToken: string, opts?: { jsonContentType?: boolean }): Record<string, string> {
   const headers: Record<string, string> = {
     authorization: "Bearer " + bearerToken,
     accept: "application/vnd.github+json",

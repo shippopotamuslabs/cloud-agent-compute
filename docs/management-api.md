@@ -351,10 +351,12 @@ empty `files` list.
 200 with the pull requests GitHub reports for the session's bound
 repository and head branch (ENC-1069). The daemon resolves the
 repository from the session environment, refreshes `head_branch`
-from a live workspace when one is reachable, and lists PRs with the
-caller's GitHub App installation token. The token never appears in
-the response. Tenant identity comes from the verified Bearer token
-only; a `tenantId` query parameter is ignored.
+from a live workspace or the settle-time capture, and lists PRs
+with the caller's GitHub App installation token. The token never
+appears in the response. Tenant identity comes from the verified
+Bearer token only; a `tenantId` query parameter is ignored. The
+daemon follows GitHub list pages until a short page, up to 10
+pages of 100.
 
 ```json
 {

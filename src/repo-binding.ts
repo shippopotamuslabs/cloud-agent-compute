@@ -131,16 +131,15 @@ const HEAD_BRANCH_RE = /^(?!\/)(?!.*\.\.)[^\s~^:?*[\\]{1,255}$/;
  * Returns null for a detached HEAD, a missing repo, or a name GitHub
  * would reject as a pull-request head.
  */
+export function isValidHeadBranch(value: string): boolean {
+  return value !== "HEAD" && HEAD_BRANCH_RE.test(value);
+}
+
 export async function captureHeadBranch(channel: ExecChannel): Promise<string | null> {
   const res = await channel.run("git rev-parse --abbrev-ref HEAD", { timeout_ms: SESSION_BASELINE_TIMEOUT_MS });
   if (res.exit_code !== 0) return null;
   const branch = res.stdout.trim();
-  if (branch === "" || branch === "HEAD" || !HEAD_BRANCH_RE.test(branch)) return null;
-  return branch;
-}
-
-export function isValidHeadBranch(value: string): boolean {
-  return value !== "HEAD" && HEAD_BRANCH_RE.test(value);
+  return isValidHeadBranch(branch) ? branch : null;
 }
 
 export interface SessionDiffCapture {

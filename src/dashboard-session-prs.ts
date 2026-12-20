@@ -4,26 +4,17 @@
 // verified principal; a tenantId query parameter is ignored.
 
 import type { DashboardHandlerRequest } from "./dashboard-handler-types.js";
+import { decodeSessionId } from "./dashboard-sessions.js";
 import { SessionPullRequestError, type SessionPullRequestErrorCode } from "./github-prs.js";
-
-function decodeSessionId(raw: string): string | null {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return null;
-  }
-}
 
 export function sessionPullRequestHttpStatus(code: SessionPullRequestErrorCode): number {
   switch (code) {
     case "unknown_session":
-    case "unknown_pull_request":
       return 404;
     case "no_repository":
     case "no_installation":
     case "minting_unconfigured":
     case "no_head_branch":
-    case "not_mergeable":
       return 409;
     case "github_failed":
       return 500;
