@@ -80,13 +80,54 @@ export function applyExecFileDelivery(files: Map<string, string>, shell: string)
   return true;
 }
 
-/** Build a framed exec response body: marker-prefixed chunks + exit frame. */
-export function framedExec(chunks: { stdout?: string; stderr?: string }, exitCode: number): Buffer {
-  const parts: Buffer[] = [];
-  if (chunks.stdout) parts.push(Buffer.from([0x01]), Buffer.from(chunks.stdout, "utf8"));
-  if (chunks.stderr) parts.push(Buffer.from([0x02]), Buffer.from(chunks.stderr, "utf8"));
-  parts.push(Buffer.from([0x03, exitCode]));
-  return Buffer.concat(parts);
+/** Serialize events as an NDJSON body: one JSON value per line. */
+export function ndjson(events: unknown[]): string {
+  return events.map((e) => JSON.stringify(e)).join("\n") + "\n";
+}
+
+/**
+ * Build a Sprites 2 exec response body (NDJSON events): an
+ * exec_status event, one base64 output event per chunk, and the
+ * final exec event carrying the exit status (ENC-1126).
+ */
+export function ndjsonExec(chunks: { stdout?: string; stderr?: string }, exitCode: number): string {
+  const events: unknown[] = [{ type: "exec_status", status: "running" }];
+  if (chunks.stdout) {
+    events.push({ type: "stdout", data: Buffer.from(chunks.stdout, "utf8").toString("base64"), encoding: "base64" });
+  }
+  if (chunks.stderr) {
+    events.push({ type: "stderr", data: Buffer.from(chunks.stderr, "utf8").toString("base64"), encoding: "base64" });
+  }
+  events.push({ type: "exec", exit_status: exitCode });
+  return ndjson(events);
+}
+
+/**
+ * The fields an exec request body carries, from one parse: the shell
+ * (argv[2] of the Sprites 2 JSON body, ["bash", "-c", shell]) and the
+ * `timeout_ms`. Empty shell and null timeout when the body does not
+ * parse or carries neither.
+ */
+export function parseExecBody(body: string): { shell: string; timeoutMs: number | null } {
+  try {
+    const parsed = JSON.parse(body) as { argv?: unknown; timeout_ms?: unknown };
+    return {
+      shell: Array.isArray(parsed.argv) && typeof parsed.argv[2] === "string" ? parsed.argv[2] : "",
+      timeoutMs: typeof parsed.timeout_ms === "number" ? parsed.timeout_ms : null,
+    };
+  } catch {
+    return { shell: "", timeoutMs: null };
+  }
+}
+
+/** The shell an exec request body carries. */
+export function execShellFromBody(body: string): string {
+  return parseExecBody(body).shell;
+}
+
+/** The `timeout_ms` an exec request body carries, or null when absent/unparseable. */
+export function execTimeoutFromBody(body: string): number | null {
+  return parseExecBody(body).timeoutMs;
 }
 
 export async function startMockSpritesServer(opts: MockSpritesOptions = {}): Promise<MockSpritesServer> {
