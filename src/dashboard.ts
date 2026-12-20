@@ -63,6 +63,7 @@ import {
 } from "./daemon.js";
 import type { McpServer } from "./mcp.js";
 import { handleMcpHttpRequest } from "./mcp-http.js";
+import type { Telemetry } from "./telemetry.js";
 import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
 import { verifyPassword } from "./password.js";
 import { VaultAuthError, VaultValidationError } from "./vault.js";
@@ -150,6 +151,7 @@ export interface DashboardOptions {
    * stay off /api/wake, the vault endpoints, and /mcp.
    */
   firebaseVerifier?: FirebaseIdTokenVerifierLike;
+  telemetry?: Telemetry;
   /**
    * Server-side Google sign-in flow (ENC-1045). When set, the two
    * unauthenticated OIDC routes answer: GET /auth/google/start begins
@@ -480,6 +482,12 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           resolveTokenPrincipal: (presented) => daemon.resolveMcpTokenPrincipal(presented),
           verifyTenantAssertion: assertionVerifier,
           breakglassBearerRetired: opts.mcp.breakglassBearerRetired ?? false,
+          ...(opts.telemetry ? { onAuthEvent: (ev: {outcome:"ok"|"refused"; auth:string; reason?:string}) => {
+            const telemetry = opts.telemetry;
+            if (!telemetry) return;
+            telemetry.counter("cac_mcp_requests_total", {outcome: ev.outcome, auth: ev.auth});
+            if (ev.outcome === "refused") telemetry.counter("cac_mcp_auth_refusals_total", {reason: ev.reason ?? "unauthorized"});
+          }} : {}),
         });
         return;
       }

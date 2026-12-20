@@ -16,6 +16,7 @@
 
 import { readFileSync } from "node:fs";
 import { Daemon } from "./daemon.js";
+import { Telemetry } from "./telemetry.js";
 import { McpServer } from "./mcp.js";
 import { startDashboard, type RunningDashboard } from "./dashboard.js";
 import { CloudflareQueuesBroker } from "./cf-broker.js";
@@ -108,6 +109,11 @@ const secretManager: SecretManagerLike | undefined =
         privateKeyPem: cfg.gcp.serviceAccountPrivateKeyPem,
       })
     : undefined;
+const telemetry = new Telemetry({endpoint: cfg.telemetry.endpoint, username: cfg.telemetry.username, password: cfg.telemetry.password, serviceVersion: packageVersion});
+if (telemetry.enabled) {
+  telemetry.start(cfg.telemetry.exportIntervalMs);
+  process.stderr.write(`[cac] telemetry: OTLP export to ${cfg.telemetry.endpoint} every ${cfg.telemetry.exportIntervalMs}ms\n`);
+}
 // ENC-811: the ledger gate wires only when URL, caller email, and the
 // ledger service-account key all resolve. Partial config stays unwired and
 // ENC-1040 completes the production sign-in configuration.
@@ -137,6 +143,7 @@ const usageLedgerGate =
     : undefined;
 process.stderr.write(`[cac] usage ledger: ${usageLedgerGate ? "configured" : "unconfigured"}\n`);
 const daemon = new Daemon({
+  telemetry,
   dataDir: cfg.dataDir,
   tenantId: cfg.tenantId,
   broker,
@@ -226,6 +233,7 @@ if (dashboardPassword || dashboardPasswordHash) {
     brokerLabel,
     version: packageVersion,
     firebaseVerifier,
+    telemetry,
     googleOidc,
   });
   process.stderr.write(
@@ -267,3 +275,4 @@ if (cfg.noStdio) {
 }
 if (dashboard) await dashboard.close();
 await daemon.shutdown();
+await telemetry.stop();

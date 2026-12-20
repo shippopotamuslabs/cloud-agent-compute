@@ -1,0 +1,10 @@
+apiVersion: 1
+contactPoints:
+  - orgId: 1
+    name: cac-alerts-email
+    receivers:
+      - uid: cac-alerts-email-receiver
+        type: email
+        settings:
+          # Destination confirmed by Sean on 2026-12-18: CAC alerts go to this address.
+          addresses: browntown.development@gmail.com
