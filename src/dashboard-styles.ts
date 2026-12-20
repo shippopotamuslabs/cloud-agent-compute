@@ -707,35 +707,42 @@ export const DASHBOARD_CSS = `
   .sessions-heading-summary { color: var(--text-tertiary); font-size: 13px; font-variant-numeric: tabular-nums; }
   .sessions-toolbar { min-height: 36px; margin-bottom: 14px; }
   .sessions-toolbar .search-input, .sessions-toolbar .filter-select { min-height: 36px; }
-  .sessions-status-pills { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; }
-  .sessions-status-pill {
-    min-height: 36px; padding: 0 12px; border-radius: 9999px;
-    border: 1px solid var(--border-default); background: var(--surface-1);
-    color: var(--text-secondary); font-size: 12.5px; font-weight: 550;
-    cursor: pointer; font-family: inherit;
-  }
-  .sessions-status-pill:hover:not(:disabled) { background: var(--surface-2); color: var(--text-primary); }
-  .sessions-status-pill.is-active {
-    background: var(--accent-muted-bg); border-color: var(--accent-border-subtle);
-    color: var(--accent-tinted-text); font-weight: 650;
-  }
   .sessions-filter-wrap { position: relative; display: inline-flex; }
-  .toolbar-filter-btn, .toolbar-sort-btn {
+  .toolbar-filter-btn {
     min-height: 36px; height: 36px; padding: 0 12px; gap: 6px;
     border-radius: 9999px; border: 1px solid var(--border-default);
     background: var(--surface-1); color: var(--text-secondary);
     font-size: 13px; font-weight: 550; cursor: pointer; font-family: inherit;
     display: inline-flex; align-items: center; justify-content: center;
   }
-  .toolbar-filter-btn:hover:not(:disabled), .toolbar-sort-btn:hover:not(:disabled) {
+  .toolbar-filter-btn:hover:not(:disabled) {
     background: var(--surface-2); color: var(--text-primary); border-color: var(--border-default);
   }
-  .toolbar-filter-btn.is-active, .toolbar-sort-btn.is-active {
+  .toolbar-filter-btn.is-active {
     background: var(--accent-muted-bg); border-color: var(--accent-border-subtle);
     color: var(--accent-tinted-text); font-weight: 650;
   }
+  .toolbar-filter-chev { flex-shrink: 0; transition: transform 120ms ease; }
+  .toolbar-filter-btn.is-open .toolbar-filter-chev { transform: rotate(180deg); }
+  .toolbar-sort-btn {
+    min-height: 36px; height: 36px; padding: 0 8px; gap: 4px;
+    border-radius: 6px; border: 0; background: transparent;
+    color: var(--text-tertiary);
+    font-size: 13px; font-weight: 550; cursor: pointer; font-family: inherit;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .toolbar-sort-btn:hover:not(:disabled) { background: transparent; color: var(--text-primary); }
+  .toolbar-sort-btn.is-active { background: transparent; color: var(--text-primary); font-weight: 650; }
   .toolbar-filter-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
   .toolbar-sort-arrow { font-variant-numeric: tabular-nums; }
+  .toolbar-spacer { flex: 1 1 auto; }
+  .count-badge {
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    min-width: 20px; height: 18px; padding: 0 5px; border-radius: 6px;
+    border: 1px solid var(--border-subtle); background: var(--surface-2);
+    color: var(--text-tertiary); font-size: 11px; font-weight: 600;
+  }
+  .filter-menu-count { margin-left: auto; color: var(--text-tertiary); font-size: 12px; }
   .sessions-group-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
   .sessions-group-list > * { min-width: 0; }
   .session-group-card {
@@ -1472,6 +1479,8 @@ export const DASHBOARD_CSS = `
     flex-shrink: 0;
   }
   .wb-copy-pill { font-variant-numeric: tabular-nums; }
+  .wb-action-group { display: inline-flex; align-items: center; gap: 8px; }
+  .wb-action-divider { width: 1px; height: 24px; background: var(--border-default); flex-shrink: 0; }
   .wb-note-pop-wrap { position: relative; display: inline-flex; }
   .wb-note-pop {
     position: absolute; right: 0; top: calc(100% + 6px); z-index: 50;

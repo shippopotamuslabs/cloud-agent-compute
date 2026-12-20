@@ -1474,6 +1474,7 @@ export function SessionDetailPage({
           {st.archived && <span className="tag tag-archived">Archived</span>}
         </div>
         <div className="wb-header-actions">
+          <span className="wb-action-group" role="group" aria-label="Utility actions">
           <CopyButton
             text={sessionId}
             label={`Copy ID ${shortId}`}
@@ -1501,47 +1502,59 @@ export function SessionDetailPage({
               </div>
             )}
           </span>
-          {(st.live || !isFinishedStatus(st.status)) && (
-            <button
-              type="button"
-              className="btn-danger btn-sm"
-              onClick={() => setConfirmStop(true)}
-            >
-              Stop session
-            </button>
-          )}
-          {!st.live && zombie && (
-            <button
-              type="button"
-              className="btn-danger btn-sm"
-              onClick={() => setConfirmReap(true)}
-            >
-              Reap session
-            </button>
+          </span>
+          {((st.live || !isFinishedStatus(st.status)) || (!st.live && zombie)) && (
+            <>
+              <span className="wb-action-divider" aria-hidden="true" />
+              <span className="wb-action-group" role="group" aria-label="Destructive actions">
+                {(st.live || !isFinishedStatus(st.status)) && (
+                  <button
+                    type="button"
+                    className="btn-danger btn-sm"
+                    onClick={() => setConfirmStop(true)}
+                  >
+                    Stop session
+                  </button>
+                )}
+                {!st.live && zombie && (
+                  <button
+                    type="button"
+                    className="btn-danger btn-sm"
+                    onClick={() => setConfirmReap(true)}
+                  >
+                    Reap session
+                  </button>
+                )}
+              </span>
+            </>
           )}
           {!st.archived && isFinishedStatus(st.status) && (
-            <button
-              type="button"
-              className="btn-ghost btn-sm"
-              disabled={archBusy}
-              onClick={() => {
-                void handleArchiveToggle(true);
-              }}
-            >
-              Archive session
-            </button>
+            <span className="wb-action-group" role="group" aria-label="Session actions">
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                disabled={archBusy}
+                onClick={() => {
+                  void handleArchiveToggle(true);
+                }}
+              >
+                Archive session
+              </button>
+            </span>
           )}
           {st.archived && isFinishedStatus(st.status) && (
-            <button
-              type="button"
-              className="btn-ghost btn-sm"
-              disabled={archBusy}
-              onClick={() => {
-                void handleArchiveToggle(false);
-              }}
-            >
-              Restore session
-            </button>
+            <span className="wb-action-group" role="group" aria-label="Session actions">
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                disabled={archBusy}
+                onClick={() => {
+                  void handleArchiveToggle(false);
+                }}
+              >
+                Restore session
+              </button>
+            </span>
           )}
           <button
             type="button"
