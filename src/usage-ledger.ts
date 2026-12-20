@@ -10,6 +10,7 @@
 
 import { CachedTokenSource, exchangeServiceAccountJwt, signServiceAccountJwt } from "./service-account-token.js";
 import { computeCostMicros, type RateCard } from "./metering.js";
+import { isOwnerBreakglass, type Principal } from "./principal.js";
 
 export type LedgerFailureCode =
   | "allowance_exhausted" | "unauthenticated" | "invalid_request"
@@ -172,6 +173,7 @@ export interface UsageLedgerGateOptions {
 export class UsageLedgerGate {
   private readonly holds = new Map<string, LedgerHold>();
   private readonly pending = new Map<string, Promise<LedgerHold>>();
+  private readonly extending = new Map<string, Promise<boolean>>();
   private readonly now: () => number;
   private readonly maxLivePerTenant: number;
   private readonly maxLifetimeMs: number;
@@ -201,6 +203,19 @@ export class UsageLedgerGate {
   getHold(key: string): LedgerHold | undefined {
     const hold = this.holds.get(key);
     return hold ? { ...hold } : undefined;
+  }
+  getHoldTtlMs(): number {
+    return this.holdTtlMs;
+  }
+  /** Holds past the lifetime cap, whether or not settle has succeeded. */
+  expiredHolds(): Array<{ key: string; tenantId: string }> {
+    const expired: Array<{ key: string; tenantId: string }> = [];
+    for (const hold of this.holds.values()) {
+      if (this.now() - hold.startedAtMs >= this.maxLifetimeMs) {
+        expired.push({ key: hold.key, tenantId: hold.tenantId });
+      }
+    }
+    return expired;
   }
 
   async reserve(args: { key: string; uid: string; tenantId: string; provider: string; card: RateCard }): Promise<LedgerHold> {
@@ -240,29 +255,45 @@ export class UsageLedgerGate {
 
   /** Heartbeat extension on activity: inside the last quarter of the
    * hold TTL, release the old hold first (freeing its allowance), then
-   * take a fresh one. A failed release keeps the old hold tracked; a
-   * failed re-reserve drops the local hold, because the server hold is
-   * already released, and the sweeper has nothing left to leak. */
+   * take a fresh one. Concurrent callers for one key join the in-flight
+   * extension. Returns true while a live hold remains. A failed release
+   * keeps an unexpired hold; once the hold has expired, a failed release
+   * is lost. A failed re-reserve drops the local hold only when it still
+   * carries the reservation id that was released. */
   async extendOnActivity(key: string, card: RateCard): Promise<boolean> {
+    const inflight = this.extending.get(key);
+    if (inflight) return inflight;
+    const promise = this.extendHold(key, card);
+    this.extending.set(key, promise);
+    try { return await promise; } finally { this.extending.delete(key); }
+  }
+
+  private async extendHold(key: string, card: RateCard): Promise<boolean> {
     const hold = this.holds.get(key);
     if (!hold) return false;
-    if (this.now() < hold.expiresAtMillis - Math.floor(this.holdTtlMs / 4)) return false;
+    if (this.now() < hold.expiresAtMillis - Math.floor(this.holdTtlMs / 4)) return true;
+    const releasedId = hold.reservationId;
     try {
       await this.opts.client.release({ uid: hold.uid, reservationId: hold.reservationId, periodKey: hold.periodKey });
-    } catch { return false; }
+    } catch {
+      return this.now() < hold.expiresAtMillis;
+    }
     try {
       const result = await this.opts.client.reserve({
         uid: hold.uid, estimatedMicroUsd: this.estimateMicroUsd(hold.provider, card),
         reservationId: `cac-${key}-x${hold.extensions + 1}`, holdTtlMs: this.holdTtlMs, note: `cac ${hold.provider}`,
       });
-      hold.reservationId = result.reservationId;
-      hold.periodKey = result.periodKey;
-      hold.estimatedMicroUsd = result.reservedMicroUsd;
-      hold.expiresAtMillis = result.expiresAtMillis;
-      hold.extensions++;
+      const current = this.holds.get(key);
+      if (!current || current.reservationId !== releasedId) return Boolean(current);
+      current.reservationId = result.reservationId;
+      current.periodKey = result.periodKey;
+      current.estimatedMicroUsd = result.reservedMicroUsd;
+      current.expiresAtMillis = result.expiresAtMillis;
+      current.extensions++;
       return true;
     } catch {
-      this.holds.delete(key);
+      const current = this.holds.get(key);
+      if (current && current.reservationId === releasedId) this.holds.delete(key);
       return false;
     }
   }
@@ -296,14 +327,77 @@ export class UsageLedgerGate {
   }
 
   /** Lifetime-cap sweeper: settle holds older than the cap at their
-   * reserved estimate (aborted) and retry any failed final accounting. */
-  async sweep(): Promise<{ settled: string[] }> {
-    const settled: string[] = [];
+   * reserved estimate (aborted) and retry any failed final accounting.
+   * Each settled row carries tenantId so the daemon can stop the VM. */
+  async sweep(): Promise<{ settled: Array<{ key: string; tenantId: string }> }> {
+    const settled: Array<{ key: string; tenantId: string }> = [];
     for (const hold of [...this.holds.values()]) {
       if (this.now() - hold.startedAtMs >= this.maxLifetimeMs) {
-        if (await this.settle(hold.key, hold.estimatedMicroUsd, "aborted")) settled.push(hold.key);
+        const tenantId = hold.tenantId;
+        if (await this.settle(hold.key, hold.estimatedMicroUsd, "aborted")) {
+          settled.push({ key: hold.key, tenantId });
+        }
       }
     }
     return { settled };
+  }
+}
+
+/** Default-closed spend facade: break-glass skips the pool, an absent
+ * gate denies tenant spend, and settle/release/sweep no-op only when
+ * there is no configured ledger to account against. */
+export class SpendLedger {
+  constructor(private readonly gate: UsageLedgerGate | undefined) {}
+
+  get configured(): boolean {
+    return this.gate !== undefined;
+  }
+
+  getHoldTtlMs(): number {
+    return this.gate?.getHoldTtlMs() ?? LEDGER_DEFAULTS.holdTtlMs;
+  }
+
+  skipsLedger(principal: Principal): boolean {
+    return isOwnerBreakglass(principal);
+  }
+
+  async reserve(args: { key: string; principal: Principal; provider: string; card: RateCard }): Promise<void> {
+    if (isOwnerBreakglass(args.principal)) return;
+    if (!this.gate) throw new UsageLedgerError("unavailable", null);
+    await this.gate.reserve({
+      key: args.key, uid: args.principal.uid, tenantId: args.principal.tenantId,
+      provider: args.provider, card: args.card,
+    });
+  }
+
+  async assertLive(principal: Principal, key: string, card: RateCard): Promise<void> {
+    if (isOwnerBreakglass(principal)) return;
+    if (!this.gate) throw new UsageLedgerError("unavailable", null);
+    if (!(await this.gate.extendOnActivity(key, card))) {
+      throw new UsageLedgerError("allowance_exhausted", null);
+    }
+  }
+
+  async extendHold(key: string, card: RateCard): Promise<boolean> {
+    if (!this.gate) return false;
+    return this.gate.extendOnActivity(key, card);
+  }
+
+  settle(key: string, actualMicroUsd: number, outcome: "completed" | "aborted"): void {
+    if (!this.gate) return;
+    void this.gate.settle(key, actualMicroUsd, outcome).catch(() => undefined);
+  }
+
+  release(key: string): void {
+    if (!this.gate) return;
+    void this.gate.release(key).catch(() => undefined);
+  }
+
+  expiredHolds(): Array<{ key: string; tenantId: string }> {
+    return this.gate?.expiredHolds() ?? [];
+  }
+
+  async sweep(): Promise<{ settled: Array<{ key: string; tenantId: string }> }> {
+    return this.gate ? this.gate.sweep() : { settled: [] };
   }
 }

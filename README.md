@@ -493,7 +493,7 @@ runtime.
 | `CAC_GITHUB_APP_INSTALLATION_ID` | `github.installationId` | GitHub App installation id for vault token minting (operator tenant only; tenants register their own via `POST /api/account/github-installation`) | unset |
 | `CAC_GITHUB_API_URL` | `github.apiUrl` | GitHub API base URL (tests) | `https://api.github.com` |
 | `CAC_GITHUB_ENV_REPOS` | `github.environmentRepos` | JSON object mapping environment or project names to `owner/repo` slugs for minted tokens | `{}` |
-| `CAC_USAGE_LEDGER_URL` | `usageLedger.url` | ENC-811 shared-pool ledger endpoint (Enclave `usageLedgerApi`); the gate wires only when this, `CAC_USAGE_LEDGER_CALLER_EMAIL`, and the ledger caller key (`CAC_USAGE_LEDGER_CALLER_PRIVATE_KEY_PEM`) all resolve, and then session, setup, and publish-verify creation reserve before provider spend and deny on any ledger failure | unset |
+| `CAC_USAGE_LEDGER_URL` | `usageLedger.url` | ENC-811 shared-pool ledger endpoint (Enclave `usageLedgerApi`); the gate wires only when this, `CAC_USAGE_LEDGER_CALLER_EMAIL`, and the ledger caller key (`CAC_USAGE_LEDGER_CALLER_PRIVATE_KEY_PEM`) all resolve. Session, setup, and publish-verify creation reserve before provider spend and deny on any ledger failure. With the gate unwired, tenant and dashboard-operator spend deny (fail closed); owner break-glass still proceeds | unset |
 | `CAC_USAGE_LEDGER_CALLER_PRIVATE_KEY_PEM` | `usageLedger.callerPrivateKeyPem` | private key for the ledger caller service account (secret); a dedicated credential for the ledger surface only | unset |
 | — | `usageLedger.maxLivePerTenant` | per-tenant live-session cap enforced by the ledger gate (ENC-811) | `3` |
 | — | `usageLedger.maxLifetimeMs` | lifetime cap per session hold; the reaper-interval sweeper settles holds past it | `14400000` (4h) |
@@ -710,6 +710,11 @@ the acting principal:
 The wake feed keeps its own credential domain in both views. The wake
 token still opens only the wake routes and acts as the owner break-glass
 principal there.
+
+### Entitlement fail-closed audit
+
+The launch-gate spend-path proof lives in
+[`docs/fail-closed-audit.md`](docs/fail-closed-audit.md).
 
 ### Management API contract for app clients
 

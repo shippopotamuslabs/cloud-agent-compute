@@ -104,8 +104,8 @@ import {
   type PublishAttribution,
   type RateCard,
 } from "./metering.js";
-import { UsageLedgerGate } from "./usage-ledger.js";
-import { isDashboardOperator, isOwnerBreakglass, isTenantPrincipal, type Principal } from "./principal.js";
+import { SpendLedger, UsageLedgerError, UsageLedgerGate } from "./usage-ledger.js";
+import { isDashboardOperator, isOwnerBreakglass, isTenantPrincipal, tenantPrincipal, type Principal } from "./principal.js";
 import {
   CURATED_ENVIRONMENTS,
   isCuratedEnvironmentSlug,
@@ -219,9 +219,9 @@ export interface DaemonOptions {
   entitlementGate?: EntitlementGate;
   /**
    * ENC-811 seam: notified immediately before provider spend at setup VM
-   * create, publish-verify VM create, and session create. ENC-811 will
-   * reserve against the shared spend pool here; no reservation logic
-   * lives here now. A throwing observer never changes behavior.
+   * create, publish-verify VM create, and session create. Reservation
+   * itself lives in withLedgerReservation. A throwing observer never
+   * changes behavior.
    */
   spendObserver?: SpendObserver;
   /**
@@ -233,9 +233,9 @@ export interface DaemonOptions {
   /**
    * ENC-811: shared-pool ledger gate. When set, session create, setup
    * create, and publish verification reserve before provider spend and
-   * deny on any ledger failure (fail closed). When absent, no ledger
-   * calls happen (operator-only and test setups keep prior behavior);
-   * production wiring sets it from CAC_USAGE_LEDGER_URL (ENC-1040).
+   * deny on any ledger failure (fail closed). When absent, tenant and
+   * dashboard-operator spend deny (fail closed); owner break-glass
+   * still proceeds because that path funds compute personally.
    */
   usageLedgerGate?: UsageLedgerGate;
   /**
@@ -306,6 +306,9 @@ interface LiveSession {
   provisioning?: boolean;
   abortProvisioning?: AbortController;
   provisioningPromise?: Promise<void>;
+  /** Tenant and operator sessions must keep a live ledger hold. */
+  ledgerRequired?: boolean;
+  holdHeartbeat?: NodeJS.Timeout;
 }
 
 interface ActivePublish {
@@ -463,11 +466,14 @@ export class Daemon {
   private readonly entitlementGate: EntitlementGate;
   private readonly spendObserver?: SpendObserver;
   private readonly rateCard: RateCard;
-  private readonly usageLedgerGate?: UsageLedgerGate;
+  private readonly spendLedger: SpendLedger;
   private readonly onDeadSessionSettled?: DeadSessionSettledObserver;
   private readonly spriteReaperIntervalMs: number;
   private readonly zombieStaleMs: number;
   private spriteReaperTimer: NodeJS.Timeout | null = null;
+  private usageLedgerSweepTimer: NodeJS.Timeout | null = null;
+  /** Lifetime-cap keys whose VM stop has not yet succeeded. */
+  private readonly pendingLedgerStops = new Map<string, string>();
   /** Last sprite-quota snapshot and its expiry; see listSpriteQuota. */
   private spriteQuotaCache: { value: SpriteQuota; expiresAt: number } | null = null;
   private spriteQuotaInflight: Promise<SpriteQuota> | null = null;
@@ -499,7 +505,7 @@ export class Daemon {
     this.spendObserver = opts.spendObserver;
     this.rateCard = opts.rateCard ?? DEFAULT_RATE_CARD;
     this.telemetry = opts.telemetry ?? new Telemetry({serviceVersion: "0.0.0"});
-    this.usageLedgerGate = opts.usageLedgerGate;
+    this.spendLedger = new SpendLedger(opts.usageLedgerGate);
     this.onDeadSessionSettled = opts.onDeadSessionSettled;
     this.spriteReaperIntervalMs = opts.spriteReaper?.intervalMs ?? 60_000;
     this.zombieStaleMs =
@@ -581,7 +587,6 @@ export class Daemon {
       this.spriteReaperIntervalMs > 0
     ) {
       this.spriteReaperTimer = setInterval(() => {
-        void this.sweepUsageLedger().catch(() => undefined);
         void this.reconcileSpritesOnce().catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
           process.stderr.write(`[cac] sprite reconciler: tick failed: ${msg}\n`);
@@ -595,6 +600,14 @@ export class Daemon {
         const msg = err instanceof Error ? err.message : String(err);
         process.stderr.write(`[cac] sprite reconciler: tick failed: ${msg}\n`);
       });
+    }
+    if (!this.usageLedgerSweepTimer && this.spendLedger.configured) {
+      const intervalMs = this.spriteReaperIntervalMs > 0 ? this.spriteReaperIntervalMs : 60_000;
+      this.usageLedgerSweepTimer = setInterval(() => {
+        void this.sweepUsageLedger().catch(() => undefined);
+      }, intervalMs);
+      this.usageLedgerSweepTimer.unref();
+      void this.sweepUsageLedger().catch(() => undefined);
     }
   }
 
@@ -650,6 +663,11 @@ export class Daemon {
       clearInterval(this.spriteReaperTimer);
       this.spriteReaperTimer = null;
     }
+    if (this.usageLedgerSweepTimer) {
+      clearInterval(this.usageLedgerSweepTimer);
+      this.usageLedgerSweepTimer = null;
+    }
+    for (const live of this.live.values()) this.clearHoldHeartbeat(live);
     if (this.spriteReconciler.inflight) {
       inflight.push(this.spriteReconciler.inflight.then(() => undefined));
     }
@@ -970,44 +988,159 @@ export class Daemon {
 
   /** ENC-811: reserve before provider spend. Break-glass principals
    * fund their own compute and skip the pool, matching the entitlement
-   * gate. Any ledger failure throws and denies the create. */
+   * gate. An absent gate denies tenant and operator spend (fail closed).
+   * Any ledger failure throws and denies the create. */
   private async reserveLedger(args: { key: string; principal: Principal; provider: string }): Promise<void> {
-    if (!this.usageLedgerGate || isOwnerBreakglass(args.principal)) return;
-    const uid = args.principal.uid;
-    await this.usageLedgerGate.reserve({ key: args.key, uid, tenantId: args.principal.tenantId, provider: args.provider, card: this.rateCard });
+    await this.spendLedger.reserve({ key: args.key, principal: args.principal, provider: args.provider, card: this.rateCard });
   }
 
-  /** ENC-811: one owned reserve protocol for every provider spend:
-   * reserve, run the create, release the hold when the create fails. */
+  /** ENC-811: one owned reserve protocol for every provider spend.
+   * Reserve, run the create, then optionally the post-create
+   * transaction. Create failure releases the hold. A later failure
+   * uses the shared abandon path: settle if a session record exists,
+   * otherwise release, then destroy the VM. */
+  private async withLedgerReservation(args: {
+    key: string;
+    principal: Principal;
+    provider: string;
+    create: () => Promise<ProviderSession>;
+    run?: undefined;
+  }): Promise<ProviderSession>;
   private async withLedgerReservation<T>(args: {
-    key: string; principal: Principal; provider: string; create: () => Promise<T>;
-  }): Promise<T> {
+    key: string;
+    principal: Principal;
+    provider: string;
+    tenantId: string;
+    compute: ComputeProvider;
+    create: () => Promise<ProviderSession>;
+    run: (providerSession: ProviderSession) => Promise<T>;
+  }): Promise<T>;
+  private async withLedgerReservation<T>(args: {
+    key: string;
+    principal: Principal;
+    provider: string;
+    tenantId?: string;
+    compute?: ComputeProvider;
+    create: () => Promise<ProviderSession>;
+    run?: (providerSession: ProviderSession) => Promise<T>;
+  }): Promise<T | ProviderSession> {
     await this.reserveLedger({ key: args.key, principal: args.principal, provider: args.provider });
+    let providerSession: ProviderSession;
     try {
-      return await args.create();
+      providerSession = await args.create();
     } catch (err) {
       this.releaseLedger(args.key);
       throw err;
     }
+    if (!args.run) return providerSession;
+    try {
+      return await args.run(providerSession);
+    } catch (err) {
+      if (args.tenantId && args.compute) {
+        await this.abandonFailedCreate({
+          tenantId: args.tenantId, sessionId: args.key, provider: args.compute, providerSession,
+        });
+      } else {
+        this.releaseLedger(args.key);
+        await args.compute?.destroySession(providerSession).catch(() => undefined);
+      }
+      throw err;
+    }
+  }
+
+  /** Publish verification cleanup: release when the VM never started,
+   * otherwise settle the verify lifetime. */
+  private finishVerifyReservation(args: {
+    verifySessionId: string;
+    verifySession: ProviderSession | null;
+    verifyStartedAt: string | null;
+    tenantId: string;
+    environment: string;
+    provider: string;
+    setupSessionId: string;
+    targetVersion: number;
+    scriptRevision: number;
+  }): void {
+    if (!args.verifySession || !args.verifyStartedAt) {
+      this.spendLedger.release(args.verifySessionId);
+      return;
+    }
+    this.settleVerify({
+      tenantId: args.tenantId,
+      environment: args.environment,
+      provider: args.provider,
+      startedAt: args.verifyStartedAt,
+      stoppedAt: new Date().toISOString(),
+      source: "publish",
+      attribution: {
+        setupSessionId: args.setupSessionId,
+        verifySessionId: args.verifySessionId,
+        targetVersion: args.targetVersion,
+        scriptRevision: args.scriptRevision,
+      },
+    });
   }
 
   /** ENC-811: final ledger accounting from a metering record. Fire and
    * forget: failures keep the hold for the gate sweeper, and a daemon
    * crash leaves the server hold to expire on its TTL. */
   private settleLedger(key: string, costMicros: number, outcome: "completed" | "aborted"): void {
-    if (!this.usageLedgerGate) return;
-    void this.usageLedgerGate.settle(key, costMicros, outcome).catch(() => undefined);
+    this.spendLedger.settle(key, costMicros, outcome);
   }
 
   /** ENC-811: release a hold whose provider create never completed. */
   private releaseLedger(key: string): void {
-    if (!this.usageLedgerGate) return;
-    void this.usageLedgerGate.release(key).catch(() => undefined);
+    this.spendLedger.release(key);
   }
 
-  /** ENC-811: lifetime-cap sweep, for the reaper interval and tests. */
+  /** Shared cleanup when provider create succeeded and a later step failed. */
+  private async abandonFailedCreate(args: {
+    tenantId: string;
+    sessionId: string;
+    provider: ComputeProvider;
+    providerSession: ProviderSession;
+  }): Promise<void> {
+    const live = this.live.get(args.tenantId, args.sessionId);
+    if (live) this.clearHoldHeartbeat(live);
+    this.live.delete(args.tenantId, args.sessionId);
+    if (this.store.getSessionRecord(args.tenantId, args.sessionId)) {
+      this.settleSession(args.tenantId, args.sessionId, new Date().toISOString(), "bootstrap-failure");
+    } else {
+      this.releaseLedger(args.sessionId);
+    }
+    await args.provider.destroySession(args.providerSession).catch(() => undefined);
+  }
+
+  /** ENC-811: lifetime-cap sweep, for the ledger interval and tests.
+   * VM teardown runs even when settle fails, so provider spend cannot
+   * outlive the cap while the ledger is down. Failed stops stay queued
+   * until the live session or publish verification is gone. */
   async sweepUsageLedger(): Promise<{ settled: string[] }> {
-    return this.usageLedgerGate ? this.usageLedgerGate.sweep() : { settled: [] };
+    if (!this.spendLedger.configured) return { settled: [] };
+    const expired = this.spendLedger.expiredHolds();
+    for (const row of expired) {
+      this.pendingLedgerStops.set(row.key, row.tenantId);
+    }
+    for (const live of this.live.values()) {
+      if (!live.ledgerRequired) continue;
+      const sessionId = live.agent.sessionId;
+      if (this.pendingLedgerStops.has(sessionId)) continue;
+      const held = await this.spendLedger.extendHold(sessionId, this.rateCard);
+      if (!held) this.pendingLedgerStops.set(sessionId, live.tenantId);
+    }
+    for (const [key, tenantId] of [...this.pendingLedgerStops.entries()]) {
+      if (this.live.has(tenantId, key)) {
+        await this.stopSession(key, tenantPrincipal(tenantId)).catch(() => undefined);
+      }
+      for (const pub of this.publishingEnvs.values()) {
+        if (pub.verifySessionId === key) pub.abortController.abort();
+      }
+      const publishLive = [...this.publishingEnvs.values()].some((pub) => pub.verifySessionId === key);
+      if (!this.live.has(tenantId, key) && !publishLive) this.pendingLedgerStops.delete(key);
+    }
+    const { settled } = await this.spendLedger.sweep();
+    const keys = new Set([...expired.map((row) => row.key), ...settled.map((row) => row.key)]);
+    return { settled: [...keys] };
   }
 
   /**
@@ -1333,8 +1466,10 @@ export class Daemon {
     const bootstrapFile =
       publishedScript !== null ? makeBootstrapFile(publishedScript, bootstrapNonce) : null;
     this.notifySpend({ kind: "session", tenantId, environment, provider: providerName });
-    const providerSession = await this.withLedgerReservation({
-      key: session_id, principal, provider: providerName,
+    const isAsyncBootstrap = publishedScript !== null && publishedSha !== null && bootstrapFile !== null;
+    let title: string | null = null;
+    return await this.withLedgerReservation({
+      key: session_id, principal, provider: providerName, tenantId, compute: provider,
       create: () => provider.createSession({
       tenant_id: tenantId,
       session_id,
@@ -1342,11 +1477,7 @@ export class Daemon {
       project,
       ...(bootstrapFile ? { bootstrapFiles: [bootstrapFile] } : {}),
       }),
-    });
-
-    const isAsyncBootstrap = publishedScript !== null && publishedSha !== null && bootstrapFile !== null;
-    let title: string | null = null;
-    try {
+      run: async (providerSession) => {
       title = this.store.registerSession({
         tenant_id: tenantId,
         session_id,
@@ -1358,86 +1489,86 @@ export class Daemon {
         kind: "run",
         title: args.title,
       });
-    } catch (err) {
-      await provider.destroySession(providerSession).catch(() => undefined);
-      throw err;
-    }
-    // Vault bootstrap: issue the session's one-time bootstrap token and
-    // deliver it through the provider's file channel (see vault.ts for
-    // the mechanism and its limits). Best-effort: a delivery failure
-    // leaves the session fully usable, simply without vault access.
-    // Sessions replaying an environment script issue at the running
-    // transition instead (runSessionBootstrap): the replay writes and
-    // cleans up its own temp script first, and tool calls stay refused
-    // until provisioning completes, so the token lands before the
-    // session can act. The return value carries the canonical path in
-    // that case; delivery completes with provisioning.
-    const vaultBootstrapFile = isAsyncBootstrap
-      ? vaultBootstrapPath(session_id)
-      : await this.issueVaultBootstrap({ tenantId, session_id, environment, provider, providerSession });
-    const outbox = new Outbox(this.broker, tenantId, session_id);
-    const agent = new SessionAgent(providerSession.channel, outbox, session_id, {
-      keepaliveForBackground: Boolean(provider.requiresBackgroundKeepalive),
-      onBackgroundProcessesUpdated: () => {
-        void this.pump.drain().catch(() => undefined);
-      },
-      onToolFinished: this.toolFinishedHook(),
-    });
-    const abortController = isAsyncBootstrap ? new AbortController() : undefined;
-    const liveEntry: LiveSession = {
-      tenantId,
-      agent,
-      provider,
-      providerSession,
-      kind: "run",
-      environment,
-      provisioning: isAsyncBootstrap,
-      abortProvisioning: abortController,
-    };
-    this.live.set(tenantId, session_id, liveEntry);
-    // Synchronous (non-replay) sessions on a repo-bound environment
-    // capture their settle baseline now (ENC-1013); named environments
-    // capture after their async clone+replay in runSessionBootstrap.
-    if (!isAsyncBootstrap && this.store.getEnvironment(tenantId, environment)?.repo) {
-      await this.captureRepoBaseline(tenantId, session_id, providerSession.channel);
-    }
-    agent.emitCreated({
-      environment,
-      project,
-      provider: providerName,
-      kind: "run",
-      initialStatus: isAsyncBootstrap ? "provisioning" : "running",
-      ...(publishedRevision !== null ? { published_script_revision: publishedRevision } : {}),
-      ...(publishedSha !== null ? { published_script_sha256: publishedSha } : {}),
-    });
-    await agent.flushEvents();
-    await this.pump.drain();
-
-    if (isAsyncBootstrap && publishedScript !== null && publishedSha !== null && bootstrapFile && abortController) {
-      liveEntry.provisioningPromise = this.runSessionBootstrap({
-        sessionId: session_id,
-        environment,
-        live: liveEntry,
-        script: publishedScript,
-        expectedSha256: publishedSha,
-        scriptRevision: publishedRevision!,
-        bootstrapFile,
-        nonce: bootstrapNonce,
-        signal: abortController.signal,
+      // Vault bootstrap: issue the session's one-time bootstrap token and
+      // deliver it through the provider's file channel (see vault.ts for
+      // the mechanism and its limits). Best-effort: a delivery failure
+      // leaves the session fully usable, simply without vault access.
+      // Sessions replaying an environment script issue at the running
+      // transition instead (runSessionBootstrap): the replay writes and
+      // cleans up its own temp script first, and tool calls stay refused
+      // until provisioning completes, so the token lands before the
+      // session can act. The return value carries the canonical path in
+      // that case; delivery completes with provisioning.
+      const vaultBootstrapFile = isAsyncBootstrap
+        ? vaultBootstrapPath(session_id)
+        : await this.issueVaultBootstrap({ tenantId, session_id, environment, provider, providerSession });
+      const outbox = new Outbox(this.broker, tenantId, session_id);
+      const agent = new SessionAgent(providerSession.channel, outbox, session_id, {
+        keepaliveForBackground: Boolean(provider.requiresBackgroundKeepalive),
+        onBackgroundProcessesUpdated: () => {
+          void this.pump.drain().catch(() => undefined);
+        },
+        onToolFinished: this.toolFinishedHook(),
       });
-    }
+      const abortController = isAsyncBootstrap ? new AbortController() : undefined;
+      const liveEntry: LiveSession = {
+        tenantId,
+        agent,
+        provider,
+        providerSession,
+        kind: "run",
+        environment,
+        provisioning: isAsyncBootstrap,
+        abortProvisioning: abortController,
+        ledgerRequired: !this.spendLedger.skipsLedger(principal),
+      };
+      this.live.set(tenantId, session_id, liveEntry);
+      // Synchronous (non-replay) sessions on a repo-bound environment
+      // capture their settle baseline now (ENC-1013); named environments
+      // capture after their async clone+replay in runSessionBootstrap.
+      if (!isAsyncBootstrap && this.store.getEnvironment(tenantId, environment)?.repo) {
+        await this.captureRepoBaseline(tenantId, session_id, providerSession.channel);
+      }
+      agent.emitCreated({
+        environment,
+        project,
+        provider: providerName,
+        kind: "run",
+        initialStatus: isAsyncBootstrap ? "provisioning" : "running",
+        ...(publishedRevision !== null ? { published_script_revision: publishedRevision } : {}),
+        ...(publishedSha !== null ? { published_script_sha256: publishedSha } : {}),
+      });
+      await agent.flushEvents();
+      await this.pump.drain();
 
-    this.telemetry.counter("cac_sessions_created_total", {environment, provider: providerName});
-    return {
-      session_id,
-      environment,
-      project,
-      provider: providerName,
-      workdir: providerSession.channel.workdir,
-      status: isAsyncBootstrap ? "provisioning" : "running",
-      vault_bootstrap_file: vaultBootstrapFile,
-      title,
-    };
+      if (isAsyncBootstrap && publishedScript !== null && publishedSha !== null && bootstrapFile && abortController) {
+        liveEntry.provisioningPromise = this.runSessionBootstrap({
+          sessionId: session_id,
+          environment,
+          live: liveEntry,
+          script: publishedScript,
+          expectedSha256: publishedSha,
+          scriptRevision: publishedRevision!,
+          bootstrapFile,
+          nonce: bootstrapNonce,
+          signal: abortController.signal,
+        });
+        this.armHoldHeartbeat(session_id, liveEntry);
+      }
+
+      this.telemetry.counter("cac_sessions_created_total", {environment, provider: providerName});
+      return {
+        session_id,
+        environment,
+        project,
+        provider: providerName,
+        workdir: providerSession.channel.workdir,
+        status: isAsyncBootstrap ? "provisioning" : "running",
+        vault_bootstrap_file: vaultBootstrapFile,
+        title,
+      };
+      },
+    });
   }
 
   /**
@@ -1518,11 +1649,15 @@ export class Daemon {
             pollIntervalMs: this.bootstrapPollIntervalMs,
             signal,
           });
-      if (signal.aborted || result?.aborted) return;
+      if (signal.aborted || result?.aborted) {
+        this.clearHoldHeartbeat(live);
+        return;
+      }
 
       if (result?.ok) {
         this.telemetry.histogram("cac_provisioning_duration_ms", result.durationMs, {environment, outcome:"success"});
         if (this.live.get(live.tenantId, sessionId) !== live) return;
+        this.clearHoldHeartbeat(live);
         // Refresh the settle baseline now that provisioning commits
         // are in: the captured diff then covers session work only
         // (ENC-1013). Best-effort; the pre-script baseline stands
@@ -1566,6 +1701,7 @@ export class Daemon {
         this.telemetry.log("ERROR", `provisioning failed environment=${environment} stage=${stage} exit_code=${exitCode} reason=${redactSecrets(reason).slice(0,500)}${tail ? ` stderr=${tail}` : ""}`, {environment, stage, exit_code: exitCode, script_revision: String(scriptRevision)});
       }
       live.provisioning = false;
+      this.clearHoldHeartbeat(live);
       live.agent.emitEvent("session.failed", {
         error: reason,
         phase: "bootstrap",
@@ -1589,6 +1725,7 @@ export class Daemon {
       this.telemetry.counter("cac_provisioning_failures_total", {environment, script_revision: String(scriptRevision), exit_code: "none", stage: "error"});
       this.telemetry.log("ERROR", `provisioning failed environment=${environment} stage=error exit_code=none reason=${reason.slice(0,500)}`, {environment, stage:"error", exit_code:"none", script_revision: String(scriptRevision)});
       live.provisioning = false;
+      this.clearHoldHeartbeat(live);
       live.agent.emitEvent("session.failed", {
         error: reason,
         phase: "bootstrap",
@@ -1618,10 +1755,9 @@ export class Daemon {
     };
   }
 
+  /** Synchronous live-session lookup. Spend authorization lives in
+   * withLiveAgent and assertLiveSpend. */
   agentFor(sessionId: string, principal: Principal): SessionAgent {
-    if (this.usageLedgerGate) {
-      void this.usageLedgerGate.extendOnActivity(sessionId, this.rateCard).catch(() => undefined);
-    }
     const live = this.live.get(principal.tenantId, sessionId);
     if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
     if (live.provisioning) {
@@ -1632,10 +1768,76 @@ export class Daemon {
     return live.agent;
   }
 
-  /** The setup tools operate on setup sessions only — enforced by session kind. */
-  private setupSessionFor(sessionId: string, principal: Principal): LiveSession {
+  /** MCP dispatch boundary: entitlement, live hold, and heartbeat,
+   * then the session agent. A lost hold stops the session first. */
+  async withLiveAgent(sessionId: string, principal: Principal): Promise<SessionAgent> {
+    const live = await this.assertLiveSpend(sessionId, principal);
+    if (live.provisioning) {
+      throw new Error(
+        `session ${sessionId} is still provisioning environment ${live.environment}; wait until status is running`,
+      );
+    }
+    return live.agent;
+  }
+
+  /** Entitlement, live hold, and heartbeat for any tool that keeps a VM
+   * spending. A lost hold stops the session before the tool runs. */
+  private async assertLiveSpend(sessionId: string, principal: Principal): Promise<LiveSession> {
     const live = this.live.get(principal.tenantId, sessionId);
     if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
+    if (!this.spendLedger.skipsLedger(principal)) {
+      await this.entitlementGate.assertEntitled(principal);
+      try {
+        await this.spendLedger.assertLive(principal, sessionId, this.rateCard);
+      } catch (err) {
+        if (err instanceof UsageLedgerError) {
+          await this.stopSession(sessionId, principal).catch(() => undefined);
+        }
+        throw err;
+      }
+    }
+    return live;
+  }
+
+  private clearHoldHeartbeat(live: LiveSession): void {
+    if (live.holdHeartbeat) {
+      clearInterval(live.holdHeartbeat);
+      live.holdHeartbeat = undefined;
+    }
+  }
+
+  /** Keep the ledger hold live while bootstrap runs with tool calls refused. */
+  private armHoldHeartbeat(sessionId: string, live: LiveSession): void {
+    if (!live.ledgerRequired || !this.spendLedger.configured) return;
+    this.clearHoldHeartbeat(live);
+    const intervalMs = Math.max(25, Math.floor(this.spendLedger.getHoldTtlMs() / 4));
+    live.holdHeartbeat = setInterval(() => {
+      void this.heartbeatProvisioningHold(sessionId, live);
+    }, intervalMs);
+    live.holdHeartbeat.unref();
+  }
+
+  private async heartbeatProvisioningHold(sessionId: string, live: LiveSession): Promise<void> {
+    if (!live.ledgerRequired || !this.spendLedger.configured) return;
+    if (this.live.get(live.tenantId, sessionId) !== live) {
+      this.clearHoldHeartbeat(live);
+      return;
+    }
+    if (!live.provisioning) {
+      this.clearHoldHeartbeat(live);
+      return;
+    }
+    const held = await this.spendLedger.extendHold(sessionId, this.rateCard);
+    if (!held) {
+      this.clearHoldHeartbeat(live);
+      live.abortProvisioning?.abort();
+      await this.stopSession(sessionId, tenantPrincipal(live.tenantId)).catch(() => undefined);
+    }
+  }
+
+  /** The setup tools operate on setup sessions only — enforced by session kind. */
+  private async setupSessionFor(sessionId: string, principal: Principal): Promise<LiveSession> {
+    const live = await this.assertLiveSpend(sessionId, principal);
     if (live.kind !== "setup") {
       throw new Error(
         `setup tools require a setup session; session ${sessionId} is a ${live.kind} session (environment setup happens only in sessions started by env.setup_start)`,
@@ -1804,16 +2006,15 @@ export class Daemon {
 
     const session_id = randomUUID();
     this.notifySpend({ kind: "setup", tenantId, environment: name, provider: providerName });
-    const providerSession = await this.withLedgerReservation({
-      key: session_id, principal: args.principal, provider: providerName,
+    return await this.withLedgerReservation({
+      key: session_id, principal: args.principal, provider: providerName, tenantId, compute: provider,
       create: () => provider.createSession({
       tenant_id: tenantId,
       session_id,
       environment: name,
       project: name,
       }),
-    });
-    try {
+      run: async (providerSession) => {
       if (!existingEnv) {
         this.store.upsertEnvironment(tenantId, name, providerName, null, null, effectiveRepo);
       }
@@ -1835,7 +2036,10 @@ export class Daemon {
         },
         onToolFinished: this.toolFinishedHook(),
       });
-      this.live.set(tenantId, session_id, { tenantId, agent, provider, providerSession, kind: "setup", environment: name });
+      this.live.set(tenantId, session_id, {
+        tenantId, agent, provider, providerSession, kind: "setup", environment: name,
+        ledgerRequired: !this.spendLedger.skipsLedger(args.principal),
+      });
       agent.emitCreated({ environment: name, project: name, provider: providerName, kind: "setup" });
       agent.emitEvent("env.setup_started", { environment: name, provider: providerName });
       await agent.flushEvents();
@@ -1848,11 +2052,8 @@ export class Daemon {
       const { cloneError } = await this.cloneBoundEnvironmentRepo(providerSession.channel, tenantId, name);
       if (cloneError) throw new Error(cloneError);
       return { session_id, environment: name, provider: providerName, repo: effectiveRepo };
-    } catch (err) {
-      this.live.delete(tenantId, session_id);
-      await provider.destroySession(providerSession).catch(() => undefined);
-      throw err;
-    }
+      },
+    });
   }
 
   /** Record/replace the setup script for the session's environment (versioned by revision). */
@@ -1862,7 +2063,7 @@ export class Daemon {
     principal: Principal,
   ): Promise<{ environment: string; script_revision: number; script_sha256: string; status: string }> {
     const tenantId = principal.tenantId;
-    const live = this.setupSessionFor(sessionId, principal);
+    const live = await this.setupSessionFor(sessionId, principal);
     if (typeof script !== "string" || script.trim().length === 0) throw new Error("setup script is required");
     const name = live.environment;
     assertScriptHasNoSecrets(script);
@@ -1898,7 +2099,7 @@ export class Daemon {
     principal: Principal,
   ): Promise<{ environment: string; status: string; script_revision: number; script_sha256: string }> {
     const tenantId = principal.tenantId;
-    const live = this.setupSessionFor(sessionId, principal);
+    const live = await this.setupSessionFor(sessionId, principal);
     const name = live.environment;
     const envState = this.store.foldEnvironmentState(tenantId, name);
     if (!envState || envState.current_script === null) {
@@ -1953,6 +2154,7 @@ export class Daemon {
     script_revision: number;
     script_sha256: string;
   }> {
+    await this.entitlementGate.assertEntitled(principal);
     const tenantId = principal.tenantId;
     const { environment: name } = this.resolvePublishSetupSession(sessionId, principal);
     const envState = this.store.foldEnvironmentState(tenantId, name);
@@ -2099,18 +2301,9 @@ export class Daemon {
     // ENC-810: settle the verify lifetime after destroy, on either
     // outcome. No record when VM creation itself failed.
     const settleVerifyAtDestroy = (): void => {
-      if (!verifySession || !verifyStartedAt) {
-        this.releaseLedger(verifySessionId);
-        return;
-      }
-      this.settleVerify({
-        tenantId,
-        environment: name,
-        provider: providerName,
-        startedAt: verifyStartedAt,
-        stoppedAt: new Date().toISOString(),
-        source: "publish",
-        attribution: { setupSessionId, verifySessionId, targetVersion, scriptRevision },
+      this.finishVerifyReservation({
+        verifySessionId, verifySession, verifyStartedAt, tenantId,
+        environment: name, provider: providerName, setupSessionId, targetVersion, scriptRevision,
       });
     };
 
@@ -3679,6 +3872,7 @@ export class Daemon {
     const tenantId = principal.tenantId;
     const live = this.live.get(tenantId, sessionId);
     if (!live) throw new Error(`no live session ${sessionId}`);
+    this.clearHoldHeartbeat(live);
     if (live.provisioning && live.abortProvisioning) {
       live.abortProvisioning.abort();
       if (live.provisioningPromise) {
@@ -3823,9 +4017,8 @@ export class Daemon {
     principal: Principal,
     emit: (agent: SessionAgent) => SessionEvent,
   ): Promise<SessionEvent> {
+    const live = await this.assertLiveSpend(sessionId, principal);
     const tenantId = principal.tenantId;
-    const live = this.live.get(tenantId, sessionId);
-    if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
     const ev = emit(live.agent);
     await live.agent.flushEvents();
     await this.pump.drain();
@@ -3868,7 +4061,7 @@ export class Daemon {
     const s = typeof summary === "string" ? summary.trim() : "";
     if (s.length > 4000) throw new Error("summary too long (max 4000 chars)");
     const ev = await this.emitViaLiveAgent(sessionId, principal, (agent) => agent.completeSession(s || undefined));
-    await this.captureDiffForLive(principal.tenantId, sessionId);
+    await this.captureDiffForLive(principal, sessionId);
     return ev;
   }
 
@@ -3877,14 +4070,15 @@ export class Daemon {
     const s = typeof error === "string" ? error.trim() : "";
     if (s.length > 4000) throw new Error("error text too long (max 4000 chars)");
     const ev = await this.emitViaLiveAgent(sessionId, principal, (agent) => agent.failSession(s || undefined));
-    await this.captureDiffForLive(principal.tenantId, sessionId);
+    await this.captureDiffForLive(principal, sessionId);
     return ev;
   }
 
-  /** Agent-terminal capture (ENC-1013): diff once at complete/fail while the VM is live; stop captures nothing again. */
-  private async captureDiffForLive(tenantId: string, sessionId: string): Promise<void> {
-    const live = this.live.get(tenantId, sessionId);
-    if (live) await this.captureSessionDiffNow(tenantId, sessionId, live.providerSession.channel);
+  /** Agent-terminal capture (ENC-1013): re-check spend, then diff once
+   * at complete/fail while the VM is live. Stop captures nothing again. */
+  private async captureDiffForLive(principal: Principal, sessionId: string): Promise<void> {
+    const live = await this.assertLiveSpend(sessionId, principal);
+    await this.captureSessionDiffNow(principal.tenantId, sessionId, live.providerSession.channel);
   }
 
   // ---- Phase 4: wake feed + DLQ (read surfaces for dashboard / hook) ----

@@ -13,6 +13,7 @@ import { hashPassword } from "../../src/password.js";
 import { EntitlementGate, type EntitlementClient } from "../../src/entitlement.js";
 import { ownerBreakglassPrincipal, type Principal } from "../../src/principal.js";
 import type { RateCard } from "../../src/metering.js";
+import { alwaysOpenLedgerGate } from "./usage-ledger.js";
 import type { SecretManagerLike } from "../../src/secret-manager.js";
 import {
   TEST_OWNER_TENANT,
@@ -77,6 +78,7 @@ export async function makeTestHarness(opts: TestHarnessOptions): Promise<TestDas
     dataDir,
     tenantId: opts.tenantId ?? TEST_OWNER_TENANT,
     entitlementGate: opts.gate ?? makeEntitledGate(),
+    usageLedgerGate: alwaysOpenLedgerGate(),
     ...(opts.vaultEnv ? { vaultEnv: opts.vaultEnv } : {}),
     ...(opts.spendObserver ? { spendObserver: opts.spendObserver } : {}),
     ...(opts.secretManager ? { secretManager: opts.secretManager } : {}),

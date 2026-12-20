@@ -34,6 +34,7 @@ import { fakeGitHubApi, type RecordedGitHubCall } from "./helpers/github-fake.js
 import { makeKeypair } from "./helpers/tenant-vault.js";
 import { makeTestHarness, cleanupTestHarness } from "./helpers/dashboard-harness.js";
 import { EntitlementGate, type EntitlementClient } from "../src/entitlement.js";
+import { alwaysOpenLedgerGate } from "./helpers/usage-ledger.js";
 
 const SLUG = "shippopotamuslabs/stratum";
 const TENANT = "tenant-a";
@@ -87,6 +88,7 @@ function makeDaemon(): TestDaemon {
     entitlementGate: new EntitlementGate({
       client: { check: async () => "entitled" } satisfies EntitlementClient,
     }),
+    usageLedgerGate: alwaysOpenLedgerGate(),
     vaultEnv: { [GITHUB_APP_KEY_SECRET]: privatePem },
     github: {
       appId: "123456",

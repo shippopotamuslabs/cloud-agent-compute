@@ -86,7 +86,7 @@ test("crash path: a failed settle keeps the hold and the sweeper retries it", as
   ledger.failWith = null;
   now += 2000;
   const swept = await gate.sweep();
-  assert.deepEqual(swept.settled, ["s1"]);
+  assert.deepEqual(swept.settled, [{ key: "s1", tenantId: "u1" }]);
   assert.equal(gate.liveCount("u1"), 0);
   assert.equal(ledger.holds.size, 0);
 });
@@ -116,6 +116,43 @@ test("heartbeat: extension swaps an expiring hold for a fresh one", async () => 
   assert.equal(after.extensions, 1);
   assert.match(after.reservationId, /-x1$/);
   assert.equal(ledger.holds.size, 1, "old hold released, new hold tracked");
+});
+
+void test("heartbeat: concurrent extensions join one release and reserve", async () => {
+  const ledger = new FakeLedger();
+  let now = 0;
+  const gate = gateWith(ledger, { holdTtlMs: 1000, now: () => now });
+  ledger.shortExpiry = true;
+  await gate.reserve({ key: "s1", uid: "u1", tenantId: "u1", provider: "local", card: CARD });
+  now = 900;
+  let releaseCalls = 0;
+  const origRelease = ledger.release.bind(ledger);
+  ledger.release = async (args) => {
+    releaseCalls += 1;
+    await new Promise((r) => setTimeout(r, 30));
+    return origRelease(args);
+  };
+  const [a, b] = await Promise.all([
+    gate.extendOnActivity("s1", CARD),
+    gate.extendOnActivity("s1", CARD),
+  ]);
+  assert.equal(a, true);
+  assert.equal(b, true);
+  assert.equal(releaseCalls, 1);
+  assert.equal(gate.getHold("s1")?.extensions, 1);
+  assert.equal(ledger.holds.size, 1);
+});
+
+void test("heartbeat: expired hold with a failed release is lost", async () => {
+  const ledger = new FakeLedger();
+  let now = 0;
+  const gate = gateWith(ledger, { holdTtlMs: 1000, now: () => now });
+  ledger.shortExpiry = true;
+  await gate.reserve({ key: "s1", uid: "u1", tenantId: "u1", provider: "local", card: CARD });
+  now = 1000;
+  ledger.failWith = new UsageLedgerError("unavailable", null);
+  assert.equal(await gate.extendOnActivity("s1", CARD), false);
+  assert.ok(gate.getHold("s1"), "failed release keeps the hold for retry");
 });
 
 function httpClient(handler: (url: string, init: RequestInit) => Promise<Response>): HttpUsageLedgerClient {

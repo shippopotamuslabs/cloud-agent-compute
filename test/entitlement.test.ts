@@ -18,6 +18,7 @@ import {
 import type { Principal } from "../src/principal.js";
 import { formatRedactedConfig, loadConfig } from "../src/config.js";
 import { Daemon } from "../src/daemon.js";
+import { alwaysOpenLedgerGate } from "./helpers/usage-ledger.js";
 
 const TENANT: Principal = { kind: "tenant", tenantId: "uid-1", uid: "uid-1" };
 const BREAKGLASS: Principal = { kind: "owner-breakglass", tenantId: "owner-tenant" };
@@ -274,6 +275,7 @@ test("daemon gate: tenant principal with an entitled gate proceeds to session cr
     dataDir,
     tenantId: "test-tenant",
     entitlementGate: new EntitlementGate({ client: fakeClient("entitled") }),
+    usageLedgerGate: alwaysOpenLedgerGate(),
   });
   daemon.start();
   try {

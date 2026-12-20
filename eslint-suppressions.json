@@ -16,7 +16,7 @@
   },
   "src/daemon.ts": {
     "no-useless-assignment": {
-      "count": 3
+      "count": 2
     }
   },
   "src/dashboard-diff.ts": {
