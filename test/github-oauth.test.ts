@@ -6,10 +6,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac, randomBytes } from "node:crypto";
 import { McpServer } from "../src/mcp.js";
-import { tenantPrincipal } from "../src/principal.js";
+import { ownerBreakglassPrincipal, tenantPrincipal } from "../src/principal.js";
 import { decryptGitHubOAuthTokens, encryptGitHubOAuthTokens, GITHUB_OAUTH_TOKENS_SECRET } from "../src/github-oauth.js";
 import { GITHUB_APP_KEY_SECRET } from "../src/vault.js";
 import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
+import { TEST_OWNER_TENANT, makeToken } from "./helpers/firebase-auth.js";
 import { fakeGitHubApi } from "./helpers/github-fake.js";
 import { InMemorySecretManager, makeKeypair } from "./helpers/tenant-vault.js";
 
@@ -121,5 +122,38 @@ test("taken installation uniform + intact; refresh rotates; refresh failure flip
     const origPut = sm.putCiphertext.bind(sm); sm.putCiphertext = async () => { throw new Error("vault unavailable"); };
     res = await callback(h, `code=code-666&state=${encodeURIComponent(await connectState(h, h.asB))}`); assert.equal(res.status, 400); await res.text(); sm.putCiphertext = origPut;
     assert.equal(d.store.getGitHubInstallation("tenant-b"), null, "vault write failure rolls back the new registration"); assert.equal(d.store.getGitHubOAuthConnection("tenant-b"), null);
+  } finally { await cleanupTestHarness(h); }
+});
+
+void test("operator-tenant tenant principal: connect URL minted and nudge returns it (ENC-1087)", { timeout: 120_000 }, async () => {
+  const { h } = await makeHarness();
+  const d = h.daemon;
+  try {
+    assert.equal(d.tenantId, TEST_OWNER_TENANT);
+    const asOperatorTenant = { authorization: `Bearer ${makeToken(TEST_OWNER_TENANT)}` };
+    const prefix = "https://github.com/login/oauth/authorize?client_id=Iv-test-client&redirect_uri=https%3A%2F%2Fcac.enclave-app.com%2Fauth%2Fgithub%2Fcallback&state=";
+
+    // (2) POST connect mints a URL for the operator tenant's tenant principal.
+    const res = await fetch(h.base + "/api/account/github/connect", { method: "POST", headers: asOperatorTenant });
+    assert.equal(res.status, 201);
+    const url = ((await res.json()) as { url: string }).url;
+    assert.ok(url.startsWith(prefix), url);
+
+    // (5) Unconnected, the MCP nudge returns a fresh URL instead of null.
+    const operatorTenant = tenantPrincipal(TEST_OWNER_TENANT);
+    const nudge = await d.githubConnectUrlIfRequired(operatorTenant);
+    assert.ok(nudge !== null && nudge.startsWith(prefix), String(nudge));
+
+    // Break-glass keeps its config-only path: no nudge, as before.
+    assert.equal(await d.githubConnectUrlIfRequired(ownerBreakglassPrincipal(TEST_OWNER_TENANT)), null);
+
+    // F3: the operator tenant may connect its config installation (987)
+    // via OAuth; a non-operator tenant is still uniformly rejected for it.
+    let cb = await callback(h, `code=code-987&state=${encodeURIComponent(await connectState(h, h.asB))}`);
+    assert.equal(cb.status, 400); assert.match(await cb.text(), /could not be completed/);
+    assert.equal(d.store.getGitHubInstallation("tenant-b"), null);
+    cb = await callback(h, `code=code-987&state=${encodeURIComponent(await connectState(h, asOperatorTenant))}`);
+    assert.equal(cb.status, 200, await cb.clone().text().catch(() => ""));
+    assert.equal(d.store.getGitHubInstallation(TEST_OWNER_TENANT)?.installationId, "987");
   } finally { await cleanupTestHarness(h); }
 });
