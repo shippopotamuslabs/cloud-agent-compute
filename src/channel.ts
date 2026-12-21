@@ -5,12 +5,56 @@
 // identically on a local directory and inside a Sprite.
 
 import { spawn } from "node:child_process";
+import { posix as pathPosix } from "node:path";
 import type { ExecResult } from "./types.js";
 
 export interface ExecChannel {
   /** Absolute path of the session workspace inside the environment. */
   readonly workdir: string;
   run(command: string, opts?: { input?: string; timeout_ms?: number; signal?: AbortSignal }): Promise<ExecResult>;
+}
+
+/** Single-quote a string for safe embedding in a bash command. */
+export function shq(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Deliver a file into a guest through its exec channel: base64
+ * chunks decoded by the guest shell, created under umask 077 and
+ * finished with a chmod of the exact mode. The file belongs to the
+ * exec user with exactly the requested mode, which is the property
+ * provider file APIs do not guarantee (on Sprites 2 the file API
+ * writes root-owned files — ENC-1125). Chunking is transport
+ * knowledge and lives here with the channel: chunks stay on 4-char
+ * base64 boundaries so each decodes independently, and each chunk
+ * travels as its own exec call so no single command grows with the
+ * file. `mode` must already be canonical (see
+ * normalizeBootstrapMode in providers/index.ts); it is interpolated
+ * unquoted. Returns null on success, or the first failing exec
+ * result so the caller can throw with its own context.
+ */
+export async function deliverFileViaExec(
+  channel: ExecChannel,
+  file: { path: string; content: string; mode: string },
+): Promise<ExecResult | null> {
+  const dir = pathPosix.dirname(file.path);
+  const b64 = Buffer.from(file.content, "utf8").toString("base64");
+  const CHUNK_CHARS = 4096;
+  const chunks: string[] = [];
+  for (let i = 0; i < b64.length; i += CHUNK_CHARS) chunks.push(b64.slice(i, i + CHUNK_CHARS));
+  if (chunks.length === 0) chunks.push("");
+  for (const [idx, chunk] of chunks.entries()) {
+    const create = idx === 0 ? `mkdir -p ${shq(dir)} && umask 077 && ` : "";
+    const redirect = idx === 0 ? ">" : ">>";
+    const res = await channel.run(
+      `${create}printf '%s' ${shq(chunk)} | base64 -d ${redirect} ${shq(file.path)}`,
+      { timeout_ms: 30_000 },
+    );
+    if (res.exit_code !== 0) return res;
+  }
+  const chmodRes = await channel.run(`chmod ${file.mode} ${shq(file.path)}`, { timeout_ms: 30_000 });
+  return chmodRes.exit_code === 0 ? null : chmodRes;
 }
 
 export const CHANNEL_MAX_OUTPUT_CHARS = 1_000_000; // cap captured output at ~1 MB per stream

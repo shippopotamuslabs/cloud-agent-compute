@@ -3,7 +3,7 @@
 //  - Async replay failure & timeout -> VM destroyed, session.failed persisted, wake record fired
 //  - Draft-after-publish isolation at session.create (v1 replayed while v2 is drafted/pending)
 //  - Provider-mismatch refusal before any VM is created
-//  - Mock Sprites (/fs/write) & Fly Machines (config.files) async replay + temp cleanup + failure destroy
+//  - Mock Sprites (exec delivery) & Fly Machines (config.files) async replay + temp cleanup + failure destroy
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -16,7 +16,7 @@ import { ownerBreakglassPrincipal } from "../src/principal.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { waitFor } from "./helpers/dashboard-harness.js";
-import { framedExec as framed, startMockSpritesServer } from "./helpers/mock-sprites.js";
+import { applyExecFileDelivery, framedExec as framed, startMockSpritesServer } from "./helpers/mock-sprites.js";
 import { sha256Hex } from "../src/store.js";
 
 const TOKEN = "replay-test-token";
@@ -109,7 +109,7 @@ interface MockSprites {
  * Daemon-level mock Sprites state on top of the shared mock factory
  * (test/helpers/mock-sprites.ts): the factory owns the create/list/
  * read/delete surface and the generation fields; this wrapper adds
- * the stateful routes the daemon flows exercise (/fs/write, framed
+ * the stateful routes the daemon flows exercise (exec file delivery, framed
  * exec for bootstrap replay, setsid keepalive, EXIT probes, temp
  * cleanup, checkpoint create, checkpoint fork). Failure modes are
  * toggled per test via `state`.
@@ -134,7 +134,7 @@ async function startMockSprites(): Promise<MockSprites> {
       liveSprites.delete(name);
     },
     listNames: () => [...liveSprites.keys()],
-    extra: ({ req, res, body, url, sendJson }) => {
+    extra: ({ req, res, body, url }) => {
       if (req.method === "POST" && url.pathname.endsWith("/checkpoint")) {
         const parsed = JSON.parse(body) as { id: string; comment: string };
         checkpointCalls.push({ id: parsed.id, comment: parsed.comment });
@@ -160,19 +160,16 @@ async function startMockSprites(): Promise<MockSprites> {
         }
         return true;
       }
-      if (req.method === "PUT" && url.pathname.endsWith("/fs/write")) {
-        const name = decodeURIComponent(url.pathname.split("/")[3]);
-        const path = url.searchParams.get("path") ?? "";
-        liveSprites.get(name)?.files.set(path, body);
-        sendJson(200, { ok: true });
-        return true;
-      }
       if (req.method === "POST" && url.pathname.endsWith("/exec")) {
         const name = decodeURIComponent(url.pathname.split("/")[3]);
         const shell = url.searchParams.getAll("cmd")[2] ?? "";
         execLog.push({ name, shell });
         const sp = liveSprites.get(name);
         res.setHeader("Content-Type", "application/octet-stream");
+        if (sp && applyExecFileDelivery(sp.files, shell)) {
+          res.end(framed({}, 0));
+          return true;
+        }
         if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) {
           res.end(framed({}, state.failRunReplay ? 9 : 0));
         } else if (shell.includes("setsid bash -c")) {
@@ -355,7 +352,7 @@ test("async session.create replay: non-blocking provisioning, tool guard, draft 
   }
 });
 
-test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and Fly Machines (config.files) async replay + cleanup", { timeout: 60_000 }, async () => {
+test("provider mismatch refuses before VM creation; mock Sprites (exec delivery) and Fly Machines (config.files) async replay + cleanup", { timeout: 60_000 }, async () => {
   const mockSprites = await startMockSprites();
   const liveSprites = mockSprites.liveSprites;
   const liveMachines = new Map<string, { files: Map<string, string>; cleaned: boolean }>();
@@ -455,14 +452,14 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
     assert.equal(mockSprites.state.creates, createsBefore.spriteCreates, "no sprite created on mismatch");
     assert.equal(flyCreates, createsBefore.flyCreates, "no fly machine created on mismatch");
 
-    // Mock Sprites async replay success (/fs/write + cleanup)
+    // Mock Sprites async replay success (exec delivery + cleanup)
     const spRun = parseTool(await mcp.callTool("session.create", { environment: "sp-replay" }));
     assert.equal(spRun.status, "provisioning");
     const spReady = await waitForSessionTerminalOrRunning(mcp, spRun.session_id);
     assert.equal(spReady.status, "running");
     assert.equal(liveSprites.size, 1);
     const [spRec] = [...liveSprites.values()];
-    assert.equal([...spRec.files.values()][0], spScript, "script delivered via Sprites /fs/write");
+    assert.equal([...spRec.files.values()][0], spScript, "script delivered via Sprites exec");
     assert.equal(spRec.cleaned, true, "temp bootstrap script deleted on Sprites");
     await mcp.callTool("session.stop", { session_id: spRun.session_id });
     assert.equal(liveSprites.size, 0);

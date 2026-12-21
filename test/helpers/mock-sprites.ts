@@ -62,6 +62,24 @@ export interface MockSpritesServer {
   close: () => Promise<void>;
 }
 
+/**
+ * Apply one exec-channel bootstrap-file delivery command
+ * (ENC-1125) to a mock sprite's file map: the provider delivers
+ * files as base64 chunks (`printf '%s' '<b64>' | base64 -d > 'path'`
+ * for the first chunk, `>>` for the rest), wrapped in the exec
+ * channel's own mkdir/cd prefix. Returns true when the shell was a
+ * delivery chunk for the map to record. The chmod command that
+ * finishes a delivery is not a chunk and returns false.
+ */
+export function applyExecFileDelivery(files: Map<string, string>, shell: string): boolean {
+  const m = /printf '%s' '([A-Za-z0-9+/=]*)' \| base64 -d (>>?) '([^']+)'/.exec(shell);
+  if (!m) return false;
+  const decoded = Buffer.from(m[1], "base64").toString("utf8");
+  if (m[2] === ">") files.set(m[3], decoded);
+  else files.set(m[3], (files.get(m[3]) ?? "") + decoded);
+  return true;
+}
+
 /** Build a framed exec response body: marker-prefixed chunks + exit frame. */
 export function framedExec(chunks: { stdout?: string; stderr?: string }, exitCode: number): Buffer {
   const parts: Buffer[] = [];

@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { LocalExecChannel } from "../channel.js";
 import type { BootstrapFile, ComputeProvider, OrphanVerifyVm, ProviderSession, SessionSpec } from "./index.js";
+import { normalizeBootstrapMode } from "./index.js";
 
 /** Path segment holding every tenant workspace tree under the workspaces root. */
 export const TENANTS_SEGMENT = "tenants";
@@ -93,18 +94,17 @@ export class LocalProvider implements ComputeProvider {
     // (/dev/shm, tmpfs on Linux), else the OS temp dir. The token never
     // sits in the session workspace tree, and the replay cleanup that
     // sweeps the session dir never races it.
+    const mode = Number.parseInt(normalizeBootstrapMode(file.mode), 8);
     if (safeName.startsWith(".cac-vault-")) {
       const dir = existsSync(dirname(file.path)) ? dirname(file.path) : tmpdir();
       const vaultDest = join(dir, safeName);
-      const mode = file.mode ? Number.parseInt(file.mode, 8) : 0o700;
-      writeFileSync(vaultDest, file.content, { encoding: "utf8", mode: Number.isNaN(mode) ? 0o700 : mode });
+      writeFileSync(vaultDest, file.content, { encoding: "utf8", mode });
       return vaultDest;
     }
     const sessionDir = dirname(session.provider_ref);
     mkdirSync(sessionDir, { recursive: true });
     const dest = join(sessionDir, safeName);
-    const mode = file.mode ? Number.parseInt(file.mode, 8) : 0o700;
-    writeFileSync(dest, file.content, { encoding: "utf8", mode: Number.isNaN(mode) ? 0o700 : mode });
+    writeFileSync(dest, file.content, { encoding: "utf8", mode });
     return dest;
   }
 }
