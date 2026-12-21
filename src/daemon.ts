@@ -129,6 +129,7 @@ import {
   type PublishedEnvironmentSnapshot,
 } from "./curated-envs.js";
 import type { BootstrapFile, ComputeProvider, ProviderSession, ProviderVmRef } from "./providers/index.js";
+import { providerVmNameFor } from "./providers/tenant-name.js";
 import { LocalProvider } from "./providers/local.js";
 import { parseSessionSpriteName, SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
 import { FlyMachinesProvider, type FlyMachinesOptions } from "./providers/fly-machines.js";
@@ -434,6 +435,11 @@ interface PublishedReplay {
   sha256: string;
   revision: number;
   provider: string;
+  /** Published checkpoint quartet (ENC-1080); all null for legacy/curated snapshots. */
+  checkpoint_ref: string | null;
+  checkpoint_source_ref: string | null;
+  checkpoint_sha256: string | null;
+  checkpoint_revision: number | null;
 }
 
 /**
@@ -1345,6 +1351,10 @@ export class Daemon {
             sha256: ownState.published_script_sha256,
             revision: ownState.published_script_revision,
             provider: publishedProvider,
+            checkpoint_ref: ownState.published_checkpoint_ref,
+            checkpoint_source_ref: ownState.published_checkpoint_source_ref,
+            checkpoint_sha256: ownState.published_checkpoint_sha256,
+            checkpoint_revision: ownState.published_checkpoint_revision,
           };
         }
       }
@@ -1382,6 +1392,10 @@ export class Daemon {
       sha256: envState.published_script_sha256,
       revision: envState.published_script_revision,
       provider: publishedProvider,
+      checkpoint_ref: envState.published_checkpoint_ref,
+      checkpoint_source_ref: envState.published_checkpoint_source_ref,
+      checkpoint_sha256: envState.published_checkpoint_sha256,
+      checkpoint_revision: envState.published_checkpoint_revision,
     };
   }
 
@@ -1461,6 +1475,12 @@ export class Daemon {
     let publishedScript: string | null = null;
     let publishedSha: string | null = null;
     let publishedRevision: number | null = null;
+    let replayCheckpoint: {
+      ref: string | null;
+      source_ref: string | null;
+      sha256: string | null;
+      revision: number | null;
+    } = { ref: null, source_ref: null, sha256: null, revision: null };
     let env = environment === "default" ? this.store.getEnvironment(tenantId, environment) : null;
     let providerName: string;
     if (environment === "default") {
@@ -1471,10 +1491,38 @@ export class Daemon {
       publishedSha = resolved.sha256;
       publishedRevision = resolved.revision;
       providerName = resolved.provider;
+      replayCheckpoint = {
+        ref: resolved.checkpoint_ref,
+        source_ref: resolved.checkpoint_source_ref,
+        sha256: resolved.checkpoint_sha256,
+        revision: resolved.checkpoint_revision,
+      };
     }
     const provider = this.providers.get(providerName);
     if (!provider) throw new Error(`unknown provider: ${providerName}`);
     if (!provider.available()) throw new Error(provider.unavailableReason() ?? `provider ${providerName} unavailable`);
+
+    // ENC-1080 restore candidate: every gate must hold, or creation
+    // takes today's replay path untouched. Curated/legacy snapshots
+    // carry null checkpoint fields and never qualify.
+    let restoreSource: { source_ref: string; checkpoint_id: string } | null = null;
+    if (
+      publishedScript !== null &&
+      publishedSha !== null &&
+      publishedRevision !== null &&
+      this.spriteCheckpointEnabled &&
+      typeof provider.createSessionFromCheckpoint === "function" &&
+      typeof replayCheckpoint.ref === "string" &&
+      replayCheckpoint.ref.length > 0 &&
+      typeof replayCheckpoint.source_ref === "string" &&
+      replayCheckpoint.source_ref.length > 0 &&
+      replayCheckpoint.sha256 === publishedSha &&
+      replayCheckpoint.revision === publishedRevision &&
+      sha256Hex(publishedScript) === replayCheckpoint.sha256
+    ) {
+      restoreSource = { source_ref: replayCheckpoint.source_ref, checkpoint_id: replayCheckpoint.ref };
+    }
+    let restored: { startMs: number; endMs: number } | null = null;
 
     if (environment === "default" && !env) {
       this.store.upsertEnvironment(tenantId, environment, providerName);
@@ -1490,13 +1538,31 @@ export class Daemon {
     let title: string | null = null;
     return await this.withLedgerReservation({
       key: session_id, principal, provider: providerName, tenantId, compute: provider,
-      create: () => provider.createSession({
-      tenant_id: tenantId,
-      session_id,
-      environment,
-      project,
-      ...(bootstrapFile ? { bootstrapFiles: [bootstrapFile] } : {}),
-      }),
+      create: async () => {
+        const spec = { tenant_id: tenantId, session_id, environment, project };
+        if (restoreSource && provider.createSessionFromCheckpoint) {
+          const startMs = Date.now();
+          try {
+            const session = await provider.createSessionFromCheckpoint(spec, restoreSource);
+            restored = { startMs, endMs: Date.now() };
+            return session;
+          } catch (err) {
+            // Fork failed: clean any partial fork, then fall back to
+            // the ordinary replay create below, indistinguishable to
+            // callers from today's cold path.
+            const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 500);
+            this.telemetry.log("WARN", `checkpoint restore fork failed environment=${environment} checkpoint=${restoreSource.checkpoint_id} error=${detail}`, {environment, checkpoint_ref: restoreSource.checkpoint_id});
+            try {
+              await provider.destroyByRef?.(providerVmNameFor(spec));
+            } catch { /* best-effort partial-fork cleanup */ }
+            restored = null;
+          }
+        }
+        return provider.createSession({
+          ...spec,
+          ...(bootstrapFile ? { bootstrapFiles: [bootstrapFile] } : {}),
+        });
+      },
       run: async (providerSession) => {
       title = this.store.registerSession({
         tenant_id: tenantId,
@@ -1572,6 +1638,7 @@ export class Daemon {
           bootstrapFile,
           nonce: bootstrapNonce,
           signal: abortController.signal,
+          restored,
         });
         this.armHoldHeartbeat(session_id, liveEntry);
       }
@@ -1642,9 +1709,52 @@ export class Daemon {
     bootstrapFile: BootstrapFile;
     nonce: string;
     signal: AbortSignal;
+    /** Fork-restore outcome (ENC-1080): wall-clock fork create window, or null on the replay path. */
+    restored?: { startMs: number; endMs: number } | null;
   }): Promise<void> {
     const { sessionId, environment, live, script, expectedSha256, scriptRevision, bootstrapFile, nonce, signal } = args;
     try {
+      if (args.restored) {
+        // Checkpoint restore (ENC-1080): the forked VM already carries
+        // the cloned repo and replayed script state, so provisioning
+        // only captures the repo baseline and finishes like a replay.
+        if (signal.aborted) {
+          this.clearHoldHeartbeat(live);
+          return;
+        }
+        const boundRepo = this.store.getEnvironment(live.tenantId, environment)?.repo ?? null;
+        if (boundRepo) {
+          await this.captureRepoBaseline(live.tenantId, sessionId, live.providerSession.channel);
+        }
+        if (signal.aborted) {
+          this.clearHoldHeartbeat(live);
+          return;
+        }
+        const restoreDurationMs = Math.max(0, args.restored.endMs - args.restored.startMs);
+        this.telemetry.histogram("cac_provisioning_duration_ms", restoreDurationMs, {environment, outcome:"success"});
+        if (this.live.get(live.tenantId, sessionId) !== live) return;
+        this.clearHoldHeartbeat(live);
+        await this.issueVaultBootstrap({
+          tenantId: live.tenantId,
+          session_id: sessionId,
+          environment,
+          provider: live.provider,
+          providerSession: live.providerSession,
+        });
+        if (this.live.get(live.tenantId, sessionId) !== live) return;
+        live.provisioning = false;
+        live.agent.emitEvent("session.state_changed", {
+          status: "running",
+          environment,
+          script_revision: scriptRevision,
+          script_sha256: expectedSha256,
+          bootstrap_duration_ms: restoreDurationMs,
+          stages: [{stage: "restore", start_ms: args.restored.startMs, end_ms: args.restored.endMs, duration_ms: restoreDurationMs, exit_code: 0}],
+        });
+        await live.agent.flushEvents();
+        await this.pump.drain();
+        return;
+      }
       // Repository-bound environments clone before the setup script
       // replays (ENC-1013), so the script builds on the repo checkout.
       // A clone failure fails the bootstrap like a script failure.
