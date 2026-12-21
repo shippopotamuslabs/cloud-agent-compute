@@ -16,6 +16,7 @@ import { SECRET_MANAGER_URLS, SecretManagerClient, isLabelSafeAlias, labelValue,
 import { formatRedactedConfig, loadConfig } from "../src/config.js";
 import { GITHUB_APP_KEY_SECRET, VaultValidationError, decryptTenantSecret, vaultSecretAad } from "../src/vault.js";
 import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
+import { makeTokenWithClaims } from "./helpers/firebase-auth.js";
 import { encryptTenantSecret, makeKeypair, seedRunCredential, seedTenantEnv } from "./helpers/tenant-vault.js";
 
 const PROJECT = "test-project";
@@ -721,3 +722,53 @@ test("config gcp: SA JSON env and key file resolve; redacted print masks key mat
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+void test("dashboard tenant vault HTTP: admin-claim operator unlocks and uploads its own tenant vault (ENC-1127)", { timeout: 120_000 }, async () => {
+  const fake = new FakeSecretManager();
+  const h = await makeTestHarness({
+    dataDirPrefix: "cac-enc1127-vault-",
+    secretManager: fake.client(),
+    vaultEnv: { CAC_VAULT_ALPHA: "operator-value" },
+  });
+  const adminUid = "admin-uid-vault";
+  const asAdmin = { authorization: `Bearer ${makeTokenWithClaims({ admin: true }, { sub: adminUid })}`, "content-type": "application/json" };
+  const dek = randomBytes(32);
+  const ciphertext = encryptTenantSecret(dek, "admin-tenant-value", "admin-alias");
+  try {
+    const upload = await fetch(h.base + "/api/vault/secrets/CAC_VAULT_ALPHA/ciphertext", {
+      method: "POST",
+      headers: asAdmin,
+      body: JSON.stringify({ ciphertext_b64: ciphertext.toString("base64"), alias: "admin-alias" }),
+    });
+    assert.equal(upload.status, 201);
+    assert.ok(fake.secrets.get(tenantSecretId(adminUid, "CAC_VAULT_ALPHA"))?.versions[0].equals(ciphertext));
+
+    const unlock = await fetch(h.base + "/api/vault/unlock", {
+      method: "POST",
+      headers: asAdmin,
+      body: JSON.stringify({ dek_b64: dek.toString("base64") }),
+    });
+    assert.equal(unlock.status, 200);
+    await unlock.text();
+
+    // Break-glass stays rejected on both routes.
+    const unlockOwner = await fetch(h.base + "/api/vault/unlock", {
+      method: "POST",
+      headers: { ...h.asOwner, "content-type": "application/json" },
+      body: JSON.stringify({ dek_b64: dek.toString("base64") }),
+    });
+    assert.equal(unlockOwner.status, 400);
+    assert.deepEqual(await unlockOwner.json(), { error: "vault unlock is tenant-only" });
+
+    const uploadOwner = await fetch(h.base + "/api/vault/secrets/CAC_VAULT_ALPHA/ciphertext", {
+      method: "POST",
+      headers: { ...h.asOwner, "content-type": "application/json" },
+      body: JSON.stringify({ ciphertext_b64: ciphertext.toString("base64") }),
+    });
+    assert.equal(uploadOwner.status, 400);
+    assert.deepEqual(await uploadOwner.json(), { error: "vault ciphertext upload is tenant-only" });
+  } finally {
+    await cleanupTestHarness(h);
+  }
+});
+

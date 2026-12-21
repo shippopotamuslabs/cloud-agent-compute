@@ -3,13 +3,13 @@
 // and unregister the installation the caller's tenant mints under.
 // The register/unregister routes are new mutating routes commissioned
 // by ENC-808 (the owner's approval for this register flow, the same
-// way ENC-807 commissioned the tenant vault routes). Tenant
-// principals only, the operator tenant's own tenant principal
-// included (ENC-1087); other principals get the daemon's plain
-// validation error. Verification failures reach
-// the client as the daemon's one uniform message, never a GitHub
-// status or body. The dashboard handler dispatches here with one
-// call and falls through when this handler returns false.
+// way ENC-807 commissioned the tenant vault routes). Tenant and
+// dashboard operator principals use these routes (ENC-1087, ENC-1127);
+// break-glass principals get the daemon's plain validation error.
+// Verification failures reach the client as the daemon's one uniform
+// message, never a GitHub status or body. The dashboard handler
+// dispatches here with one call and falls through when this handler
+// returns false.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { VaultValidationError } from "./vault.js";

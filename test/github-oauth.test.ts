@@ -6,11 +6,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac, randomBytes } from "node:crypto";
 import { McpServer } from "../src/mcp.js";
-import { ownerBreakglassPrincipal, tenantPrincipal } from "../src/principal.js";
+import { dashboardOperatorPrincipal, ownerBreakglassPrincipal, tenantPrincipal } from "../src/principal.js";
 import { decryptGitHubOAuthTokens, encryptGitHubOAuthTokens, GITHUB_OAUTH_TOKENS_SECRET } from "../src/github-oauth.js";
 import { GITHUB_APP_KEY_SECRET } from "../src/vault.js";
 import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
-import { TEST_OWNER_TENANT, makeToken } from "./helpers/firebase-auth.js";
+import { TEST_OWNER_TENANT, makeToken, makeTokenWithClaims } from "./helpers/firebase-auth.js";
 import { fakeGitHubApi } from "./helpers/github-fake.js";
 import { InMemorySecretManager, makeKeypair } from "./helpers/tenant-vault.js";
 
@@ -157,3 +157,30 @@ void test("operator-tenant tenant principal: connect URL minted and nudge return
     assert.equal(d.store.getGitHubInstallation(TEST_OWNER_TENANT)?.installationId, "987");
   } finally { await cleanupTestHarness(h); }
 });
+
+void test("dashboard operator principal: connect URL minted, callback completes, nudge returns URL; break-glass stays rejected (ENC-1127)", { timeout: 120_000 }, async () => {
+  const { h } = await makeHarness();
+  const d = h.daemon;
+  try {
+    const adminUid = "admin-uid-oauth";
+    const asAdmin = { authorization: `Bearer ${makeTokenWithClaims({ admin: true }, { sub: adminUid })}` };
+    const prefix = "https://github.com/login/oauth/authorize?client_id=Iv-test-client&redirect_uri=https%3A%2F%2Fcac.enclave-app.com%2Fauth%2Fgithub%2Fcallback&state=";
+
+    // Unconnected dashboard operator gets a fresh connect URL from the nudge.
+    const nudge = await d.githubConnectUrlIfRequired(dashboardOperatorPrincipal(adminUid));
+    assert.ok(nudge !== null && nudge.startsWith(prefix), String(nudge));
+
+    // Break-glass stays rejected on HTTP and returns null on the nudge.
+    const op = await fetch(h.base + "/api/account/github/connect", { method: "POST", headers: h.asOwner });
+    assert.equal(op.status, 400);
+    assert.deepEqual(await op.json(), { error: "github installation registration is tenant-only" });
+    assert.equal(await d.githubConnectUrlIfRequired(ownerBreakglassPrincipal(TEST_OWNER_TENANT)), null);
+
+    // HTTP connect + callback succeeds for the admin-claim operator principal.
+    const cb = await callback(h, `code=code-555&state=${encodeURIComponent(await connectState(h, asAdmin))}`);
+    assert.equal(cb.status, 200, await cb.clone().text().catch(() => ""));
+    assert.equal(d.store.getGitHubInstallation(adminUid)?.installationId, "555");
+    assert.equal(d.store.getGitHubOAuthConnection(adminUid)?.status, "connected");
+  } finally { await cleanupTestHarness(h); }
+});
+
