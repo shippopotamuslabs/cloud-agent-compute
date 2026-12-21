@@ -247,7 +247,8 @@ Paged form (ENC-1010, additive): passing any of `limit`, `offset`,
 an envelope instead of the bare array:
 `{"sessions": [...], "total": <filtered count>, "limit": <n>,
 "offset": <n>, "session_total": <all sessions>, "running_total":
-<raw running count>, "archivable_total": <count>, "facets":
+<raw running count>, "archivable_total": <count>,
+"duplicate_title_counts": {"<row title>": <count>}, "facets":
 {"status": {"active": n, "waiting": n, "done": n, "failed": n,
 "stopped": n}, "environments": {"<name>": n}, "archived": n}}`.
 `sessions` elements keep the summary shape above. Parameters:
@@ -262,7 +263,9 @@ and completion summary), and `sort` (`activity-desc` default,
 `activity-asc`, `project-asc`, or `project-desc`). `total` counts
 the filtered set before slicing; `session_total`,
 `running_total`, `archivable_total`, and `facets` cover the full
-unfiltered set on every page. `running_total` counts the raw
+unfiltered set on every page. `duplicate_title_counts` counts row
+titles (trimmed title, else project, else display name) over the
+full filtered set before slicing. `running_total` counts the raw
 `running` status. `archivable_total` counts sessions eligible for
 Archive finished: not archived, no live handle, and a finished
 status (`done`, `failed`, or `stopped`). Status facets exclude
