@@ -3444,7 +3444,7 @@ test("sessions page groups rows by the sidebar choice with collapsible subheader
   }
 });
 
-test("sessions rows: first-line error with full-error title, duplicate-title start time, expanded copy error (ENC-1141)", { timeout: 30_000 }, async () => {
+void test("sessions rows: first-line error with full-error title, duplicate-title start time, expanded copy error (ENC-1141)", { timeout: 30_000 }, async () => {
   const fullError = "boom first line\nboom second line detail";
   const sessionData = [
     { session_id: "dup-a1111111", title: "Same title", kind: "run", project: "alpha", environment: "env-one", provider: "local", status: "done", live: false, created_at: "2026-12-06T11:00:00Z", last_activity_at: "2026-12-06T12:00:00Z", event_count: 3 },
@@ -3453,9 +3453,10 @@ test("sessions rows: first-line error with full-error title, duplicate-title sta
   ];
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/",
-    fetchImpl: async (url: string) => {
-      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) return { ok: true, json: async () => sessionData };
-      throw new Error(`unexpected fetch: ${url}`);
+    fetchImpl: (url: string) => {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?")))
+        return Promise.resolve({ ok: true, json: () => Promise.resolve(sessionData) });
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
     },
   });
   const toasts: string[] = [];
