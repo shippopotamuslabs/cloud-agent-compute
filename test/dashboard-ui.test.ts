@@ -2355,7 +2355,8 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     assert.ok(rateCardSection.querySelector(".rate-card-version-label.tenants-note"), "rate card version is a small muted label on the heading (ENC-1153)");
     assert.equal(mainText.includes("Micros per hour"), false, "raw micros-per-hour column dropped (ENC-1140)");
     assert.ok(mainText.includes("Caps stored event payload per tenant."), "budget helper states what the cap covers (ENC-1144)");
-    assert.ok(view.container.querySelector("#admin-budget-tenant"), "tenant selector rendered for the usage line (ENC-1143)");
+    assert.equal(view.container.querySelector("#admin-budget-tenant"), null, "global budget form carries no tenant selector");
+    assert.ok(mainText.includes("One budget applies to every tenant."), "global budget scope helper copy present");
     assert.equal(mainText.includes("CAC_TENANT_EVENT_BUDGET_BYTES"), false, "rendered admin text carries no env var name (ENC-1143)");
     assert.equal(mainText.includes("cac.json"), false, "rendered admin text carries no config filename (ENC-1143)");
     assert.equal(mainText.toLowerCase().includes("restart"), false, "rendered admin text carries no restart wording (ENC-1143)");
@@ -2394,8 +2395,8 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     const tenantsPanelEl = view.container.querySelector(".tenants-panel");
     assert.ok(tenantsPanelEl && !tenantsPanelEl.contains(storagePanel), "storage budget card sits outside the Tenants & budgets card (ENC-1153)");
     assert.ok(storagePanel.querySelector(".storage-budget-table"), "storage budget card carries the per-tenant table (ENC-1153)");
-    assert.ok(budgetRow.querySelector("#admin-budget-tenant"), "tenant selector sits in the set-budget form row (ENC-1153)");
-    assert.ok((budgetRow.querySelector("label")?.textContent || "").includes("Tenant"), "form selector labelled Tenant (ENC-1153)");
+    assert.equal(budgetRow.querySelector("#admin-budget-tenant"), null, "set-budget form row carries no tenant selector");
+    assert.equal(budgetRow.querySelector("select#admin-budget-tenant"), null, "no tenant select inside the form row");
     const storageRow = storagePanel.querySelector(".storage-budget-table tbody tr");
     assert.ok(storageRow?.textContent?.includes("No budget set"), "unset budget shows in the tenant row Budget cell (ENC-1153)");
     assert.ok(Array.from(storageRow!.querySelectorAll("button")).some((b) => b.textContent === "Set budget"), "row action offers Set budget while no budget is set (ENC-1153)");
@@ -2637,12 +2638,14 @@ void test("admin tenants (ENC-1153 golden with legacy data): metered-only table,
     for (const row of storageRows) {
       assert.ok(Array.from(row.querySelectorAll("button")).some((b) => b.textContent === "Edit"), "row action offers Edit while a budget is set");
     }
-    const selector = view.container.querySelector("#admin-budget-tenant") as HTMLSelectElement;
-    assert.ok(selector, "set-budget form tenant selector present");
+    assert.equal(view.container.querySelector("#admin-budget-tenant"), null, "set-budget form carries no tenant selector");
+    assert.ok((storagePanel.textContent || "").includes("One budget applies to every tenant."), "global budget scope helper copy present in the storage card");
+    const budgetInputEl = storagePanel.querySelector("#admin-budget-input") as HTMLInputElement;
+    assert.ok(budgetInputEl, "budget input rendered in the storage card");
     const betaEdit = Array.from(storageRows[1].querySelectorAll("button")).find((b) => b.textContent === "Edit")!;
     dom.fireEvent.click(betaEdit);
     await dom.flush(30);
-    assert.equal(selector.value, "tenant-beta-67890", "Edit selects that tenant in the set-budget form");
+    assert.equal(view.container.ownerDocument?.activeElement, budgetInputEl, "row Edit focuses the budget input");
   } finally {
     await dom.cleanup();
   }
@@ -2695,6 +2698,146 @@ void test("admin tenants (ENC-1153 golden without legacy data): metered-only tab
     assert.ok(storageRow?.textContent?.includes("-"), "used cell shows a muted dash while no budget is set");
     assert.ok(Array.from(storageRow!.querySelectorAll("button")).some((b) => b.textContent === "Set budget"), "row action offers Set budget while no budget is set");
     assert.equal(view.container.querySelector(".rate-card-panel"), null, "no rate card card without providers");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+
+void test("admin tenants: mixed-currency totalCurrent renders unavailable in the footer", { timeout: 30_000 }, async () => {
+  const alphaUsage = fullUsage({ currency: "USD", cost_micros: 2500000 });
+  const betaUsage = fullUsage({ currency: "EUR", sessions: 1, active_minutes: 30, cost_micros: 1250000 });
+  const { dom, view } = await renderAdminWithPayload({
+    tenants: [
+      {
+        tenant_id: "tenant-alpha-12345",
+        events: 10,
+        payload_bytes: 1048576,
+        usage: alphaUsage,
+        current: alphaUsage,
+        usage_windows_identical: true,
+        rate_card_version: "rc-panel-v9",
+      },
+      {
+        tenant_id: "tenant-beta-67890",
+        events: 5,
+        payload_bytes: 2097152,
+        usage: betaUsage,
+        current: betaUsage,
+        usage_windows_identical: true,
+        rate_card_version: "rc-panel-v9",
+      },
+    ],
+    period: { from: "2026-11-06T00:00:00.000Z", to: "2026-12-06T00:00:00.000Z" },
+    currentPeriod: { from: "2026-12-01T00:00:00.000Z", to: "2027-01-01T00:00:00.000Z" },
+    totalCurrent: {
+      events: 15,
+      payload_bytes: 3145728,
+      sessions: 3,
+      minutes: null,
+      active_minutes: null,
+      cost_micros: null,
+      legacy_sessions: 0,
+      legacy_minutes: null,
+      legacy_cost_micros: null,
+      currency: null,
+    },
+    budget_bytes: null,
+    rate_card: { version: "rc-panel-v9", currency: "USD", providers: [] },
+  });
+  try {
+    const tenantsPanel = view.container.querySelector(".tenants-panel");
+    assert.ok(tenantsPanel, "tenants card present");
+    const totalRow = tenantsPanel.querySelector(".tenants-table tfoot tr");
+    assert.ok(totalRow, "total row present");
+    const totalText = totalRow.textContent || "";
+    assert.ok(totalText.includes("15"), "footer events come from totalCurrent");
+    assert.ok(totalText.includes("3 MB"), "footer payload comes from totalCurrent");
+    assert.ok(totalText.includes("unavailable"), "footer active minutes render unavailable on currency disagreement");
+    assert.equal(totalText.split("unavailable").length - 1, 2, "footer active minutes and cost both render unavailable");
+    assert.equal(totalText.includes("$3.75"), false, "footer carries no summed cost labeled with a tenant currency");
+    assert.equal(totalText.includes("EUR 3.75"), false, "footer carries no summed cost labeled with a tenant currency");
+    assert.equal(totalText.includes("$"), false, "footer cost carries no currency symbol");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+void test("admin tenants: budget set from an existing budget reseeds to the new value and clear stays cleared", { timeout: 30_000 }, async () => {
+  let budgetBytes: number | null = 10485760;
+  const usage = fullUsage();
+  const payload = () => ({
+    tenants: [
+      {
+        tenant_id: "tenant-alpha-12345",
+        events: 10,
+        payload_bytes: 1048576,
+        usage,
+        current: usage,
+        usage_windows_identical: true,
+        rate_card_version: "rc-panel-v9",
+      },
+    ],
+    period: { from: "2026-11-06T00:00:00.000Z", to: "2026-12-06T00:00:00.000Z" },
+    currentPeriod: { from: "2026-12-01T00:00:00.000Z", to: "2027-01-01T00:00:00.000Z" },
+    totalCurrent: {
+      events: 10,
+      payload_bytes: 1048576,
+      sessions: 2,
+      minutes: 90,
+      active_minutes: 60,
+      cost_micros: 2500000,
+      legacy_sessions: 0,
+      legacy_minutes: 0,
+      legacy_cost_micros: 0,
+      currency: "USD",
+    },
+    budget_bytes: budgetBytes,
+    rate_card: { version: "rc-panel-v9", currency: "USD", providers: [] },
+  });
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/admin",
+    fetchImpl: (url: string, init?: RequestInit) => {
+      if (url === "/api/admin/tenants") return Promise.resolve({ ok: true, json: () => Promise.resolve(payload()) });
+      if (url === "/api/admin/budget" && init?.method === "POST") {
+        const rawBody = typeof init.body === "string" ? init.body : "{}";
+        const body = JSON.parse(rawBody) as { bytes: number | null };
+        budgetBytes = body.bytes;
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, budget_bytes: budgetBytes }) });
+      }
+      if (url === "/api/admin/vault-status") {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ secret_manager_configured: false, project_id: null }) });
+      }
+      if (url === "/api/admin/reconciler") {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ last_run_at: null, last_reaped: 0, inflight: false, candidates: 0, recent_reaps: [] }) });
+      }
+      if (url === "/api/system") return Promise.resolve({ ok: true, json: () => Promise.resolve({ dlq_count: 0, dlq: [] }) });
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    },
+  });
+  try {
+    const view = dom.render(React.createElement(AdminPage));
+    await dom.flush(30);
+    const input = view.container.querySelector("#admin-budget-input") as HTMLInputElement;
+    assert.ok(input, "budget input rendered");
+    assert.equal(input.value, "10", "budget input seeds from the existing 10 MB budget");
+    const byText = (label: string) =>
+      Array.from(view.container.querySelectorAll("button")).find((b) => b.textContent === label);
+
+    dom.fireEvent.change(input, { target: { value: "20" } });
+    dom.fireEvent.click(byText("Set budget")!);
+    await dom.flush(30);
+    dom.fireEvent.click(view.container.querySelector(".tenants-confirm-slot .confirm-bar button")!);
+    await dom.flush(50);
+    assert.equal(budgetBytes, 20971520, "set posts the new byte value");
+    assert.equal(input.value, "20", "budget input shows the new budget after set and refetch");
+
+    dom.fireEvent.click(byText("Clear budget")!);
+    await dom.flush(30);
+    dom.fireEvent.click(byText("Clear budget")!);
+    await dom.flush(50);
+    assert.equal(budgetBytes, null, "clear posts null bytes");
+    assert.equal(input.value, "", "budget input stays empty after clear and refetch");
   } finally {
     await dom.cleanup();
   }
@@ -2786,7 +2929,8 @@ void test("admin tenants (ENC-1153): separate tenants, storage budget, and rate 
     const budgetRow = input.closest(".admin-budget-row");
     assert.ok(budgetRow, "budget input sits in the form row");
     assert.ok(budgetRow.querySelector("#admin-budget-unit"), "unit select shares the form row");
-    assert.ok(budgetRow.querySelector("#admin-budget-tenant"), "tenant selector shares the one clean form row (ENC-1153)");
+    assert.equal(budgetRow.querySelector("#admin-budget-tenant"), null, "form row carries no tenant selector");
+    assert.ok((storagePanel.textContent || "").includes("One budget applies to every tenant."), "global budget scope helper copy present");
     assert.ok(Array.from(budgetRow.querySelectorAll("button")).some((b) => b.textContent === "Set budget"), "Set budget button shares the form row");
     assert.ok(storagePanel.querySelector(".tenants-confirm-slot"), "confirm slot sits under the form row");
 

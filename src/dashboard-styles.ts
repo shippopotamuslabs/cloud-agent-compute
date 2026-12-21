@@ -1449,7 +1449,6 @@ export const DASHBOARD_CSS = `
   .system-table .system-num { text-align: right; white-space: nowrap; }
   .system-table th.system-num { text-align: right; }
   .hooks-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding-bottom: 4px; }
-  .tenant-name-cell { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
   .tenant-name { color: var(--text-primary); font-weight: 600; overflow-wrap: anywhere; }
   .tenants-copy-btn { flex-shrink: 0; display: inline-flex; align-items: center; padding: 4px; }
   .tenant-total-row td { color: var(--text-primary); font-weight: 600; border-top: 1px solid var(--border-default); }
@@ -1470,7 +1469,7 @@ export const DASHBOARD_CSS = `
     .tenants-confirm-slot .confirm-bar { flex-wrap: wrap; }
     .tenants-panel .system-table { min-width: 560px; }
     .tenants-panel .system-table th:first-child, .tenants-panel .system-table td:first-child { min-width: 180px; overflow-wrap: normal; }
-    .tenants-panel .tenant-name-cell, .storage-budget-panel .tenant-name-cell { max-width: 100%; }
+    .tenants-panel .id-with-copy, .storage-budget-panel .id-with-copy { max-width: 100%; min-width: 0; }
     .tenants-panel .tenant-name, .storage-budget-panel .tenant-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   }
   .detail-head {
