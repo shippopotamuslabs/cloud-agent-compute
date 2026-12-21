@@ -664,3 +664,59 @@ test("a corrupt events file surfaces as a wrapped RekeyError with database conte
     cleanup(seeded);
   }
 });
+
+test("published checkpoint fields survive re-key byte for byte (ENC-1080)", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-rekey-ckpt-"));
+  const eventsDbPath = join(dataDir, "events.db");
+  const sha = "b".repeat(64);
+  const sourceRef = "cac-sean-0123456789abcdef-ckpt-1111222233334444";
+  try {
+    const store = new EventStore(eventsDbPath);
+    store.upsertEnvironment(FROM, "cp-env", "sprites");
+    store.registerSession({
+      tenant_id: FROM,
+      session_id: SETUP_SID,
+      environment: "cp-env",
+      project: "rekey-test",
+      provider: "sprites",
+      provider_ref: "sprite-ref-1",
+      workdir: "/guest/workdir",
+      kind: "setup",
+    });
+    store.appendEvent(
+      ev(FROM, SETUP_SID, 1, "env.published", {
+        environment: "cp-env",
+        version: 1,
+        script_revision: 1,
+        checkpoint_ref: "ck-1",
+        checkpoint_source_ref: sourceRef,
+        checkpoint_sha256: sha,
+        checkpoint_revision: 3,
+        provider: "sprites",
+      }),
+    );
+    const pre = store.foldEnvironmentState(FROM, "cp-env")!;
+    assert.equal(pre.published_checkpoint_source_ref, sourceRef);
+    store.close();
+
+    rekeyTenant({ eventsDbPath, from: FROM, to: TO, dryRun: false });
+
+    const reopened = new EventStore(eventsDbPath);
+    try {
+      // Payloads are unchanged by the re-key, so the folded quartet
+      // (including the exact source_ref string the boot checkpoint
+      // sweep matches on) survives even though the tenant segment
+      // embedded in the sprite name predates the re-key.
+      const post = reopened.foldEnvironmentState(TO, "cp-env")!;
+      assert.equal(post.published_checkpoint_ref, "ck-1");
+      assert.equal(post.published_checkpoint_source_ref, sourceRef);
+      assert.equal(post.published_checkpoint_sha256, sha);
+      assert.equal(post.published_checkpoint_revision, 3);
+      assert.deepEqual(normalizeTenantIds(post), normalizeTenantIds(pre));
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

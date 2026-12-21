@@ -80,7 +80,8 @@ export interface SystemWakeRecord {
 export interface SystemSpriteQuota {
   limit: number;
   in_use: number;
-  holders: { name: string; session_id: string | null }[];
+  checkpoint_in_use?: number;
+  holders: { name: string; session_id: string | null; kind?: "session" | "checkpoint" }[];
 }
 
 export interface SystemStorageStats {

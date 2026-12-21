@@ -617,6 +617,32 @@ export function parseSessionSpriteName(
   return null;
 }
 
+/**
+ * Parse a checkpoint-scheme sprite name (`cac-<seg>-ckpt-<unique16>`)
+ * into its tenant segment, mirroring parseSessionSpriteName. The
+ * returned segment is the tenant segment with `-ckpt` stripped.
+ *
+ * Exclusion mirrors the session parser's verify/ckpt branches so the
+ * two parsers stay disjoint: when the unstripped segment is itself a
+ * valid session segment (e.g. legacy tenant `acme-ckpt`), the session
+ * parse wins and this parser declines. Session-scheme and
+ * verify-scheme names return null here.
+ */
+export function parseCheckpointSpriteName(
+  name: string,
+): { scheme: "new" | "legacy"; segment: string } | null {
+  if (!name.startsWith("cac-")) return null;
+  if (!/-[a-f0-9]{16}$/.test(name)) return null;
+  const segment = name.slice(4, name.length - 17);
+  if (!segment.endsWith("-ckpt")) return null;
+  const stripped = segment.slice(0, -"-ckpt".length);
+  if (!isNewTenantSegment(stripped) && !isLegacyTenantSegment(stripped)) return null;
+  if (isNewTenantSegment(segment) || isLegacyTenantSegment(segment)) return null;
+  return isNewTenantSegment(stripped)
+    ? { scheme: "new", segment: stripped }
+    : { scheme: "legacy", segment: stripped };
+}
+
 export class SpritesProvider implements ComputeProvider {
   readonly name = "sprites";
   readonly bootstrapStrategy = "attached" as const;
@@ -710,6 +736,16 @@ export class SpritesProvider implements ComputeProvider {
     const { sprites } = await this.api.listSprites();
     return sprites
       .filter((s) => typeof s.name === "string" && nameMatchesVerifyPrefix(s.name, prefixes))
+      .map((s) => ({ provider_ref: s.name, label: s.name }));
+  }
+
+  async listCheckpointVms(): Promise<ProviderVmRef[]> {
+    if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
+    // Org-wide: retained checkpoint source sprites hold one of the
+    // org's free-plan sprites each, regardless of tenant segment.
+    const { sprites } = await this.api.listSprites();
+    return sprites
+      .filter((s) => typeof s.name === "string" && parseCheckpointSpriteName(s.name) !== null)
       .map((s) => ({ provider_ref: s.name, label: s.name }));
   }
 

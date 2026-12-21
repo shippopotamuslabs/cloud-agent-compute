@@ -797,6 +797,44 @@ test("ENC-1005 status ring: a reap is recorded newest-first with last run retain
   assert.deepEqual(status.recent_zombie_reaps, []);
 });
 
+test("checkpoint-scheme sprite is never a reconciler reap candidate (ENC-1080)", { timeout: 30_000 }, async () => {
+  const { SpriteReconciler } = await import("../src/sprite-reconciler.js");
+  const ckptName = spriteNameFor({
+    tenant_id: "tenant-a",
+    session_id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+    environment: "default",
+    project: "x",
+    purpose: "checkpoint",
+  });
+  const destroyed: string[] = [];
+  const reconciler = new SpriteReconciler({
+    store: {
+      listSessionProviderRefs: () => [],
+      listTenants: () => ["tenant-a"],
+    },
+    provider: () => ({
+      // Even a listing that hands the reconciler a checkpoint name
+      // directly (bypassing the provider-side parser filter) must
+      // never make it a reap candidate: attribution parses it as a
+      // non-session name and skips it.
+      listSessionVms: async () => [{ provider_ref: ckptName }],
+      destroyByRef: async (ref: string) => {
+        destroyed.push(ref);
+      },
+    }),
+    providerName: "sprites",
+    ownerTenantId: "owner-tenant",
+    liveRefs: () => new Set<string>(),
+    liveTenants: () => [],
+    now: () => 1_700_000_000_000,
+    graceMs: 0,
+    enabled: true,
+  });
+  const result = await reconciler.reconcileOnce();
+  assert.equal(result.reaped, 0);
+  assert.deepEqual(destroyed, [], "checkpoint source sprite is never reaped by the session reconciler");
+});
+
 test("ENC-999 zombie sweep: reaped candidate records count, ring entry, and exact log line", { timeout: 30_000 }, async () => {
   const { SpriteReconciler } = await import("../src/sprite-reconciler.js");
   const fixedNow = 1_700_000_000_000;
