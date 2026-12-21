@@ -72,13 +72,6 @@ export function normalizeTodo(raw: unknown): TodoItem {
 }
 
 /**
- * ENC-1079: fold the bootstrap replay timings a provisioning event
- * carries. The stages array rides under the unified `stages` key
- * (`bootstrap_stages` is the legacy key from the first cut and still
- * folds); the total arrives as `bootstrap_duration_ms` on the success
- * transition and as `duration_ms` on the failure event.
- */
-/**
  * ENC-1118: fold the failed checkpoint-restore attempt a
  * session.created payload records. The daemon attaches it when the
  * fork fails and creation falls back to script replay, so the reason
@@ -96,6 +89,13 @@ function applyRestoreFallback(state: SessionState, p: Record<string, unknown>, a
   };
 }
 
+/**
+ * ENC-1079: fold the bootstrap replay timings a provisioning event
+ * carries. The stages array rides under the unified `stages` key
+ * (`bootstrap_stages` is the legacy key from the first cut and still
+ * folds); the total arrives as `bootstrap_duration_ms` on the success
+ * transition and as `duration_ms` on the failure event.
+ */
 function applyBootstrapTimings(state: SessionState, p: Record<string, unknown>): void {
   if (typeof p.bootstrap_duration_ms === "number") {
     state.bootstrap_duration_ms = p.bootstrap_duration_ms;

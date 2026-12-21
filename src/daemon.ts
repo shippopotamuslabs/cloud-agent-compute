@@ -27,6 +27,7 @@ import {
   type EnvironmentCheckpointError,
   type EnvironmentState,
   type EventType,
+  type RestoreFallbackInfo,
   type SessionEvent,
   type SessionKind,
   type SessionState,
@@ -1536,9 +1537,12 @@ export class Daemon {
     spec: SessionSpec;
     restoreSource: CheckpointSource;
     environment: string;
-  }): Promise<{ fallback: false; session: ProviderSession; window: { startMs: number; endMs: number } } | { fallback: true; error?: string }> {
+  }): Promise<
+    | { fallback: false; session: ProviderSession; window: { startMs: number; endMs: number } }
+    | { fallback: true; restoreFallback: Omit<RestoreFallbackInfo, "at"> | null }
+  > {
     const { provider, spec, restoreSource, environment } = args;
-    if (typeof provider.createSessionFromCheckpoint !== "function") return { fallback: true };
+    if (typeof provider.createSessionFromCheckpoint !== "function") return { fallback: true, restoreFallback: null };
     const startMs = Date.now();
     try {
       const session = await provider.createSessionFromCheckpoint(spec, restoreSource);
@@ -1548,7 +1552,7 @@ export class Daemon {
       this.telemetry.log("WARN", `checkpoint restore fork failed environment=${environment} checkpoint=${restoreSource.checkpoint_id} error=${detail}`, {environment, checkpoint_ref: restoreSource.checkpoint_id});
       // ENC-1118: the caller records the attempt on the session state,
       // so the fallback reason survives without telemetry.
-      return { fallback: true, error: detail };
+      return { fallback: true, restoreFallback: { checkpoint_ref: restoreSource.checkpoint_id, error: detail } };
     }
   }
 
@@ -1617,7 +1621,7 @@ export class Daemon {
     // untouched. Curated/legacy snapshots carry no checkpoint.
     const restoreSource = this.restoreSourceFor(publishedCheckpoint, provider);
     let restored: { startMs: number; endMs: number } | null = null;
-    let restoreFallback: { checkpoint_ref: string; error: string } | null = null;
+    let restoreFallback: Omit<RestoreFallbackInfo, "at"> | null = null;
 
     if (environment === "default" && !env) {
       this.store.upsertEnvironment(tenantId, environment, providerName);
@@ -1641,8 +1645,8 @@ export class Daemon {
             restored = attempt.window;
             return attempt.session;
           }
-          if (attempt.error !== undefined) {
-            restoreFallback = { checkpoint_ref: restoreSource.checkpoint_id, error: attempt.error };
+          if (attempt.restoreFallback) {
+            restoreFallback = attempt.restoreFallback;
           }
         }
         return provider.createSession({
