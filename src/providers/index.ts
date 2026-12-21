@@ -57,6 +57,27 @@ export interface CheckpointSource {
   checkpoint_id: string;
 }
 
+/**
+ * A provider failure that must never degrade to a fallback path
+ * (ENC-1123). Checkpoint restore is the current user: when a provider
+ * throws a ProviderFatalError from createSessionFromCheckpoint, the
+ * daemon fails the session create with that error instead of falling
+ * back to script replay. The failure is a misconfiguration with a
+ * named fix, and a silent retry lands in the same place. Providers
+ * subclass this for their own fatal classes; the daemon checks only
+ * this generic contract, never a provider-concrete type.
+ */
+export class ProviderFatalError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ProviderFatalError";
+  }
+}
+
+export function isProviderFatalError(err: unknown): boolean {
+  return err instanceof ProviderFatalError;
+}
+
 export interface ComputeProvider {
   readonly name: string;
   /** How clean-room bootstrap scripts execute on this provider (default: "detached"). */

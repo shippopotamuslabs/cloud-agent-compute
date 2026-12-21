@@ -209,7 +209,7 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
         const name = (JSON.parse(body) as { name: string }).name;
         liveSprites.set(name, { files: new Map(), cleaned: false });
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ name, status: "running" }));
+        res.end(JSON.stringify({ name, status: "running", backend: "sprites_2" }));
       } else if (req.method === "GET" && u.pathname === "/v1/sprites") {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ sprites: [...liveSprites.keys()].map((name) => ({ name })), org: null }));

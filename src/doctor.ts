@@ -2,6 +2,7 @@
 // Never creates, modifies, or deletes any remote or local resource.
 
 import { loadConfig, type CacConfig } from "./config.js";
+import { SPRITES_API_VERSION } from "./providers/sprites.js";
 import { DLQ_QUEUE_NAME, MAIN_QUEUE_NAME } from "./setup.js";
 
 export interface DoctorCheck {
@@ -51,7 +52,8 @@ async function checkSprites(baseUrl: string, token: string | undefined, timeoutM
   try {
     const res = await fetch(`${baseUrl}/v1/sprites`, {
       method: "GET",
-      headers: { authorization: `Bearer ${token}` },
+      // Sprites 2 API version, as on every provider call (ENC-1123).
+      headers: { authorization: `Bearer ${token}`, "Sprites-Api-Version": SPRITES_API_VERSION },
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (res.ok) {

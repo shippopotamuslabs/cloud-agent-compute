@@ -16,6 +16,7 @@ import { ownerBreakglassPrincipal } from "../src/principal.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { waitFor } from "./helpers/dashboard-harness.js";
+import { framedExec as framed, startMockSpritesServer } from "./helpers/mock-sprites.js";
 import { sha256Hex } from "../src/store.js";
 
 const TOKEN = "replay-test-token";
@@ -28,14 +29,6 @@ function parseTool(result: any): any {
   } catch {
     return text;
   }
-}
-
-function framed(chunks: { stdout?: string; stderr?: string }, exitCode: number): Buffer {
-  const parts: Buffer[] = [];
-  if (chunks.stdout) parts.push(Buffer.from([0x01]), Buffer.from(chunks.stdout, "utf8"));
-  if (chunks.stderr) parts.push(Buffer.from([0x02]), Buffer.from(chunks.stderr, "utf8"));
-  parts.push(Buffer.from([0x03, exitCode]));
-  return Buffer.concat(parts);
 }
 
 async function waitForSessionTerminalOrRunning(mcp: McpServer, sessionId: string, timeoutMs = 15_000): Promise<any> {
@@ -109,13 +102,16 @@ interface MockSprites {
   checkpointCalls: { id: string; comment: string }[];
   execLog: { name: string; shell: string }[];
   deletedNames: string[];
-  state: { creates: number; failRunReplay: boolean; forkFail: boolean };
+  state: { creates: number; failRunReplay: boolean; forkFail: boolean; createBackend: string; sourceBackend: string };
 }
 
 /**
- * Shared mock Sprites API server: sprite create/list/delete, /fs/write,
- * framed exec (bootstrap replay, setsid keepalive, EXIT probes, temp
- * cleanup), checkpoint create, and checkpoint fork. Failure modes are
+ * Daemon-level mock Sprites state on top of the shared mock factory
+ * (test/helpers/mock-sprites.ts): the factory owns the create/list/
+ * read/delete surface and the generation fields; this wrapper adds
+ * the stateful routes the daemon flows exercise (/fs/write, framed
+ * exec for bootstrap replay, setsid keepalive, EXIT probes, temp
+ * cleanup, checkpoint create, checkpoint fork). Failure modes are
  * toggled per test via `state`.
  */
 async function startMockSprites(): Promise<MockSprites> {
@@ -125,23 +121,21 @@ async function startMockSprites(): Promise<MockSprites> {
   let checkpointSeq = 0;
   const execLog: MockSprites["execLog"] = [];
   const deletedNames: string[] = [];
-  const state = { creates: 0, failRunReplay: false, forkFail: false };
-  const server: Server = createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (c) => chunks.push(c as Buffer));
-    req.on("end", () => {
-      const body = Buffer.concat(chunks).toString("utf8");
-      const u = new URL(req.url!, "http://127.0.0.1");
-      if (req.method === "POST" && u.pathname === "/v1/sprites") {
-        state.creates += 1;
-        const name = (JSON.parse(body) as { name: string }).name;
-        liveSprites.set(name, { files: new Map(), cleaned: false });
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ name, status: "running" }));
-      } else if (req.method === "GET" && u.pathname === "/v1/sprites") {
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ sprites: [...liveSprites.keys()].map((name) => ({ name })), org: null }));
-      } else if (req.method === "POST" && u.pathname.endsWith("/checkpoint")) {
+  const state = { creates: 0, failRunReplay: false, forkFail: false, createBackend: "sprites_2", sourceBackend: "sprites_2" };
+  const mock = await startMockSpritesServer({
+    createBackend: () => state.createBackend,
+    spriteBackend: (name) => (liveSprites.has(name) ? state.sourceBackend : null),
+    onCreate: (name) => {
+      state.creates += 1;
+      liveSprites.set(name, { files: new Map(), cleaned: false });
+    },
+    onDeleteSprite: (name) => {
+      deletedNames.push(name);
+      liveSprites.delete(name);
+    },
+    listNames: () => [...liveSprites.keys()],
+    extra: ({ req, res, body, url, sendJson }) => {
+      if (req.method === "POST" && url.pathname.endsWith("/checkpoint")) {
         const parsed = JSON.parse(body) as { id: string; comment: string };
         checkpointCalls.push({ id: parsed.id, comment: parsed.comment });
         // The live provider issues its own checkpoint id, distinct from
@@ -149,8 +143,10 @@ async function startMockSprites(): Promise<MockSprites> {
         const providerId = `provider-issued-ckpt-${++checkpointSeq}`;
         res.setHeader("Content-Type", "application/x-ndjson");
         res.end(`${JSON.stringify({ data: `ID: ${providerId}` })}\n`);
-      } else if (req.method === "POST" && u.pathname.endsWith("/fork")) {
-        const source = decodeURIComponent(u.pathname.split("/")[3]);
+        return true;
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/fork")) {
+        const source = decodeURIComponent(url.pathname.split("/")[3]);
         const parsed = JSON.parse(body) as { id: string; new_sprite_name: string };
         forkCalls.push({ source, id: parsed.id, new_sprite_name: parsed.new_sprite_name });
         // Register the forked sprite even on failure: a partial fork
@@ -162,48 +158,46 @@ async function startMockSprites(): Promise<MockSprites> {
         } else {
           res.end(`${JSON.stringify({ type: "fork", sprite_name: parsed.new_sprite_name })}\n`);
         }
-      } else if (req.method === "PUT" && u.pathname.endsWith("/fs/write")) {
-        const name = decodeURIComponent(u.pathname.split("/")[3]);
-        const path = u.searchParams.get("path") ?? "";
+        return true;
+      }
+      if (req.method === "PUT" && url.pathname.endsWith("/fs/write")) {
+        const name = decodeURIComponent(url.pathname.split("/")[3]);
+        const path = url.searchParams.get("path") ?? "";
         liveSprites.get(name)?.files.set(path, body);
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ ok: true }));
-      } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
-        const name = decodeURIComponent(u.pathname.split("/")[3]);
-        const shell = u.searchParams.getAll("cmd")[2] ?? "";
+        sendJson(200, { ok: true });
+        return true;
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/exec")) {
+        const name = decodeURIComponent(url.pathname.split("/")[3]);
+        const shell = url.searchParams.getAll("cmd")[2] ?? "";
         execLog.push({ name, shell });
         const sp = liveSprites.get(name);
         res.setHeader("Content-Type", "application/octet-stream");
         if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) {
           res.end(framed({}, state.failRunReplay ? 9 : 0));
         } else if (shell.includes("setsid bash -c")) {
-          res.end(framed({ stdout: "9001\n" }, 0));
+          res.end(framed({ stdout: "9001\\n" }, 0));
         } else if (shell.includes('echo "EXIT')) {
-          res.end(framed({ stdout: `EXIT ${state.failRunReplay ? 9 : 0}\n` }, 0));
+          res.end(framed({ stdout: `EXIT ${state.failRunReplay ? 9 : 0}\\n` }, 0));
         } else if (shell.includes("tail -c")) {
-          res.end(framed({ stdout: state.failRunReplay ? "sprite replay error\n" : "" }, 0));
+          res.end(framed({ stdout: state.failRunReplay ? "sprite replay error\\n" : "" }, 0));
         } else if (shell.includes("rm -rf --")) {
           if (sp) sp.cleaned = true;
           res.end(framed({}, 0));
         } else {
           res.end(framed({}, 0));
         }
-      } else if (req.method === "DELETE" && u.pathname.startsWith("/v1/sprites/")) {
-        const name = decodeURIComponent(u.pathname.split("/")[3]);
-        if (!u.pathname.includes("/checkpoints/")) {
-          deletedNames.push(name);
-          liveSprites.delete(name);
-        }
+        return true;
+      }
+      if (req.method === "DELETE" && url.pathname.includes("/checkpoints/")) {
         res.statusCode = 204;
         res.end();
-      } else {
-        res.statusCode = 404;
-        res.end("{}");
+        return true;
       }
-    });
+      return false;
+    },
   });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  return { server, port: (server.address() as { port: number }).port, liveSprites, forkCalls, checkpointCalls, execLog, deletedNames, state };
+  return { server: mock.server, port: mock.port, liveSprites, forkCalls, checkpointCalls, execLog, deletedNames, state };
 }
 
 test("async session.create replay: non-blocking provisioning, tool guard, draft isolation, failure/timeout wakes with zero leaked VMs", { timeout: 90_000 }, async () => {
@@ -678,8 +672,56 @@ void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish ne
       await callJson(mcp, "session.stop", { session_id: setupId });
       await stopPhase();
     }
+
+    // (e) ENC-1123: the checkpoint source reads back as a Sprites 1
+    // sprite. Session create fails closed with the generation error:
+    // no fork attempt, no replay fallback, no session.
+    {
+      const { mcp } = await startPhase(true);
+      mockSprites.state.sourceBackend = "sprites_1";
+      const forkMark = forkCalls.length;
+      const execMark = execLog.length;
+      await assert.rejects(
+        () => callJson(mcp, "session.create", { environment: "restore-env" }),
+        /Sprites 2 only.*Turn on Sprites 2/,
+        "gen-1 checkpoint source refuses the create with the fix named",
+      );
+      assert.equal(forkCalls.length, forkMark, "no fork attempted against a Sprites 1 source");
+      assert.equal(bootstrapExecsSince(execMark).length, 0, "no replay fallback on a generation failure");
+      mockSprites.state.sourceBackend = "sprites_2";
+      await stopPhase();
+    }
   } finally {
     await stopPhase();
+    mockSprites.server.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+void test("Sprites 1 organization: session create fails closed at the create read-back (ENC-1123)", { timeout: 60_000 }, async () => {
+  const mockSprites = await startMockSprites();
+  mockSprites.state.createBackend = "sprites_1";
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-gen1-create-"));
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "test-tenant",
+    localProviderEnabled: true,
+    sprites: { token: "sp-tok", baseUrl: `http://127.0.0.1:${mockSprites.port}` },
+    bootstrapPollIntervalMs: 25,
+  });
+  daemon.start();
+  try {
+    const mcp = new McpServer(daemon);
+    await assert.rejects(
+      () => callJson(mcp, "session.create", { provider: "sprites" }),
+      /Sprites 2 only.*Turn on Sprites 2/,
+      "a create that lands on Sprites 1 refuses with the one-time fix named",
+    );
+    assert.equal(mockSprites.state.creates, 1, "one create was attempted");
+    assert.equal(mockSprites.liveSprites.size, 0, "the gen-1 sprite was deleted, never used");
+    assert.ok(mockSprites.deletedNames.length >= 1, "the provider deleted the gen-1 sprite");
+  } finally {
+    await daemon.shutdown();
     mockSprites.server.close();
     rmSync(dataDir, { recursive: true, force: true });
   }

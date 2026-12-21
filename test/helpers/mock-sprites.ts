@@ -1,0 +1,168 @@
+// Shared mock Sprites API server for provider and daemon tests
+// (ENC-1123 review). The generation surface has exactly one definition
+// here: the create response's `backend`, the single-sprite read, the
+// Sprites 1 stack's plain-text 404, the sprite list, and sprite
+// deletion. A backend value or API-shape change lands in this file
+// instead of every suite's private copy. Suites keep their stateful
+// routes (checkpoint, fork, exec, fs) in `extra`, and their failure
+// toggles in closures over the option callbacks.
+
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { SpritesProvider } from "../../src/providers/sprites.js";
+
+export interface SeenSpritesRequest {
+  method: string;
+  url: string;
+  auth: string | undefined;
+  version: string | string[] | undefined;
+  body: string;
+}
+
+export interface MockSpritesContext {
+  req: IncomingMessage;
+  res: ServerResponse;
+  body: string;
+  url: URL;
+  parts: string[];
+  sendJson: (code: number, obj: unknown) => void;
+}
+
+export interface MockSpritesOptions {
+  /**
+   * `backend` reported by POST /v1/sprites: a fixed string, a function
+   * reading live per-test state, or null to omit the field entirely
+   * (the create response names no generation). Default "sprites_2".
+   */
+  createBackend?: string | null | (() => string | null);
+  /** Raw body for POST /v1/sprites instead of the JSON sprite object
+   * (a non-JSON create response). `onCreate` still fires. */
+  createRawBody?: string | (() => string);
+  /**
+   * `backend` for GET /v1/sprites/{name}: a fixed string, or a lookup
+   * returning the backend, undefined for the default ("sprites_2"), or
+   * null for a JSON 404 (no such sprite).
+   */
+  spriteBackend?: string | ((name: string) => string | null | undefined);
+  /** Names whose single-sprite GET answers the Sprites 1 stack's plain-text 404. */
+  plain404Sprites?: readonly string[];
+  onCreate?: (name: string) => void;
+  onDeleteSprite?: (name: string) => void;
+  /** Names for GET /v1/sprites; omit to leave the list route to `extra`. */
+  listNames?: () => string[];
+  /** Every route the shared surface does not own. Return true when handled. */
+  extra?: (ctx: MockSpritesContext) => boolean | Promise<boolean>;
+}
+
+export interface MockSpritesServer {
+  server: Server;
+  port: number;
+  baseUrl: string;
+  seen: SeenSpritesRequest[];
+  provider: SpritesProvider;
+  close: () => Promise<void>;
+}
+
+/** Build a framed exec response body: marker-prefixed chunks + exit frame. */
+export function framedExec(chunks: { stdout?: string; stderr?: string }, exitCode: number): Buffer {
+  const parts: Buffer[] = [];
+  if (chunks.stdout) parts.push(Buffer.from([0x01]), Buffer.from(chunks.stdout, "utf8"));
+  if (chunks.stderr) parts.push(Buffer.from([0x02]), Buffer.from(chunks.stderr, "utf8"));
+  parts.push(Buffer.from([0x03, exitCode]));
+  return Buffer.concat(parts);
+}
+
+export async function startMockSpritesServer(opts: MockSpritesOptions = {}): Promise<MockSpritesServer> {
+  const seen: SeenSpritesRequest[] = [];
+  const resolveCreateBackend = (): string | null =>
+    typeof opts.createBackend === "function"
+      ? opts.createBackend()
+      : opts.createBackend === undefined
+        ? "sprites_2"
+        : opts.createBackend;
+  const resolveSpriteBackend = (name: string): string | null | undefined =>
+    typeof opts.spriteBackend === "function" ? opts.spriteBackend(name) : opts.spriteBackend;
+
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c as Buffer));
+    req.on("end", () => {
+      void (async () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        seen.push({
+          method: req.method!,
+          url: req.url!,
+          auth: req.headers.authorization,
+          version: req.headers["sprites-api-version"],
+          body,
+        });
+        const url = new URL(req.url!, "http://127.0.0.1");
+        const parts = url.pathname.split("/").filter(Boolean);
+        const sendJson = (code: number, obj: unknown) => {
+          res.statusCode = code;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify(obj));
+        };
+        const isSpritePath = parts[0] === "v1" && parts[1] === "sprites";
+
+        if (req.method === "POST" && url.pathname === "/v1/sprites") {
+          const name = (JSON.parse(body) as { name: string }).name;
+          opts.onCreate?.(name);
+          if (opts.createRawBody !== undefined) {
+            res.statusCode = 200;
+            res.setHeader("Content-Type", "text/plain");
+            res.end(typeof opts.createRawBody === "function" ? opts.createRawBody() : opts.createRawBody);
+            return;
+          }
+          const backend = resolveCreateBackend();
+          sendJson(200, {
+            id: "spr_test",
+            name,
+            status: "running",
+            ...(backend !== null ? { backend } : {}),
+          });
+          return;
+        }
+        if (req.method === "GET" && isSpritePath && parts.length === 3) {
+          const name = decodeURIComponent(parts[2]);
+          if ((opts.plain404Sprites ?? []).includes(name)) {
+            // The Sprites 1 stack's answer to a Sprites 2 route.
+            res.statusCode = 404;
+            res.setHeader("Content-Type", "text/plain");
+            res.end("404 page not found");
+            return;
+          }
+          const backend = resolveSpriteBackend(name);
+          if (backend === null) {
+            sendJson(404, { error: { code: "not_found", message: "sprite not found" } });
+            return;
+          }
+          sendJson(200, { name, backend: backend ?? "sprites_2" });
+          return;
+        }
+        if (req.method === "GET" && url.pathname === "/v1/sprites" && opts.listNames) {
+          sendJson(200, { sprites: opts.listNames().map((name) => ({ name })), org: null });
+          return;
+        }
+        if (req.method === "DELETE" && isSpritePath && parts.length === 3) {
+          opts.onDeleteSprite?.(decodeURIComponent(parts[2]));
+          res.statusCode = 204;
+          res.end();
+          return;
+        }
+        if (opts.extra && (await opts.extra({ req, res, body, url, parts, sendJson }))) return;
+        sendJson(404, { error: { code: "not_found", message: "not found" } });
+      })();
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  return {
+    server,
+    port,
+    baseUrl,
+    seen,
+    provider: new SpritesProvider({ token: "test-token", baseUrl }),
+    close: () => new Promise<void>((r) => server.close(() => r())),
+  };
+}

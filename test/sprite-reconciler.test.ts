@@ -50,7 +50,7 @@ async function startMockSprites(): Promise<MockSprites> {
         const name = (JSON.parse(body) as { name: string }).name;
         mock.live.add(name);
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ id: "spr_test", name, status: "running" }));
+        res.end(JSON.stringify({ id: "spr_test", name, status: "running", backend: "sprites_2" }));
       } else if (req.method === "GET" && url.pathname === "/v1/sprites") {
         mock.listCalls += 1;
         if (mock.listFail) {

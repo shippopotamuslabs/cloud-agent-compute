@@ -191,7 +191,7 @@ test("aborted MCP HTTP request mid-publish still finishes once with zero leaked 
         liveSprites.add(name);
         if (name.includes("-verify-")) verifyCreateCount += 1;
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ name, status: "running" }));
+        res.end(JSON.stringify({ name, status: "running", backend: "sprites_2" }));
       } else if (req.method === "GET" && u.pathname === "/v1/sprites") {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ sprites: [...liveSprites].map((name) => ({ name })), org: null }));
@@ -391,7 +391,7 @@ test("boot-time orphan sweep reaps orphaned verification VMs across providers, f
         const name = (JSON.parse(body) as { name: string }).name;
         liveSprites.set(name, true);
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ name, status: "running" }));
+        res.end(JSON.stringify({ name, status: "running", backend: "sprites_2" }));
       } else if (req.method === "PUT" && u.pathname.endsWith("/fs/write")) {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ ok: true }));
