@@ -2984,6 +2984,20 @@ export class Daemon {
   }
 
   /**
+   * Env-sourced catalog for the operator tenant. Tenant-kind
+   * principals on that tenant see the app-key name only once an
+   * installation is registered (F2); break-glass and dashboard
+   * operator kinds keep the verbatim env catalog.
+   */
+  private operatorEnvCatalogFor(principal: Principal): string[] {
+    const names = this.listVaultSecretNames();
+    if (isTenantPrincipal(principal) && principal.tenantId === this.tenantId && !this.store.getGitHubInstallation(principal.tenantId)) {
+      return names.filter((n) => n !== GITHUB_APP_KEY_SECRET);
+    }
+    return names;
+  }
+
+  /**
    * Vault-name catalog for one principal (ENC-807). Break-glass
    * principals (and a tenant principal acting on the operator tenant)
    * read the env-sourced catalog. Other tenants read their Secret
@@ -2994,7 +3008,7 @@ export class Daemon {
    */
   async listVaultSecretNamesFor(principal: Principal): Promise<string[]> {
     if (isOwnerBreakglass(principal) || principal.tenantId === this.tenantId) {
-      return this.listVaultSecretNames();
+      return this.operatorEnvCatalogFor(principal);
     }
     const smNames = this.secretManager ? await this.refreshVaultCatalog(principal.tenantId) : [];
     return this.tenantVaultCatalogNames(principal.tenantId, smNames);
@@ -3003,7 +3017,7 @@ export class Daemon {
   /** Synchronous catalog read for env payloads: serve the cache, refresh in the background. */
   private vaultSecretNamesFor(principal: Principal): string[] {
     if (isOwnerBreakglass(principal) || principal.tenantId === this.tenantId) {
-      return this.listVaultSecretNames();
+      return this.operatorEnvCatalogFor(principal);
     }
     let smNames: string[] = [];
     if (this.secretManager) {
@@ -3171,7 +3185,14 @@ export class Daemon {
       // catalog, so a binding can never reference operator values or
       // another tenant's ciphertext.
       const envSourced = isOwnerBreakglass(principal) || tenantId === this.tenantId;
-      if (envSourced) {
+      if (isTenantPrincipal(principal) && secretName === GITHUB_APP_KEY_SECRET) {
+        // F2: tenant-kind principals need a registration for the app-key
+        // name on every tenant, operator included; break-glass and
+        // dashboard-operator kinds keep env-sourced semantics below.
+        if (!this.store.getGitHubInstallation(tenantId)) {
+          throw new VaultValidationError("no github app installation is registered for this tenant");
+        }
+      } else if (envSourced) {
         const value = this.vaultEnv[secretName];
         if (typeof value !== "string" || value === "") {
           throw new VaultValidationError(`secret ${secretName} is not set on the daemon; set it first, then bind it`);
@@ -3447,14 +3468,12 @@ export class Daemon {
   }
 
   /**
-   * The one place installation selection happens (ENC-808): the
-   * operator tenant mints under the config installation; every other
-   * tenant mints under the installation registered for that tenant
-   * in the store, keyed by the session credential's tenant.
+   * The one place installation selection happens (ENC-808): a
+   * registered installation always wins; the config installation is
+   * only the operator tenant's fallback when nothing is registered.
    */
   private resolveGitHubInstallationId(tenantId: string): string | undefined {
-    if (tenantId === this.tenantId) return this.githubOpts.installationId;
-    return this.store.getGitHubInstallation(tenantId)?.installationId;
+    return this.store.getGitHubInstallation(tenantId)?.installationId ?? (tenantId === this.tenantId ? this.githubOpts.installationId : undefined);
   }
 
   /**
@@ -3685,7 +3704,7 @@ export class Daemon {
   // ---- per-tenant GitHub App installations (ENC-808) ----
   // Domain logic lives in github-installations.ts (mirroring
   // mcp-tokens.ts); these methods delegate with the daemon's store,
-  // operator tenant, GitHub options, and vault app key.
+  // GitHub options, and vault app key.
 
   private githubInstallationOpts(): GitHubInstallationOptions {
     const { appId, installationId, apiUrl, fetchFn } = this.githubOpts;
@@ -3701,14 +3720,14 @@ export class Daemon {
 
   /** The caller's registered installation, or all-null fields when none. */
   getGitHubInstallationFor(principal: Principal): GitHubInstallationSummary {
-    return getGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal);
+    return getGitHubInstallationForTenant(this.store, principal);
   }
 
   /**
    * Register the GitHub App installation the caller's tenant will
-   * mint under. Tenant principals only (operator-tenant tenant
-   * principals included in the rejection: the operator stays
-   * config-only). The app key stays in vaultEnv and is never logged.
+   * mint under. Tenant principals only; the operator tenant's own
+   * tenant principal registers like any other tenant (ENC-1087).
+   * The app key stays in vaultEnv and is never logged.
    */
   async registerGitHubInstallation(principal: Principal, installationId: unknown): Promise<GitHubInstallationSummary> {
     return registerGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal, installationId);
@@ -3716,7 +3735,7 @@ export class Daemon {
 
   /** Remove the caller's registration. True only when a row was removed. */
   unregisterGitHubInstallation(principal: Principal): boolean {
-    const removed = unregisterGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal);
+    const removed = unregisterGitHubInstallationForTenant(this.store, principal);
     // ENC-1023: unregister disconnects OAuth sign-in and overwrites the token ciphertext.
     if (removed) this.store.setGitHubOAuthConnectionStatus(principal.tenantId, "disconnected", new Date().toISOString());
     const oauthSecret = this.githubOAuthOpts().oauthStateSecret;
@@ -3727,7 +3746,7 @@ export class Daemon {
   private githubOAuthOpts(): GitHubOAuthOptions {
     const g = this.githubOpts;
     return {
-      ...this.githubInstallationOpts(), oauthClientId: g.oauthClientId, oauthClientSecret: g.oauthClientSecret,
+      ...this.githubInstallationOpts(), operatorTenantId: this.tenantId, oauthClientId: g.oauthClientId, oauthClientSecret: g.oauthClientSecret,
       oauthStateSecret: g.oauthStateSecret, oauthCallbackOrigin: g.oauthCallbackOrigin ?? DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN,
       authorizeUrl: g.oauthAuthorizeUrl, tokenUrl: g.oauthTokenUrl,
     };

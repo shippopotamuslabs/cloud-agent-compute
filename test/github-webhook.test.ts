@@ -9,6 +9,7 @@ import { tenantPrincipal } from "../src/principal.js";
 import { encryptGitHubOAuthTokens, GITHUB_OAUTH_TOKENS_SECRET } from "../src/github-oauth.js";
 import { GITHUB_APP_KEY_SECRET } from "../src/vault.js";
 import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
+import { fakeGitHubApi } from "./helpers/github-fake.js";
 import { InMemorySecretManager, makeKeypair } from "./helpers/tenant-vault.js";
 
 const WEBHOOK_SECRET = "test-webhook-secret-obviously-fake", STATE_SECRET = "test-state-secret";
@@ -140,6 +141,31 @@ test("webhook: delivery dedupe, created seeds repos, manual-tenant disconnect re
     res = await post(h, suspendedB, "installation", sign(suspendedB), "d-5"); assert.equal(res.status, 200);
     assert.equal(d.store.getGitHubOAuthConnection("tenant-b")?.status, "disconnected", "manual tenant disconnect upserted");
     assert.equal(d.getGitHubInstallationFor(b).connected, false);
+  } finally { await cleanupTestHarness(h); }
+});
+
+void test("webhook: operator-tenant registration resolves via installation id and tracks repos (ENC-1087)", { timeout: 120_000 }, async () => {
+  const sm = new InMemorySecretManager();
+  const { privatePem } = makeKeypair();
+  const h = await makeTestHarness({ dataDirPrefix: "cac-enc1087wh-", secretManager: sm, vaultEnv: { [GITHUB_APP_KEY_SECRET]: privatePem },
+    github: { appId: "6089607", installationId: "987", apiUrl: "https://github.fake", fetchFn: fakeGitHubApi([]), oauthClientId: "Iv-test", oauthClientSecret: "test-client-secret", oauthStateSecret: STATE_SECRET, oauthCallbackOrigin: "https://cac.enclave-app.com", webhookSecret: WEBHOOK_SECRET } });
+  try {
+    const operatorTenant = tenantPrincipal(h.daemon.tenantId);
+
+    // (6) Registration through the tenant path (fake GitHub API verifies 555).
+    const registered = await h.daemon.registerGitHubInstallation(operatorTenant, "555");
+    assert.equal(registered.installationId, "555");
+    assert.equal(h.daemon.store.getTenantIdByGitHubInstallationId("555"), h.daemon.tenantId);
+
+    const added = payload("added", 555, { repositories: [{ full_name: "tenant-a-org/zeta" }, { full_name: "tenant-a-org/alpha" }] });
+    let res = await post(h, added, "installation_repositories", sign(added));
+    assert.equal(res.status, 200);
+    assert.deepEqual(h.daemon.getGitHubInstallationFor(operatorTenant).repositories, ["tenant-a-org/alpha", "tenant-a-org/zeta"], "webhook-tracked repos populate for the operator tenant");
+
+    const created = payload("created", 555, { repositories: [{ full_name: "tenant-a-org/seed" }] });
+    res = await post(h, created, "installation", sign(created));
+    assert.equal(res.status, 200);
+    assert.deepEqual(h.daemon.getGitHubInstallationFor(operatorTenant).repositories, ["tenant-a-org/alpha", "tenant-a-org/seed", "tenant-a-org/zeta"], "created seeds the install-time repo set");
   } finally { await cleanupTestHarness(h); }
 });
 
