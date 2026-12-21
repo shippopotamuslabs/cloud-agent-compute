@@ -67,6 +67,7 @@ export function projectCuratedEnvironment(operatorState: PublishedEnvironmentSna
     published_checkpoint_sha256: null,
     published_checkpoint_revision: null,
     last_publish_error: null,
+    last_checkpoint_error: null,
     publishing: null,
     script_history: operatorState.script_history
       .filter((entry) => entry.script_revision === operatorState.published_script_revision)

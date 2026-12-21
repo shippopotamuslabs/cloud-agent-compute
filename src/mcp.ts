@@ -412,6 +412,7 @@ export class McpServer {
             published_checkpoint_revision: e.published_checkpoint_revision,
             publishing: e.publishing,
             last_publish_error: e.last_publish_error,
+            last_checkpoint_error: e.last_checkpoint_error,
             setup_session_id: e.setup_session_id,
             repo: e.repo,
             curated: e.curated,
