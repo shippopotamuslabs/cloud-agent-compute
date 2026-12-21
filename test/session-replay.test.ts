@@ -16,6 +16,7 @@ import { ownerBreakglassPrincipal } from "../src/principal.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { waitFor } from "./helpers/dashboard-harness.js";
+import { sha256Hex } from "../src/store.js";
 
 const TOKEN = "replay-test-token";
 
@@ -58,6 +59,144 @@ async function waitForEnvPublished(mcp: McpServer, environment: string, timeoutM
     await new Promise((r) => setTimeout(r, 25));
   }
   throw new Error(`environment ${environment} stayed in publishing past ${timeoutMs}ms`);
+}
+
+type Rec = Record<string, unknown>;
+
+/** Typed object result of an MCP tool call (shared). */
+async function callJson(mcp: McpServer, name: string, args: Rec = {}): Promise<Rec> {
+  const result = await mcp.callTool(name, args);
+  const content = Array.isArray(result.content) ? result.content : [];
+  const first: unknown = content[0];
+  const text = first && typeof first === "object" && "text" in first && typeof first.text === "string" ? first.text : "";
+  if (result.isError === true) throw new Error(text);
+  const parsed: unknown = JSON.parse(text);
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Rec) : {};
+}
+
+/** Narrow an unknown value to a Rec ({} when it is not a plain object). */
+function asRec(v: unknown): Rec {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Rec) : {};
+}
+
+function reqStr(r: Rec, k: string): string {
+  const v = r[k];
+  if (typeof v !== "string") throw new Error(`expected string field ${k}`);
+  return v;
+}
+function optStr(r: Rec, k: string): string | null {
+  return typeof r[k] === "string" ? r[k] : null;
+}
+function reqNum(r: Rec, k: string): number {
+  const v = r[k];
+  if (typeof v !== "number") throw new Error(`expected numeric field ${k}`);
+  return v;
+}
+function optNum(r: Rec, k: string): number | null {
+  return typeof r[k] === "number" ? r[k] : null;
+}
+function stageList(r: Rec): Rec[] {
+  return Array.isArray(r.bootstrap_stages)
+    ? r.bootstrap_stages.filter((s): s is Rec => !!s && typeof s === "object" && !Array.isArray(s))
+    : [];
+}
+
+interface MockSprites {
+  server: Server;
+  port: number;
+  liveSprites: Map<string, { files: Map<string, string>; cleaned: boolean }>;
+  forkCalls: { source: string; id: string; new_sprite_name: string }[];
+  execLog: { name: string; shell: string }[];
+  deletedNames: string[];
+  state: { creates: number; failRunReplay: boolean; forkFail: boolean };
+}
+
+/**
+ * Shared mock Sprites API server: sprite create/list/delete, /fs/write,
+ * framed exec (bootstrap replay, setsid keepalive, EXIT probes, temp
+ * cleanup), checkpoint create, and checkpoint fork. Failure modes are
+ * toggled per test via `state`.
+ */
+async function startMockSprites(): Promise<MockSprites> {
+  const liveSprites = new Map<string, { files: Map<string, string>; cleaned: boolean }>();
+  const forkCalls: MockSprites["forkCalls"] = [];
+  const execLog: MockSprites["execLog"] = [];
+  const deletedNames: string[] = [];
+  const state = { creates: 0, failRunReplay: false, forkFail: false };
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c as Buffer));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      const u = new URL(req.url!, "http://127.0.0.1");
+      if (req.method === "POST" && u.pathname === "/v1/sprites") {
+        state.creates += 1;
+        const name = (JSON.parse(body) as { name: string }).name;
+        liveSprites.set(name, { files: new Map(), cleaned: false });
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ name, status: "running" }));
+      } else if (req.method === "GET" && u.pathname === "/v1/sprites") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ sprites: [...liveSprites.keys()].map((name) => ({ name })), org: null }));
+      } else if (req.method === "POST" && u.pathname.endsWith("/checkpoint")) {
+        const parsed = JSON.parse(body) as { id: string; comment: string };
+        res.setHeader("Content-Type", "application/x-ndjson");
+        res.end(`${JSON.stringify({ data: `ID: ${parsed.id}` })}\n`);
+      } else if (req.method === "POST" && u.pathname.endsWith("/fork")) {
+        const source = decodeURIComponent(u.pathname.split("/")[3]);
+        const parsed = JSON.parse(body) as { id: string; new_sprite_name: string };
+        forkCalls.push({ source, id: parsed.id, new_sprite_name: parsed.new_sprite_name });
+        // Register the forked sprite even on failure: a partial fork
+        // the provider must clean up before the daemon falls back.
+        liveSprites.set(parsed.new_sprite_name, { files: new Map(), cleaned: false });
+        res.setHeader("Content-Type", "application/x-ndjson");
+        if (state.forkFail) {
+          res.end(`${JSON.stringify({ type: "error", error: "fork exploded" })}\n`);
+        } else {
+          res.end(`${JSON.stringify({ type: "fork", sprite_name: parsed.new_sprite_name })}\n`);
+        }
+      } else if (req.method === "PUT" && u.pathname.endsWith("/fs/write")) {
+        const name = decodeURIComponent(u.pathname.split("/")[3]);
+        const path = u.searchParams.get("path") ?? "";
+        liveSprites.get(name)?.files.set(path, body);
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ ok: true }));
+      } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
+        const name = decodeURIComponent(u.pathname.split("/")[3]);
+        const shell = u.searchParams.getAll("cmd")[2] ?? "";
+        execLog.push({ name, shell });
+        const sp = liveSprites.get(name);
+        res.setHeader("Content-Type", "application/octet-stream");
+        if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) {
+          res.end(framed({}, state.failRunReplay ? 9 : 0));
+        } else if (shell.includes("setsid bash -c")) {
+          res.end(framed({ stdout: "9001\n" }, 0));
+        } else if (shell.includes('echo "EXIT')) {
+          res.end(framed({ stdout: `EXIT ${state.failRunReplay ? 9 : 0}\n` }, 0));
+        } else if (shell.includes("tail -c")) {
+          res.end(framed({ stdout: state.failRunReplay ? "sprite replay error\n" : "" }, 0));
+        } else if (shell.includes("rm -rf --")) {
+          if (sp) sp.cleaned = true;
+          res.end(framed({}, 0));
+        } else {
+          res.end(framed({}, 0));
+        }
+      } else if (req.method === "DELETE" && u.pathname.startsWith("/v1/sprites/")) {
+        const name = decodeURIComponent(u.pathname.split("/")[3]);
+        if (!u.pathname.includes("/checkpoints/")) {
+          deletedNames.push(name);
+          liveSprites.delete(name);
+        }
+        res.statusCode = 204;
+        res.end();
+      } else {
+        res.statusCode = 404;
+        res.end("{}");
+      }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  return { server, port: (server.address() as { port: number }).port, liveSprites, forkCalls, execLog, deletedNames, state };
 }
 
 test("async session.create replay: non-blocking provisioning, tool guard, draft isolation, failure/timeout wakes with zero leaked VMs", { timeout: 90_000 }, async () => {
@@ -216,63 +355,10 @@ test("async session.create replay: non-blocking provisioning, tool guard, draft 
 });
 
 test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and Fly Machines (config.files) async replay + cleanup", { timeout: 60_000 }, async () => {
-  const liveSprites = new Map<string, { files: Map<string, string>; cleaned: boolean }>();
+  const mockSprites = await startMockSprites();
+  const liveSprites = mockSprites.liveSprites;
   const liveMachines = new Map<string, { files: Map<string, string>; cleaned: boolean }>();
-  let spriteCreates = 0;
   let flyCreates = 0;
-  let failSpriteRunReplay = false;
-
-  const spriteServer: Server = createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (c) => chunks.push(c as Buffer));
-    req.on("end", () => {
-      const body = Buffer.concat(chunks).toString("utf8");
-      const u = new URL(req.url!, "http://127.0.0.1");
-      if (req.method === "POST" && u.pathname === "/v1/sprites") {
-        spriteCreates += 1;
-        const name = (JSON.parse(body) as { name: string }).name;
-        liveSprites.set(name, { files: new Map(), cleaned: false });
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ name, status: "running" }));
-      } else if (req.method === "GET" && u.pathname === "/v1/sprites") {
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ sprites: [...liveSprites.keys()].map((name) => ({ name })), org: null }));
-      } else if (req.method === "PUT" && u.pathname.endsWith("/fs/write")) {
-        const name = decodeURIComponent(u.pathname.split("/")[3]);
-        const path = u.searchParams.get("path") ?? "";
-        liveSprites.get(name)?.files.set(path, body);
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ ok: true }));
-      } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
-        const name = decodeURIComponent(u.pathname.split("/")[3]);
-        const shell = u.searchParams.getAll("cmd")[2] ?? "";
-        const sp = liveSprites.get(name);
-        res.setHeader("Content-Type", "application/octet-stream");
-        if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) {
-          res.end(framed({}, failSpriteRunReplay ? 9 : 0));
-        } else if (shell.includes("setsid bash -c")) {
-          res.end(framed({ stdout: "9001\n" }, 0));
-        } else if (shell.includes('echo "EXIT')) {
-          res.end(framed({ stdout: `EXIT ${failSpriteRunReplay ? 9 : 0}\n` }, 0));
-        } else if (shell.includes("tail -c")) {
-          res.end(framed({ stdout: failSpriteRunReplay ? "sprite replay error\n" : "" }, 0));
-        } else if (shell.includes("rm -rf --")) {
-          if (sp) sp.cleaned = true;
-          res.end(framed({}, 0));
-        } else {
-          res.end(framed({}, 0));
-        }
-      } else if (req.method === "DELETE" && u.pathname.startsWith("/v1/sprites/")) {
-        const name = decodeURIComponent(u.pathname.split("/")[3]);
-        liveSprites.delete(name);
-        res.statusCode = 204;
-        res.end();
-      } else {
-        res.statusCode = 404;
-        res.end("{}");
-      }
-    });
-  });
 
   let machineSeq = 0;
   const flyServer: Server = createServer((req, res) => {
@@ -321,9 +407,7 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
     });
   });
 
-  await new Promise<void>((r) => spriteServer.listen(0, "127.0.0.1", r));
   await new Promise<void>((r) => flyServer.listen(0, "127.0.0.1", r));
-  const spritePort = (spriteServer.address() as { port: number }).port;
   const flyPort = (flyServer.address() as { port: number }).port;
 
   const dataDir = mkdtempSync(join(tmpdir(), "cac-replay-cloud-"));
@@ -332,7 +416,7 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
     tenantId: "test-tenant",
     localProviderEnabled: true,
     spriteCheckpointEnabled: false,
-    sprites: { token: "sp-tok", baseUrl: `http://127.0.0.1:${spritePort}` },
+    sprites: { token: "sp-tok", baseUrl: `http://127.0.0.1:${mockSprites.port}` },
     flyMachines: { token: "fl-tok", app: "cac-app", baseUrl: `http://127.0.0.1:${flyPort}` },
     bootstrapPollIntervalMs: 25,
   });
@@ -359,7 +443,7 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
     await mcp.callTool("session.stop", { session_id: spSetup.session_id });
 
     // Provider-mismatch refusal BEFORE creating any VM
-    const createsBefore = { spriteCreates, flyCreates };
+    const createsBefore = { spriteCreates: mockSprites.state.creates, flyCreates };
     const mismatchLocal: any = await mcp.callTool("session.create", { environment: "sp-replay", provider: "local" });
     assert.equal(mismatchLocal.isError, true);
     assert.match(String(mismatchLocal.content[0].text), /published for provider sprites, not local/);
@@ -367,7 +451,7 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
     const mismatchFly: any = await mcp.callTool("session.create", { environment: "sp-replay", provider: "fly-machines" });
     assert.equal(mismatchFly.isError, true);
     assert.match(String(mismatchFly.content[0].text), /published for provider sprites, not fly-machines/);
-    assert.equal(spriteCreates, createsBefore.spriteCreates, "no sprite created on mismatch");
+    assert.equal(mockSprites.state.creates, createsBefore.spriteCreates, "no sprite created on mismatch");
     assert.equal(flyCreates, createsBefore.flyCreates, "no fly machine created on mismatch");
 
     // Mock Sprites async replay success (/fs/write + cleanup)
@@ -383,14 +467,14 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
     assert.equal(liveSprites.size, 0);
 
     // Mock Sprites async replay failure -> sprite destroyed + wake fired
-    failSpriteRunReplay = true;
+    mockSprites.state.failRunReplay = true;
     const spFailRun = parseTool(await mcp.callTool("session.create", { environment: "sp-replay" }));
     const spFailState = await waitForSessionTerminalOrRunning(mcp, spFailRun.session_id);
     assert.equal(spFailState.status, "failed");
     // session.failed is persisted before bootstrap-failure teardown DELETEs the sprite.
     await waitFor("failed replay destroys sprite", () => liveSprites.size === 0, 15_000);
     assert.ok(daemon.listPendingWakes(ownerBreakglassPrincipal(daemon.tenantId)).some((w) => w.session_id === spFailRun.session_id && w.condition === "session.failed"));
-    failSpriteRunReplay = false;
+    mockSprites.state.failRunReplay = false;
 
     // Publish + async replay on Fly Machines (config.files + cleanup)
     const flSetup = parseTool(await mcp.callTool("env.setup_start", { environment: "fl-replay", provider: "fly-machines" }));
@@ -419,8 +503,164 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();
-    spriteServer.close();
+    mockSprites.server.close();
     flyServer.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish negatives, fork-failure fallback (ENC-1080)", { timeout: 120_000 }, async () => {
+  const mockSprites = await startMockSprites();
+  const { liveSprites, forkCalls, execLog, deletedNames } = mockSprites;
+
+  const spritePort = mockSprites.port;
+
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-restore-"));
+  let daemon: Daemon | null = null;
+  let dash: RunningDashboard | null = null;
+  const startPhase = async (spriteCheckpointEnabled: boolean) => {
+    daemon = new Daemon({
+      dataDir,
+      tenantId: "test-tenant",
+      localProviderEnabled: true,
+      spriteCheckpointEnabled,
+      sprites: { token: "sp-tok", baseUrl: `http://127.0.0.1:${spritePort}` },
+      bootstrapPollIntervalMs: 25,
+    });
+    daemon.start();
+    dash = await startDashboard(daemon, { token: TOKEN, port: 0 });
+    return { mcp: new McpServer(daemon), dash };
+  };
+  const stopPhase = async () => {
+    if (dash) await dash.close();
+    dash = null;
+    if (daemon) await daemon.shutdown();
+    daemon = null;
+  };
+  const publishEnv = async (mcp: McpServer, dashPort: number, environment: string, script: string): Promise<string> => {
+    const setup = await callJson(mcp, "env.setup_start", { environment, provider: "sprites" });
+    const setupId = reqStr(setup, "session_id");
+    const set = await callJson(mcp, "env.set_script", { session_id: setupId, script });
+    await callJson(mcp, "env.request_approval", { session_id: setupId });
+    const app = await fetch(`http://127.0.0.1:${dashPort}/api/environments/${environment}/approve`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ script_revision: reqNum(set, "script_revision"), script_sha256: reqStr(set, "script_sha256") }),
+    });
+    assert.equal(app.status, 201);
+    await app.text();
+    await callJson(mcp, "env.publish", { session_id: setupId });
+    await waitForEnvPublished(mcp, environment);
+    return setupId;
+  };
+  const bootstrapExecsSince = (since: number) =>
+    execLog.slice(since).filter((e) => e.shell.includes("bash -euo pipefail") && !e.shell.includes("setsid"));
+  try {
+    // (a) Happy restore: checkpointed publish, then session.create forks.
+    const script1 = "#!/bin/bash\necho restore-ready\n";
+    const sha1 = sha256Hex(script1);
+    {
+      const { mcp, dash: phaseDash } = await startPhase(true);
+      const setupId = await publishEnv(mcp, phaseDash.port, "restore-env", script1);
+      const envState = await callJson(mcp, "env.get", { environment: "restore-env" });
+      assert.equal(optStr(envState, "published_checkpoint_ref"), `cac-r1-${sha1}`);
+      assert.equal(optStr(envState, "published_checkpoint_sha256"), sha1);
+      assert.equal(optNum(envState, "published_checkpoint_revision"), 1);
+      const ckptSource = reqStr(envState, "published_checkpoint_source_ref");
+
+      const forkMark = forkCalls.length;
+      const execMark = execLog.length;
+      const created = await callJson(mcp, "session.create", { environment: "restore-env" });
+      assert.equal(created.status, "provisioning");
+      const createdId = reqStr(created, "session_id");
+      const ready: Rec = asRec(await waitForSessionTerminalOrRunning(mcp, createdId));
+      assert.equal(ready.status, "running");
+      assert.equal(forkCalls.length - forkMark, 1, "fork called exactly once");
+      const fork = forkCalls[forkMark];
+      assert.equal(fork.source, ckptSource);
+      assert.equal(fork.id, `cac-r1-${sha1}`);
+      assert.ok(liveSprites.has(fork.new_sprite_name), "forked session sprite is live");
+      assert.equal(bootstrapExecsSince(execMark).length, 0, "no bootstrap script exec on restore");
+      const stages = stageList(ready);
+      assert.equal(stages.length, 1);
+      assert.equal(stages[0].stage, "restore");
+      assert.equal(stages[0].exit_code, 0);
+      assert.ok(reqNum(stages[0], "duration_ms") >= 0);
+      assert.ok(reqNum(stages[0], "end_ms") >= reqNum(stages[0], "start_ms"));
+      assert.equal(optNum(ready, "bootstrap_duration_ms"), reqNum(stages[0], "duration_ms"));
+      const exec = await callJson(mcp, "session.exec", { session_id: createdId, command: "echo hi" });
+      assert.equal(exec.exit_code, 0, "first exec succeeds on restored session");
+      await callJson(mcp, "session.stop", { session_id: createdId });
+      await callJson(mcp, "session.stop", { session_id: setupId });
+      await stopPhase();
+    }
+
+    // (d) Kill-switch OFF with a valid checkpoint published: replay, no fork.
+    // (b) Republish with the switch OFF clears the fold checkpoint: replay, no fork.
+    const script2 = "#!/bin/bash\necho restore-ready-v2\n";
+    {
+      const { mcp, dash: phaseDash } = await startPhase(false);
+      const forkMark = forkCalls.length;
+      const execMark = execLog.length;
+      const created = await callJson(mcp, "session.create", { environment: "restore-env" });
+      const createdId = reqStr(created, "session_id");
+      const ready: Rec = asRec(await waitForSessionTerminalOrRunning(mcp, createdId));
+      assert.equal(ready.status, "running");
+      assert.equal(forkCalls.length, forkMark, "no fork with kill-switch off");
+      assert.ok(bootstrapExecsSince(execMark).length > 0, "bootstrap replay exec observed");
+      assert.equal(stageList(ready).some((s) => s.stage === "restore"), false);
+      await callJson(mcp, "session.stop", { session_id: createdId });
+
+      const setupId = await publishEnv(mcp, phaseDash.port, "restore-env", script2);
+      const envState = await callJson(mcp, "env.get", { environment: "restore-env" });
+      assert.equal(optStr(envState, "published_checkpoint_ref"), null, "kill-switch-off republish clears checkpoint ref");
+      assert.equal(optStr(envState, "published_checkpoint_source_ref"), null);
+      assert.equal(optStr(envState, "published_checkpoint_sha256"), null);
+      assert.equal(optNum(envState, "published_checkpoint_revision"), null);
+
+      const forkMark2 = forkCalls.length;
+      const execMark2 = execLog.length;
+      const created2 = await callJson(mcp, "session.create", { environment: "restore-env" });
+      const created2Id = reqStr(created2, "session_id");
+      const ready2: Rec = asRec(await waitForSessionTerminalOrRunning(mcp, created2Id));
+      assert.equal(ready2.status, "running");
+      assert.equal(forkCalls.length, forkMark2, "no fork after checkpoint-less republish");
+      assert.ok(bootstrapExecsSince(execMark2).length > 0, "full replay after republish");
+      await callJson(mcp, "session.stop", { session_id: created2Id });
+      await callJson(mcp, "session.stop", { session_id: setupId });
+      await stopPhase();
+    }
+
+    // (c) Fork failure falls back to replay and cleans the partial fork.
+    const script3 = "#!/bin/bash\necho restore-ready-v3\n";
+    {
+      const { mcp, dash: phaseDash } = await startPhase(true);
+      const setupId = await publishEnv(mcp, phaseDash.port, "restore-env", script3);
+      const envState = await callJson(mcp, "env.get", { environment: "restore-env" });
+      assert.equal(optNum(envState, "published_checkpoint_revision"), 3, "checkpointed republish restores the gate");
+
+      mockSprites.state.forkFail = true;
+      const forkMark = forkCalls.length;
+      const execMark = execLog.length;
+      const deleteMark = deletedNames.length;
+      const created = await callJson(mcp, "session.create", { environment: "restore-env" });
+      const createdId = reqStr(created, "session_id");
+      const ready: Rec = asRec(await waitForSessionTerminalOrRunning(mcp, createdId));
+      assert.equal(ready.status, "running", "fork-failure session still reaches running via replay");
+      assert.equal(forkCalls.length - forkMark, 1, "fork attempted once");
+      const forkName = forkCalls[forkMark].new_sprite_name;
+      assert.ok(deletedNames.slice(deleteMark).includes(forkName), "partial fork cleaned by provider");
+      assert.ok(bootstrapExecsSince(execMark).length > 0, "fallback replay exec observed");
+      assert.equal(stageList(ready).some((s) => s.stage === "restore"), false, "fallback stages are not restore");
+      mockSprites.state.forkFail = false;
+      await callJson(mcp, "session.stop", { session_id: createdId });
+      assert.equal(liveSprites.has(forkName), false, "no orphan fork sprite after stop");
+      await callJson(mcp, "session.stop", { session_id: setupId });
+      await stopPhase();
+    }
+  } finally {
+    await stopPhase();
+    mockSprites.server.close();
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
