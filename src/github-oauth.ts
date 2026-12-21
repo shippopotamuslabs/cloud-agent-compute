@@ -3,8 +3,8 @@
 // encrypted in the tenant vault and exist only in memory at pull time.
 // The manual installation route (ENC-808) stays the fallback.
 import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
-import { assertGitHubRegistrationTenant, isGitHubRegistrationTenant, isLiveGitHubConnection, normalizeGitHubInstallationIdOrNull, type GitHubInstallationOptions } from "./github-installations.js";
-import type { Principal } from "./principal.js";
+import { isLiveGitHubConnection, normalizeGitHubInstallationIdOrNull, type GitHubInstallationOptions } from "./github-installations.js";
+import { isTenantPrincipal, type Principal } from "./principal.js";
 import type { SecretManagerLike } from "./secret-manager.js";
 import type { EventStore } from "./store.js";
 import { VaultValidationError, decryptTenantSecret, encryptTenantSecret, verifyGitHubInstallation } from "./vault.js";
@@ -37,9 +37,12 @@ function assertConfigured(opts: GitHubOAuthOptions): asserts opts is ConfiguredG
 }
 const signState = (secret: string, body: string) => createHmac("sha256", secret).update(body, "utf8").digest("base64url");
 
-/** Mint a fresh connect URL for a tenant principal (operator stays config-only). */
+/** Mint a fresh connect URL for a tenant principal (the operator tenant's included, ENC-1087). */
 export function createGitHubConnectUrl(store: Store, opts: GitHubOAuthOptions, principal: Principal): string {
-  const tenantId = assertGitHubRegistrationTenant(principal, opts.operatorTenantId);
+  if (!isTenantPrincipal(principal)) {
+    throw new VaultValidationError("github installation registration is tenant-only");
+  }
+  const tenantId = principal.tenantId;
   assertConfigured(opts);
   const now = (opts.now ?? Date.now)(), nonce = randomBytes(24).toString("base64url");
   const payload = { t: tenantId, n: nonce, e: now + GITHUB_OAUTH_STATE_TTL_MS }, body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
@@ -158,9 +161,9 @@ async function getFreshGitHubAccessTokenInner(store: Store, secretManager: Secre
     return reconnect();
   }
 }
-/** MCP gate: fresh connect URL when the tenant must (re)connect, else null. Manual-only keeps ENC-808 fallback; operator never intercepted. */
+/** MCP gate: fresh connect URL when the tenant must (re)connect, else null. Manual-only keeps ENC-808 fallback; the operator tenant's tenant principal is nudged like any tenant (ENC-1087). */
 export async function githubConnectUrlIfRequired(store: Store, secretManager: SecretManagerLike | undefined, opts: GitHubOAuthOptions, principal: Principal): Promise<string | null> {
-  if (!isGitHubRegistrationTenant(principal, opts.operatorTenantId)) return null;
+  if (!isTenantPrincipal(principal)) return null;
   const tenantId = principal.tenantId, conn = store.getGitHubOAuthConnection(tenantId);
   if (!conn && store.getGitHubInstallation(tenantId)) return null;
   if (isLiveGitHubConnection(conn, store.getGitHubInstallation(tenantId)?.installationId)) {

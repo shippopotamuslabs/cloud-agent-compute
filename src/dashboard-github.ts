@@ -4,8 +4,9 @@
 // The register/unregister routes are new mutating routes commissioned
 // by ENC-808 (the owner's approval for this register flow, the same
 // way ENC-807 commissioned the tenant vault routes). Tenant
-// principals only; the operator stays config-only and the daemon
-// answers its plain validation error. Verification failures reach
+// principals only, the operator tenant's own tenant principal
+// included (ENC-1087); other principals get the daemon's plain
+// validation error. Verification failures reach
 // the client as the daemon's one uniform message, never a GitHub
 // status or body. The dashboard handler dispatches here with one
 // call and falls through when this handler returns false.

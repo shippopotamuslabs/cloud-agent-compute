@@ -3685,12 +3685,11 @@ export class Daemon {
   // ---- per-tenant GitHub App installations (ENC-808) ----
   // Domain logic lives in github-installations.ts (mirroring
   // mcp-tokens.ts); these methods delegate with the daemon's store,
-  // operator tenant, GitHub options, and vault app key.
+  // GitHub options, and vault app key.
 
   private githubInstallationOpts(): GitHubInstallationOptions {
     const { appId, installationId, apiUrl, fetchFn } = this.githubOpts;
     return {
-      operatorTenantId: this.tenantId,
       configInstallationId: installationId,
       appId,
       apiUrl,
@@ -3701,14 +3700,14 @@ export class Daemon {
 
   /** The caller's registered installation, or all-null fields when none. */
   getGitHubInstallationFor(principal: Principal): GitHubInstallationSummary {
-    return getGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal);
+    return getGitHubInstallationForTenant(this.store, principal);
   }
 
   /**
    * Register the GitHub App installation the caller's tenant will
-   * mint under. Tenant principals only (operator-tenant tenant
-   * principals included in the rejection: the operator stays
-   * config-only). The app key stays in vaultEnv and is never logged.
+   * mint under. Tenant principals only; the operator tenant's own
+   * tenant principal registers like any other tenant (ENC-1087).
+   * The app key stays in vaultEnv and is never logged.
    */
   async registerGitHubInstallation(principal: Principal, installationId: unknown): Promise<GitHubInstallationSummary> {
     return registerGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal, installationId);
@@ -3716,7 +3715,7 @@ export class Daemon {
 
   /** Remove the caller's registration. True only when a row was removed. */
   unregisterGitHubInstallation(principal: Principal): boolean {
-    const removed = unregisterGitHubInstallationForTenant(this.store, this.githubInstallationOpts(), principal);
+    const removed = unregisterGitHubInstallationForTenant(this.store, principal);
     // ENC-1023: unregister disconnects OAuth sign-in and overwrites the token ciphertext.
     if (removed) this.store.setGitHubOAuthConnectionStatus(principal.tenantId, "disconnected", new Date().toISOString());
     const oauthSecret = this.githubOAuthOpts().oauthStateSecret;

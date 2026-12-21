@@ -16,6 +16,7 @@ import { ownerBreakglassPrincipal, tenantPrincipal } from "../src/principal.js";
 import { GITHUB_APP_KEY_SECRET, VaultValidationError, verifyGitHubInstallation } from "../src/vault.js";
 import { EventStore } from "../src/store.js";
 import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
+import { TEST_OWNER_TENANT, makeToken } from "./helpers/firebase-auth.js";
 import { fakeGitHubApi, type RecordedGitHubCall } from "./helpers/github-fake.js";
 import {
   encryptTenantSecret,
@@ -119,11 +120,23 @@ test("register: happy path stores the verified account; every failure mode answe
     const operator = ownerBreakglassPrincipal(t.daemon.tenantId);
     const operatorTenant = tenantPrincipal(t.daemon.tenantId);
 
-    // Operator surfaces are tenant-only, one plain error everywhere.
+    // Break-glass surfaces stay tenant-only, one plain error everywhere.
     await assert.rejects(() => t.daemon.registerGitHubInstallation(operator, "555"), isTenantOnly);
-    await assert.rejects(() => t.daemon.registerGitHubInstallation(operatorTenant, "555"), isTenantOnly);
     assert.throws(() => t.daemon.getGitHubInstallationFor(operator), isTenantOnly);
     assert.throws(() => t.daemon.unregisterGitHubInstallation(operator), isTenantOnly);
+
+    // ENC-1087: the operator tenant's own tenant principal is a tenant
+    // principal like any other: read-back and unregister work (nothing
+    // registered yet) instead of the tenant-only error.
+    assert.deepEqual(t.daemon.getGitHubInstallationFor(operatorTenant), {
+      installationId: null,
+      accountLogin: null,
+      accountId: null,
+      registeredAt: null,
+      repositories: [],
+      connected: false,
+    });
+    assert.equal(t.daemon.unregisterGitHubInstallation(operatorTenant), false);
 
     // Malformed ids are plain validation failures.
     for (const bad of ["abc", "", "12.5", 0, -3, 1.5, null, undefined]) {
@@ -485,6 +498,68 @@ test("account HTTP: register/read/unregister shapes, tenant scoping, operator pl
     res = await fetch(h.base + "/api/account/github-installation/unregister", { method: "POST", headers: h.asA });
     assert.equal(res.status, 404);
     await res.text();
+  } finally {
+    await cleanupTestHarness(h);
+  }
+});
+
+void test("account HTTP: operator-tenant tenant principal loads card, registers, unregisters (ENC-1087)", { timeout: 120_000 }, async () => {
+  const { privatePem } = makeKeypair();
+  const calls: RecordedGitHubCall[] = [];
+  const sm = new InMemorySecretManager();
+  const h = await makeTestHarness({
+    dataDirPrefix: "cac-enc1087-http-",
+    secretManager: sm,
+    vaultEnv: { [GITHUB_APP_KEY_SECRET]: privatePem },
+    github: {
+      appId: "123456",
+      installationId: "987",
+      apiUrl: "https://github.fake",
+      fetchFn: fakeGitHubApi(calls),
+    },
+  });
+  try {
+    // Tenant-kind principal for the daemon (operator) tenant itself:
+    // a Firebase token whose sub is the operator tenant, no admin claim.
+    assert.equal(h.daemon.tenantId, TEST_OWNER_TENANT);
+    const asOperatorTenant = { authorization: `Bearer ${makeToken(TEST_OWNER_TENANT)}` };
+    const nullShape = { installationId: null, accountLogin: null, accountId: null, registeredAt: null, repositories: [], connected: false };
+
+    // (1) GET summary load answers the all-nulls shape, not tenant-only.
+    let res = await fetch(h.base + "/api/account/github-installation", { headers: asOperatorTenant });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), nullShape);
+
+    // (3) POST register verifies against the fake GitHub API and stores.
+    res = await fetch(h.base + "/api/account/github-installation", {
+      method: "POST",
+      headers: { ...asOperatorTenant, "content-type": "application/json" },
+      body: JSON.stringify({ installationId: "666" }),
+    });
+    assert.equal(res.status, 201);
+    const registered = (await res.json()) as Record<string, unknown>;
+    assert.equal(registered.installationId, "666");
+    assert.equal(registered.accountLogin, "tenant-b-org");
+    assert.equal(registered.accountId, "888");
+    assert.equal(h.daemon.store.getGitHubInstallation(TEST_OWNER_TENANT)?.installationId, "666");
+
+    res = await fetch(h.base + "/api/account/github-installation", { headers: asOperatorTenant });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), registered);
+
+    // (4) POST unregister removes the row; a second one is the documented 404.
+    res = await fetch(h.base + "/api/account/github-installation/unregister", { method: "POST", headers: asOperatorTenant });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+    assert.equal(h.daemon.store.getGitHubInstallation(TEST_OWNER_TENANT), null);
+
+    res = await fetch(h.base + "/api/account/github-installation", { headers: asOperatorTenant });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), nullShape);
+
+    res = await fetch(h.base + "/api/account/github-installation/unregister", { method: "POST", headers: asOperatorTenant });
+    assert.equal(res.status, 404);
+    assert.deepEqual(await res.json(), { error: "no github app installation is registered" });
   } finally {
     await cleanupTestHarness(h);
   }

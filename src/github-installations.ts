@@ -3,15 +3,17 @@
 // delegating methods.
 //
 // ---- per-tenant GitHub App installations (ENC-808) ----
-// The operator tenant stays config-only: registration, read-back,
-// and unregister are tenant-only surfaces with one plain error for
-// the operator. Registration verifies the installation against
-// GitHub with the app JWT; every verification failure (not found,
-// suspended, already registered, or the operator's config id)
-// answers the same uniform message, so the surface is no oracle
-// for installation existence or ownership. v1 verifies existence
-// for this App only; the strong setup-redirect ownership proof is
-// a named follow-up.
+// Registration, read-back, and unregister are tenant-principal
+// surfaces with one plain error for non-tenant principals; the
+// operator tenant's own tenant principal uses them like any other
+// tenant (ENC-1087: extra operator permissions govern admin
+// surfaces only and never disable tenant features). Registration
+// verifies the installation against GitHub with the app JWT; every
+// verification failure (not found, suspended, already registered,
+// or the operator's config id) answers the same uniform message,
+// so the surface is no oracle for installation existence or
+// ownership. v1 verifies existence for this App only; the strong
+// setup-redirect ownership proof is a named follow-up.
 
 import { isTenantPrincipal, type Principal } from "./principal.js";
 import type { EventStore, GitHubOAuthConnectionRecord } from "./store.js";
@@ -37,8 +39,6 @@ export type GitHubInstallationStore = Pick<
 
 /** Everything registration needs besides the store and the caller. */
 export interface GitHubInstallationOptions {
-  /** The operator tenant id; that tenant (and break-glass) stays config-only. */
-  operatorTenantId: string;
   /** The operator's config installation id, rejected through the same normalization as caller input. */
   configInstallationId?: string;
   appId?: string;
@@ -58,17 +58,6 @@ const UNIFORM_FAILURE = "github app installation could not be verified";
  */
 export function isLiveGitHubConnection(conn: GitHubOAuthConnectionRecord | null, installationId: string | null | undefined): boolean {
   return conn !== null && conn.status === "connected" && conn.installationId === installationId;
-}
-
-/** The one tenant-only predicate for GitHub registration/connect surfaces. */
-export function isGitHubRegistrationTenant(principal: Principal, operatorTenantId: string): boolean {
-  return isTenantPrincipal(principal) && principal.tenantId !== operatorTenantId;
-}
-export function assertGitHubRegistrationTenant(principal: Principal, operatorTenantId: string): string {
-  if (!isGitHubRegistrationTenant(principal, operatorTenantId)) {
-    throw new VaultValidationError("github installation registration is tenant-only");
-  }
-  return principal.tenantId;
 }
 
 /**
@@ -95,10 +84,12 @@ function normalizeGitHubInstallationId(value: unknown): string {
 /** The caller's registered installation, or all-null fields when none. */
 export function getGitHubInstallationFor(
   store: GitHubInstallationStore,
-  opts: Pick<GitHubInstallationOptions, "operatorTenantId">,
   principal: Principal,
 ): GitHubInstallationSummary {
-  const tenantId = assertGitHubRegistrationTenant(principal, opts.operatorTenantId);
+  if (!isTenantPrincipal(principal)) {
+    throw new VaultValidationError("github installation registration is tenant-only");
+  }
+  const tenantId = principal.tenantId;
   const row = store.getGitHubInstallation(tenantId);
   if (!row) {
     return { installationId: null, accountLogin: null, accountId: null, registeredAt: null, repositories: [], connected: false };
@@ -119,10 +110,9 @@ export function getGitHubInstallationFor(
 
 /**
  * Register the GitHub App installation the caller's tenant will
- * mint under. Tenant principals only (operator-tenant tenant
- * principals included in the rejection: the operator stays
- * config-only). The app key stays in the caller's vault env and is
- * never logged.
+ * mint under. Tenant principals only; the operator tenant's own
+ * tenant principal registers like any other tenant (ENC-1087).
+ * The app key stays in the caller's vault env and is never logged.
  */
 export async function registerGitHubInstallation(
   store: GitHubInstallationStore,
@@ -130,7 +120,10 @@ export async function registerGitHubInstallation(
   principal: Principal,
   installationId: unknown,
 ): Promise<GitHubInstallationSummary> {
-  const tenantId = assertGitHubRegistrationTenant(principal, opts.operatorTenantId);
+  if (!isTenantPrincipal(principal)) {
+    throw new VaultValidationError("github installation registration is tenant-only");
+  }
+  const tenantId = principal.tenantId;
   const uniform = UNIFORM_FAILURE;
   const id = normalizeGitHubInstallationId(installationId);
   const configInstallationId = normalizeGitHubInstallationIdOrNull(opts.configInstallationId);
@@ -161,15 +154,16 @@ export async function registerGitHubInstallation(
     createdAt,
   });
   if (!stored) throw new VaultValidationError(uniform);
-  return getGitHubInstallationFor(store, opts, principal);
+  return getGitHubInstallationFor(store, principal);
 }
 
 /** Remove the caller's registration. True only when a row was removed. */
 export function unregisterGitHubInstallation(
   store: GitHubInstallationStore,
-  opts: Pick<GitHubInstallationOptions, "operatorTenantId">,
   principal: Principal,
 ): boolean {
-  const tenantId = assertGitHubRegistrationTenant(principal, opts.operatorTenantId);
-  return store.unregisterGitHubInstallation(tenantId);
+  if (!isTenantPrincipal(principal)) {
+    throw new VaultValidationError("github installation registration is tenant-only");
+  }
+  return store.unregisterGitHubInstallation(principal.tenantId);
 }
