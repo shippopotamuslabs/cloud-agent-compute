@@ -507,12 +507,14 @@ class SpritesApi {
     } catch {
       info = null;
     }
-    if (info && info.backend !== SPRITES_2_BACKEND && info.backend !== "sprites_1") {
-      // The create response names no generation: confirm with an
-      // authoritative read-back before deciding the sprite's fate, so
-      // a response-shape gap never destroys a healthy Sprites 2
-      // sprite (ENC-1123 review). A Sprites 2 read-back proceeds; a
-      // read-back naming Sprites 1 is authoritative.
+    if (!info || (info.backend !== SPRITES_2_BACKEND && info.backend !== "sprites_1")) {
+      // The create response names no generation (or does not parse at
+      // all): confirm with an authoritative read-back before deciding
+      // the sprite's fate, so a response-shape gap never destroys a
+      // healthy Sprites 2 sprite (ENC-1123 review). A Sprites 2
+      // read-back proceeds; a read-back naming Sprites 1 is
+      // authoritative; only a failed read-back leaves the generation
+      // unconfirmed.
       const readBack = await this.getSprite(name).catch(() => null);
       if (readBack?.backend === SPRITES_2_BACKEND) return readBack;
       if (readBack) info = readBack;

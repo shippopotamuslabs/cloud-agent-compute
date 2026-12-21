@@ -34,6 +34,9 @@ export interface MockSpritesOptions {
    * (the create response names no generation). Default "sprites_2".
    */
   createBackend?: string | null | (() => string | null);
+  /** Raw body for POST /v1/sprites instead of the JSON sprite object
+   * (a non-JSON create response). `onCreate` still fires. */
+  createRawBody?: string | (() => string);
   /**
    * `backend` for GET /v1/sprites/{name}: a fixed string, or a lookup
    * returning the backend, undefined for the default ("sprites_2"), or
@@ -104,6 +107,12 @@ export async function startMockSpritesServer(opts: MockSpritesOptions = {}): Pro
         if (req.method === "POST" && url.pathname === "/v1/sprites") {
           const name = (JSON.parse(body) as { name: string }).name;
           opts.onCreate?.(name);
+          if (opts.createRawBody !== undefined) {
+            res.statusCode = 200;
+            res.setHeader("Content-Type", "text/plain");
+            res.end(typeof opts.createRawBody === "function" ? opts.createRawBody() : opts.createRawBody);
+            return;
+          }
           const backend = resolveCreateBackend();
           sendJson(200, {
             id: "spr_test",

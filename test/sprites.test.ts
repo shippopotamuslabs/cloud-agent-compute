@@ -501,9 +501,10 @@ function ndjson(lines: unknown[]): string {
   return lines.map((l) => JSON.stringify(l)).join("\n") + "\n";
 }
 
-async function startCheckpointMock(opts: { execExit?: number; createBackend?: string | null; spriteBackends?: Record<string, string>; plain404Sources?: string[] } = {}) {
+async function startCheckpointMock(opts: { execExit?: number; createBackend?: string | null; createRawBody?: string; spriteBackends?: Record<string, string>; plain404Sources?: string[] } = {}) {
   const mock = await startMockSpritesServer({
     createBackend: opts.createBackend,
+    createRawBody: opts.createRawBody,
     spriteBackend: (name) => opts.spriteBackends?.[name],
     plain404Sprites: opts.plain404Sources ?? [],
     extra: ({ req, res, body, parts, sendJson }) => {
@@ -836,6 +837,30 @@ void test("restore whose fork lands on Sprites 1 fails closed and deletes the fo
       seen.some((r) => r.method === "POST" && new URL(r.url, "http://x").pathname === `/v1/sprites/${expectedName}/exec`),
       false,
       "no session work ran on the gen-1 fork",
+    );
+  } finally {
+    server.close();
+  }
+});
+
+void test("non-JSON create response is confirmed by read-back before any delete (mock server)", { timeout: 30_000 }, async () => {
+  const spec = { tenant_id: "sean", session_id: "12345678-abcd-4abc-8abc-0123456789ab", environment: "default", project: "mock" };
+  const expectedName = spriteNameFor(spec);
+  const { server, seen, provider: p } = await startCheckpointMock({
+    createRawBody: "created, trust me",
+    spriteBackends: { [expectedName]: "sprites_2" },
+  });
+  try {
+    const session = await p.createSession(spec);
+    assert.equal(session.provider_ref, expectedName);
+    assert.ok(
+      seen.some((r) => r.method === "GET" && new URL(r.url, "http://x").pathname === `/v1/sprites/${expectedName}`),
+      "the unreadable create response was confirmed by a read-back",
+    );
+    assert.equal(
+      seen.some((r) => r.method === "DELETE" && new URL(r.url, "http://x").pathname === `/v1/sprites/${expectedName}`),
+      false,
+      "a confirmed Sprites 2 sprite is never deleted",
     );
   } finally {
     server.close();
