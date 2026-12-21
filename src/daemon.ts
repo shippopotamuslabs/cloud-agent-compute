@@ -135,6 +135,8 @@ import { FlyMachinesProvider, type FlyMachinesOptions } from "./providers/fly-ma
 import {
   SpriteReconciler,
   buildSessionRefMap,
+  reapListedVms,
+  sweepOrphanedCheckpointSources as sweepCheckpointSources,
   type RecentReap,
   type RecentZombieReap,
   type DeadSessionSettledObserver,
@@ -155,11 +157,13 @@ export const SPRITE_QUOTA_CACHE_TTL_MS = 30_000;
 export interface SpriteQuotaHolder {
   name: string;
   session_id: string | null;
+  kind: "session" | "checkpoint";
 }
 
 export interface SpriteQuota {
   limit: number;
   in_use: number;
+  checkpoint_in_use: number;
   holders: SpriteQuotaHolder[];
 }
 
@@ -675,22 +679,31 @@ export class Daemon {
   }
 
   /**
-   * Narrowed Sprites listing function, or null when the provider is
-   * unavailable or cannot list. Shared by the reconciler provider
-   * below and the quota read, so both narrow the provider the same way.
+   * Narrowed Sprites listing method, or null when unavailable/uncapable.
+   * Shared by the reconciler provider and the quota read.
    */
-  private spritesLister(): (() => Promise<ProviderVmRef[]>) | null {
+  private spritesLister<K extends "listSessionVms" | "listCheckpointVms" | "listQuotaVms">(
+    method: K,
+  ): ComputeProvider[K] | null {
     const sprites = this.providers.get(SPRITES_PROVIDER_NAME);
     if (!sprites?.available()) return null;
-    // eslint-disable-next-line @typescript-eslint/unbound-method -- captured narrowed method, bound explicitly via .call below
-    const { listSessionVms } = sprites;
-    if (!listSessionVms) return null;
-    return () => listSessionVms.call(sprites);
+    const fn = sprites[method];
+    if (!fn) return null;
+    return ((...args: unknown[]): unknown => (fn as (...a: unknown[]) => unknown).call(sprites, ...args)) as ComputeProvider[K];
+  }
+
+  private bootTenants(): string[] {
+    return [...new Set([this.tenantId, ...this.store.listTenants()])];
+  }
+
+  private hasActivePublish(): boolean {
+    for (const _pub of this.publishingEnvs.values()) return true;
+    return false;
   }
 
   /** Narrowed Sprites provider for the reconciler, or null when unavailable/uncapable. */
   private spriteReaperProvider(): SpriteReconcilerProvider | null {
-    const listSessionVms = this.spritesLister();
+    const listSessionVms = this.spritesLister("listSessionVms");
     if (!listSessionVms) return null;
     const sprites = this.providers.get(SPRITES_PROVIDER_NAME)!;
     // eslint-disable-next-line @typescript-eslint/unbound-method -- captured narrowed method, bound explicitly via .call below
@@ -795,56 +808,91 @@ export class Daemon {
 
   /**
    * Sprite quota snapshot for the operator system surface: session
-   * sprites currently listed by the Sprites provider against the free
-   * plan cap. A holder's session_id comes from the session registry's
-   * exact provider_ref row; names that do not parse as session sprites
-   * (or have no registry row) report session_id null and still count.
-   * Provider unavailable, uncapable, or a failed listing all report
-   * the stable empty shape so the surface never breaks on this read.
-   * Successful snapshots are cached for SPRITE_QUOTA_CACHE_TTL_MS with
-   * a single-flight guard (the dashboard polls /api/system on every
-   * refresh tick, and each poll would otherwise issue an external
-   * Sprites listing); a failed listing serves the stale snapshot when
-   * one exists.
+   * sprites plus retained checkpoint source sprites currently listed
+   * by the Sprites provider against the free plan cap. Checkpoint
+   * holders carry kind "checkpoint" and session_id null (a source
+   * sprite is not a session). A session holder's session_id comes
+   * from the session registry's exact provider_ref row; names that
+   * do not parse as session sprites (or have no registry row) report
+   * session_id null and still count. Display only: this snapshot
+   * never gates publish or session creation.
+   * Provider unavailable, uncapable, or a failed session listing all
+   * report the stable empty shape (or the stale snapshot) so the
+   * surface never breaks on this read; a failed checkpoint listing
+   * degrades to the session-only count. Successful snapshots are
+   * cached for SPRITE_QUOTA_CACHE_TTL_MS with a single-flight guard
+   * (the dashboard polls /api/system on every refresh tick, and each
+   * poll would otherwise issue an external Sprites listing); a
+   * failed session listing serves the stale snapshot when one exists.
    */
   async listSpriteQuota(): Promise<SpriteQuota> {
-    const empty: SpriteQuota = { limit: SPRITES_FREE_PLAN_LIMIT, in_use: 0, holders: [] };
+    const empty: SpriteQuota = { limit: SPRITES_FREE_PLAN_LIMIT, in_use: 0, checkpoint_in_use: 0, holders: [] };
     const now = Date.now();
     if (this.spriteQuotaCache && now < this.spriteQuotaCache.expiresAt) {
       return this.spriteQuotaCache.value;
     }
     if (!this.spriteQuotaInflight) {
       this.spriteQuotaInflight = (async (): Promise<SpriteQuota> => {
-        const listSessionVms = this.spritesLister();
+        const refs = buildSessionRefMap(
+          this.store.listSessionProviderRefs(SPRITES_PROVIDER_NAME),
+        );
+        const sessionHoldersOf = (vms: ProviderVmRef[]): SpriteQuotaHolder[] =>
+          vms.map((vm) => {
+            const name = vm.label ?? vm.provider_ref;
+            const parsed = parseSessionSpriteName(name);
+            return {
+              name,
+              session_id: parsed
+                ? (refs.get(vm.provider_ref)?.sessionId ?? refs.get(name)?.sessionId ?? null)
+                : null,
+              kind: "session" as const,
+            };
+          });
+        const checkpointHoldersOf = (vms: ProviderVmRef[]): SpriteQuotaHolder[] =>
+          vms.map((vm) => ({ name: vm.label ?? vm.provider_ref, session_id: null, kind: "checkpoint" as const }));
+        const finish = (sessionHolders: SpriteQuotaHolder[], checkpointHolders: SpriteQuotaHolder[], cacheIt: boolean): SpriteQuota => {
+          const holders = [...sessionHolders, ...checkpointHolders];
+          const value: SpriteQuota = {
+            limit: SPRITES_FREE_PLAN_LIMIT,
+            in_use: holders.length,
+            checkpoint_in_use: checkpointHolders.length,
+            holders,
+          };
+          if (cacheIt) this.spriteQuotaCache = { value, expiresAt: Date.now() + SPRITE_QUOTA_CACHE_TTL_MS };
+          return value;
+        };
+        // Single-fetch provider: one listing partitioned by kind.
+        const listQuotaVms = this.spritesLister("listQuotaVms");
+        if (listQuotaVms) {
+          let partitioned: { sessions: ProviderVmRef[]; checkpoints: ProviderVmRef[] };
+          try {
+            partitioned = await listQuotaVms();
+          } catch {
+            return this.spriteQuotaCache?.value ?? empty;
+          }
+          return finish(sessionHoldersOf(partitioned.sessions), checkpointHoldersOf(partitioned.checkpoints), true);
+        }
+        const listSessionVms = this.spritesLister("listSessionVms");
         if (!listSessionVms) return empty;
         let vms: ProviderVmRef[];
         try {
           vms = await listSessionVms();
         } catch {
-          // Stale-on-error: serve the last good snapshot rather than
-          // flickering the panel to empty on a transient provider fault.
           return this.spriteQuotaCache?.value ?? empty;
         }
-        const refs = buildSessionRefMap(
-          this.store.listSessionProviderRefs(SPRITES_PROVIDER_NAME),
-        );
-        const holders = vms.map((vm) => {
-          const name = vm.label ?? vm.provider_ref;
-          const parsed = parseSessionSpriteName(name);
-          return {
-            name,
-            session_id: parsed
-              ? (refs.get(vm.provider_ref)?.sessionId ?? refs.get(name)?.sessionId ?? null)
-              : null,
-          };
-        });
-        const value: SpriteQuota = {
-          limit: SPRITES_FREE_PLAN_LIMIT,
-          in_use: holders.length,
-          holders,
-        };
-        this.spriteQuotaCache = { value, expiresAt: Date.now() + SPRITE_QUOTA_CACHE_TTL_MS };
-        return value;
+        // Checkpoint listing is secondary: failure degrades to the
+        // session-only count, returned uncached so the next poll retries.
+        let checkpointHolders: SpriteQuotaHolder[] = [];
+        let degraded = false;
+        const listCheckpointVms = this.spritesLister("listCheckpointVms");
+        if (listCheckpointVms) {
+          try {
+            checkpointHolders = checkpointHoldersOf(await listCheckpointVms());
+          } catch {
+            degraded = true;
+          }
+        }
+        return finish(sessionHoldersOf(vms), checkpointHolders, !degraded);
       })().finally(() => {
         this.spriteQuotaInflight = null;
       });
@@ -2718,11 +2766,48 @@ export class Daemon {
   }
 
   /**
+   * Reap retained checkpoint source sprites that no environment fold
+   * references (crash after capture, before publish, leaks one of the
+   * org's free-plan sprites; a reap failure leaks the same
+   * way). Referenced means some tenant's folded
+   * `published_checkpoint_source_ref` names the sprite exactly. Folds
+   * carry the exact stored source_ref string and tenant re-key leaves
+   * event payloads unchanged, so this matching survives a re-key even
+   * though the tenant segment embedded in the sprite name is stale.
+   * Deleting a source sprite destroys its checkpoints with it, so no
+   * per-checkpoint delete is needed. Failures log and never block boot.
+   */
+  /** Thin delegate: sweep core lives in SpriteReconciler (sprite-reconciler.ts). */
+  async sweepOrphanedCheckpointSources(): Promise<{ reapedCheckpointSources: number }> {
+    let reapedCheckpointSources = 0;
+    try {
+      for (const provider of this.providers.values()) {
+        if (!provider.available() || !provider.listCheckpointVms || !provider.destroyByRef) continue;
+        const listCheckpointVms = provider.listCheckpointVms.bind(provider);
+        const destroyByRef = provider.destroyByRef.bind(provider);
+        const result = await sweepCheckpointSources({
+          providerName: provider.name,
+          listCheckpointVms,
+          destroyByRef,
+          referencedSourceRefs: () => this.store.listPublishedCheckpointSourceRefs(this.bootTenants()),
+          publishActive: () => this.hasActivePublish(),
+        });
+        reapedCheckpointSources += result.reapedCheckpointSources;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[cac] boot sweep: checkpoint source sweep failed: ${msg}\n`);
+    }
+    return { reapedCheckpointSources };
+  }
+
+  /**
    * Reap any verification VMs orphaned by a previous daemon crash/restart
    * mid-publish, and fail any environment stuck in `publishing` without an
    * active in-memory publish task so it returns to `approved` for retry.
    */
   async sweepOrphanedPublishes(): Promise<{ reapedVms: number; failedEnvs: string[] }> {
+    await this.sweepOrphanedCheckpointSources();
     const activeRefs = new Set<string>();
     for (const pub of this.publishingEnvs.values()) {
       if (pub.verifyProviderRef) activeRefs.add(pub.verifyProviderRef);
@@ -2732,7 +2817,7 @@ export class Daemon {
     // the store (discovered from the store, never configured per tenant).
     // Verification VM names embed the tenant (cac-<tenant>-verify-*), so
     // the reap stays per tenant.
-    const tenants = [...new Set([this.tenantId, ...this.store.listTenants()])];
+    const tenants = this.bootTenants();
     let reapedVms = 0;
     for (const tenantId of tenants) {
       for (const provider of this.providers.values()) {
@@ -2747,21 +2832,13 @@ export class Daemon {
           }
           continue;
         }
-        for (const vm of vms) {
-          if (activeRefs.has(vm.provider_ref)) continue;
-          try {
-            await provider.destroyByRef(vm.provider_ref);
-            reapedVms += 1;
-            process.stderr.write(
-              `[cac] boot sweep: reaped orphaned verification VM (${provider.name}: ${vm.label ?? vm.provider_ref})\n`,
-            );
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            process.stderr.write(
-              `[cac] boot sweep: failed to reap ${provider.name} verification VM ${vm.provider_ref}: ${msg}\n`,
-            );
-          }
-        }
+        reapedVms += await reapListedVms({
+          providerName: provider.name,
+          vms,
+          destroyByRef: (ref) => provider.destroyByRef!(ref),
+          label: "verification VM",
+          shouldSkip: (vm) => activeRefs.has(vm.provider_ref),
+        });
       }
     }
 

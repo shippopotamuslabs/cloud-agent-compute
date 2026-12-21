@@ -36,10 +36,12 @@
     "sprites_quota": {
       "limit": 3,
       "in_use": 1,
+      "checkpoint_in_use": 0,
       "holders": [
         {
           "name": "cac-example-0123456789abcdef",
-          "session_id": "example-session-id"
+          "session_id": "example-session-id",
+          "kind": "session"
         }
       ]
     },

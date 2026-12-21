@@ -572,49 +572,66 @@ function isLegacyTenantSegment(segment: string): boolean {
 }
 
 /**
- * Parse a session-scheme sprite name into its tenant segment, accepting
- * both the ENC-809 scheme (`cac-<seg>-<unique16>`, seg = readable-hash16)
- * and the legacy scheme (`cac-<sanitized>-<unique16>`). Verify-scheme
- * names (`...-verify-<unique16>`) are excluded: they are owned by the
- * boot sweep, never by the session reconciler.
- *
- * Verify exclusion is segment-shape reasoning, not a bare suffix match:
- * the segment (name minus `cac-` and the trailing `-<unique16>`) counts
- * as verify-scheme only when stripping a trailing `-verify` leaves a
- * valid tenant segment AND the unstripped segment is not itself a valid
- * session segment. When both parses are valid the name is genuinely
- * ambiguous (e.g. `cac-acme-verify-<unique16>` is a legacy session sprite
- * for tenant `acme-verify` and a legacy verify sprite for tenant
- * `acme`); the session parse wins. That is safe because identity is
- * settled downstream by exact registry-ref attribution, and an active
- * publish's verify ref is protected by the reconciler's live set.
+ * Classify a sprite name once: every per-kind parser below is a thin
+ * filter over this. Checkpoint names carry a `-ckpt` suffix
+ * (`cac-<seg>-<unique16>-ckpt`), which the anchored session parse
+ * rejects. The shipped infix form (`cac-<seg>-ckpt-<unique16>`) is
+ * also classified checkpoint, checked before the session parse so a
+ * straggler source is swept/counted as checkpoint, never reaped as a
+ * session. Residual ambiguity: a legacy session sprite whose tenant
+ * segment literally ends in `-ckpt` reads as infix checkpoint; that
+ * tenant shape has no shipped sessions under the names in use.
+ * Verify exclusion mirrors the session branch: `-verify` counts only
+ * when the stripped segment is a tenant segment and the unstripped
+ * segment is not itself a valid session segment (session wins ties).
  */
-export function parseSessionSpriteName(
+export type SpriteNameKind = "session" | "verify" | "checkpoint";
+export function parseSpriteName(
   name: string,
-): { scheme: "new" | "legacy"; segment: string } | null {
+): { kind: SpriteNameKind; scheme: "new" | "legacy"; segment: string } | null {
   if (!name.startsWith("cac-")) return null;
+  if (name.endsWith("-ckpt")) {
+    const base = name.slice(0, -"-ckpt".length);
+    if (!/-[a-f0-9]{16}$/.test(base)) return null;
+    const segment = base.slice(4, base.length - 17);
+    if (isNewTenantSegment(segment)) return { kind: "checkpoint", scheme: "new", segment };
+    if (isLegacyTenantSegment(segment)) return { kind: "checkpoint", scheme: "legacy", segment };
+    return null;
+  }
   if (!/-[a-f0-9]{16}$/.test(name)) return null;
   const segment = name.slice(4, name.length - 17);
   if (!segment) return null;
-  if (segment.endsWith("-verify")) {
-    const stripped = segment.slice(0, -"-verify".length);
-    const strippedIsTenant =
-      isNewTenantSegment(stripped) || isLegacyTenantSegment(stripped);
-    const unstrippedIsSession =
-      isNewTenantSegment(segment) || isLegacyTenantSegment(segment);
-    if (strippedIsTenant && !unstrippedIsSession) return null;
-  }
   if (segment.endsWith("-ckpt")) {
     const stripped = segment.slice(0, -"-ckpt".length);
-    const strippedIsTenant =
-      isNewTenantSegment(stripped) || isLegacyTenantSegment(stripped);
-    const unstrippedIsSession =
-      isNewTenantSegment(segment) || isLegacyTenantSegment(segment);
-    if (strippedIsTenant && !unstrippedIsSession) return null;
+    if (isNewTenantSegment(stripped)) return { kind: "checkpoint", scheme: "new", segment: stripped };
+    if (isLegacyTenantSegment(stripped)) return { kind: "checkpoint", scheme: "legacy", segment: stripped };
+    return null;
   }
-  if (isNewTenantSegment(segment)) return { scheme: "new", segment };
-  if (isLegacyTenantSegment(segment)) return { scheme: "legacy", segment };
+  if (segment.endsWith("-verify")) {
+    const stripped = segment.slice(0, -"-verify".length);
+    const strippedIsTenant = isNewTenantSegment(stripped) || isLegacyTenantSegment(stripped);
+    const unstrippedIsSession = isNewTenantSegment(segment) || isLegacyTenantSegment(segment);
+    if (strippedIsTenant && !unstrippedIsSession) {
+      return { kind: "verify", scheme: isNewTenantSegment(stripped) ? "new" : "legacy", segment: stripped };
+    }
+  }
+  if (isNewTenantSegment(segment)) return { kind: "session", scheme: "new", segment };
+  if (isLegacyTenantSegment(segment)) return { kind: "session", scheme: "legacy", segment };
   return null;
+}
+
+export function parseSessionSpriteName(
+  name: string,
+): { scheme: "new" | "legacy"; segment: string } | null {
+  const p = parseSpriteName(name);
+  return p?.kind === "session" ? { scheme: p.scheme, segment: p.segment } : null;
+}
+
+export function parseCheckpointSpriteName(
+  name: string,
+): { scheme: "new" | "legacy"; segment: string } | null {
+  const p = parseSpriteName(name);
+  return p?.kind === "checkpoint" ? { scheme: p.scheme, segment: p.segment } : null;
 }
 
 export class SpritesProvider implements ComputeProvider {
@@ -694,23 +711,49 @@ export class SpritesProvider implements ComputeProvider {
     await this.api.deleteSprite(session.provider_ref);
   }
 
-  async listSessionVms(): Promise<ProviderVmRef[]> {
+  private async listSpritesWhere(
+    keep: (name: string) => boolean,
+  ): Promise<ProviderVmRef[]> {
     if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
     const { sprites } = await this.api.listSprites();
     return sprites
-      .filter((s) => typeof s.name === "string" && parseSessionSpriteName(s.name) !== null)
+      .filter((s) => typeof s.name === "string" && keep(s.name))
       .map((s) => ({ provider_ref: s.name, label: s.name }));
   }
 
-  async listVerificationVms(tenantId: string): Promise<OrphanVerifyVm[]> {
+  private listByKind(kind: SpriteNameKind): Promise<ProviderVmRef[]> {
+    return this.listSpritesWhere((name) => parseSpriteName(name)?.kind === kind);
+  }
+
+  async listSessionVms(): Promise<ProviderVmRef[]> {
+    return this.listByKind("session");
+  }
+
+  async listQuotaVms(): Promise<{ sessions: ProviderVmRef[]; checkpoints: ProviderVmRef[] }> {
     if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
+    const { sprites } = await this.api.listSprites();
+    const sessions: ProviderVmRef[] = [];
+    const checkpoints: ProviderVmRef[] = [];
+    for (const s of sprites) {
+      if (typeof s.name !== "string") continue;
+      const kind = parseSpriteName(s.name)?.kind;
+      if (kind === "session") sessions.push({ provider_ref: s.name, label: s.name });
+      else if (kind === "checkpoint") checkpoints.push({ provider_ref: s.name, label: s.name });
+    }
+    return { sessions, checkpoints };
+  }
+
+  async listVerificationVms(tenantId: string): Promise<OrphanVerifyVm[]> {
     // ENC-809: match the new tenant segment and the legacy segment, so a
     // mid-publish deploy still reaps verify VMs created before the deploy.
     const prefixes = verifyVmNamePrefixes(tenantId);
-    const { sprites } = await this.api.listSprites();
-    return sprites
-      .filter((s) => typeof s.name === "string" && nameMatchesVerifyPrefix(s.name, prefixes))
-      .map((s) => ({ provider_ref: s.name, label: s.name }));
+    return this.listSpritesWhere((name) => nameMatchesVerifyPrefix(name, prefixes));
+  }
+
+  async listCheckpointVms(): Promise<ProviderVmRef[]> {
+    // Org-wide: retained checkpoint source sprites hold one of the
+    // org's free-plan sprites each, regardless of tenant segment.
+    return this.listByKind("checkpoint");
   }
 
   async destroyByRef(providerRef: string): Promise<void> {

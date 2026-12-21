@@ -103,6 +103,103 @@ export function buildSessionRefMap(
  * this Sprites org scope. A second daemon sharing either would see
  * the first daemon's live sprites as orphans after grace.
  */
+/**
+ * Shared boot-sweep reap loop: destroy each listed VM `shouldSkip`
+ * does not keep. `"abort"` stops remaining deletions (fail-closed
+ * rechecks); per-VM failures log and continue.
+ */
+export async function reapListedVms(opts: {
+  providerName: string;
+  vms: ProviderVmRef[];
+  destroyByRef: (providerRef: string) => Promise<void>;
+  label: string;
+  shouldSkip: (vm: ProviderVmRef) => boolean | "abort" | Promise<boolean | "abort">;
+}): Promise<number> {
+  let reaped = 0;
+  for (const vm of opts.vms) {
+    const skip = await opts.shouldSkip(vm);
+    if (skip === "abort") break;
+    if (skip) continue;
+    try {
+      await opts.destroyByRef(vm.provider_ref);
+      reaped += 1;
+      process.stderr.write(
+        `[cac] boot sweep: reaped orphaned ${opts.label} (${opts.providerName}: ${vm.label ?? vm.provider_ref})\n`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(
+        `[cac] boot sweep: failed to reap ${opts.providerName} ${opts.label} ${vm.provider_ref}: ${msg}\n`,
+      );
+    }
+  }
+  return reaped;
+}
+
+export interface CheckpointSweepDeps {
+  providerName: string;
+  listCheckpointVms: () => Promise<ProviderVmRef[]>;
+  destroyByRef: (providerRef: string) => Promise<void>;
+  referencedSourceRefs: () => Set<string> | Promise<Set<string>>;
+  publishActive: () => boolean;
+}
+
+/**
+ * Reap checkpoint source sprites no fold references. Fail-closed:
+ * any referenced-set build error, or a publish becoming active,
+ * aborts before further deletions. Publish/reference state is
+ * re-checked immediately before each deletion.
+ */
+export async function sweepOrphanedCheckpointSources(
+  deps: CheckpointSweepDeps,
+): Promise<{ reapedCheckpointSources: number }> {
+  let referenced: Set<string>;
+  try {
+    referenced = await deps.referencedSourceRefs();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`[cac] boot sweep: failed to build referenced checkpoint source set: ${msg}\n`);
+    return { reapedCheckpointSources: 0 };
+  }
+  if (deps.publishActive()) {
+    process.stderr.write("[cac] boot sweep: checkpoint source reap skipped while a publish is active\n");
+    return { reapedCheckpointSources: 0 };
+  }
+  let vms: ProviderVmRef[];
+  try {
+    vms = await deps.listCheckpointVms();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`[cac] boot sweep: failed to list ${deps.providerName} checkpoint source sprites: ${msg}\n`);
+    return { reapedCheckpointSources: 0 };
+  }
+  const reaped = await reapListedVms({
+    providerName: deps.providerName,
+    vms,
+    destroyByRef: deps.destroyByRef,
+    label: "checkpoint source sprite",
+    shouldSkip: async (vm) => {
+      if (deps.publishActive()) {
+        process.stderr.write("[cac] boot sweep: checkpoint source reap aborted while a publish is active\n");
+        return "abort";
+      }
+      try {
+        referenced = await deps.referencedSourceRefs();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`[cac] boot sweep: failed to rebuild referenced checkpoint source set: ${msg}\n`);
+        return "abort";
+      }
+      if (deps.publishActive()) {
+        process.stderr.write("[cac] boot sweep: checkpoint source reap aborted while a publish is active\n");
+        return "abort";
+      }
+      return referenced.has(vm.provider_ref);
+    },
+  });
+  return { reapedCheckpointSources: reaped };
+}
+
 /** One recorded reap in the status ring (ENC-1005 admin surface). */
 export interface RecentReap {
   name: string;
