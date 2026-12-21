@@ -10,6 +10,7 @@ import { computeCostMicros, defaultUsagePeriod, type RateCard } from "../src/met
 import type { SecretManagerLike } from "../src/secret-manager.js";
 import { EventStore } from "../src/store.js";
 import { ADMIN_AUDIT_SESSION_ID, isEventType } from "../src/types.js";
+import type { AdminTenantsPayload } from "../src/web/types.js";
 import { TEST_OWNER_TENANT as OWNER_TENANT } from "./helpers/firebase-auth.js";
 import {
   cleanupTestHarness,
@@ -92,8 +93,8 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
 
     const tenantsRes = await fetch(h.base + "/api/admin/tenants", { headers: h.asOwner });
     assert.equal(tenantsRes.status, 200);
-    const tenantsBody = (await tenantsRes.json());
-    const tenantA = tenantsBody.tenants.find((t: any) => t.tenant_id === "tenant-a");
+    const tenantsBody = (await tenantsRes.json()) as AdminTenantsPayload;
+    const tenantA = tenantsBody.tenants.find((t) => t.tenant_id === "tenant-a");
     assert.ok(tenantA, "tenant-a rollup present");
     assert.equal(tenantA.events, 1);
     assert.ok(tenantA.payload_bytes > 0);
@@ -111,12 +112,12 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
     assert.equal(tenantA.current.currency, "USD");
     assert.equal(
       tenantsBody.totalCurrent.cost_micros,
-      tenantsBody.tenants.reduce((sum: number, t: any) => sum + t.current.cost_micros, 0),
+      tenantsBody.tenants.reduce((sum, t) => sum + t.current.cost_micros, 0),
       "totalCurrent sums current cost across tenants",
     );
     assert.equal(
       tenantsBody.totalCurrent.minutes,
-      tenantsBody.tenants.reduce((sum: number, t: any) => sum + t.current.minutes, 0),
+      tenantsBody.tenants.reduce((sum, t) => sum + t.current.minutes, 0),
       "totalCurrent sums current minutes across tenants",
     );
     assert.equal(tenantsBody.totalCurrent.currency, "USD");

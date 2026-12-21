@@ -213,7 +213,7 @@ test("formatBytes formats bytes through KB/MB/GB and reports unavailable for mis
   assert.equal(formatBytes(Number.NaN), "unavailable");
 });
 
-test("parseBudgetHuman and formatBudgetInput round-trip MB/GB budgets (ENC-1140)", () => {
+void test("parseBudgetHuman and formatBudgetInput round-trip MB/GB budgets (ENC-1140)", () => {
   assert.equal(parseBudgetHuman("1", "GB"), 1073741824);
   assert.equal(parseBudgetHuman("1", "MB"), 1048576);
   assert.equal(parseBudgetHuman("1.5", "GB"), 1610612736);
