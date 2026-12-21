@@ -773,11 +773,11 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         // ---- tenant vault ciphertext + unlock (ENC-807 decision,
         // Dec 16 2026): the dashboard manages names and bindings only;
         // ciphertext moves as opaque bytes and the DEK stays in daemon
-        // memory. Tenant principals only. Nothing from these bodies is
-        // ever logged.
+        // memory. Tenant and dashboard operator principals; break-glass
+        // stays rejected (ENC-1127). Nothing from these bodies is ever logged.
         const vaultCiphertext = path.match(/^\/api\/vault\/secrets\/([^/]+)\/ciphertext$/);
         if (req.method === "POST" && vaultCiphertext) {
-          if (!isTenantPrincipal(principal)) {
+          if (isOwnerBreakglass(principal)) {
             sendJson(res, 400, { error: "vault ciphertext upload is tenant-only" });
             return;
           }
@@ -817,7 +817,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
         if (req.method === "POST" && path === "/api/vault/unlock") {
-          if (!isTenantPrincipal(principal)) {
+          if (isOwnerBreakglass(principal)) {
             sendJson(res, 400, { error: "vault unlock is tenant-only" });
             return;
           }

@@ -10,9 +10,11 @@
  *   resolution, with uid === tenantId enforced in that one constructor.
  * - "operator" principals are built only through
  *   dashboardOperatorPrincipal(), from verified Firebase claims carrying
- *   the admin custom claim (ENC-1044). An operator principal is scoped
- *   to the dashboard surface: it unlocks the operator views (the
- *   ENC-1005 Admin section, the system surface) and nothing else. It is
+ *   the admin custom claim (ENC-1044). An operator principal is a tenant
+ *   account (uid === tenantId) with extra dashboard permissions on top:
+ *   it unlocks the operator views (the ENC-1005 Admin section, the system
+ *   surface) and keeps every tenant feature (GitHub registration/connect,
+ *   vault unlock/upload, curated environments, spend gating). It is
  *   constructed on the dashboard auth paths only, and no MCP transport
  *   path constructs one, so an operator principal can never drive the
  *   MCP tool surface.
@@ -89,7 +91,13 @@ export function isDashboardOperator(
   return principal.kind === "owner-breakglass" || principal.kind === "operator";
 }
 
-/** Tenant principals are the verified tenant kind. */
+/**
+ * Tenant principals only (excludes Firebase dashboard "operator" and
+ * "owner-breakglass"). Use this for operator-only screen gates that
+ * block plain tenants (such as /admin and /api/system). For tenant
+ * features that an operator account also uses, check !isOwnerBreakglass
+ * instead (ENC-1127).
+ */
 export function isTenantPrincipal(principal: Principal): principal is Extract<Principal, { kind: "tenant" }> {
   return principal.kind === "tenant";
 }

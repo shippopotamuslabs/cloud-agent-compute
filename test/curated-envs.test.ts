@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { sha256Hex } from "../src/store.js";
 import type { EventType } from "../src/types.js";
 import { McpServer } from "../src/mcp.js";
-import { tenantPrincipal, ownerBreakglassPrincipal } from "../src/principal.js";
+import { dashboardOperatorPrincipal, tenantPrincipal, ownerBreakglassPrincipal } from "../src/principal.js";
 import { hashVaultToken, newVaultToken } from "../src/vault.js";
 import type { SpendObserverEvent } from "../src/daemon.js";
 import { projectCuratedEnvironment, type PublishedEnvironmentSnapshot } from "../src/curated-envs.js";
@@ -583,3 +583,39 @@ test("curated806: tenant-kind principal for the owner tenant can setup_start a c
     await cleanupTestHarness(h);
   }
 });
+
+test("curated806: non-owner dashboard operator sees published curated envs and cannot shadow them; owner operator owns them (ENC-1127)", { timeout: 120_000 }, async () => {
+  const h = await makeHarness();
+  const ownerOp = dashboardOperatorPrincipal(OWNER);
+  const otherOp = dashboardOperatorPrincipal("other-admin-uid");
+  let setupSessionId: string | null = null;
+  try {
+    // Owner-tenant dashboard operator creates and owns a curated slug.
+    const setup = await h.daemon.startSetupSession({ environment: NODE_SLUG, principal: ownerOp });
+    setupSessionId = setup.session_id;
+    const ownState = h.daemon.getEnvironmentState(NODE_SLUG, ownerOp);
+    assert.ok(ownState);
+    assert.equal(ownState.curated, false);
+    assert.equal(ownState.owner_tenant_id, OWNER);
+
+    // Non-owner dashboard operator cannot shadow a curated slug.
+    await assert.rejects(
+      h.daemon.startSetupSession({ environment: PY_SLUG, principal: otherOp }),
+      (err: unknown) => err instanceof Error && err.message === `unknown environment ${PY_SLUG}`,
+    );
+    assert.equal(h.daemon.store.getEnvironment("other-admin-uid", PY_SLUG), null);
+
+    // Published curated env is visible in list and detail for non-owner dashboard operator.
+    seedSetupEnv(h, OWNER, PY_SLUG, { state: "published" });
+    const listed = h.daemon.listEnvironmentStates(otherOp).find((e) => e.name === PY_SLUG);
+    assert.ok(listed, "published curated env listed for non-owner dashboard operator");
+    assert.equal(listed.curated, true);
+    assert.equal(h.daemon.getEnvironmentState(PY_SLUG, otherOp)?.curated, true);
+  } finally {
+    if (setupSessionId) {
+      await h.daemon.stopSession(setupSessionId, ownerOp).catch(() => undefined);
+    }
+    await cleanupTestHarness(h);
+  }
+});
+

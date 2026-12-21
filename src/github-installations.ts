@@ -3,10 +3,11 @@
 // delegating methods.
 //
 // ---- per-tenant GitHub App installations (ENC-808) ----
-// Registration, read-back, and unregister are tenant-principal
-// surfaces with one plain error for non-tenant principals; the
-// operator tenant's own tenant principal uses them like any other
-// tenant (ENC-1087: extra operator permissions govern admin
+// Registration, read-back, and unregister are tenant-account surfaces
+// (tenant and Firebase dashboard operator principals, both carrying
+// uid === tenantId) with one plain error for break-glass principals;
+// the operator tenant's own tenant principal uses them like any other
+// tenant (ENC-1087, ENC-1127: extra operator permissions govern admin
 // surfaces only and never disable tenant features). Registration
 // verifies the installation against GitHub with the app JWT; every
 // verification failure (not found, suspended, already registered,
@@ -15,7 +16,7 @@
 // ownership. v1 verifies existence for this App only; the strong
 // setup-redirect ownership proof is a named follow-up.
 
-import { isTenantPrincipal, type Principal } from "./principal.js";
+import { isOwnerBreakglass, type Principal } from "./principal.js";
 import type { EventStore, GitHubOAuthConnectionRecord } from "./store.js";
 import { VaultValidationError, verifyGitHubInstallation } from "./vault.js";
 
@@ -53,12 +54,19 @@ export interface GitHubInstallationOptions {
 const UNIFORM_FAILURE = "github app installation could not be verified";
 const TENANT_ONLY = "github installation registration is tenant-only";
 
-/** The one tenant-kind predicate for GitHub registration/connect surfaces. */
-export function isGitHubTenantPrincipal(principal: Principal): principal is Extract<Principal, { kind: "tenant" }> {
-  return isTenantPrincipal(principal);
+/**
+ * The one tenant-account predicate for GitHub registration/connect
+ * surfaces (ENC-1127). Accepts both "tenant" and Firebase dashboard
+ * "operator" principals (both have tenantId === uid by construction);
+ * rejects legacy owner break-glass principals.
+ */
+export function isGitHubTenantPrincipal(
+  principal: Principal,
+): principal is Extract<Principal, { kind: "tenant" | "operator" }> {
+  return !isOwnerBreakglass(principal);
 }
 
-/** Tenant-kind guard for GitHub surfaces; returns the caller's tenant id. */
+/** Tenant-account guard for GitHub surfaces; returns the caller's tenant id. */
 export function assertGitHubTenantPrincipal(principal: Principal): string {
   if (!isGitHubTenantPrincipal(principal)) throw new VaultValidationError(TENANT_ONLY);
   return principal.tenantId;
@@ -121,8 +129,8 @@ export function getGitHubInstallationFor(
 
 /**
  * Register the GitHub App installation the caller's tenant will
- * mint under. Tenant principals only; the operator tenant's own
- * tenant principal registers like any other tenant (ENC-1087).
+ * mint under. Tenant and dashboard operator principals (ENC-1087,
+ * ENC-1127); break-glass principals stay rejected.
  * The app key stays in the caller's vault env and is never logged.
  */
 export async function registerGitHubInstallation(

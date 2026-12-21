@@ -38,7 +38,7 @@ function assertConfigured(opts: GitHubOAuthOptions): asserts opts is ConfiguredG
 }
 const signState = (secret: string, body: string) => createHmac("sha256", secret).update(body, "utf8").digest("base64url");
 
-/** Mint a fresh connect URL for a tenant principal (the operator tenant's included, ENC-1087). */
+/** Mint a fresh connect URL for a tenant or dashboard operator principal (ENC-1087, ENC-1127). */
 export function createGitHubConnectUrl(store: Store, opts: GitHubOAuthOptions, principal: Principal): string {
   const tenantId = assertGitHubTenantPrincipal(principal);
   assertConfigured(opts);
@@ -159,7 +159,7 @@ async function getFreshGitHubAccessTokenInner(store: Store, secretManager: Secre
     return reconnect();
   }
 }
-/** MCP gate: fresh connect URL when the tenant must (re)connect, else null. Manual-only keeps ENC-808 fallback; the operator tenant's tenant principal is nudged like any tenant (ENC-1087). */
+/** MCP gate: fresh connect URL when the tenant must (re)connect, else null. Manual-only keeps ENC-808 fallback; tenant and dashboard operator principals are nudged like any tenant (ENC-1087, ENC-1127). */
 export async function githubConnectUrlIfRequired(store: Store, secretManager: SecretManagerLike | undefined, opts: GitHubOAuthOptions, principal: Principal): Promise<string | null> {
   if (!isGitHubTenantPrincipal(principal)) return null;
   const tenantId = principal.tenantId, conn = store.getGitHubOAuthConnection(tenantId);

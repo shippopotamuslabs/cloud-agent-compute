@@ -1483,16 +1483,16 @@ export class Daemon {
 
   /**
    * Whether this principal may see the curated fallback for this name
-   * (ENC-806): a tenant principal other than the operating tenant,
-   * for an allowlisted slug. Operator principals and the operating
-   * tenant itself are never eligible — they own the curated
-   * environments. Shared by curatedEnvironmentFor (read/run visibility)
-   * and startSetupSession's reservation (eligible tenants are exactly
-   * those who may not create the slug).
+   * (ENC-806, ENC-1127): a tenant or dashboard operator principal other
+   * than the operating tenant, for an allowlisted slug. Break-glass
+   * principals and the operating tenant itself are never eligible —
+   * they own the curated environments. Shared by curatedEnvironmentFor
+   * (read/run visibility) and startSetupSession's reservation (eligible
+   * tenants are exactly those who may not create the slug).
    */
   private maySeeCuratedEnvironment(name: string, principal: Principal): boolean {
     return (
-      isTenantPrincipal(principal) &&
+      !isOwnerBreakglass(principal) &&
       principal.tenantId !== this.tenantId &&
       isCuratedEnvironmentSlug(name)
     );
@@ -3129,7 +3129,7 @@ export class Daemon {
       s.vault_secret_names = names;
       return s;
     });
-    if (!isTenantPrincipal(principal)) return own;
+    if (isOwnerBreakglass(principal)) return own;
     // Curated views follow own states, deduped by name: a slug the
     // tenant has under their own tenant stays their own entry only.
     const seen = new Set(own.map((s) => s.name));
@@ -3239,12 +3239,13 @@ export class Daemon {
   }
 
   /**
-   * Store one unlocked tenant DEK in memory (ENC-807). Tenant
-   * principals only; the buffer is copied and never retained by
-   * reference, and any replaced or expired entry is zeroized.
+   * Store one unlocked tenant DEK in memory (ENC-807). Tenant and
+   * dashboard operator principals (ENC-1127); break-glass stays
+   * rejected. The buffer is copied and never retained by reference, and
+   * any replaced or expired entry is zeroized.
    */
   putVaultDek(principal: Principal, dek: Buffer): { expiresAt: number } {
-    if (!isTenantPrincipal(principal)) {
+    if (isOwnerBreakglass(principal)) {
       throw new VaultValidationError("vault unlock is tenant-only");
     }
     if (!Buffer.isBuffer(dek) || dek.length !== 32) {
@@ -3281,10 +3282,11 @@ export class Daemon {
 
   /**
    * Upload one tenant ciphertext to Secret Manager (ENC-807). Tenant
-   * principals only: operator values stay env-sourced. The alias is
-   * recorded in the secret labels and defaults to the vault name
-   * itself, so it must match the alias the encrypting client used.
-   * No event carries ciphertext, key, or plaintext material.
+   * and dashboard operator principals (ENC-1127): break-glass values
+   * stay env-sourced. The alias is recorded in the secret labels and
+   * defaults to the vault name itself, so it must match the alias the
+   * encrypting client used. No event carries ciphertext, key, or
+   * plaintext material.
    */
   async putTenantSecretCiphertext(
     principal: Principal,
@@ -3292,7 +3294,7 @@ export class Daemon {
     alias: string | undefined,
     bytes: Buffer,
   ): Promise<void> {
-    if (!isTenantPrincipal(principal)) {
+    if (isOwnerBreakglass(principal)) {
       throw new VaultValidationError("vault ciphertext upload is tenant-only");
     }
     if (!isVaultSecretName(name)) {
@@ -3894,8 +3896,8 @@ export class Daemon {
 
   /**
    * Register the GitHub App installation the caller's tenant will
-   * mint under. Tenant principals only; the operator tenant's own
-   * tenant principal registers like any other tenant (ENC-1087).
+   * mint under. Tenant and dashboard operator principals (ENC-1087,
+   * ENC-1127); break-glass principals stay rejected.
    * The app key stays in vaultEnv and is never logged.
    */
   async registerGitHubInstallation(principal: Principal, installationId: unknown): Promise<GitHubInstallationSummary> {
@@ -3921,7 +3923,7 @@ export class Daemon {
     };
   }
 
-  /** Fresh GitHub authorize URL for a tenant principal (ENC-1023 connect entry). */
+  /** Fresh GitHub authorize URL for a tenant or dashboard operator principal (ENC-1023, ENC-1127). */
   createGitHubConnectUrl(principal: Principal): string {
     return createGitHubConnectUrl(this.store, this.githubOAuthOpts(), principal);
   }
