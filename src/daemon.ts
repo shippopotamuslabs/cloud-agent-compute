@@ -128,8 +128,7 @@ import {
   projectCuratedEnvironment,
   type PublishedEnvironmentSnapshot,
 } from "./curated-envs.js";
-import type { BootstrapFile, ComputeProvider, ProviderSession, ProviderVmRef } from "./providers/index.js";
-import { providerVmNameFor } from "./providers/tenant-name.js";
+import type { BootstrapFile, CheckpointSource, ComputeProvider, ProviderSession, ProviderVmRef, SessionSpec } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
 import { parseSessionSpriteName, SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
 import { FlyMachinesProvider, type FlyMachinesOptions } from "./providers/fly-machines.js";
@@ -429,17 +428,55 @@ class TenantScopedMap<V> {
 /** A folded environment carrying a published snapshot (published fields narrowed non-null). */
 type PublishedEnvironmentState = PublishedEnvironmentSnapshot;
 
+/** A published checkpoint (ENC-1080) whose fields agree with the published script. */
+interface PublishedCheckpoint {
+  ref: string;
+  source_ref: string;
+  sha256: string;
+  revision: number;
+}
+
 /** A validated published snapshot ready for clean-room script replay. */
 interface PublishedReplay {
   script: string;
   sha256: string;
   revision: number;
   provider: string;
-  /** Published checkpoint quartet (ENC-1080); all null for legacy/curated snapshots. */
-  checkpoint_ref: string | null;
-  checkpoint_source_ref: string | null;
-  checkpoint_sha256: string | null;
-  checkpoint_revision: number | null;
+  /** Published checkpoint (ENC-1080); null for legacy/curated snapshots. */
+  checkpoint: PublishedCheckpoint | null;
+}
+
+/**
+ * Build the single checkpoint value for a folded state, or null when
+ * any field is missing or disagrees with the published script/revision
+ * (invalid combinations are unrepresentable past this point).
+ */
+function publishedCheckpointFor(envState: Pick<
+  EnvironmentState,
+  | "published_script"
+  | "published_script_sha256"
+  | "published_script_revision"
+  | "published_checkpoint_ref"
+  | "published_checkpoint_source_ref"
+  | "published_checkpoint_sha256"
+  | "published_checkpoint_revision"
+>): PublishedCheckpoint | null {
+  const ref = envState.published_checkpoint_ref;
+  const source_ref = envState.published_checkpoint_source_ref;
+  const sha256 = envState.published_checkpoint_sha256;
+  const revision = envState.published_checkpoint_revision;
+  if (
+    typeof ref !== "string" || ref.length === 0 ||
+    typeof source_ref !== "string" || source_ref.length === 0 ||
+    sha256 === null || revision === null ||
+    sha256 !== envState.published_script_sha256 ||
+    revision !== envState.published_script_revision ||
+    envState.published_script === null ||
+    sha256Hex(envState.published_script) !== sha256
+  ) {
+    return null;
+  }
+  return { ref, source_ref, sha256, revision };
 }
 
 /**
@@ -1351,10 +1388,7 @@ export class Daemon {
             sha256: ownState.published_script_sha256,
             revision: ownState.published_script_revision,
             provider: publishedProvider,
-            checkpoint_ref: ownState.published_checkpoint_ref,
-            checkpoint_source_ref: ownState.published_checkpoint_source_ref,
-            checkpoint_sha256: ownState.published_checkpoint_sha256,
-            checkpoint_revision: ownState.published_checkpoint_revision,
+            checkpoint: publishedCheckpointFor(ownState),
           };
         }
       }
@@ -1392,10 +1426,7 @@ export class Daemon {
       sha256: envState.published_script_sha256,
       revision: envState.published_script_revision,
       provider: publishedProvider,
-      checkpoint_ref: envState.published_checkpoint_ref,
-      checkpoint_source_ref: envState.published_checkpoint_source_ref,
-      checkpoint_sha256: envState.published_checkpoint_sha256,
-      checkpoint_revision: envState.published_checkpoint_revision,
+      checkpoint: publishedCheckpointFor(envState),
     };
   }
 
@@ -1431,6 +1462,43 @@ export class Daemon {
     const operatorState = this.store.foldEnvironmentState(this.tenantId, name);
     if (!hasRunnablePublishedSnapshot(operatorState)) return null;
     return projectCuratedEnvironment(operatorState);
+  }
+
+  /**
+   * Restore source for a published checkpoint (ENC-1080), or null when
+   * the kill-switch is off, the checkpoint is absent, or the provider
+   * cannot fork from checkpoints. Checkpoint/script agreement is
+   * already encoded by publishedCheckpointFor.
+   */
+  private restoreSourceFor(checkpoint: PublishedCheckpoint | null, provider: ComputeProvider): CheckpointSource | null {
+    if (!this.spriteCheckpointEnabled || checkpoint === null) return null;
+    if (typeof provider.createSessionFromCheckpoint !== "function") return null;
+    return { source_ref: checkpoint.source_ref, checkpoint_id: checkpoint.ref };
+  }
+
+  /**
+   * Fork-restore attempt for createSession (ENC-1080): re-checks the
+   * provider capability, forks, and captures the fork window. Any
+   * failure is logged and reported as fallback (the provider cleans
+   * up its own partial fork); the caller then takes the replay path.
+   */
+  private async tryRestoreCheckpoint(args: {
+    provider: ComputeProvider;
+    spec: SessionSpec;
+    restoreSource: CheckpointSource;
+    environment: string;
+  }): Promise<{ fallback: false; session: ProviderSession; window: { startMs: number; endMs: number } } | { fallback: true }> {
+    const { provider, spec, restoreSource, environment } = args;
+    if (typeof provider.createSessionFromCheckpoint !== "function") return { fallback: true };
+    const startMs = Date.now();
+    try {
+      const session = await provider.createSessionFromCheckpoint(spec, restoreSource);
+      return { fallback: false, session, window: { startMs, endMs: Date.now() } };
+    } catch (err) {
+      const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 500);
+      this.telemetry.log("WARN", `checkpoint restore fork failed environment=${environment} checkpoint=${restoreSource.checkpoint_id} error=${detail}`, {environment, checkpoint_ref: restoreSource.checkpoint_id});
+      return { fallback: true };
+    }
   }
 
   async createSession(args: {
@@ -1475,12 +1543,7 @@ export class Daemon {
     let publishedScript: string | null = null;
     let publishedSha: string | null = null;
     let publishedRevision: number | null = null;
-    let replayCheckpoint: {
-      ref: string | null;
-      source_ref: string | null;
-      sha256: string | null;
-      revision: number | null;
-    } = { ref: null, source_ref: null, sha256: null, revision: null };
+    let publishedCheckpoint: PublishedCheckpoint | null = null;
     let env = environment === "default" ? this.store.getEnvironment(tenantId, environment) : null;
     let providerName: string;
     if (environment === "default") {
@@ -1491,37 +1554,17 @@ export class Daemon {
       publishedSha = resolved.sha256;
       publishedRevision = resolved.revision;
       providerName = resolved.provider;
-      replayCheckpoint = {
-        ref: resolved.checkpoint_ref,
-        source_ref: resolved.checkpoint_source_ref,
-        sha256: resolved.checkpoint_sha256,
-        revision: resolved.checkpoint_revision,
-      };
+      publishedCheckpoint = resolved.checkpoint;
     }
     const provider = this.providers.get(providerName);
     if (!provider) throw new Error(`unknown provider: ${providerName}`);
     if (!provider.available()) throw new Error(provider.unavailableReason() ?? `provider ${providerName} unavailable`);
 
-    // ENC-1080 restore candidate: every gate must hold, or creation
-    // takes today's replay path untouched. Curated/legacy snapshots
-    // carry null checkpoint fields and never qualify.
-    let restoreSource: { source_ref: string; checkpoint_id: string } | null = null;
-    if (
-      publishedScript !== null &&
-      publishedSha !== null &&
-      publishedRevision !== null &&
-      this.spriteCheckpointEnabled &&
-      typeof provider.createSessionFromCheckpoint === "function" &&
-      typeof replayCheckpoint.ref === "string" &&
-      replayCheckpoint.ref.length > 0 &&
-      typeof replayCheckpoint.source_ref === "string" &&
-      replayCheckpoint.source_ref.length > 0 &&
-      replayCheckpoint.sha256 === publishedSha &&
-      replayCheckpoint.revision === publishedRevision &&
-      sha256Hex(publishedScript) === replayCheckpoint.sha256
-    ) {
-      restoreSource = { source_ref: replayCheckpoint.source_ref, checkpoint_id: replayCheckpoint.ref };
-    }
+    // ENC-1080 restore candidate: kill-switch + provider capability +
+    // a published checkpoint (already validated against the script by
+    // publishedCheckpointFor), or creation takes today's replay path
+    // untouched. Curated/legacy snapshots carry no checkpoint.
+    const restoreSource = this.restoreSourceFor(publishedCheckpoint, provider);
     let restored: { startMs: number; endMs: number } | null = null;
 
     if (environment === "default" && !env) {
@@ -1539,23 +1582,12 @@ export class Daemon {
     return await this.withLedgerReservation({
       key: session_id, principal, provider: providerName, tenantId, compute: provider,
       create: async () => {
-        const spec = { tenant_id: tenantId, session_id, environment, project };
-        if (restoreSource && provider.createSessionFromCheckpoint) {
-          const startMs = Date.now();
-          try {
-            const session = await provider.createSessionFromCheckpoint(spec, restoreSource);
-            restored = { startMs, endMs: Date.now() };
-            return session;
-          } catch (err) {
-            // Fork failed: clean any partial fork, then fall back to
-            // the ordinary replay create below, indistinguishable to
-            // callers from today's cold path.
-            const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 500);
-            this.telemetry.log("WARN", `checkpoint restore fork failed environment=${environment} checkpoint=${restoreSource.checkpoint_id} error=${detail}`, {environment, checkpoint_ref: restoreSource.checkpoint_id});
-            try {
-              await provider.destroyByRef?.(providerVmNameFor(spec));
-            } catch { /* best-effort partial-fork cleanup */ }
-            restored = null;
+        const spec: SessionSpec = { tenant_id: tenantId, session_id, environment, project };
+        if (restoreSource) {
+          const attempt = await this.tryRestoreCheckpoint({ provider, spec, restoreSource, environment });
+          if (!attempt.fallback) {
+            restored = attempt.window;
+            return attempt.session;
           }
         }
         return provider.createSession({
@@ -1699,6 +1731,50 @@ export class Daemon {
     }
   }
 
+  /**
+   * Shared provisioning-success finish for replay and checkpoint
+   * restore (ENC-1080): histogram, live-entry checks, hold-heartbeat
+   * clear, optional repo-baseline refresh, vault issuance, the
+   * running transition, and flush/drain. Callers differ only in
+   * duration/stages and in whether a baseline refresh runs here
+   * (replay refreshes post-script; restore captured pre-finish).
+   */
+  private async finishSuccessfulProvisioning(args: {
+    sessionId: string;
+    environment: string;
+    live: LiveSession;
+    scriptRevision: number;
+    expectedSha256: string;
+    durationMs: number;
+    stages: BootstrapStageTiming[];
+    refreshBaseline?: () => Promise<void>;
+  }): Promise<void> {
+    const { sessionId, environment, live, scriptRevision, expectedSha256, durationMs, stages, refreshBaseline } = args;
+    this.telemetry.histogram("cac_provisioning_duration_ms", durationMs, {environment, outcome:"success"});
+    if (this.live.get(live.tenantId, sessionId) !== live) return;
+    this.clearHoldHeartbeat(live);
+    if (refreshBaseline) await refreshBaseline();
+    await this.issueVaultBootstrap({
+      tenantId: live.tenantId,
+      session_id: sessionId,
+      environment,
+      provider: live.provider,
+      providerSession: live.providerSession,
+    });
+    if (this.live.get(live.tenantId, sessionId) !== live) return;
+    live.provisioning = false;
+    live.agent.emitEvent("session.state_changed", {
+      status: "running",
+      environment,
+      script_revision: scriptRevision,
+      script_sha256: expectedSha256,
+      bootstrap_duration_ms: durationMs,
+      stages,
+    });
+    await live.agent.flushEvents();
+    await this.pump.drain();
+  }
+
   private async runSessionBootstrap(args: {
     sessionId: string;
     environment: string;
@@ -1731,28 +1807,15 @@ export class Daemon {
           return;
         }
         const restoreDurationMs = Math.max(0, args.restored.endMs - args.restored.startMs);
-        this.telemetry.histogram("cac_provisioning_duration_ms", restoreDurationMs, {environment, outcome:"success"});
-        if (this.live.get(live.tenantId, sessionId) !== live) return;
-        this.clearHoldHeartbeat(live);
-        await this.issueVaultBootstrap({
-          tenantId: live.tenantId,
-          session_id: sessionId,
+        await this.finishSuccessfulProvisioning({
+          sessionId,
           environment,
-          provider: live.provider,
-          providerSession: live.providerSession,
-        });
-        if (this.live.get(live.tenantId, sessionId) !== live) return;
-        live.provisioning = false;
-        live.agent.emitEvent("session.state_changed", {
-          status: "running",
-          environment,
-          script_revision: scriptRevision,
-          script_sha256: expectedSha256,
-          bootstrap_duration_ms: restoreDurationMs,
+          live,
+          scriptRevision,
+          expectedSha256,
+          durationMs: restoreDurationMs,
           stages: [{stage: "restore", start_ms: args.restored.startMs, end_ms: args.restored.endMs, duration_ms: restoreDurationMs, exit_code: 0}],
         });
-        await live.agent.flushEvents();
-        await this.pump.drain();
         return;
       }
       // Repository-bound environments clone before the setup script
@@ -1785,39 +1848,25 @@ export class Daemon {
       }
 
       if (result?.ok) {
-        this.telemetry.histogram("cac_provisioning_duration_ms", result.durationMs, {environment, outcome:"success"});
-        if (this.live.get(live.tenantId, sessionId) !== live) return;
-        this.clearHoldHeartbeat(live);
-        // Refresh the settle baseline now that provisioning commits
-        // are in: the captured diff then covers session work only
-        // (ENC-1013). Best-effort; the pre-script baseline stands
-        // when this probe fails.
-        if (boundRepo) {
-          await this.captureRepoBaseline(live.tenantId, sessionId, live.providerSession.channel);
-        }
         // Deferred vault issuance (see createSession): the replay has
         // written and cleaned up its temp script, and the session is
         // still marked provisioning, so the token lands before any
-        // tool call can run.
-        await this.issueVaultBootstrap({
-          tenantId: live.tenantId,
-          session_id: sessionId,
+        // tool call can run. The baseline refresh inside the finish
+        // runs after provisioning commits are in, so the captured
+        // diff covers session work only (ENC-1013); best-effort, the
+        // pre-script baseline stands when this probe fails.
+        await this.finishSuccessfulProvisioning({
+          sessionId,
           environment,
-          provider: live.provider,
-          providerSession: live.providerSession,
-        });
-        if (this.live.get(live.tenantId, sessionId) !== live) return;
-        live.provisioning = false;
-        live.agent.emitEvent("session.state_changed", {
-          status: "running",
-          environment,
-          script_revision: scriptRevision,
-          script_sha256: expectedSha256,
-          bootstrap_duration_ms: result.durationMs,
+          live,
+          scriptRevision,
+          expectedSha256,
+          durationMs: result.durationMs,
           stages: result.stages,
+          ...(boundRepo
+            ? { refreshBaseline: () => this.captureRepoBaseline(live.tenantId, sessionId, live.providerSession.channel) }
+            : {}),
         });
-        await live.agent.flushEvents();
-        await this.pump.drain();
         return;
       }
 
