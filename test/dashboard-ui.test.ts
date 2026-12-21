@@ -156,6 +156,7 @@ test("dashboard and login page apply dark/light gospel palette, glass sidebar, p
     // Layout & density CSS checks: wide container, fixed 5-col + actions Sessions table, detail panel, popup menu, session-detail top bar, System grid
     assert.match(dashHtml, /main\s*\{[^}]*max-width:\s*none/, "full-width main column");
     assert.match(dashHtml, /\.session-group-card\s*\{[^}]*border-radius:\s*12px/, "rounded sessions group cards");
+    assert.match(dashHtml, /\.session-group-card\s*\{[^}]*border:\s*1px solid var\(--border-default\)/, "session group card matches the ENC-1136 env-card border token");
     assert.match(dashHtml, /\.sessions-page-inner\s*\{[^}]*max-width:\s*72rem[^}]*margin-inline-start:\s*0/, "left-aligned max-width sessions container (no void beside the sidebar)");
     assert.match(dashHtml, /\.session-status-dot\.is-pulsing\s*\{[^}]*animation:/, "pulsing running status dot");
     assert.ok(dashHtml.includes("@keyframes session-status-pulse"), "status pulse keyframes");
@@ -3485,6 +3486,8 @@ void test("sessions rows: first-line error with full-error title, duplicate-titl
     assert.equal(dupTimeA.getAttribute("title"), "2026-12-06T11:00:00Z", "duplicate row A shows its created_at");
     const dupTimeB = rowFor("/sessions/dup-b2222222").querySelector(".session-row-duplicate-time time")!;
     assert.equal(dupTimeB.getAttribute("title"), "2026-12-05T11:00:00Z", "duplicate row B shows its created_at");
+    assert.notEqual(dupTimeA.textContent, dupTimeB.textContent, "duplicate disambiguators differ in visible text");
+    assert.match(dupTimeA.textContent || "", /2026/, "duplicate disambiguator shows an absolute date-time");
     assert.equal(rowFor("/sessions/uniq-c3333333").querySelector(".session-row-duplicate-time"), null, "unique title shows no disambiguator");
 
     // Failed subline shows only the first error line; the full error rides the title.
@@ -3504,10 +3507,51 @@ void test("sessions rows: first-line error with full-error title, duplicate-titl
     assert.deepEqual(dom.copiedTexts, [fullError], "copy-error writes the full error");
     assert.ok(toasts.includes("Copied to clipboard."), "copy-error toasts success");
 
-    // Subline wraps to two lines instead of clipping mid-phrase.
-    assert.match(DASHBOARD_CSS, /\.session-row-subline\s*\{[^}]*line-clamp:\s*2/, "session subline clamps to two lines");
-    assert.match(DASHBOARD_CSS, /\.session-row-subline\s*\{[^}]*white-space:\s*normal/, "session subline wraps");
-    assert.match(DASHBOARD_CSS, /\.session-group-card\s*\{[^}]*border:\s*1px solid var\(--border-default\)/, "session group card matches the ENC-1136 env-card border token");
+    // Subline wraps to two lines instead of clipping mid-phrase. The
+    // compound selector outranks the later single-class .subline rule,
+    // so white-space: normal wins the cascade on rows carrying both.
+    assert.match(DASHBOARD_CSS, /\.subline\.session-row-subline\s*\{[^}]*line-clamp:\s*2/, "session subline clamps to two lines");
+    assert.match(DASHBOARD_CSS, /\.subline\.session-row-subline\s*\{[^}]*white-space:\s*normal/, "session subline wraps and wins over .subline nowrap");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+void test("sessions rows: envelope duplicate counts over full set and blank-first-line error (ENC-1141)", { timeout: 30_000 }, async () => {
+  const envelope = {
+    sessions: [
+      { session_id: "solo-d1111111", title: "Paged dup", kind: "run", project: "alpha", environment: "env-one", provider: "local", status: "failed", live: false, created_at: "2026-12-06T11:00:30Z", last_activity_at: "2026-12-06T12:00:00Z", event_count: 3, last_error: "   \n\nreal boom\nsecond detail" },
+    ],
+    total: 1,
+    session_total: 1,
+    running_total: 0,
+    archivable_total: 0,
+    duplicate_title_counts: { "Paged dup": 2 },
+    facets: { status: {}, environments: { "env-one": 1 }, archived: 0 },
+  };
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: (url: string) => {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?")))
+        return Promise.resolve({ ok: true, json: () => Promise.resolve(envelope) });
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    },
+  });
+  try {
+    const page = dom.render(
+      React.createElement(
+        DashboardActionsContext.Provider,
+        { value: { navigate: () => {}, showToast: () => {}, triggerRefresh: () => {} } },
+        React.createElement(SessionsPage, { urlSearch: "", refreshTick: 0, onWaitingCountChange: () => {} }),
+      ),
+    );
+    await dom.flush(30);
+    const row = page.container.querySelector('.session-row:has(a[href="/sessions/solo-d1111111"])')!;
+    const dupTime = row.querySelector(".session-row-duplicate-time time")!;
+    assert.ok(dupTime, "loaded row disambiguates from an envelope count over the full set");
+    assert.match(dupTime.textContent || "", /2026/, "disambiguator shows absolute date-time");
+    const subline = row.querySelector(".session-row-subline")!;
+    assert.equal(subline.textContent, "Error: real boom", "subline skips blank first lines");
   } finally {
     await dom.cleanup();
   }
