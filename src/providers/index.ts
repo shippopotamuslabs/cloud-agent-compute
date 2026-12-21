@@ -81,6 +81,18 @@ export interface ComputeProvider {
   listSessionVms?(): Promise<ProviderVmRef[]>;
   /** List provider VMs marked as verification VMs for a tenant (for boot-time orphan reaping). */
   listVerificationVms?(tenantId: string): Promise<ProviderVmRef[]>;
+  /**
+   * List retained checkpoint source VMs org-wide (for sprite-quota
+   * counting and the boot-time orphan checkpoint sweep). Each such VM
+   * holds a billed slot, so the listing is not tenant-scoped.
+   */
+  listCheckpointVms?(): Promise<ProviderVmRef[]>;
+  /**
+   * Single-fetch classified listing for quota reads: one underlying
+   * provider listing partitioned into session and checkpoint VMs.
+   * Providers without it fall back to the separate listings above.
+   */
+  listQuotaVms?(): Promise<{ sessions: ProviderVmRef[]; checkpoints: ProviderVmRef[] }>;
   /** Destroy a verification VM directly by its provider_ref (used by boot-time orphan reaping). */
   destroyByRef?(providerRef: string): Promise<void>;
   /**

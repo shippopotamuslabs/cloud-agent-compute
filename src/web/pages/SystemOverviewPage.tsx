@@ -27,7 +27,9 @@ function SpriteQuotaPanel({ quota }: { quota: SystemSpriteQuota | undefined }) {
               quota.holders.map((holder, idx) => (
                 <div key={`${holder.name}:${idx}`} className="call">
                   <span className="tool mono">{holder.name}</span>
-                  {holder.session_id ? (
+                  {holder.kind === "checkpoint" ? (
+                    <span className="meta">{"  · checkpoint source"}</span>
+                  ) : holder.session_id ? (
                     <span className="meta">
                       {"  · session "}
                       <a

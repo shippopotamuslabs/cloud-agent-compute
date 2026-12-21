@@ -12,6 +12,7 @@ import { Daemon } from "../src/daemon.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { sha256Hex } from "../src/store.js";
+import { parseCheckpointSpriteName } from "../src/providers/sprites.js";
 
 const TOKEN = "pub-verify-token";
 
@@ -332,7 +333,7 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
     assert.equal(spAfterOk.status, "published");
     assert.equal(spAfterOk.version, 1);
     // ENC-1080 (a): checkpoint captured; source retained, no verify sprite.
-    const spCkptName = [...liveSprites.keys()].find((n) => n.includes("-ckpt-"));
+    const spCkptName = [...liveSprites.keys()].find((n) => parseCheckpointSpriteName(n) !== null);
     assert.ok(spCkptName, "checkpoint source sprite retained after publish");
     assert.equal(liveSprites.size, 2, "setup sprite + retained checkpoint source");
     assert.equal([...liveSprites.keys()].filter((n) => n.includes("-verify-")).length, 0, "no verify-named sprite");
@@ -379,7 +380,7 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
     assert.equal(checkpointCalls[1].id, `cac-r2-${sha256Hex(spScript2)}`);
     assert.equal(liveSprites.has(spCkptName), false, "prior checkpoint source reaped");
     assert.equal(liveSprites.size, 2, "second setup sprite + new checkpoint source");
-    assert.equal([...liveSprites.keys()].filter((n) => n.includes("-ckpt-")).length, 1);
+    assert.equal([...liveSprites.keys()].filter((n) => parseCheckpointSpriteName(n) !== null).length, 1);
     assert.equal(spAfterOk2.published_checkpoint_ref, `cac-r2-${sha256Hex(spScript2)}`, "stale reap leaves new fields intact");
     assert.equal(spAfterOk2.published_checkpoint_revision, 2);
     await mcp.callTool("session.stop", { session_id: spSetup2.session_id });
@@ -415,7 +416,7 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
     assert.equal(fbAfter.version, 0, "checkpoint failure leaves version unchanged");
     assert.ok(fbAfter.last_publish_error);
     assert.equal(liveSprites.size, fbBefore, "failed checkpoint source destroyed");
-    assert.equal([...liveSprites.keys()].filter((n) => n.includes("-ckpt-")).length, 1, "no new checkpoint source retained");
+    assert.equal([...liveSprites.keys()].filter((n) => parseCheckpointSpriteName(n) !== null).length, 1, "no new checkpoint source retained");
     checkpointFailMode = "off";
     await mcp.callTool("session.stop", { session_id: fbSetup.session_id });
 

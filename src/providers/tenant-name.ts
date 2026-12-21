@@ -42,7 +42,7 @@ export function providerVmNameFor(spec: SessionSpec): string {
   // alphanumeric (Sprites rejects a trailing hyphen).
   const segment = tenantNameSegment(spec.tenant_id);
   const unique = spec.session_id.replace(/[^a-f0-9]/gi, "").toLowerCase().slice(0, 16);
-  if (spec.purpose === "checkpoint") return `cac-${segment}-ckpt-${unique}`;
+  if (spec.purpose === "checkpoint") return `cac-${segment}-${unique}-ckpt`;
   return spec.purpose === "verify" ? `cac-${segment}-verify-${unique}` : `cac-${segment}-${unique}`;
 }
 

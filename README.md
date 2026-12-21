@@ -694,7 +694,8 @@ the acting principal:
 - `GET /api/system` belongs to the operator view. Owner break-glass
   principals receive the full payload (version, broker, uptime, live
   stream count, providers, sprite quota (`sprites_quota` with limit,
-  in_use, and holders), wake webhook status (`webhook.configured`),
+  in_use, checkpoint_in_use, and holders labeled session or
+  checkpoint), wake webhook status (`webhook.configured`),
   storage numbers (including `tenant_event_budget_bytes`), tenant
   counts, wakes, and dead letters).
   Tenant principals receive `404 {"error": "not found"}`, the same

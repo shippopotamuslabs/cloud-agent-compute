@@ -750,6 +750,13 @@ test("dashboard management API: /api/system enrichments carry sprite quota holde
     environment: "default",
     project: "quota",
   });
+  const ckptName = spriteNameFor({
+    tenant_id: "test-tenant",
+    session_id: "99999999-8888-4777-8666-555555555555",
+    environment: "default",
+    project: "quota",
+    purpose: "checkpoint",
+  });
   let spriteListings = 0;
   const spritesServer: Server = createServer((req, res) => {
     const url = new URL(req.url!, "http://127.0.0.1");
@@ -761,6 +768,7 @@ test("dashboard management API: /api/system enrichments carry sprite quota holde
           { id: "spr-a", name: registeredName },
           { id: "spr-b", name: orphanName },
           { id: "spr-c", name: "unrelated-sprite" },
+          { id: "spr-d", name: ckptName },
         ],
         org: { name: "test-org" },
       }));
@@ -781,6 +789,9 @@ test("dashboard management API: /api/system enrichments carry sprite quota holde
     storage: { tenantEventBudgetBytes: 12345 },
   });
   daemon.start();
+  // Let the boot sweep listings finish so the listing counter below
+  // only measures quota polls.
+  await daemon.waitForBootSweep();
   let dash: RunningDashboard | null = null;
   try {
     daemon.store.registerSession({
@@ -796,16 +807,20 @@ test("dashboard management API: /api/system enrichments carry sprite quota holde
     const base = `http://127.0.0.1:${dash.port}`;
     const authed = { authorization: "Bearer quota-tok" };
 
+    const listingsBeforePoll = spriteListings;
     const sysRes = await fetch(`${base}/api/system`, { headers: authed });
     assert.equal(sysRes.status, 200);
+    assert.equal(spriteListings, listingsBeforePoll + 1, "one quota snapshot costs one Sprites listing (single-fetch partition)");
     const rawText = await sysRes.text();
     const sys = JSON.parse(rawText);
     assert.deepEqual(sys.sprites_quota, {
       limit: 3,
-      in_use: 2,
+      in_use: 3,
+      checkpoint_in_use: 1,
       holders: [
-        { name: registeredName, session_id: registeredSessionId },
-        { name: orphanName, session_id: null },
+        { name: registeredName, session_id: registeredSessionId, kind: "session" },
+        { name: orphanName, session_id: null, kind: "session" },
+        { name: ckptName, session_id: null, kind: "checkpoint" },
       ],
     });
     assert.deepEqual(sys.webhook, { configured: true });
@@ -823,6 +838,286 @@ test("dashboard management API: /api/system enrichments carry sprite quota holde
     assert.equal(spriteListings, listingsAfterFirst, "second poll does not relist Sprites");
   } finally {
     if (dash) await dash.close();
+    await daemon.shutdown();
+    spritesServer.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("dashboard management API: degraded checkpoint quota is not cached and retries next poll (ENC-1080)", { timeout: 60_000 }, async () => {
+  const tenantId = "test-tenant";
+  const registeredSessionId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const sessionName = spriteNameFor({
+    tenant_id: tenantId,
+    session_id: registeredSessionId,
+    environment: "default",
+    project: "quota",
+  });
+  const ckptName = spriteNameFor({
+    tenant_id: tenantId,
+    session_id: "99999999-8888-4777-8666-555555555555",
+    environment: "default",
+    project: "quota",
+    purpose: "checkpoint",
+  });
+  const spritesServer: Server = createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({
+      sprites: [
+        { id: "spr-a", name: sessionName },
+        { id: "spr-d", name: ckptName },
+      ],
+      org: { name: "test-org" },
+    }));
+  });
+  await new Promise<void>((r) => spritesServer.listen(0, "127.0.0.1", r));
+  const spritesPort = (spritesServer.address() as { port: number }).port;
+
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-mgmt-quota-ckpt-fail-"));
+  const daemon = new Daemon({
+    dataDir,
+    tenantId,
+    sprites: { token: "fake-sprites-token", baseUrl: `http://127.0.0.1:${spritesPort}` },
+  });
+  daemon.start();
+  await daemon.waitForBootSweep();
+  let ckptListCalls = 0;
+  // Fallback provider without listQuotaVms: checkpoint listing fails once.
+  (daemon as unknown as { providers: Map<string, unknown> }).providers.set("sprites", {
+    name: "sprites",
+    available: () => true,
+    listSessionVms: async () => [{ provider_ref: sessionName, label: sessionName }],
+    listCheckpointVms: async () => {
+      ckptListCalls += 1;
+      if (ckptListCalls === 1) throw new Error("boom");
+      return [{ provider_ref: ckptName, label: ckptName }];
+    },
+  });
+  try {
+    daemon.store.registerSession({
+      tenant_id: tenantId,
+      session_id: registeredSessionId,
+      environment: "default",
+      project: "quota",
+      provider: "sprites",
+      provider_ref: sessionName,
+      workdir: "/tmp/quota-workdir",
+    });
+    const first = await daemon.listSpriteQuota();
+    assert.deepEqual(first, {
+      limit: 3,
+      in_use: 1,
+      checkpoint_in_use: 0,
+      holders: [{ name: sessionName, session_id: registeredSessionId, kind: "session" }],
+    });
+    const second = await daemon.listSpriteQuota();
+    assert.equal(ckptListCalls, 2, "degraded snapshot was not cached; next poll retries the checkpoint listing");
+    assert.equal(second.checkpoint_in_use, 1);
+    assert.equal(second.in_use, 2);
+  } finally {
+    await daemon.shutdown();
+    spritesServer.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("boot sweep reaps orphaned checkpoint source sprites and keeps referenced ones (ENC-1080)", { timeout: 60_000 }, async () => {
+  const tenantId = "test-tenant";
+  const referencedCkpt = spriteNameFor({
+    tenant_id: tenantId,
+    session_id: "11111111-1111-4111-8111-111111111111",
+    environment: "default",
+    project: "cp",
+    purpose: "checkpoint",
+  });
+  const orphanCkpt = spriteNameFor({
+    tenant_id: tenantId,
+    session_id: "22222222-2222-4222-8222-222222222222",
+    environment: "default",
+    project: "cp",
+    purpose: "checkpoint",
+  });
+  const sessionName = spriteNameFor({
+    tenant_id: tenantId,
+    session_id: "33333333-3333-4333-8333-333333333333",
+    environment: "default",
+    project: "cp",
+  });
+  const live = new Set([referencedCkpt, orphanCkpt, sessionName]);
+  const deletes: string[] = [];
+  const spritesServer: Server = createServer((req, res) => {
+    const url = new URL(req.url!, "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname === "/v1/sprites") {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({
+        sprites: [...live].map((name) => ({ id: `id-${name}`, name })),
+        org: { name: "test-org" },
+      }));
+      return;
+    }
+    if (req.method === "DELETE" && url.pathname.startsWith("/v1/sprites/")) {
+      const name = decodeURIComponent(url.pathname.slice("/v1/sprites/".length));
+      deletes.push(name);
+      live.delete(name);
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: "not found" }));
+  });
+  await new Promise<void>((r) => spritesServer.listen(0, "127.0.0.1", r));
+  const spritesPort = (spritesServer.address() as { port: number }).port;
+
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-mgmt-ckpt-sweep-"));
+  const daemon = new Daemon({
+    dataDir,
+    tenantId,
+    sprites: { token: "fake-sprites-token", baseUrl: `http://127.0.0.1:${spritesPort}` },
+  });
+  try {
+    // A published environment fold referencing referencedCkpt seeds the
+    // keep set before the daemon boots.
+    daemon.store.upsertEnvironment(tenantId, "cp-env", "sprites");
+    daemon.store.registerSession({
+      tenant_id: tenantId,
+      session_id: "setup-cp-1",
+      environment: "cp-env",
+      project: "cp",
+      provider: "sprites",
+      provider_ref: "setup-ref",
+      workdir: "/tmp/cp-workdir",
+      kind: "setup",
+    });
+    daemon.store.appendEvent({
+      tenant_id: tenantId,
+      session_id: "setup-cp-1",
+      seq: 1,
+      type: "env.published",
+      ts: new Date().toISOString(),
+      payload: {
+        environment: "cp-env",
+        version: 1,
+        script_revision: 1,
+        checkpoint_ref: "cac-r1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        checkpoint_source_ref: referencedCkpt,
+        checkpoint_sha256: "a".repeat(64),
+        checkpoint_revision: 1,
+        provider: "sprites",
+      },
+    });
+    daemon.start();
+    await daemon.waitForBootSweep();
+    assert.deepEqual(deletes, [orphanCkpt], "only the unreferenced checkpoint source sprite is deleted");
+    assert.equal(live.has(referencedCkpt), true, "referenced checkpoint source sprite kept");
+    assert.equal(live.has(sessionName), true, "session sprite untouched by the checkpoint sweep");
+    const again = await daemon.sweepOrphanedCheckpointSources();
+    assert.equal(again.reapedCheckpointSources, 0, "second sweep is a no-op");
+    assert.deepEqual(deletes, [orphanCkpt]);
+  } finally {
+    await daemon.shutdown();
+    spritesServer.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("boot sweep deletes nothing when referenced-set build fails (ENC-1080)", { timeout: 60_000 }, async () => {
+  const tenantId = "test-tenant";
+  const orphanCkpt = spriteNameFor({
+    tenant_id: tenantId,
+    session_id: "22222222-2222-4222-8222-222222222222",
+    environment: "default",
+    project: "cp",
+    purpose: "checkpoint",
+  });
+  const deletes: string[] = [];
+  const spritesServer: Server = createServer((req, res) => {
+    const url = new URL(req.url!, "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname === "/v1/sprites") {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ sprites: [{ id: "x", name: orphanCkpt }], org: { name: "test-org" } }));
+      return;
+    }
+    if (req.method === "DELETE" && url.pathname.startsWith("/v1/sprites/")) {
+      deletes.push(decodeURIComponent(url.pathname.slice("/v1/sprites/".length)));
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: "not found" }));
+  });
+  await new Promise<void>((r) => spritesServer.listen(0, "127.0.0.1", r));
+  const spritesPort = (spritesServer.address() as { port: number }).port;
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-mgmt-ckpt-sweep-abort-"));
+  const daemon = new Daemon({
+    dataDir,
+    tenantId,
+    sprites: { token: "fake-sprites-token", baseUrl: `http://127.0.0.1:${spritesPort}` },
+  });
+  const original = daemon.store.listPublishedCheckpointSourceRefs.bind(daemon.store);
+  (daemon.store as unknown as { listPublishedCheckpointSourceRefs: unknown }).listPublishedCheckpointSourceRefs = () => {
+    throw new Error("fold boom");
+  };
+  try {
+    const result = await daemon.sweepOrphanedCheckpointSources();
+    assert.deepEqual(result, { reapedCheckpointSources: 0 });
+    assert.deepEqual(deletes, [], "fold error aborts the sweep; nothing is deleted");
+  } finally {
+    (daemon.store as unknown as { listPublishedCheckpointSourceRefs: unknown }).listPublishedCheckpointSourceRefs = original;
+    await daemon.shutdown();
+    spritesServer.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("boot sweep logs and does not throw when checkpoint listing fails (ENC-1080)", { timeout: 60_000 }, async () => {
+  const deletes: string[] = [];
+  const spritesServer: Server = createServer((req, res) => {
+    const url = new URL(req.url!, "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname === "/v1/sprites") {
+      res.statusCode = 500;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ error: "boom" }));
+      return;
+    }
+    if (req.method === "DELETE" && url.pathname.startsWith("/v1/sprites/")) {
+      deletes.push(url.pathname);
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: "not found" }));
+  });
+  await new Promise<void>((r) => spritesServer.listen(0, "127.0.0.1", r));
+  const spritesPort = (spritesServer.address() as { port: number }).port;
+
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-dash-mgmt-ckpt-sweep-fail-"));
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "test-tenant",
+    sprites: { token: "fake-sprites-token", baseUrl: `http://127.0.0.1:${spritesPort}` },
+  });
+  const stderrLines: string[] = [];
+  const origWrite = process.stderr.write.bind(process.stderr);
+  (process.stderr as any).write = (chunk: unknown) => {
+    stderrLines.push(String(chunk));
+    return true;
+  };
+  try {
+    daemon.start();
+    const sweep = await daemon.waitForBootSweep();
+    assert.deepEqual(sweep, { reapedVms: 0, failedEnvs: [] }, "boot sweep resolves despite listing failures");
+    assert.deepEqual(deletes, [], "nothing is deleted when listing fails");
+    assert.ok(
+      stderrLines.some((line) => line.includes("checkpoint source")),
+      "checkpoint listing failure is logged",
+    );
+    const quota = await daemon.listSpriteQuota();
+    assert.deepEqual(quota, { limit: 3, in_use: 0, checkpoint_in_use: 0, holders: [] });
+  } finally {
+    (process.stderr as any).write = origWrite;
     await daemon.shutdown();
     spritesServer.close();
     rmSync(dataDir, { recursive: true, force: true });
