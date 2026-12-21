@@ -16,7 +16,7 @@
 // ownership. v1 verifies existence for this App only; the strong
 // setup-redirect ownership proof is a named follow-up.
 
-import { isOwnerBreakglass, type Principal } from "./principal.js";
+import { isTenantAccount, type Principal } from "./principal.js";
 import type { EventStore, GitHubOAuthConnectionRecord } from "./store.js";
 import { VaultValidationError, verifyGitHubInstallation } from "./vault.js";
 
@@ -56,14 +56,14 @@ const TENANT_ONLY = "github installation registration is tenant-only";
 
 /**
  * The one tenant-account predicate for GitHub registration/connect
- * surfaces (ENC-1127). Accepts both "tenant" and Firebase dashboard
- * "operator" principals (both have tenantId === uid by construction);
- * rejects legacy owner break-glass principals.
+ * surfaces (ENC-1127). Delegates to isTenantAccount so tenant and
+ * Firebase dashboard operator principals are accepted and break-glass
+ * stays rejected.
  */
 export function isGitHubTenantPrincipal(
   principal: Principal,
 ): principal is Extract<Principal, { kind: "tenant" | "operator" }> {
-  return !isOwnerBreakglass(principal);
+  return isTenantAccount(principal);
 }
 
 /** Tenant-account guard for GitHub surfaces; returns the caller's tenant id. */

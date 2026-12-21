@@ -21,6 +21,7 @@
 
 import { createCipheriv, createDecipheriv, createHash, createSign, randomBytes } from "node:crypto";
 import { constants } from "node:crypto";
+import { isTenantAccount, type Principal } from "./principal.js";
 
 export const VAULT_PREFIX = "CAC_VAULT_";
 
@@ -39,6 +40,21 @@ const REPO_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 
 export class VaultValidationError extends Error {}
 export class VaultAuthError extends Error {}
+
+export const VAULT_UNLOCK_TENANT_ONLY = "vault unlock is tenant-only";
+export const VAULT_CIPHERTEXT_TENANT_ONLY = "vault ciphertext upload is tenant-only";
+
+/**
+ * Single-source tenant-account guard shared by dashboard pre-checks
+ * and daemon vault methods (ENC-1127). Accepts tenant and dashboard
+ * operator principals; rejects break-glass with VaultValidationError.
+ */
+export function assertTenantAccountForVault(principal: Principal, message: string): string {
+  if (!isTenantAccount(principal)) {
+    throw new VaultValidationError(message);
+  }
+  return principal.tenantId;
+}
 
 /** True when a name is vault-eligible: CAC_VAULT_ prefix, uppercase/digits/underscores. */
 export function isVaultSecretName(name: unknown): name is string {

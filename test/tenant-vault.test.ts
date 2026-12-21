@@ -723,7 +723,7 @@ test("config gcp: SA JSON env and key file resolve; redacted print masks key mat
   }
 });
 
-test("dashboard tenant vault HTTP: admin-claim operator unlocks and uploads its own tenant vault (ENC-1127)", { timeout: 120_000 }, async () => {
+void test("dashboard tenant vault HTTP: admin-claim operator unlocks and uploads its own tenant vault (ENC-1127)", { timeout: 120_000 }, async () => {
   const fake = new FakeSecretManager();
   const h = await makeTestHarness({
     dataDirPrefix: "cac-enc1127-vault-",

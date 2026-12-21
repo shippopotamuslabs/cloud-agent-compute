@@ -92,10 +92,23 @@ export function isDashboardOperator(
 }
 
 /**
+ * Tenant-account principals: verified Firebase "tenant" and dashboard
+ * "operator" principals (both carry uid === tenantId by construction),
+ * excluding legacy "owner-breakglass". Use this predicate for tenant
+ * features that an operator account also uses (GitHub registration/connect,
+ * vault unlock/upload, curated environments) (ENC-1127).
+ */
+export function isTenantAccount(
+  principal: Principal,
+): principal is Extract<Principal, { kind: "tenant" | "operator" }> {
+  return !isOwnerBreakglass(principal);
+}
+
+/**
  * Tenant principals only (excludes Firebase dashboard "operator" and
  * "owner-breakglass"). Use this for operator-only screen gates that
  * block plain tenants (such as /admin and /api/system). For tenant
- * features that an operator account also uses, check !isOwnerBreakglass
+ * features that an operator account also uses, use isTenantAccount
  * instead (ENC-1127).
  */
 export function isTenantPrincipal(principal: Principal): principal is Extract<Principal, { kind: "tenant" }> {

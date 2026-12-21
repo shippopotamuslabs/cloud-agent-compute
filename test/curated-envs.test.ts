@@ -584,7 +584,7 @@ test("curated806: tenant-kind principal for the owner tenant can setup_start a c
   }
 });
 
-test("curated806: non-owner dashboard operator sees published curated envs and cannot shadow them; owner operator owns them (ENC-1127)", { timeout: 120_000 }, async () => {
+void test("curated806: non-owner dashboard operator sees published curated envs and cannot shadow them; owner operator owns them (ENC-1127)", { timeout: 120_000 }, async () => {
   const h = await makeHarness();
   const ownerOp = dashboardOperatorPrincipal(OWNER);
   const otherOp = dashboardOperatorPrincipal("other-admin-uid");
