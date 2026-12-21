@@ -241,6 +241,7 @@
     "failure": null,
     "bootstrap_duration_ms": null,
     "bootstrap_stages": null,
+    "restore_fallback": null,
     "diff": null,
     "archived": false,
     "archived_at": null,

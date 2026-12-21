@@ -27,6 +27,7 @@ import {
   type EnvironmentCheckpointError,
   type EnvironmentState,
   type EventType,
+  type RestoreFallbackInfo,
   type SessionEvent,
   type SessionKind,
   type SessionState,
@@ -1536,9 +1537,12 @@ export class Daemon {
     spec: SessionSpec;
     restoreSource: CheckpointSource;
     environment: string;
-  }): Promise<{ fallback: false; session: ProviderSession; window: { startMs: number; endMs: number } } | { fallback: true }> {
+  }): Promise<
+    | { fallback: false; session: ProviderSession; window: { startMs: number; endMs: number } }
+    | { fallback: true; restoreFallback: Omit<RestoreFallbackInfo, "at"> | null }
+  > {
     const { provider, spec, restoreSource, environment } = args;
-    if (typeof provider.createSessionFromCheckpoint !== "function") return { fallback: true };
+    if (typeof provider.createSessionFromCheckpoint !== "function") return { fallback: true, restoreFallback: null };
     const startMs = Date.now();
     try {
       const session = await provider.createSessionFromCheckpoint(spec, restoreSource);
@@ -1546,7 +1550,9 @@ export class Daemon {
     } catch (err) {
       const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 500);
       this.telemetry.log("WARN", `checkpoint restore fork failed environment=${environment} checkpoint=${restoreSource.checkpoint_id} error=${detail}`, {environment, checkpoint_ref: restoreSource.checkpoint_id});
-      return { fallback: true };
+      // ENC-1118: the caller records the attempt on the session state,
+      // so the fallback reason survives without telemetry.
+      return { fallback: true, restoreFallback: { checkpoint_ref: restoreSource.checkpoint_id, error: detail } };
     }
   }
 
@@ -1615,6 +1621,7 @@ export class Daemon {
     // untouched. Curated/legacy snapshots carry no checkpoint.
     const restoreSource = this.restoreSourceFor(publishedCheckpoint, provider);
     let restored: { startMs: number; endMs: number } | null = null;
+    let restoreFallback: Omit<RestoreFallbackInfo, "at"> | null = null;
 
     if (environment === "default" && !env) {
       this.store.upsertEnvironment(tenantId, environment, providerName);
@@ -1637,6 +1644,9 @@ export class Daemon {
           if (!attempt.fallback) {
             restored = attempt.window;
             return attempt.session;
+          }
+          if (attempt.restoreFallback) {
+            restoreFallback = attempt.restoreFallback;
           }
         }
         return provider.createSession({
@@ -1704,6 +1714,7 @@ export class Daemon {
         initialStatus: isAsyncBootstrap ? "provisioning" : "running",
         ...(publishedRevision !== null ? { published_script_revision: publishedRevision } : {}),
         ...(publishedSha !== null ? { published_script_sha256: publishedSha } : {}),
+        ...(restoreFallback ? { restore_fallback: restoreFallback } : {}),
       });
       await agent.flushEvents();
       await this.pump.drain();

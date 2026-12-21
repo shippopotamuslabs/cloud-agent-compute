@@ -317,6 +317,12 @@ marker form the `preamble` stage. Markers are plain comments, so they
 change the script hash like any other edit and ride the normal approval
 flow.
 
+**Restore fallback.** When a session create attempts a checkpoint
+restore (ENC-1080) and the fork fails, creation falls back to the
+script replay and the session record carries `restore_fallback` with
+the attempted checkpoint id and the provider error (ENC-1118),
+readable through `session.get_state`.
+
 Curated environments (ENC-806) are the operator-published environments
 every tenant may read and run: `python-documents-data` and
 `node-typescript` (allowlist in `src/curated-envs.ts`, operator setup

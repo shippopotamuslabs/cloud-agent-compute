@@ -20,7 +20,7 @@ import { posix as pathPosix } from "node:path";
 import type { ExecChannel } from "./channel.js";
 import type { Outbox } from "./outbox.js";
 import { redactSecrets } from "./script-safety.js";
-import type { EventType, ExecResult, SessionEvent, SessionStatus } from "./types.js";
+import type { EventType, ExecResult, RestoreFallbackInfo, SessionEvent, SessionStatus } from "./types.js";
 
 export { redactSecrets };
 
@@ -112,6 +112,8 @@ export class SessionAgent {
     initialStatus?: SessionStatus;
     published_script_revision?: number;
     published_script_sha256?: string;
+    /** Failed checkpoint-restore attempt recorded at creation (ENC-1118); the fold adds `at`. */
+    restore_fallback?: Omit<RestoreFallbackInfo, "at">;
   }): void {
     const initial = meta.initialStatus ?? "running";
     this.outbox.emit("session.created", {
@@ -122,6 +124,7 @@ export class SessionAgent {
       ...(meta.initialStatus ? { initial_status: meta.initialStatus } : {}),
       ...(meta.published_script_revision !== undefined ? { published_script_revision: meta.published_script_revision } : {}),
       ...(meta.published_script_sha256 !== undefined ? { published_script_sha256: meta.published_script_sha256 } : {}),
+      ...(meta.restore_fallback ? { restore_fallback: meta.restore_fallback } : {}),
     });
     this.outbox.emit("session.state_changed", { status: initial });
   }
