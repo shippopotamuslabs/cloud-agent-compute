@@ -3444,6 +3444,74 @@ test("sessions page groups rows by the sidebar choice with collapsible subheader
   }
 });
 
+test("sessions rows: first-line error with full-error title, duplicate-title start time, expanded copy error (ENC-1141)", { timeout: 30_000 }, async () => {
+  const fullError = "boom first line\nboom second line detail";
+  const sessionData = [
+    { session_id: "dup-a1111111", title: "Same title", kind: "run", project: "alpha", environment: "env-one", provider: "local", status: "done", live: false, created_at: "2026-12-06T11:00:00Z", last_activity_at: "2026-12-06T12:00:00Z", event_count: 3 },
+    { session_id: "dup-b2222222", title: "Same title", kind: "run", project: "alpha", environment: "env-one", provider: "local", status: "done", live: false, created_at: "2026-12-05T11:00:00Z", last_activity_at: "2026-12-05T12:00:00Z", event_count: 3 },
+    { session_id: "uniq-c3333333", title: "Unique title", kind: "run", project: "beta", environment: "env-one", provider: "local", status: "failed", live: false, created_at: "2026-12-04T11:00:00Z", last_activity_at: "2026-12-04T12:00:00Z", event_count: 3, last_error: fullError },
+  ];
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: async (url: string) => {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) return { ok: true, json: async () => sessionData };
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  const toasts: string[] = [];
+  try {
+    const page = dom.render(
+      React.createElement(
+        DashboardActionsContext.Provider,
+        {
+          value: {
+            navigate: () => {},
+            showToast: (message: string) => {
+              toasts.push(message);
+            },
+            triggerRefresh: () => {},
+          },
+        },
+        React.createElement(SessionsPage, { urlSearch: "", refreshTick: 0, onWaitingCountChange: () => {} }),
+      ),
+    );
+    await dom.flush(30);
+    const rowFor = (href: string) =>
+      page.container.querySelector(`.session-row:has(a[href="${href}"])`)!;
+
+    // Duplicate titles carry a muted start-time disambiguator; unique titles do not.
+    const dupTimeA = rowFor("/sessions/dup-a1111111").querySelector(".session-row-duplicate-time time")!;
+    assert.equal(dupTimeA.getAttribute("title"), "2026-12-06T11:00:00Z", "duplicate row A shows its created_at");
+    const dupTimeB = rowFor("/sessions/dup-b2222222").querySelector(".session-row-duplicate-time time")!;
+    assert.equal(dupTimeB.getAttribute("title"), "2026-12-05T11:00:00Z", "duplicate row B shows its created_at");
+    assert.equal(rowFor("/sessions/uniq-c3333333").querySelector(".session-row-duplicate-time"), null, "unique title shows no disambiguator");
+
+    // Failed subline shows only the first error line; the full error rides the title.
+    const subline = rowFor("/sessions/uniq-c3333333").querySelector(".session-row-subline")!;
+    assert.equal(subline.textContent, "Error: boom first line", "subline shows the full first error line only");
+    assert.equal(subline.getAttribute("title"), fullError, "subline title carries the full error");
+
+    // Expanded row shows the full error and copies it verbatim.
+    const expandBtn = rowFor("/sessions/uniq-c3333333").querySelector(".row-expand-btn")!;
+    dom.fireEvent.click(expandBtn);
+    await dom.flush(20);
+    const detail = rowFor("/sessions/uniq-c3333333").closest(".session-row-wrap")!;
+    assert.ok((detail.textContent || "").includes("boom second line detail"), "expanded row shows the full error");
+    const copyBtn = page.getByRole("button", { name: "Copy error for session uniq-c33" });
+    dom.fireEvent.click(copyBtn);
+    await dom.flush(20);
+    assert.deepEqual(dom.copiedTexts, [fullError], "copy-error writes the full error");
+    assert.ok(toasts.includes("Copied to clipboard."), "copy-error toasts success");
+
+    // Subline wraps to two lines instead of clipping mid-phrase.
+    assert.match(DASHBOARD_CSS, /\.session-row-subline\s*\{[^}]*line-clamp:\s*2/, "session subline clamps to two lines");
+    assert.match(DASHBOARD_CSS, /\.session-row-subline\s*\{[^}]*white-space:\s*normal/, "session subline wraps");
+    assert.match(DASHBOARD_CSS, /\.session-group-card\s*\{[^}]*border:\s*1px solid var\(--border-default\)/, "session group card matches the ENC-1136 env-card border token");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
 test("sessions cards: heading counts, status pills, status dots, chips, copy pill, and relative time (ENC-1009 redesign)", { timeout: 30_000 }, async () => {
   const sessionData = [
     { session_id: "run-a1111111", title: "Alpha work", kind: "run", project: "alpha", environment: "env-one", provider: "local", status: "running", live: true, created_at: "2026-12-06T11:00:00Z", last_activity_at: "2026-12-06T12:00:00Z", event_count: 3, todo_progress: { done: 1, total: 2 } },

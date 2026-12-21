@@ -794,7 +794,13 @@ export const DASHBOARD_CSS = `
   .session-row-title:hover { color: var(--text-primary); text-decoration: underline; }
   .session-row-chips { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; }
   .session-chip-todos { color: var(--text-tertiary); background: var(--neutral-bg); border-color: var(--neutral-border); font-variant-numeric: tabular-nums; }
-  .session-row-subline { margin-top: 1px; }
+  .session-row-subline {
+    margin-top: 1px; white-space: normal; overflow: hidden;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow-wrap: break-word;
+  }
+  .session-row-duplicate-time { color: var(--text-tertiary); font-size: 12.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .session-error-copy { display: block; margin-top: 6px; }
   .session-row-meta {
     margin-left: auto; margin-top: calc((var(--session-row-first-line-height) - 24px) / 2);
     display: flex; align-items: center; gap: 16px; flex-shrink: 0;
@@ -2343,6 +2349,8 @@ export const DASHBOARD_CSS = `
     display: grid;
     gap: 8px;
     max-width: 360px;
+    max-height: calc(100dvh - 32px);
+    overflow-y: auto;
     pointer-events: none;
   }
   .toast {

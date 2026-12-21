@@ -22,6 +22,7 @@ import {
   ToolbarFilter,
   useToolbarMenus,
 } from "../components/controls.js";
+import { CopyButton } from "../components/CopyButton.js";
 import { EmptyState } from "../components/EmptyState.js";
 import { ListTimestamp } from "../components/TimeDisplay.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
@@ -558,6 +559,17 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
     [loadedSessions, groupBy, filter.sortBy, filter.sortDir],
   );
   const collapsedGroupSet = useMemo(() => new Set(collapsedGroupKeys), [collapsedGroupKeys]);
+  // Duplicate titles get a start-time disambiguator in the row, so
+  // counts mirror the row title derivation exactly.
+  const titleCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const sess of loadedSessions) {
+      const titleText =
+        sess.title && sess.title.trim() ? sess.title.trim() : sess.project || sessionDisplayName(sess);
+      counts.set(titleText, (counts.get(titleText) || 0) + 1);
+    }
+    return counts;
+  }, [loadedSessions]);
 
   // Funnel menu counts come from the envelope facets over the full
   // unfiltered set (derived from the loaded rows only when a legacy
@@ -663,11 +675,15 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
   const runningSessions = runningTotal;
 
   const renderSessionRow = (sess: SessionSummary, groupLabel: string) => {
+    const errorFirstLine = sess.last_error
+      ? sess.last_error.split(/\r?\n/)[0] || sess.last_error
+      : "";
     const subText = sess.waiting_question
       ? `Waiting: ${sess.waiting_question}`
       : sess.last_error
-        ? `Error: ${sess.last_error}`
+        ? `Error: ${errorFirstLine}`
         : "";
+    const subTextTitle = sess.waiting_question ? subText : sess.last_error || subText;
     const showTodos =
       !subText && Boolean(sess.todo_progress) && (sess.todo_progress?.total ?? 0) > 0;
     const isBusy = busySessionId === sess.session_id;
@@ -734,6 +750,12 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
               >
                 {titleText}
               </a>
+              {(titleCounts.get(titleText) || 0) > 1 && sess.created_at && (
+                <span className="session-row-duplicate-time muted">
+                  {"· "}
+                  <ListTimestamp iso={sess.created_at} />
+                </span>
+              )}
               {(sess.live ||
                 (!sess.live && isZombieSession(sess, nowMs, zombieStaleMs)) ||
                 sess.kind === "setup" ||
@@ -753,7 +775,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
               )}
             </div>
             {subText && (
-              <div className="subline session-row-subline" title={subText}>
+              <div className="subline session-row-subline" title={subTextTitle}>
                 {subText}
               </div>
             )}
@@ -908,7 +930,16 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
                 {sess.last_error && (
                   <div className="session-detail-item session-detail-wide">
                     <dt>Error</dt>
-                    <dd className="err">{sess.last_error}</dd>
+                    <dd className="err">
+                      {sess.last_error}
+                      <span className="session-error-copy">
+                        <CopyButton
+                          text={sess.last_error}
+                          label="Copy error"
+                          ariaLabel={`Copy error for session ${shortId}`}
+                        />
+                      </span>
+                    </dd>
                   </div>
                 )}
               </dl>
