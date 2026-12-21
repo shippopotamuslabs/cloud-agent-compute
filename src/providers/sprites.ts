@@ -32,7 +32,9 @@ import type { ExecChannel } from "../channel.js";
 import type { ExecResult } from "../types.js";
 import type {
   BootstrapFile,
+  CheckpointSource,
   ComputeProvider,
+  CreateCheckpointOpts,
   OrphanVerifyVm,
   ProviderSession,
   ProviderVmRef,
@@ -64,6 +66,176 @@ export interface SpriteInfo {
 export interface SpriteList {
   sprites: SpriteInfo[];
   org: Record<string, unknown> | null;
+}
+
+// Fly Sprites 2 API version; sent only on checkpoint/fork calls (ENC-1080).
+const SPRITES_API_VERSION = "2026-12-01";
+
+function errorDetailFromValue(value: unknown): string {
+  if (typeof value === "string" && value) return value;
+  if (value && typeof value === "object") {
+    const e = value as Record<string, unknown>;
+    const code = typeof e.code === "string" ? e.code : "";
+    const message = typeof e.message === "string" ? e.message : typeof e.error === "string" ? e.error : "";
+    const detail = [code, message].filter(Boolean).join(": ");
+    if (detail) return detail;
+  }
+  return "";
+}
+
+/** Detail for an NDJSON error event, or null when the event is not an error. */
+function ndjsonErrorDetail(event: unknown): string | null {
+  if (!event || typeof event !== "object" || Array.isArray(event)) return null;
+  const e = event as Record<string, unknown>;
+  if (e.type === "error") {
+    return errorDetailFromValue(e.error) || errorDetailFromValue(e) || "unknown error";
+  }
+  // Top-level {code, error} error shape (create-by-name).
+  if ("error" in e && e.error !== undefined && e.error !== null) {
+    if (typeof e.code === "string" || typeof e.error === "string" || (e.error !== null && typeof e.error === "object")) {
+      return errorDetailFromValue(e.error) || errorDetailFromValue(e) || "unknown error";
+    }
+  }
+  return null;
+}
+
+function httpErrorDetail(text: string): string {
+  try {
+    const j = JSON.parse(text) as Record<string, unknown>;
+    return errorDetailFromValue(j.error) || errorDetailFromValue(j);
+  } catch {
+    return "";
+  }
+}
+
+function parseNdjsonEvents(text: string, op: string): Record<string, unknown>[] {
+  const events: Record<string, unknown>[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error(`sprites: ${op} failed: invalid NDJSON line: ${trimmed.slice(0, 300)}`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`sprites: ${op} failed: unexpected NDJSON event: ${trimmed.slice(0, 300)}`);
+    }
+    events.push(parsed as Record<string, unknown>);
+  }
+  return events;
+}
+
+function assertNoNdjsonError(events: Record<string, unknown>[], op: string): void {
+  for (const event of events) {
+    const detail = ndjsonErrorDetail(event);
+    if (detail !== null) {
+      throw new Error(`sprites: ${op} failed: ${detail}`);
+    }
+  }
+}
+
+/** Throw the shared non-2xx error for `op`, surfacing the API error detail when present. */
+function assertHttpOk(res: { status: number; text: string }, op: string): void {
+  if (res.status >= 200 && res.status < 300) return;
+  const detail = httpErrorDetail(res.text);
+  throw new Error(`sprites: ${op} failed: HTTP ${res.status}${detail ? `: ${detail}` : `: ${res.text.slice(0, 300)}`}`);
+}
+
+/**
+ * Checkpoint-create result. Accepted shapes, in order: the documented
+ * final info event carrying `ID: <id>` in `data`, then a final event
+ * carrying `checkpoint_id` or `id`. Anything else fails loudly.
+ */
+function parseCreateCheckpointResult(events: Record<string, unknown>[], op: string): string {
+  assertNoNdjsonError(events, op);
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if (typeof e.data === "string") {
+      const m = /^ID:\s*(\S.*)$/.exec(e.data.trim());
+      if (m && m[1].trim()) return m[1].trim();
+    }
+  }
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    for (const key of ["checkpoint_id", "id"]) {
+      const value = e[key];
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+  }
+  throw new Error(`sprites: ${op} failed: missing final checkpoint ID`);
+}
+
+/**
+ * Fork result: the forked sprite name. Accepted shapes, in order: the
+ * documented final `{type: "fork", sprite_name}` event, then a fork
+ * event carrying `sprite: {name}`. Anything else fails loudly.
+ */
+function parseForkResult(events: Record<string, unknown>[], op: string): string {
+  assertNoNdjsonError(events, op);
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if (e.type !== "fork") continue;
+    const spriteRaw = e.sprite && typeof e.sprite === "object" && !Array.isArray(e.sprite)
+      ? (e.sprite as Record<string, unknown>)
+      : null;
+    const spriteName = typeof e.sprite_name === "string" && e.sprite_name.trim()
+      ? e.sprite_name.trim()
+      : spriteRaw && typeof spriteRaw.name === "string" && spriteRaw.name.trim()
+        ? spriteRaw.name.trim()
+        : "";
+    if (!spriteName) {
+      throw new Error(`sprites: ${op} failed: fork event missing sprite_name`);
+    }
+    return spriteName;
+  }
+  throw new Error(`sprites: ${op} failed: missing final fork event`);
+}
+
+/**
+ * Checkpoint-list result: checkpoint ids from a `{checkpoints: [...]}`
+ * or `{items: [...]}` body whose entries are id strings or objects
+ * carrying `id` or `checkpoint_id`. The live list shape is unverified,
+ * so both envelopes stay accepted here, defensively, in this one place.
+ */
+function parseCheckpointList(text: string, op: string): string[] {
+  let j: unknown;
+  try {
+    j = JSON.parse(text);
+  } catch {
+    throw new Error(`sprites: ${op} failed: unrecognized response shape`);
+  }
+  if (!j || typeof j !== "object" || Array.isArray(j)) {
+    throw new Error(`sprites: ${op} failed: unrecognized response shape`);
+  }
+  const root = j as Record<string, unknown>;
+  const entries = Array.isArray(root.checkpoints)
+    ? root.checkpoints
+    : Array.isArray(root.items)
+      ? root.items
+      : null;
+  if (!entries) {
+    throw new Error(`sprites: ${op} failed: unrecognized response shape`);
+  }
+  const ids: string[] = [];
+  for (const entry of entries) {
+    if (typeof entry === "string" && entry.trim()) {
+      ids.push(entry.trim());
+    } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+      const rec = entry as Record<string, unknown>;
+      const id = typeof rec.id === "string" && rec.id.trim()
+        ? rec.id.trim()
+        : typeof rec.checkpoint_id === "string" && rec.checkpoint_id.trim()
+          ? rec.checkpoint_id.trim()
+          : "";
+      if (!id) throw new Error(`sprites: ${op} failed: unrecognized response shape`);
+      ids.push(id);
+    } else {
+      throw new Error(`sprites: ${op} failed: unrecognized response shape`);
+    }
+  }
+  return ids;
 }
 
 /**
@@ -184,12 +356,17 @@ class SpritesApi {
     path: string,
     body?: unknown,
     timeoutMs?: number,
+    extraHeaders?: Record<string, string>,
   ): Promise<{ status: number; text: string }> {
+    const headers: Record<string, string> = {
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      ...extraHeaders,
+    };
     const res = await this.fetchWithTimeout(
       `${this.baseUrl}${path}`,
       {
         method,
-        headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
         body: body === undefined ? undefined : JSON.stringify(body),
       },
       timeoutMs,
@@ -200,9 +377,7 @@ class SpritesApi {
   /** POST /v1/sprites with {"name": name}. Returns the created sprite. */
   async createSprite(name: string): Promise<SpriteInfo> {
     const res = await this.requestJson("POST", "/v1/sprites", { name });
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(`sprites: create ${name} failed: HTTP ${res.status}: ${res.text.slice(0, 300)}`);
-    }
+    assertHttpOk(res, `create ${name}`);
     try {
       const j = JSON.parse(res.text) as Record<string, unknown>;
       return {
@@ -221,9 +396,7 @@ class SpritesApi {
   /** GET /v1/sprites → {sprites: [...], org: {...}}. */
   async listSprites(): Promise<SpriteList> {
     const res = await this.requestJson("GET", "/v1/sprites");
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(`sprites: list failed: HTTP ${res.status}: ${res.text.slice(0, 300)}`);
-    }
+    assertHttpOk(res, "list");
     const j = JSON.parse(res.text) as Record<string, unknown>;
     const sprites = Array.isArray(j.sprites) ? (j.sprites as SpriteInfo[]) : [];
     const org = j.org && typeof j.org === "object" ? (j.org as Record<string, unknown>) : null;
@@ -233,9 +406,71 @@ class SpritesApi {
   /** DELETE /v1/sprites/{name}; the API answers 204 with no body. */
   async deleteSprite(name: string): Promise<void> {
     const res = await this.requestJson("DELETE", `/v1/sprites/${encodeURIComponent(name)}`);
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(`sprites: delete ${name} failed: HTTP ${res.status}: ${res.text.slice(0, 300)}`);
-    }
+    assertHttpOk(res, `delete ${name}`);
+  }
+
+  private versionHeaders(): Record<string, string> {
+    return { "Sprites-Api-Version": SPRITES_API_VERSION };
+  }
+
+  /** POST /v1/sprites/{name}/checkpoint; NDJSON progress, final info `ID: <id>`. */
+  async createCheckpoint(name: string, opts: CreateCheckpointOpts): Promise<string> {
+    const op = `create checkpoint on ${name}`;
+    const body: Record<string, string> = {};
+    if (opts.id !== undefined) body.id = opts.id;
+    if (opts.comment !== undefined) body.comment = opts.comment;
+    const res = await this.requestJson(
+      "POST",
+      `/v1/sprites/${encodeURIComponent(name)}/checkpoint`,
+      body,
+      undefined,
+      this.versionHeaders(),
+    );
+    assertHttpOk(res, op);
+    return parseCreateCheckpointResult(parseNdjsonEvents(res.text, op), op);
+  }
+
+  /** POST /v1/sprites/{name}/fork; NDJSON progress, final fork event. Returns the forked sprite name. */
+  async forkSprite(name: string, opts: { id: string; new_sprite_name?: string }): Promise<string> {
+    const op = `fork ${name}`;
+    const body: Record<string, string> = { id: opts.id };
+    if (opts.new_sprite_name !== undefined) body.new_sprite_name = opts.new_sprite_name;
+    const res = await this.requestJson(
+      "POST",
+      `/v1/sprites/${encodeURIComponent(name)}/fork`,
+      body,
+      undefined,
+      this.versionHeaders(),
+    );
+    assertHttpOk(res, op);
+    return parseForkResult(parseNdjsonEvents(res.text, op), op);
+  }
+
+  /** GET /v1/sprites/{name}/checkpoints → checkpoint ids. */
+  async listCheckpoints(name: string): Promise<string[]> {
+    const op = `list checkpoints on ${name}`;
+    const res = await this.requestJson(
+      "GET",
+      `/v1/sprites/${encodeURIComponent(name)}/checkpoints`,
+      undefined,
+      undefined,
+      this.versionHeaders(),
+    );
+    assertHttpOk(res, op);
+    return parseCheckpointList(res.text, op);
+  }
+
+  /** DELETE /v1/sprites/{name}/checkpoints/{checkpoint_id}. */
+  async deleteCheckpoint(name: string, checkpointId: string): Promise<void> {
+    const op = `delete checkpoint ${checkpointId} on ${name}`;
+    const res = await this.requestJson(
+      "DELETE",
+      `/v1/sprites/${encodeURIComponent(name)}/checkpoints/${encodeURIComponent(checkpointId)}`,
+      undefined,
+      undefined,
+      this.versionHeaders(),
+    );
+    assertHttpOk(res, op);
   }
 
   /**
@@ -422,20 +657,28 @@ export class SpritesProvider implements ComputeProvider {
     return this.api.listSprites();
   }
 
-  async createSession(spec: SessionSpec): Promise<ProviderSession> {
+  /**
+   * Open a channel on a provisioned sprite and ensure its workspace
+   * exists. On mkdir failure the sprite is deleted so a failed create
+   * never leaks a billed resource (learned live 2026-12-05, the first
+   * failed bootstrap left an orphan behind).
+   */
+  private async openProvisionedSession(name: string): Promise<ProviderSession> {
     if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
-    const name = spriteNameFor(spec);
-    await this.api.createSprite(name);
     const channel = new SpritesExecChannel(name, this.api);
     const mk = await channel.run(`mkdir -p "${channel.workdir}"`);
     if (mk.exit_code !== 0) {
-      // Bootstrap failed: destroy the sprite we just made so a failed
-      // create never leaks a billed resource (learned live 2026-12-05,
-      // the first failed bootstrap left an orphan behind).
       await this.api.deleteSprite(name).catch(() => {});
       throw new Error(`sprites: could not create workspace in ${name}: ${mk.stderr.slice(0, 300)}`);
     }
     return { provider_ref: name, channel };
+  }
+
+  async createSession(spec: SessionSpec): Promise<ProviderSession> {
+    if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
+    const name = spriteNameFor(spec);
+    await this.api.createSprite(name);
+    return this.openProvisionedSession(name);
   }
 
   async destroySession(session: ProviderSession): Promise<void> {
@@ -476,5 +719,37 @@ export class SpritesProvider implements ComputeProvider {
     if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
     await this.api.writeFile(session.provider_ref, file.path, file.content, file.mode ?? "0700");
     return file.path;
+  }
+
+  async createCheckpoint(
+    source_ref: string,
+    opts: CreateCheckpointOpts,
+  ): Promise<{ checkpoint_id: string }> {
+    if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
+    const checkpoint_id = await this.api.createCheckpoint(source_ref, opts);
+    return { checkpoint_id };
+  }
+
+  async createSessionFromCheckpoint(
+    spec: SessionSpec,
+    source: CheckpointSource,
+  ): Promise<ProviderSession> {
+    if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
+    const name = spriteNameFor(spec);
+    const forkedName = await this.api.forkSprite(source.source_ref, {
+      id: source.checkpoint_id,
+      new_sprite_name: name,
+    });
+    return this.openProvisionedSession(forkedName);
+  }
+
+  async deleteCheckpoint(source_ref: string, checkpoint_id: string): Promise<void> {
+    if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
+    await this.api.deleteCheckpoint(source_ref, checkpoint_id);
+  }
+
+  async listCheckpoints(source_ref: string): Promise<string[]> {
+    if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
+    return this.api.listCheckpoints(source_ref);
   }
 }
