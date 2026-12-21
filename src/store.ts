@@ -1434,6 +1434,7 @@ export class EventStore {
       failure: null,
       bootstrap_duration_ms: null,
       bootstrap_stages: null,
+      restore_fallback: null,
       // Settle-time diff capture (ENC-1013) folds from the
       // session.diff_captured event; null until one lands.
       diff: null,

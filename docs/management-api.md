@@ -285,7 +285,12 @@ replay timings (ENC-1079): both are null until the replay finishes,
 then the total duration and one entry per stage, each
 `{stage, start_ms, end_ms, duration_ms, exit_code}` with epoch
 millisecond timestamps from the replaying machine and a null
-`exit_code` for a stage that was cut off. `diff` is null until settle-time capture lands for
+`exit_code` for a stage that was cut off. `restore_fallback` (object or
+null, ENC-1118) records a checkpoint-restore attempt that failed and
+fell back to replay: `{checkpoint_ref, error, at}` with the attempted
+checkpoint id, the redacted provider error, and the creation
+timestamp; it stays null when no restore was attempted or the restore
+succeeded. `diff` is null until settle-time capture lands for
 a repository-bound session, then `{base, diff, truncated}`; the list
 summary never carries diff text. Errors: 401; 404 `{"error": "unknown session"}` for an
 unknown id or another tenant's session, byte-identical either way.
