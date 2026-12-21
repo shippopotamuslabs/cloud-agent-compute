@@ -744,11 +744,18 @@ export class SpritesProvider implements ComputeProvider {
   ): Promise<ProviderSession> {
     if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
     const name = spriteNameFor(spec);
-    const forkedName = await this.api.forkSprite(source.source_ref, {
-      id: source.checkpoint_id,
-      new_sprite_name: name,
-    });
-    return this.openProvisionedSession(forkedName);
+    try {
+      const forkedName = await this.api.forkSprite(source.source_ref, {
+        id: source.checkpoint_id,
+        new_sprite_name: name,
+      });
+      return await this.openProvisionedSession(forkedName);
+    } catch (err) {
+      // Best-effort cleanup of any partial fork under the intended
+      // name, so a failed restore never leaks a billed sprite.
+      await this.api.deleteSprite(name).catch(() => {});
+      throw err;
+    }
   }
 
   async deleteCheckpoint(source_ref: string, checkpoint_id: string): Promise<void> {
