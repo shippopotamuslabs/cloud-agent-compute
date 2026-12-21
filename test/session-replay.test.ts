@@ -106,6 +106,7 @@ interface MockSprites {
   port: number;
   liveSprites: Map<string, { files: Map<string, string>; cleaned: boolean }>;
   forkCalls: { source: string; id: string; new_sprite_name: string }[];
+  checkpointCalls: { id: string; comment: string }[];
   execLog: { name: string; shell: string }[];
   deletedNames: string[];
   state: { creates: number; failRunReplay: boolean; forkFail: boolean };
@@ -120,6 +121,8 @@ interface MockSprites {
 async function startMockSprites(): Promise<MockSprites> {
   const liveSprites = new Map<string, { files: Map<string, string>; cleaned: boolean }>();
   const forkCalls: MockSprites["forkCalls"] = [];
+  const checkpointCalls: MockSprites["checkpointCalls"] = [];
+  let checkpointSeq = 0;
   const execLog: MockSprites["execLog"] = [];
   const deletedNames: string[] = [];
   const state = { creates: 0, failRunReplay: false, forkFail: false };
@@ -140,8 +143,12 @@ async function startMockSprites(): Promise<MockSprites> {
         res.end(JSON.stringify({ sprites: [...liveSprites.keys()].map((name) => ({ name })), org: null }));
       } else if (req.method === "POST" && u.pathname.endsWith("/checkpoint")) {
         const parsed = JSON.parse(body) as { id: string; comment: string };
+        checkpointCalls.push({ id: parsed.id, comment: parsed.comment });
+        // The live provider issues its own checkpoint id, distinct from
+        // the requested label (ENC-1080 follow-up).
+        const providerId = `provider-issued-ckpt-${++checkpointSeq}`;
         res.setHeader("Content-Type", "application/x-ndjson");
-        res.end(`${JSON.stringify({ data: `ID: ${parsed.id}` })}\n`);
+        res.end(`${JSON.stringify({ data: `ID: ${providerId}` })}\n`);
       } else if (req.method === "POST" && u.pathname.endsWith("/fork")) {
         const source = decodeURIComponent(u.pathname.split("/")[3]);
         const parsed = JSON.parse(body) as { id: string; new_sprite_name: string };
@@ -196,7 +203,7 @@ async function startMockSprites(): Promise<MockSprites> {
     });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  return { server, port: (server.address() as { port: number }).port, liveSprites, forkCalls, execLog, deletedNames, state };
+  return { server, port: (server.address() as { port: number }).port, liveSprites, forkCalls, checkpointCalls, execLog, deletedNames, state };
 }
 
 test("async session.create replay: non-blocking provisioning, tool guard, draft isolation, failure/timeout wakes with zero leaked VMs", { timeout: 90_000 }, async () => {
@@ -511,7 +518,7 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
 
 void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish negatives, fork-failure fallback (ENC-1080)", { timeout: 120_000 }, async () => {
   const mockSprites = await startMockSprites();
-  const { liveSprites, forkCalls, execLog, deletedNames } = mockSprites;
+  const { liveSprites, forkCalls, checkpointCalls, execLog, deletedNames } = mockSprites;
 
   const spritePort = mockSprites.port;
 
@@ -563,7 +570,9 @@ void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish ne
       const { mcp, dash: phaseDash } = await startPhase(true);
       const setupId = await publishEnv(mcp, phaseDash.port, "restore-env", script1);
       const envState = await callJson(mcp, "env.get", { environment: "restore-env" });
-      assert.equal(optStr(envState, "published_checkpoint_ref"), `cac-r1-${sha1}`);
+      assert.equal(checkpointCalls.length, 1);
+      assert.equal(checkpointCalls[0].id, `cac-r1-${sha1}`, "requested id sent to provider");
+      assert.equal(optStr(envState, "published_checkpoint_ref"), "provider-issued-ckpt-1", "provider-issued id stored, not the requested label");
       assert.equal(optStr(envState, "published_checkpoint_sha256"), sha1);
       assert.equal(optNum(envState, "published_checkpoint_revision"), 1);
       const ckptSource = reqStr(envState, "published_checkpoint_source_ref");
@@ -578,7 +587,7 @@ void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish ne
       assert.equal(forkCalls.length - forkMark, 1, "fork called exactly once");
       const fork = forkCalls[forkMark];
       assert.equal(fork.source, ckptSource);
-      assert.equal(fork.id, `cac-r1-${sha1}`);
+      assert.equal(fork.id, "provider-issued-ckpt-1", "fork uses the provider-issued id");
       assert.ok(liveSprites.has(fork.new_sprite_name), "forked session sprite is live");
       assert.equal(bootstrapExecsSince(execMark).length, 0, "no bootstrap script exec on restore");
       const stages = stageList(ready);
@@ -638,6 +647,9 @@ void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish ne
       const setupId = await publishEnv(mcp, phaseDash.port, "restore-env", script3);
       const envState = await callJson(mcp, "env.get", { environment: "restore-env" });
       assert.equal(optNum(envState, "published_checkpoint_revision"), 3, "checkpointed republish restores the gate");
+      assert.equal(checkpointCalls.length, 2, "kill-switch-off republish made no checkpoint call");
+      assert.equal(checkpointCalls[1].id, `cac-r3-${sha256Hex(script3)}`, "requested id sent to provider on republish");
+      assert.equal(optStr(envState, "published_checkpoint_ref"), "provider-issued-ckpt-2", "republish stores the new provider-issued id");
 
       mockSprites.state.forkFail = true;
       const forkMark = forkCalls.length;
@@ -648,6 +660,7 @@ void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish ne
       const ready: Rec = asRec(await waitForSessionTerminalOrRunning(mcp, createdId));
       assert.equal(ready.status, "running", "fork-failure session still reaches running via replay");
       assert.equal(forkCalls.length - forkMark, 1, "fork attempted once");
+      assert.equal(forkCalls[forkMark].id, "provider-issued-ckpt-2", "fallback fork attempted with the provider-issued id");
       const forkName = forkCalls[forkMark].new_sprite_name;
       assert.ok(deletedNames.slice(deleteMark).includes(forkName), "partial fork cleaned by provider");
       assert.ok(bootstrapExecsSince(execMark).length > 0, "fallback replay exec observed");

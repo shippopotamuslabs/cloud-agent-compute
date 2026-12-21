@@ -2661,6 +2661,7 @@ export class Daemon {
       // publish outcome emits. A crash between capture and publish leaks
       // the ckpt-named source; the later orphan sweep is its backstop.
       let checkpointId: string | null = null;
+      let checkpointError: { message: string; script_revision: number; script_sha256: string } | null = null;
       let priorCheckpoint: { ref: string; sourceRef: string } | null = null;
       if (checkpointActive && verifySession && provider.createCheckpoint) {
         const prior = this.store.foldEnvironmentState(tenantId, name);
@@ -2677,24 +2678,29 @@ export class Daemon {
             id: requestedId,
             comment,
           });
-          if (captured.checkpoint_id !== requestedId) {
-            throw new Error(
-              `checkpoint id mismatch: requested ${requestedId}, got ${captured.checkpoint_id}`,
-            );
+          // The provider issues its own checkpoint id (ENC-1093); the
+          // requested id above is a label. Store the returned id, bound
+          // to this revision and script hash by the publish event.
+          const capturedId =
+            typeof captured.checkpoint_id === "string" ? captured.checkpoint_id.trim() : "";
+          if (!capturedId) {
+            throw new Error("checkpoint id missing from provider response");
           }
-          checkpointId = requestedId;
+          checkpointId = capturedId;
           retainVerifySprite = true;
-          this.store.updateEnvironmentCheckpoint(tenantId, name, requestedId);
+          this.store.updateEnvironmentCheckpoint(tenantId, name, capturedId);
         } catch (err) {
+          // ENC-1093: verification passed, so the publish proceeds
+          // checkpoint-less and records the capture failure. The verify
+          // sprite is destroyed below since retainVerifySprite stays false.
           const errMsg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
-          await emitFailureOnce({
-            error: errMsg,
-            exitCode: null,
-            durationMs: result.durationMs,
-            timedOut: false,
-            stages: result.stages,
-          });
-          return;
+          checkpointError = {
+            message: errMsg,
+            script_revision: scriptRevision,
+            script_sha256: expectedSha256,
+          };
+          this.store.updateEnvironmentCheckpoint(tenantId, name, null);
+          this.telemetry.log("ERROR", `env checkpoint capture failed environment=${name} error=${errMsg}`, {environment: name});
         }
       } else {
         this.store.updateEnvironmentCheckpoint(tenantId, name, null);
@@ -2726,6 +2732,7 @@ export class Daemon {
               checkpoint_revision: scriptRevision,
             }
           : {}),
+        ...(checkpointError !== null ? { checkpoint_error: checkpointError } : {}),
       }).catch(() => undefined);
 
       // Reap the superseded checkpoint after the publish settles. Failures

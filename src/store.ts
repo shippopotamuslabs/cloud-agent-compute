@@ -15,6 +15,7 @@ import { dirname } from "node:path";
 import {
   ADMIN_AUDIT_SESSION_ID,
   isEventType,
+  type EnvironmentCheckpointError,
   type EnvironmentState,
   type EnvScriptVersion,
   type IntentNote,
@@ -87,6 +88,23 @@ function parsePublishedCheckpoint(p: Record<string, unknown>): PublishedCheckpoi
       p.checkpoint_revision >= 1
         ? p.checkpoint_revision
         : null,
+  };
+}
+
+/** Checkpoint-capture failure carried by an env.published payload (ENC-1093). */
+function parsePublishedCheckpointError(
+  p: Record<string, unknown>,
+  ts: string,
+): EnvironmentCheckpointError | null {
+  const raw = p.checkpoint_error;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const e = raw as Record<string, unknown>;
+  if (typeof e.message !== "string" || e.message.length === 0) return null;
+  return {
+    message: e.message,
+    script_revision: typeof e.script_revision === "number" ? e.script_revision : null,
+    script_sha256: typeof e.script_sha256 === "string" ? e.script_sha256 : null,
+    at: ts,
   };
 }
 
@@ -1661,6 +1679,7 @@ export class EventStore {
       published_checkpoint_sha256: null,
       published_checkpoint_revision: null,
       last_publish_error: null,
+      last_checkpoint_error: null,
       publishing: null,
       script_history: [],
       vault_secrets: [],
@@ -1819,6 +1838,9 @@ export class EventStore {
             state.published_verification_stages = verificationStages;
           }
           state.last_publish_error = null;
+          // ENC-1093: a checkpoint-less publish records its capture
+          // failure here; a clean checkpointed (or legacy) publish clears it.
+          state.last_checkpoint_error = parsePublishedCheckpointError(p, ev.ts);
           state.publishing = null;
           state.pending_script_revision = null;
           state.pending_script_sha256 = null;

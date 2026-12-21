@@ -154,6 +154,7 @@ test("curated806: projection allowlists the published snapshot and scrubs every 
     published_checkpoint_sha256: "operator-checkpoint-sha",
     published_checkpoint_revision: 7,
     last_publish_error: { message: "boom", script_revision: 2, script_sha256: "draft-sha", exit_code: 1, duration_ms: 9, stages: null, at: ts(9) },
+    last_checkpoint_error: { message: "ckpt boom", script_revision: 1, script_sha256: "published-sha", at: ts(9) },
     publishing: { script_revision: 2, script_sha256: "draft-sha", target_version: 2, provider: "local", verify_session_id: "verify-1", started_at: ts(8) },
     script_history: [
       { script_revision: 1, script: PY_SCRIPT, script_sha256: sha256Hex(PY_SCRIPT), ts: ts(1), published_as_version: 1 },
@@ -201,6 +202,7 @@ test("curated806: projection allowlists the published snapshot and scrubs every 
     published_checkpoint_sha256: null,
     published_checkpoint_revision: null,
     last_publish_error: null,
+    last_checkpoint_error: null,
     publishing: null,
     script_history: [
       { script_revision: 1, script: PY_SCRIPT, script_sha256: sha256Hex(PY_SCRIPT), ts: ts(1), published_as_version: 1 },
