@@ -34,7 +34,6 @@ import {
   formatCostMicros,
   environmentRefLabel,
   formatDuration,
-  formatEventTimestamp,
   formatListTimestamp,
   formatLocalTime,
   formatRelativeTime,
@@ -117,17 +116,17 @@ test("formatListTimestamp: today shows the clock, recent days show relative, old
   assert.equal(formatListTimestamp("not-a-timestamp", now, utc), "not-a-timestamp", "invalid input renders raw");
 });
 
-void test("formatEventTimestamp: same day shows clock with seconds, recent days relative, older shows date with time and seconds (ENC-1142)", () => {
+void test("formatListTimestamp withSeconds: same day shows clock with seconds, recent days relative, older shows date with time and seconds (ENC-1142)", () => {
   const now = Date.parse("2026-12-06T17:58:00.000Z");
-  const utc = { locale: "en-US", timeZone: "UTC" };
+  const utc = { locale: "en-US", timeZone: "UTC", withSeconds: true };
 
-  assert.equal(formatEventTimestamp("2026-12-06T16:32:05.000Z", now, utc), "4:32:05 PM", "same calendar day shows clock time with seconds");
-  assert.equal(formatEventTimestamp("2026-12-06T00:05:09.000Z", now, utc), "12:05:09 AM", "early today still shows seconds");
-  assert.equal(formatEventTimestamp("2026-12-05T17:00:00.000Z", now, utc), "1d ago", "yesterday shows relative");
-  assert.equal(formatEventTimestamp("2026-12-03T12:00:00.000Z", now, utc), "3d ago", "days ago shows relative");
-  assert.equal(formatEventTimestamp("2026-10-01T12:00:07.000Z", now, utc), "Oct 1, 2026, 12:00:07 PM", "past 30 days shows a short absolute date with time and seconds");
-  assert.equal(formatEventTimestamp("", now, utc), "", "empty input renders empty");
-  assert.equal(formatEventTimestamp("not-a-timestamp", now, utc), "not-a-timestamp", "invalid input renders raw");
+  assert.equal(formatListTimestamp("2026-12-06T16:32:05.000Z", now, utc), "4:32:05 PM", "same calendar day shows clock time with seconds");
+  assert.equal(formatListTimestamp("2026-12-06T00:05:09.000Z", now, utc), "12:05:09 AM", "early today still shows seconds");
+  assert.equal(formatListTimestamp("2026-12-05T17:00:00.000Z", now, utc), "1d ago", "yesterday shows relative");
+  assert.equal(formatListTimestamp("2026-12-03T12:00:00.000Z", now, utc), "3d ago", "days ago shows relative");
+  assert.equal(formatListTimestamp("2026-10-01T12:00:07.000Z", now, utc), "Oct 1, 2026, 12:00:07 PM", "past 30 days shows a short absolute date with time and seconds");
+  assert.equal(formatListTimestamp("", now, utc), "", "empty input renders empty");
+  assert.equal(formatListTimestamp("not-a-timestamp", now, utc), "not-a-timestamp", "invalid input renders raw");
 });
 
 void test("environmentRefLabel disambiguates the built-in default environment (ENC-1142)", () => {
@@ -183,6 +182,8 @@ test("formatMinutes and shortId render shared display helpers (ENC-1005)", () =>
   assert.equal(shortId("tenant-alpha-12345"), "tenant-alpha…");
   assert.equal(shortId("short"), "short");
   assert.equal(shortId("123456789012"), "123456789012");
+  assert.equal(shortId("tenant-alpha-12345", 8), "tenant-a…", "length parameter truncates at the requested length");
+  assert.equal(shortId("short", 8), "short", "shorter ids render whole at any length");
 });
 
 test("formatBytes formats bytes through KB/MB/GB and reports unavailable for missing values", () => {

@@ -3,11 +3,12 @@ import {
   environmentDisplayName,
   formatDuration,
   isCuratedDefaultEnvironment,
+  shortId,
   sortSessionsByActivity,
 } from "../../dashboard-format.js";
 import { api } from "../api.js";
 import { CopyButton } from "../components/CopyButton.js";
-import { IdWithCopy } from "../components/controls.js";
+import { IdWithCopy } from "../components/IdWithCopy.js";
 import {
   EnvManagementControls,
   EnvPublishStepper,
@@ -283,7 +284,7 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
                       </td>
                       <td>
                         <a className="mono" href={`/sessions/${encodeURIComponent(sess.session_id)}`}>
-                          {`${sess.session_id.slice(0, 8)}…`}
+                          {shortId(sess.session_id, 8)}
                         </a>
                       </td>
                       <td className="env-sess-project" title={sess.project ? undefined : "Default project"}>

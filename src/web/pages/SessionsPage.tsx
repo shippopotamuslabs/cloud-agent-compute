@@ -17,12 +17,12 @@ import { api, copyToClipboard } from "../api.js";
 import { Chevron } from "../components/Chevron.js";
 import {
   CountBadge,
-  EmptyState,
   FilterMenuItem,
   SortTextButton,
   ToolbarFilter,
   useToolbarMenus,
 } from "../components/controls.js";
+import { EmptyState } from "../components/EmptyState.js";
 import { ListTimestamp } from "../components/TimeDisplay.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import { useDashboardActions } from "../context.js";
@@ -691,6 +691,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
     // the environment name must not hide the tag.
     const showEnv =
       Boolean(sess.environment) && !(groupBy === "environment" && sess.environment === groupLabel);
+    const envLabel = environmentRefLabel(sess.environment);
     return (
       <div key={sess.session_id} className={`session-row-wrap${isExpanded ? " is-expanded" : ""}`}>
         <div
@@ -763,12 +764,12 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
                 <a
                   className="session-row-env"
                   href={`/environments/${encodeURIComponent(sess.environment || "")}`}
-                  title={environmentRefLabel(sess.environment || "")}
+                  title={envLabel}
                 >
                   {sess.environment}
                 </a>
               ) : (
-                <span className="session-row-env" title={environmentRefLabel(sess.environment || "")}>
+                <span className="session-row-env" title={envLabel}>
                   {sess.environment}
                 </span>
               )

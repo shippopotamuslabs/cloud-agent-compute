@@ -65,12 +65,14 @@ export function formatRelativeTime(iso: string | null | undefined, nowMs?: numbe
 /**
  * Compact list timestamp: clock time ("5:53 PM") on the same calendar day
  * as now, otherwise the relative hint, otherwise a short absolute date.
- * Returns "" for empty input and the raw string for unparseable input.
+ * With withSeconds, dense event surfaces get seconds in the clock time
+ * and in the older absolute date. Returns "" for empty input and the raw
+ * string for unparseable input.
  */
 export function formatListTimestamp(
   iso: string | null | undefined,
   nowMs?: number,
-  opts?: { locale?: string; timeZone?: string },
+  opts?: { locale?: string; timeZone?: string; withSeconds?: boolean },
 ): string {
   if (!iso) return "";
   const ms = Date.parse(iso);
@@ -89,62 +91,21 @@ export function formatListTimestamp(
     }
     return da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate();
   };
+  const withSeconds = Boolean(opts && opts.withSeconds);
   if (sameDay(ms, now)) {
     const clockOpts: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" };
+    if (withSeconds) clockOpts.second = "2-digit";
     if (timeZone) clockOpts.timeZone = timeZone;
     return new Intl.DateTimeFormat(locale, clockOpts).format(new Date(ms)).replace(/\u202f/g, " ");
   }
   const relative = formatRelativeTime(iso, now);
   if (relative) return relative;
   const dateOpts: Intl.DateTimeFormatOptions = { month: "short", day: "numeric", year: "numeric" };
-  if (timeZone) dateOpts.timeZone = timeZone;
-  return new Intl.DateTimeFormat(locale, dateOpts).format(new Date(ms)).replace(/\u202f/g, " ");
-}
-
-/**
- * Event timestamp for dense event surfaces: clock time with seconds on
- * the same calendar day as now ("4:32:05 PM"), otherwise the relative
- * hint when under 30 days, otherwise a short absolute date with time
- * and seconds. Returns "" for empty input and the raw string for
- * unparseable input.
- */
-export function formatEventTimestamp(
-  iso: string | null | undefined,
-  nowMs?: number,
-  opts?: { locale?: string; timeZone?: string },
-): string {
-  if (!iso) return "";
-  const ms = Date.parse(iso);
-  if (Number.isNaN(ms)) return String(iso);
-  const now = typeof nowMs === "number" ? nowMs : Date.now();
-  const locale = opts && opts.locale ? opts.locale : undefined;
-  const timeZone = opts && opts.timeZone ? opts.timeZone : undefined;
-  const sameDay = (a: number, b: number): boolean => {
-    const da = new Date(a);
-    const db = new Date(b);
-    if (timeZone) {
-      const parts = (d: Date) =>
-        new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "numeric", day: "numeric" })
-          .format(d);
-      return parts(da) === parts(db);
-    }
-    return da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate();
-  };
-  if (sameDay(ms, now)) {
-    const clockOpts: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit", second: "2-digit" };
-    if (timeZone) clockOpts.timeZone = timeZone;
-    return new Intl.DateTimeFormat(locale, clockOpts).format(new Date(ms)).replace(/\u202f/g, " ");
+  if (withSeconds) {
+    dateOpts.hour = "numeric";
+    dateOpts.minute = "2-digit";
+    dateOpts.second = "2-digit";
   }
-  const relative = formatRelativeTime(iso, now);
-  if (relative) return relative;
-  const dateOpts: Intl.DateTimeFormatOptions = {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    second: "2-digit",
-  };
   if (timeZone) dateOpts.timeZone = timeZone;
   return new Intl.DateTimeFormat(locale, dateOpts).format(new Date(ms)).replace(/\u202f/g, " ");
 }
@@ -219,12 +180,12 @@ export function formatMinutes(minutes: number): string {
 }
 
 /**
- * Shorten a long identifier for table display: ids longer than twelve
- * characters keep their first twelve plus an ellipsis; shorter ids
- * render whole.
+ * Shorten a long identifier for table display: ids longer than the
+ * given length (twelve by default) keep that many characters plus an
+ * ellipsis; shorter ids render whole.
  */
-export function shortId(id: string): string {
-  return id.length > 12 ? `${id.slice(0, 12)}…` : id;
+export function shortId(id: string, length = 12): string {
+  return id.length > length ? `${id.slice(0, length)}…` : id;
 }
 
 /**

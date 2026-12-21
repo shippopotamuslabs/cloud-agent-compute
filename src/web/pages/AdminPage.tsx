@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { formatBytes, formatCostMicros, formatDuration, formatMinutes, shortId } from "../../dashboard-format.js";
 import { api } from "../api.js";
-import { EmptyState, IdWithCopy } from "../components/controls.js";
+import { EmptyState } from "../components/EmptyState.js";
+import { IdWithCopy } from "../components/IdWithCopy.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
 import { useDashboardActions } from "../context.js";
@@ -112,7 +113,7 @@ function TenantsPanel({
               {payload.tenants.map((row) => (
                 <tr key={row.tenant_id}>
                   <td className="mono">
-                    <IdWithCopy id={row.tenant_id} shortLen={12} />
+                    <IdWithCopy id={row.tenant_id} />
                   </td>
                   <td className="system-num mono">{row.events}</td>
                   <td className="system-num mono">{formatBytes(row.payload_bytes)}</td>
@@ -313,7 +314,7 @@ function DlqPanel({
               <div key={`${m.session_id}:${m.seq}:${idx}`} className="call">
                 <span className="tool">{m.type}</span>
                 <span className="meta">
-                  {`  · session ${String(m.session_id).slice(0, 8)}… · seq ${
+                  {`  · session ${shortId(String(m.session_id), 8)} · seq ${
                     m.seq
                   } · attempts ${m.attempts} · dead-lettered `}
                   <TimeDisplay iso={m.dead_lettered_at} includeRelative />
@@ -380,7 +381,7 @@ function ReconcilerPanel({
                           href={`/sessions/${encodeURIComponent(reap.session_id)}`}
                           title={reap.session_id}
                         >
-                          {`${reap.session_id.slice(0, 8)}…`}
+                          {shortId(reap.session_id, 8)}
                         </a>
                         {`  · idle ${formatAgeMs(reap.age_ms)} · reaped `}
                         <TimeDisplay iso={reap.reaped_at} includeRelative />
@@ -406,7 +407,7 @@ function ReconcilerPanel({
                           href={`/sessions/${encodeURIComponent(reap.session_id)}`}
                           title={reap.session_id}
                         >
-                          {`${reap.session_id.slice(0, 8)}…`}
+                          {shortId(reap.session_id, 8)}
                         </a>
                       </>
                     ) : null}
