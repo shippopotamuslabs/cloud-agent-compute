@@ -78,6 +78,24 @@ export function normalizeTodo(raw: unknown): TodoItem {
  * folds); the total arrives as `bootstrap_duration_ms` on the success
  * transition and as `duration_ms` on the failure event.
  */
+/**
+ * ENC-1118: fold the failed checkpoint-restore attempt a
+ * session.created payload records. The daemon attaches it when the
+ * fork fails and creation falls back to script replay, so the reason
+ * rides the session state instead of living only in telemetry.
+ */
+function applyRestoreFallback(state: SessionState, p: Record<string, unknown>, at: string): void {
+  const raw = p.restore_fallback;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.error !== "string" || r.error.length === 0) return;
+  state.restore_fallback = {
+    checkpoint_ref: typeof r.checkpoint_ref === "string" ? r.checkpoint_ref : "",
+    error: r.error,
+    at,
+  };
+}
+
 function applyBootstrapTimings(state: SessionState, p: Record<string, unknown>): void {
   if (typeof p.bootstrap_duration_ms === "number") {
     state.bootstrap_duration_ms = p.bootstrap_duration_ms;
@@ -114,6 +132,7 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
       if (typeof p.environment === "string") state.environment = p.environment;
       if (typeof p.project === "string") state.project = p.project;
       if (typeof p.provider === "string") state.provider = p.provider;
+      applyRestoreFallback(state, p, ev.ts);
       break;
     case "session.state_changed": {
       if (typeof p.status === "string") {

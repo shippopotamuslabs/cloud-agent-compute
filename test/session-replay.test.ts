@@ -597,6 +597,7 @@ void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish ne
       assert.ok(reqNum(stages[0], "duration_ms") >= 0);
       assert.ok(reqNum(stages[0], "end_ms") >= reqNum(stages[0], "start_ms"));
       assert.equal(optNum(ready, "bootstrap_duration_ms"), reqNum(stages[0], "duration_ms"));
+      assert.equal(ready.restore_fallback, null, "successful restore records no fallback (ENC-1118)");
       const exec = await callJson(mcp, "session.exec", { session_id: createdId, command: "echo hi" });
       assert.equal(exec.exit_code, 0, "first exec succeeds on restored session");
       await callJson(mcp, "session.stop", { session_id: createdId });
@@ -665,6 +666,12 @@ void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish ne
       assert.ok(deletedNames.slice(deleteMark).includes(forkName), "partial fork cleaned by provider");
       assert.ok(bootstrapExecsSince(execMark).length > 0, "fallback replay exec observed");
       assert.equal(stageList(ready).some((s) => s.stage === "restore"), false, "fallback stages are not restore");
+      // ENC-1118: the failed attempt is visible on the session state,
+      // not only in telemetry.
+      const fallback = asRec(ready.restore_fallback);
+      assert.equal(fallback.checkpoint_ref, "provider-issued-ckpt-2", "fallback records the attempted checkpoint");
+      assert.ok(typeof fallback.error === "string" && fallback.error.includes("fork exploded"), "fallback records the fork error detail");
+      assert.ok(typeof fallback.at === "string" && fallback.at.length > 0, "fallback records a timestamp");
       mockSprites.state.forkFail = false;
       await callJson(mcp, "session.stop", { session_id: createdId });
       assert.equal(liveSprites.has(forkName), false, "no orphan fork sprite after stop");

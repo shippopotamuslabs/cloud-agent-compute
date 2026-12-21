@@ -161,6 +161,16 @@ export interface FailureInfo {
   at: string;
 }
 
+/** A checkpoint-restore attempt that failed before replay fallback (ENC-1118). */
+export interface RestoreFallbackInfo {
+  /** Checkpoint id the fork was attempted from. */
+  checkpoint_ref: string;
+  /** Redacted provider error detail that forced the fallback. */
+  error: string;
+  /** Timestamp of the session.created event that recorded the attempt. */
+  at: string;
+}
+
 export type SessionKind = "run" | "setup";
 
 // ---- Phase 4: wake records ----
@@ -235,6 +245,8 @@ export interface SessionState {
   bootstrap_duration_ms: number | null;
   /** Per-stage timings of the create-time bootstrap replay (ENC-1079); null when no replay ran or none has finished. */
   bootstrap_stages: BootstrapStageTiming[] | null;
+  /** Failed checkpoint-restore attempt that fell back to script replay (ENC-1118); null when no restore was attempted or the restore succeeded. */
+  restore_fallback: RestoreFallbackInfo | null;
   /** Set by session.diff_captured (ENC-1013); null for non-repo sessions and sessions that never settled with a live VM. Exposed on detail reads only; list summaries omit the diff text. */
   diff: SessionDiffInfo | null;
   archived: boolean;
