@@ -58,9 +58,9 @@ import type {
 } from "./index.js";
 import { normalizeBootstrapMode, ProviderFatalError } from "./index.js";
 import {
-  nameMatchesVerifyPrefix,
+  legacyTenantSegment as sharedLegacyTenantSegment,
   providerVmNameFor,
-  verifyVmNamePrefixes,
+  tenantNameSegment,
 } from "./tenant-name.js";
 
 export { legacyTenantSegment, tenantNameSegment } from "./tenant-name.js";
@@ -70,6 +70,8 @@ export interface SpritesOptions {
   baseUrl?: string;
   timeoutMs?: number;
   onApiResult?: (info: { outcome: "ok" | "http_error" | "network_error"; status?: number }) => void;
+  /** Reports name-matching verification sprites with no recorded tenancy proof. Defaults to stderr. */
+  warn?: (msg: string) => void;
 }
 
 export interface SpriteInfo {
@@ -751,12 +753,35 @@ export function parseCheckpointSpriteName(
   return p?.kind === "checkpoint" ? { scheme: p.scheme, segment: p.segment } : null;
 }
 
+/**
+ * Sprite names a recorded verify session derives for a tenant, in both
+ * naming schemes. The new-scheme name comes from the shared builder; the
+ * legacy form replicates its unique-part derivation over the legacy
+ * tenant segment, so pre-ENC-809 orphans stay derivable from the same
+ * persisted session id.
+ */
+function derivedVerifySpriteNames(tenantId: string, verifySessionId: string): [string, string] {
+  const unique = verifySessionId.replace(/[^a-f0-9]/gi, "").toLowerCase().slice(0, 16);
+  return [
+    providerVmNameFor({
+      tenant_id: tenantId,
+      session_id: verifySessionId,
+      environment: "",
+      project: "",
+      purpose: "verify",
+    }),
+    `cac-${sharedLegacyTenantSegment(tenantId)}-verify-${unique}`,
+  ];
+}
+
 export class SpritesProvider implements ComputeProvider {
   readonly name = "sprites";
   readonly bootstrapStrategy = "attached" as const;
   readonly requiresBackgroundKeepalive = true;
   private api: SpritesApi | null;
   private reason: string | null;
+  private warn: (msg: string) => void;
+  private flaggedUnrecorded = new Set<string>();
 
   constructor(opts: SpritesOptions = {}) {
     // Token sources, in order: explicit option, SPRITES_TOKEN,
@@ -774,6 +799,7 @@ export class SpritesProvider implements ComputeProvider {
         token = undefined;
       }
     }
+    this.warn = opts.warn ?? ((msg) => process.stderr.write(`${msg}\n`));
     const baseUrl = (opts.baseUrl ?? process.env.CAC_SPRITES_API_URL ?? "https://api.sprites.dev").replace(/\/$/, "");
     if (!token) {
       this.api = null;
@@ -860,11 +886,69 @@ export class SpritesProvider implements ComputeProvider {
     return { sessions, checkpoints };
   }
 
-  async listVerificationVms(tenantId: string): Promise<OrphanVerifyVm[]> {
-    // ENC-809: match the new tenant segment and the legacy segment, so a
-    // mid-publish deploy still reaps verify VMs created before the deploy.
-    const prefixes = verifyVmNamePrefixes(tenantId);
-    return this.listSpritesWhere((name) => nameMatchesVerifyPrefix(name, prefixes));
+  async listVerificationVms(
+    tenantId: string,
+    recordedVerifySessionIds?: ReadonlySet<string>,
+    otherTenantsRecordedVerifySessionIds?: ReadonlyMap<string, ReadonlySet<string>>,
+  ): Promise<OrphanVerifyVm[]> {
+    if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
+    // ENC-1121: the Sprites API carries no tenancy metadata (create sends
+    // {"name"} only), so a name is candidacy, never proof. A listed sprite
+    // counts for this tenant only when its name derives from a verify
+    // session id the daemon recorded for this tenant (`env.publish_started`
+    // persists the id before creation; settled verify metering records
+    // persist it after teardown). Sprites without a record fail closed.
+    // The unrecorded warning keys on a prefix match for this tenant in
+    // either naming scheme, judged by prefix alone so a short tenant's
+    // legacy verify name warns even though it parses as a session name.
+    // A sprite recorded under any other tenant stays silent: tenants can
+    // share one legacy segment, so the daemon passes every boot tenant's
+    // recorded ids and the names they derive suppress the warning here.
+    // Without that cross-tenant map the caller has offered no suppression
+    // evidence, so legacy prefix matches stay silent (the earlier
+    // behavior) while new-scheme matches, unique to this tenant, still
+    // warn. Listing stays scoped to this tenant's recorded names either
+    // way.
+    const recordedNames = new Set<string>();
+    for (const sid of recordedVerifySessionIds ?? []) {
+      for (const n of derivedVerifySpriteNames(tenantId, sid)) recordedNames.add(n);
+    }
+    const otherRecordedNames = new Set<string>();
+    if (otherTenantsRecordedVerifySessionIds) {
+      for (const [otherTenantId, otherSessionIds] of otherTenantsRecordedVerifySessionIds) {
+        if (otherTenantId === tenantId) continue;
+        for (const sid of otherSessionIds) {
+          for (const n of derivedVerifySpriteNames(otherTenantId, sid)) otherRecordedNames.add(n);
+        }
+      }
+    }
+    const newVerifyPrefix = `cac-${tenantNameSegment(tenantId)}-verify-`;
+    const legacyVerifyPrefix = `cac-${sharedLegacyTenantSegment(tenantId)}-verify-`;
+    const matchesVerifyPrefix = (name: string, prefix: string): boolean =>
+      name.startsWith(prefix) && /^[a-f0-9]{16}$/.test(name.slice(prefix.length));
+    const { sprites } = await this.api.listSprites();
+    const results: OrphanVerifyVm[] = [];
+    for (const s of sprites) {
+      if (typeof s.name !== "string") continue;
+      // Recorded proof first, ahead of any name parse. A legacy verify
+      // name for a short tenant parses as a session name (session wins
+      // ties), so a parse-kind gate here would drop a proven orphan.
+      if (recordedNames.has(s.name)) {
+        results.push({ provider_ref: s.name, label: s.name });
+        continue;
+      }
+      if (otherRecordedNames.has(s.name)) continue;
+      const candidate =
+        matchesVerifyPrefix(s.name, newVerifyPrefix) ||
+        (otherTenantsRecordedVerifySessionIds !== undefined && matchesVerifyPrefix(s.name, legacyVerifyPrefix));
+      if (candidate && !this.flaggedUnrecorded.has(s.name)) {
+        this.flaggedUnrecorded.add(s.name);
+        this.warn(
+          `[cac] sprites: excluded verification sprite ${s.name} with no recorded tenancy proof; operator cleanup required`,
+        );
+      }
+    }
+    return results;
   }
 
   async listCheckpointVms(): Promise<ProviderVmRef[]> {
