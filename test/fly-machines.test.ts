@@ -215,6 +215,7 @@ interface ListedMachine {
   id: string;
   name: string;
   state: string;
+  config?: { metadata?: Record<string, unknown> };
 }
 
 async function withListMachinesServer(
@@ -264,40 +265,47 @@ void test("machine names use the hashed tenant segment and the Fly default legac
   assert.equal(legacyTenantSegment("___"), "default");
 });
 
-void test("listVerificationVms matches new and legacy prefixes for the tenant only", { timeout: 30_000 }, async () => {
+void test("listVerificationVms matches exact cac_tenant_id metadata for the tenant only", { timeout: 30_000 }, async () => {
   const sid = "12345678-abcd-4abc-8abc-0123456789ab";
   const A = "alice-tenant-0001";
   const B = "bob-tenant-0000002";
+  const verifyMeta = (tenantId: string) => ({ metadata: { cac_purpose: "verify", cac_tenant_id: tenantId } });
   const machines: ListedMachine[] = [
     {
       id: "mach_a_new",
       name: machineNameFor({ tenant_id: A, session_id: sid, environment: "default", project: "x", purpose: "verify" }),
       state: "started",
+      config: verifyMeta(A),
     },
     {
       id: "mach_a_legacy",
       name: `cac-${legacyTenantSegment(A)}-verify-aaaaaaaaaaaaaaaa`,
       state: "started",
+      config: verifyMeta(A),
     },
     {
       id: "mach_b_new",
       name: machineNameFor({ tenant_id: B, session_id: sid, environment: "default", project: "x", purpose: "verify" }),
       state: "started",
+      config: verifyMeta(B),
     },
     {
       id: "mach_b_legacy",
       name: `cac-${legacyTenantSegment(B)}-verify-bbbbbbbbbbbbbbbb`,
       state: "started",
+      config: verifyMeta(B),
     },
     {
       id: "mach_a_session",
       name: machineNameFor({ tenant_id: A, session_id: sid, environment: "default", project: "x" }),
       state: "started",
+      config: { metadata: { cac_purpose: "session", cac_tenant_id: A } },
     },
     {
       id: "mach_destroyed",
       name: machineNameFor({ tenant_id: A, session_id: sid, environment: "default", project: "x", purpose: "verify" }),
       state: "destroyed",
+      config: verifyMeta(A),
     },
   ];
   await withListMachinesServer(machines, async (p) => {
@@ -309,24 +317,26 @@ void test("listVerificationVms matches new and legacy prefixes for the tenant on
 });
 
 void test("listVerificationVms never lists a colliding-prefix tenant's verify VM", { timeout: 30_000 }, async () => {
-  const sid = "12345678-abcd-4abc-8abc-0123456789ab";
   // Colliding-prefix pair: identical under the legacy 16-char sanitize.
-  // Names only, no exact-tenant metadata, so the sweep is nameMatch alone.
+  // Names use the shared legacy prefix; cac_tenant_id metadata decides.
   const A = "abcdefghijklmnopAtenant001";
   const B = "abcdefghijklmnopBtenant001";
   assert.equal(legacyTenantSegment(A), legacyTenantSegment(B));
   assert.notEqual(tenantNameSegment(A), tenantNameSegment(B));
+  const verifyMeta = (tenantId: string) => ({ metadata: { cac_purpose: "verify", cac_tenant_id: tenantId } });
 
   const machines: ListedMachine[] = [
     {
       id: "mach_a_verify",
-      name: machineNameFor({ tenant_id: A, session_id: sid, environment: "default", project: "x", purpose: "verify" }),
+      name: `cac-${legacyTenantSegment(A)}-verify-aaaaaaaaaaaaaaaa`,
       state: "started",
+      config: verifyMeta(A),
     },
     {
       id: "mach_b_verify",
-      name: machineNameFor({ tenant_id: B, session_id: sid, environment: "default", project: "x", purpose: "verify" }),
+      name: `cac-${legacyTenantSegment(B)}-verify-bbbbbbbbbbbbbbbb`,
       state: "started",
+      config: verifyMeta(B),
     },
   ];
   await withListMachinesServer(machines, async (p) => {
@@ -336,6 +346,101 @@ void test("listVerificationVms never lists a colliding-prefix tenant's verify VM
     const forB = (await p.listVerificationVms(B)).map((v) => v.provider_ref);
     assert.deepEqual(forB, ["mach_b_verify"], "B's sweep lists B's verify VM");
     assert.equal(forB.includes("mach_a_verify"), false, "B's sweep never lists A's verify VM");
+  });
+});
+
+// ENC-1121 (a): names prove nothing about tenancy. A VM named for tenant
+// A with tenant B metadata lists under B only, and a name-only VM with no
+// metadata lists under neither tenant.
+void test("listVerificationVms ignores name prefixes and matches cac_tenant_id metadata exactly (ENC-1121)", { timeout: 30_000 }, async () => {
+  const sid = "12345678-abcd-4abc-8abc-0123456789ab";
+  const A = "alice-tenant-0001";
+  const B = "bob-tenant-0000002";
+  const nameFor = (tenantId: string) =>
+    machineNameFor({ tenant_id: tenantId, session_id: sid, environment: "default", project: "x", purpose: "verify" });
+  const machines: ListedMachine[] = [
+    {
+      id: "mach_named_b_meta_a",
+      name: nameFor(B),
+      state: "started",
+      config: { metadata: { cac_purpose: "verify", cac_tenant_id: A } },
+    },
+    {
+      id: "mach_named_a_meta_b",
+      name: nameFor(A),
+      state: "started",
+      config: { metadata: { cac_purpose: "verify", cac_tenant_id: B } },
+    },
+    {
+      id: "mach_named_a_meta_absent",
+      name: nameFor(A),
+      state: "started",
+    },
+  ];
+  await withListMachinesServer(machines, async (p) => {
+    const forA = (await p.listVerificationVms(A)).map((v) => v.provider_ref);
+    assert.deepEqual(forA, ["mach_named_b_meta_a"], "A lists the VM whose metadata names A, whatever its name");
+    const forB = (await p.listVerificationVms(B)).map((v) => v.provider_ref);
+    assert.deepEqual(forB, ["mach_named_a_meta_b"], "B lists the VM whose metadata names B, whatever its name");
+  });
+});
+
+// ENC-1121 (b): verify-purpose metadata with a missing or malformed
+// cac_tenant_id fails closed. The VM stays out of every tenant listing
+// and lands on stderr by machine id only, with no tenant values.
+void test("listVerificationVms fails closed when cac_tenant_id metadata is missing or malformed (ENC-1121)", { timeout: 30_000 }, async () => {
+  const sid = "12345678-abcd-4abc-8abc-0123456789ab";
+  const A = "alice-tenant-0001";
+  const nameFor = (tenantId: string) =>
+    machineNameFor({ tenant_id: tenantId, session_id: sid, environment: "default", project: "x", purpose: "verify" });
+  const machines: ListedMachine[] = [
+    {
+      id: "mach_meta_missing",
+      name: nameFor(A),
+      state: "started",
+      config: { metadata: { cac_purpose: "verify" } },
+    },
+    {
+      id: "mach_meta_empty",
+      name: nameFor(A),
+      state: "started",
+      config: { metadata: { cac_purpose: "verify", cac_tenant_id: "" } },
+    },
+    {
+      id: "mach_meta_numeric",
+      name: nameFor(A),
+      state: "started",
+      config: { metadata: { cac_purpose: "verify", cac_tenant_id: 424242 } },
+    },
+    {
+      id: "mach_meta_good",
+      name: nameFor(A),
+      state: "started",
+      config: { metadata: { cac_purpose: "verify", cac_tenant_id: A } },
+    },
+  ];
+  await withListMachinesServer(machines, async (p) => {
+    const stderrLines: string[] = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    (process.stderr as { write: unknown }).write = (chunk: unknown) => {
+      stderrLines.push(String(chunk));
+      return true;
+    };
+    try {
+      const forA = (await p.listVerificationVms(A)).map((v) => v.provider_ref);
+      assert.deepEqual(forA, ["mach_meta_good"], "only the well-formed metadata match lists");
+      const forOther = (await p.listVerificationVms("bob-tenant-0000002")).map((v) => v.provider_ref);
+      assert.deepEqual(forOther, [], "missing-metadata VMs list under no tenant");
+    } finally {
+      (process.stderr as { write: unknown }).write = origWrite;
+    }
+    const flagged = stderrLines.join("");
+    for (const id of ["mach_meta_missing", "mach_meta_empty", "mach_meta_numeric"]) {
+      assert.match(flagged, new RegExp(id), `${id} flagged for operator cleanup`);
+    }
+    assert.match(flagged, /missing cac_tenant_id metadata/, "flag states the missing-metadata shape");
+    assert.equal(flagged.includes(A), false, "flag carries no tenant value");
+    assert.equal(flagged.includes("alice"), false, "flag carries no tenant name fragment");
   });
 });
 
