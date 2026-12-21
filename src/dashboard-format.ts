@@ -1291,21 +1291,35 @@ export interface PublishStepEnvironment {
 }
 
 /**
- * ENC-1136: the single publish label shared by the status pill and the
- * card meta. The fold forces status "published" for the default
- * environment while version stays 0, so published-by-status wins over
- * the version check: version>0 reads "v<n> published", a published
+ * ENC-1136: the shared published/version core behind every publish
+ * surface (card meta, publish stepper, detail summary). The fold forces
+ * status "published" for the default environment while version stays 0,
+ * so published-by-status wins over the version check: an environment is
+ * published when its status is "published" or it carries a version > 0.
+ */
+export function environmentPublishInfo(env: {
+  status?: string | null;
+  version?: number | null;
+} | null | undefined): { published: boolean; version: number | null } {
+  const e = env || {};
+  const version = typeof e.version === "number" && e.version > 0 ? e.version : null;
+  return { published: version !== null || e.status === "published", version };
+}
+
+/**
+ * ENC-1136: the card-meta publish label, derived from
+ * environmentPublishInfo: version>0 reads "v<n> published", a published
  * status without a version reads "published", anything else is
  * "unpublished".
  */
 export function environmentPublishLabel(env: {
   status?: string | null;
   version?: number | null;
-} | null | undefined): { meta: string } {
-  const e = env || {};
-  if (typeof e.version === "number" && e.version > 0) return { meta: `v${e.version} published` };
-  if (e.status === "published") return { meta: "published" };
-  return { meta: "unpublished" };
+} | null | undefined): string {
+  const { published, version } = environmentPublishInfo(env);
+  if (version !== null) return `v${version} published`;
+  if (published) return "published";
+  return "unpublished";
 }
 
 export type EnvPublishStepState = "done" | "current" | "todo";
@@ -1348,8 +1362,8 @@ export function envPublishStep(env: PublishStepEnvironment | null | undefined): 
   let actorText = "";
   if (status === "published") {
     currentIndex = 4;
-    actorText =
-      typeof e.version === "number" && e.version > 0 ? `Published v${e.version}.` : "Published.";
+    const { version } = environmentPublishInfo(e);
+    actorText = version !== null ? `Published v${version}.` : "Published.";
   } else if (status === "publishing") {
     currentIndex = 3;
     actorText = e.provider

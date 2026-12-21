@@ -175,7 +175,7 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
         value: env.repo ? <GitHubRepoMark repo={env.repo} /> : "not bound",
         muted: !env.repo,
       },
-      { label: "Published:", value: environmentPublishLabel(env).meta },
+      { label: "Published:", value: environmentPublishLabel(env) },
     ];
     if (env.script_revision) {
       metaItems.push({

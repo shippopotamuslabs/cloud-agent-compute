@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   environmentDisplayName,
+  environmentPublishInfo,
   formatDuration,
   isCuratedDefaultEnvironment,
   shortId,
@@ -83,6 +84,8 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
     return <p className="muted">Loading...</p>;
   }
 
+  const publishInfo = environmentPublishInfo(env);
+
   return (
     <>
       <div className="env-detail-topbar">
@@ -108,7 +111,13 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
             </div>
             <div className="kv-card">
               <div className="kv-label">Published version</div>
-              <div className="kv-val">{env.version > 0 ? `v${env.version}` : "Unpublished"}</div>
+              <div className="kv-val">
+                {publishInfo.version !== null
+                  ? `v${publishInfo.version}`
+                  : publishInfo.published
+                    ? "Published"
+                    : "Unpublished"}
+              </div>
             </div>
             {env.published_strategy && (
               <div className="kv-card">
