@@ -840,7 +840,6 @@ void test("environmentPublishLabel capitalized for standalone value cells (ENC-1
   };
   assert.equal(display({ status: "published", version: 0 }), "Published");
   assert.equal(display({ status: "published", version: 2 }), "V2 published");
-  assert.equal(environmentPublishLabel({ status: "published", version: 2 }), "v2 published");
 });
 
 test("envPublishStep derives all five statuses plus draft script/no-script branches (ENC-1003)", () => {

@@ -4,11 +4,10 @@ import { api, ApiError } from "../api.js";
 import { useDashboardActions } from "../context.js";
 import type { EnvironmentView } from "../types.js";
 import { ScriptBlock } from "./ScriptBlock.js";
+import { shortSha } from "./ShaWithCopy.js";
 import { TimeDisplay } from "./TimeDisplay.js";
 
-export function shortSha(sha: string | null | undefined): string {
-  return sha ? String(sha).slice(0, 12) : "";
-}
+export { shortSha };
 
 /**
  * ENC-1003 publish stepper: Setup, Script set, Approve, Publish (verify),

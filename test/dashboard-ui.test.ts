@@ -1366,6 +1366,16 @@ test("environments list partitions curated defaults, hides script bodies, shows 
       view.container.querySelector('button[aria-label="Copy full SHA-256 for revision 1"]'),
       "revision row Copy SHA targets the full revision SHA",
     );
+    // ScriptBlock names its Copy SHA from its label, so two ScriptBlocks
+    // on one page (published and current) never share an accessible name.
+    const scriptBlockCopy = Array.from(
+      view.container.querySelectorAll(".env-script-block button"),
+    ).filter((b) => (b.getAttribute("aria-label") || "").startsWith("Copy full SHA-256 for "));
+    assert.ok(scriptBlockCopy.length >= 1, "script block Copy SHA carries its label in the accessible name");
+    assert.ok(
+      scriptBlockCopy.every((b) => (b.getAttribute("aria-label") || "").length > "Copy full SHA-256 for ".length),
+      "script block Copy SHA accessible name names its script",
+    );
   } finally {
     await dom.cleanup();
   }

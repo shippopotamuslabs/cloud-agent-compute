@@ -16,9 +16,9 @@ import {
   EnvScripts,
   EnvStatusBanners,
   EnvVaultBindings,
-  shortSha,
 } from "../components/EnvCardParts.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
+import { ShaWithCopy } from "../components/ShaWithCopy.js";
 import { CuratedBadge, StatusBadge } from "../components/StatusBadge.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
 import { useDashboardActions } from "../context.js";
@@ -145,8 +145,7 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
                 <div className="kv-label">Current SHA-256</div>
                 <div className="kv-val kv-val-sha">
                   <div className="env-actions">
-                    <span className="mono small">{shortSha(env.script_sha256)}</span>
-                    <CopyButton text={env.script_sha256} label="Copy" />
+                    <ShaWithCopy sha={env.script_sha256} copyLabel="Copy" />
                   </div>
                 </div>
               </div>
@@ -236,14 +235,12 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
                       )}
                       <span className="meta">
                         {"  · "}
-                        <span className="mono">{shortSha(rev.script_sha256)}</span>
-                        {rev.script_sha256 && (
-                          <CopyButton
-                            text={rev.script_sha256}
-                            label="Copy SHA"
-                            ariaLabel={`Copy full SHA-256 for revision ${rev.script_revision}`}
-                          />
-                        )}
+                        <ShaWithCopy
+                          sha={rev.script_sha256}
+                          copyLabel="Copy SHA"
+                          ariaLabel={`Copy full SHA-256 for revision ${rev.script_revision}`}
+                          valueClassName="mono"
+                        />
                         {" · "}
                         <TimeDisplay iso={rev.ts} includeRelative />
                       </span>
