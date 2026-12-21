@@ -303,6 +303,40 @@ test("sprite reaper config: file form, env overrides, validation, and redacted p
   }
 });
 
+test("sprite checkpoint kill-switch: default on, file form, env overrides, validation, redacted print (ENC-1080)", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "cac-cfg-checkpoint-"));
+  try {
+    assert.equal(loadConfig({ cwd, env: {} }).providers.sprites.checkpointEnabled, true);
+
+    writeFileSync(
+      join(cwd, "cac.json"),
+      JSON.stringify({ providers: { sprites: { checkpointEnabled: false } } }),
+    );
+    assert.equal(loadConfig({ cwd, env: {} }).providers.sprites.checkpointEnabled, false);
+    assert.equal(loadConfig({ cwd, env: { CAC_SPRITE_CHECKPOINT_ENABLED: "0" } }).providers.sprites.checkpointEnabled, false);
+    assert.equal(loadConfig({ cwd, env: { CAC_SPRITE_CHECKPOINT_ENABLED: "1" } }).providers.sprites.checkpointEnabled, true);
+
+    writeFileSync(
+      join(cwd, "cac.json"),
+      JSON.stringify({ providers: { sprites: { checkpointEnabled: true } } }),
+    );
+    assert.equal(loadConfig({ cwd, env: { CAC_SPRITE_CHECKPOINT_ENABLED: "0" } }).providers.sprites.checkpointEnabled, false);
+    const redacted = formatRedactedConfig(loadConfig({ cwd, env: {} })) as any;
+    assert.equal(redacted.providers.sprites.checkpointEnabled, true);
+
+    writeFileSync(
+      join(cwd, "cac.json"),
+      JSON.stringify({ providers: { sprites: { checkpointEnabled: "yes" } } }),
+    );
+    assert.throws(
+      () => loadConfig({ cwd, env: {} }),
+      /config error: providers\.sprites\.checkpointEnabled must be a boolean/,
+    );
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test("googleOidc resolves env over file, defaults the redirect URI, and masks the secret", () => {
   const cwd = mkdtempSync(join(tmpdir(), "cac-cfg-oidc-"));
   try {

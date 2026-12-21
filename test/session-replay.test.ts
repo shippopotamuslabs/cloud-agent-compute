@@ -331,6 +331,7 @@ test("provider mismatch refuses before VM creation; mock Sprites (/fs/write) and
     dataDir,
     tenantId: "test-tenant",
     localProviderEnabled: true,
+    spriteCheckpointEnabled: false,
     sprites: { token: "sp-tok", baseUrl: `http://127.0.0.1:${spritePort}` },
     flyMachines: { token: "fl-tok", app: "cac-app", baseUrl: `http://127.0.0.1:${flyPort}` },
     bootstrapPollIntervalMs: 25,

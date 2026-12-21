@@ -149,6 +149,10 @@ test("curated806: projection allowlists the published snapshot and scrubs every 
     published_strategy: "clean-room-replay",
     published_verification_duration_ms: 5,
     published_verification_stages: null,
+    published_checkpoint_ref: "operator-published-checkpoint",
+    published_checkpoint_source_ref: "operator-source-checkpoint",
+    published_checkpoint_sha256: "operator-checkpoint-sha",
+    published_checkpoint_revision: 7,
     last_publish_error: { message: "boom", script_revision: 2, script_sha256: "draft-sha", exit_code: 1, duration_ms: 9, stages: null, at: ts(9) },
     publishing: { script_revision: 2, script_sha256: "draft-sha", target_version: 2, provider: "local", verify_session_id: "verify-1", started_at: ts(8) },
     script_history: [
@@ -192,6 +196,10 @@ test("curated806: projection allowlists the published snapshot and scrubs every 
     published_strategy: "clean-room-replay",
     published_verification_duration_ms: 5,
     published_verification_stages: null,
+    published_checkpoint_ref: null,
+    published_checkpoint_source_ref: null,
+    published_checkpoint_sha256: null,
+    published_checkpoint_revision: null,
     last_publish_error: null,
     publishing: null,
     script_history: [

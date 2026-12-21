@@ -508,6 +508,10 @@ same `{stage, start_ms, end_ms, duration_ms, exit_code}` shape as the
 session `bootstrap_stages`; it is null until the first publish, and
 after a failed publish the failed replay's stages ride on
 `last_publish_error.stages` instead.
+`published_checkpoint_ref`, `published_checkpoint_source_ref`,
+`published_checkpoint_sha256`, and `published_checkpoint_revision`
+(ENC-1080) describe the checkpoint recorded by the latest publish; each
+is null for a publish that recorded no checkpoint.
 Errors: 401.
 
 #### POST /api/environments

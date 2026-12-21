@@ -158,6 +158,7 @@ test("sprites bootstrap runs through single attached exec (no setsid, no exit po
     dataDir,
     tenantId: "sean",
     localProviderEnabled: false,
+    spriteCheckpointEnabled: false,
     sprites: { token: "sp-tok", baseUrl: `http://127.0.0.1:${spritePort}` },
     bootstrapTimeoutMs: 400,
     bootstrapPollIntervalMs: 25,

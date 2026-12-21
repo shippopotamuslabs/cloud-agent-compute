@@ -604,6 +604,14 @@ export function parseSessionSpriteName(
       isNewTenantSegment(segment) || isLegacyTenantSegment(segment);
     if (strippedIsTenant && !unstrippedIsSession) return null;
   }
+  if (segment.endsWith("-ckpt")) {
+    const stripped = segment.slice(0, -"-ckpt".length);
+    const strippedIsTenant =
+      isNewTenantSegment(stripped) || isLegacyTenantSegment(stripped);
+    const unstrippedIsSession =
+      isNewTenantSegment(segment) || isLegacyTenantSegment(segment);
+    if (strippedIsTenant && !unstrippedIsSession) return null;
+  }
   if (isNewTenantSegment(segment)) return { scheme: "new", segment };
   if (isLegacyTenantSegment(segment)) return { scheme: "legacy", segment };
   return null;

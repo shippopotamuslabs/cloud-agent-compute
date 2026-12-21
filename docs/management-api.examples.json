@@ -526,6 +526,10 @@
       "published_strategy": null,
       "published_verification_duration_ms": null,
       "published_verification_stages": null,
+      "published_checkpoint_ref": null,
+      "published_checkpoint_source_ref": null,
+      "published_checkpoint_sha256": null,
+      "published_checkpoint_revision": null,
       "last_publish_error": null,
       "publishing": null,
       "script_history": [
@@ -575,6 +579,10 @@
     "published_strategy": null,
     "published_verification_duration_ms": null,
     "published_verification_stages": null,
+    "published_checkpoint_ref": null,
+    "published_checkpoint_source_ref": null,
+    "published_checkpoint_sha256": null,
+    "published_checkpoint_revision": null,
     "last_publish_error": null,
     "publishing": null,
     "script_history": [

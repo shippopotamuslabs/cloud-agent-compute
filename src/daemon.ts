@@ -277,6 +277,8 @@ export interface DaemonOptions {
     /** Zombie staleness threshold (ENC-999); defaults to 24h. */
     zombieStaleMs?: number;
   };
+  /** Sprite checkpoint creation on publish (ENC-1080); defaults to true. */
+  spriteCheckpointEnabled?: boolean;
   /**
    * GCP Secret Manager client for per-tenant vault ciphertext (ENC-807).
    * Absent means unconfigured: tenant vault surfaces answer as before
@@ -486,6 +488,7 @@ export class Daemon {
   private readonly onDeadSessionSettled?: DeadSessionSettledObserver;
   private readonly spriteReaperIntervalMs: number;
   private readonly zombieStaleMs: number;
+  private readonly spriteCheckpointEnabled: boolean;
   private spriteReaperTimer: NodeJS.Timeout | null = null;
   private usageLedgerSweepTimer: NodeJS.Timeout | null = null;
   /** Lifetime-cap keys whose VM stop has not yet succeeded. */
@@ -530,6 +533,7 @@ export class Daemon {
       opts.spriteReaper.zombieStaleMs > 0
         ? opts.spriteReaper.zombieStaleMs
         : ZOMBIE_STALE_MS;
+    this.spriteCheckpointEnabled = opts.spriteCheckpointEnabled ?? true;
     this.secretManager = opts.secretManager;
     this.secretManagerProjectId = opts.secretManagerProjectId ?? null;
     this.vaultDekTtlMs = opts.vaultDekTtlMs ?? VAULT_DEK_TTL_MS;
@@ -2309,9 +2313,14 @@ export class Daemon {
     let verifyDestroyed = false;
     let outcomeEmitted = false;
     let verifyStartedAt: string | null = null;
+    // Set only after a successful checkpoint capture: the source sprite is
+    // retained as the checkpoint's backing VM instead of destroyed.
+    let retainVerifySprite = false;
+    const checkpointActive =
+      this.spriteCheckpointEnabled && typeof provider.createCheckpoint === "function";
 
     const destroyVerifySessionOnce = async (): Promise<void> => {
-      if (verifySession && !verifyDestroyed) {
+      if (verifySession && !verifyDestroyed && !retainVerifySprite) {
         verifyDestroyed = true;
         await provider.destroySession(verifySession).catch(() => undefined);
       }
@@ -2381,7 +2390,7 @@ export class Daemon {
         session_id: verifySessionId,
         environment: name,
         project: `${name}-verify`,
-        purpose: "verify",
+        purpose: checkpointActive ? "checkpoint" : "verify",
         bootstrapFiles: [bootstrapFile],
         }),
       });
@@ -2441,6 +2450,49 @@ export class Daemon {
         return;
       }
 
+      // ENC-1080: capture a checkpoint of the verified sprite before the
+      // publish outcome emits. A crash between capture and publish leaks
+      // the ckpt-named source; the later orphan sweep is its backstop.
+      let checkpointId: string | null = null;
+      let priorCheckpoint: { ref: string; sourceRef: string } | null = null;
+      if (checkpointActive && verifySession && provider.createCheckpoint) {
+        const prior = this.store.foldEnvironmentState(tenantId, name);
+        if (prior?.published_checkpoint_ref && prior.published_checkpoint_source_ref) {
+          priorCheckpoint = {
+            ref: prior.published_checkpoint_ref,
+            sourceRef: prior.published_checkpoint_source_ref,
+          };
+        }
+        const requestedId = `cac-r${scriptRevision}-${expectedSha256}`;
+        const comment = `env=${name} rev=${scriptRevision} sha256=${expectedSha256} version=${targetVersion}`;
+        try {
+          const captured = await provider.createCheckpoint(verifySession.provider_ref, {
+            id: requestedId,
+            comment,
+          });
+          if (captured.checkpoint_id !== requestedId) {
+            throw new Error(
+              `checkpoint id mismatch: requested ${requestedId}, got ${captured.checkpoint_id}`,
+            );
+          }
+          checkpointId = requestedId;
+          retainVerifySprite = true;
+          this.store.updateEnvironmentCheckpoint(tenantId, name, requestedId);
+        } catch (err) {
+          const errMsg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
+          await emitFailureOnce({
+            error: errMsg,
+            exitCode: null,
+            durationMs: result.durationMs,
+            timedOut: false,
+            stages: result.stages,
+          });
+          return;
+        }
+      } else {
+        this.store.updateEnvironmentCheckpoint(tenantId, name, null);
+      }
+
       if (outcomeEmitted) return;
       outcomeEmitted = true;
       this.telemetry.counter("cac_env_publish_total", {environment: name, result:"success"});
@@ -2459,7 +2511,39 @@ export class Daemon {
         verification_duration_ms: result.durationMs,
         stages: result.stages,
         verify_session_id: verifySessionId,
+        ...(checkpointId !== null && verifySession
+          ? {
+              checkpoint_ref: checkpointId,
+              checkpoint_source_ref: verifySession.provider_ref,
+              checkpoint_sha256: expectedSha256,
+              checkpoint_revision: scriptRevision,
+            }
+          : {}),
       }).catch(() => undefined);
+
+      // Reap the superseded checkpoint after the publish settles. Failures
+      // here never fail the published publish; the orphan sweep backstops.
+      if (priorCheckpoint && checkpointId !== null && priorCheckpoint.ref !== checkpointId) {
+        try {
+          if (provider.destroyByRef) {
+            await provider.destroyByRef(priorCheckpoint.sourceRef);
+          } else {
+            throw new Error("provider cannot delete sprites by ref");
+          }
+        } catch (err) {
+          const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 500);
+          this.telemetry.log("ERROR", `env checkpoint reap delete failed environment=${name} error=${msg}`, {environment: name});
+        }
+        await this.emitSerializedSessionEvent(tenantId, setupSessionId, "env.checkpoint_reaped", {
+          environment: name,
+          checkpoint_ref: priorCheckpoint.ref,
+          checkpoint_source_ref: priorCheckpoint.sourceRef,
+          reason: "superseded",
+        }).catch((err: unknown) => {
+          const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 500);
+          this.telemetry.log("ERROR", `env checkpoint reap emit failed environment=${name} error=${msg}`, {environment: name});
+        });
+      }
     } catch (err) {
       const errMsg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
       await emitFailureOnce({
