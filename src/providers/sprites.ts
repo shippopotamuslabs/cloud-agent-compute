@@ -27,10 +27,11 @@
 // creates new Sprites on Sprites 1 until an admin turns on Sprites 2
 // in its settings. So an un-flipped organization is a misconfiguration
 // this provider fails closed on, with the one-time fix named in the
-// error. The exec/fs wire shapes below were live-verified on Sprites 1
-// (2026-12-05); both endpoints exist in the Sprites 2 OpenAPI with the
-// same paths, and the first live session after the organization switch
-// is their Sprites 2 verification (tracked on ENC-1118).
+// error. The exec wire shape below was live-verified on Sprites 1
+// (2026-12-05) and carries the Sprites 2 flows. Bootstrap files are
+// delivered through exec, never the fs/write API: on Sprites 2 the
+// file API writes files that belong to root, so a mode-0700 bootstrap
+// delivered that way is unreadable by the exec user (ENC-1125).
 //
 // Auth: `Authorization: Bearer <token>` where the token comes from
 // SPRITES_TOKEN or CAC_SPRITES_TOKEN.
@@ -43,6 +44,8 @@
 // CAC_SPRITES_API_URL overrides the base URL (used by the mock-server test).
 
 import { readFileSync } from "node:fs";
+import { posix as pathPosix } from "node:path";
+import { shq } from "../agent.js";
 import type { ExecChannel } from "../channel.js";
 import type { ExecResult } from "../types.js";
 import type {
@@ -609,25 +612,6 @@ class SpritesApi {
   }
 
   /**
-   * PUT /v1/sprites/{name}/fs/write?path=...&mode=...&mkdir=true
-   * Writes raw file bytes directly onto the Sprite filesystem.
-   */
-  async writeFile(name: string, path: string, content: string, mode = "0700"): Promise<void> {
-    const params = new URLSearchParams({ path, mode, mkdir: "true" });
-    const url = `${this.baseUrl}/v1/sprites/${encodeURIComponent(name)}/fs/write?${params.toString()}`;
-    const res = await this.fetchWithTimeout(url, {
-      method: "PUT",
-      headers: { "Content-Type": "application/octet-stream" },
-      body: content,
-    });
-    if (res.status < 200 || res.status >= 300) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`sprites: writeFile ${path} on ${name} failed: HTTP ${res.status}: ${text.slice(0, 300)}`);
-    }
-    await res.text().catch(() => undefined);
-  }
-
-  /**
    * POST /v1/sprites/{name}/exec with the command as repeated `cmd` query
    * parameters — argv is ["bash", "-c", command], matching the verified
    * helper, since this provider's channel runs shell command strings.
@@ -901,9 +885,47 @@ export class SpritesProvider implements ComputeProvider {
     return new SpritesExecChannel(providerRef, this.api);
   }
 
+  /**
+   * Deliver a bootstrap file through the session's exec channel
+   * (base64 chunks decoded in the guest), never the fs/write API.
+   * On Sprites 2 the file API writes files that belong to root —
+   * Fly's Sprites 2 docs state it outright and route file work
+   * through exec — so the mode-0700 bootstrap script delivered that
+   * way was root-owned and the exec user could not read it: the
+   * harness died at its `source` line with EACCES (ENC-1125, the
+   * live publish failure after the Sprites 2 switch; the mode-0400
+   * vault token file broke at the same seam). A file the exec user
+   * writes itself carries exactly the requested mode and owner on
+   * both generations, and the owner can delete it from a sticky
+   * /tmp afterward. The channel's stdin delivery uses the same
+   * base64 shape. Chunks stay on 4-char base64 boundaries so each
+   * decodes independently, and the create runs under umask 077 so
+   * the file is never more permissive than 0600 before the chmod
+   * lands the requested mode.
+   */
   async writeBootstrapFile(session: ProviderSession, file: BootstrapFile): Promise<string> {
     if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
-    await this.api.writeFile(session.provider_ref, file.path, file.content, file.mode ?? "0700");
+    const mode = file.mode && /^[0-7]{3,4}$/.test(file.mode) ? file.mode : "0700";
+    const dir = pathPosix.dirname(file.path);
+    const b64 = Buffer.from(file.content, "utf8").toString("base64");
+    const CHUNK_CHARS = 4096;
+    const chunks: string[] = [];
+    for (let i = 0; i < b64.length; i += CHUNK_CHARS) chunks.push(b64.slice(i, i + CHUNK_CHARS));
+    if (chunks.length === 0) chunks.push("");
+    const run = async (cmd: string): Promise<void> => {
+      const res = await session.channel.run(cmd, { timeout_ms: 30_000 });
+      if (res.exit_code !== 0) {
+        throw new Error(
+          `sprites: writeBootstrapFile ${file.path} on ${session.provider_ref} failed: exit ${res.exit_code}: ${res.stderr.slice(0, 300)}`,
+        );
+      }
+    };
+    for (const [idx, chunk] of chunks.entries()) {
+      const create = idx === 0 ? `mkdir -p ${shq(dir)} && umask 077 && ` : "";
+      const redirect = idx === 0 ? ">" : ">>";
+      await run(`${create}printf '%s' ${shq(chunk)} | base64 -d ${redirect} ${shq(file.path)}`);
+    }
+    await run(`chmod ${mode} ${shq(file.path)}`);
     return file.path;
   }
 

@@ -13,6 +13,7 @@ import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { sha256Hex } from "../src/store.js";
 import { parseCheckpointSpriteName } from "../src/providers/sprites.js";
+import { applyExecFileDelivery } from "./helpers/mock-sprites.js";
 
 const TOKEN = "pub-verify-token";
 
@@ -237,19 +238,14 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
           res.setHeader("Content-Type", "application/x-ndjson");
           res.end(`${JSON.stringify({ data: `ID: ${providerId}` })}\n`);
         }
-      } else if (req.method === "PUT" && u.pathname.endsWith("/fs/write")) {
-        const name = decodeURIComponent(u.pathname.split("/")[3]);
-        const path = u.searchParams.get("path") ?? "";
-        const sprite = liveSprites.get(name);
-        if (sprite) sprite.files.set(path, body);
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ ok: true }));
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
         const name = decodeURIComponent(u.pathname.split("/")[3]);
         const shell = u.searchParams.getAll("cmd")[2] ?? "";
         const sprite = liveSprites.get(name);
         res.setHeader("Content-Type", "application/octet-stream");
-        if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) {
+        if (sprite && applyExecFileDelivery(sprite.files, shell)) {
+          res.end(framed({}, 0));
+        } else if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) {
           res.end(framed({}, failSpriteVerify ? 22 : 0));
         } else if (shell.includes("setsid bash -c")) {
           res.end(framed({ stdout: "4321\n" }, 0));

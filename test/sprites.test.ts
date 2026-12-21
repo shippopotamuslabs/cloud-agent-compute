@@ -11,7 +11,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
-import { framedExec as framed, startMockSpritesServer } from "./helpers/mock-sprites.js";
+import { applyExecFileDelivery, framedExec as framed, startMockSpritesServer } from "./helpers/mock-sprites.js";
 import {
   SpritesProvider,
   SpritesGenerationError,
@@ -103,10 +103,6 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
         } else {
           res.end(framed({}, 0));
         }
-      } else if (req.method === "PUT" && url.pathname.endsWith("/fs/write")) {
-        res.statusCode = 200;
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ ok: true }));
       } else if (req.method === "DELETE" && url.pathname.startsWith("/v1/sprites/")) {
         res.statusCode = 204;
         res.end();
@@ -163,9 +159,9 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
     assert.equal(create.auth, "Bearer test-token");
     assert.deepEqual(JSON.parse(create.body), { name: session.provider_ref });
     assert.equal(
-      seen.some((r) => r.method === "PUT" && !new URL(r.url, "http://x").pathname.endsWith("/fs/write")),
+      seen.some((r) => r.method === "PUT"),
       false,
-      "provider must not use the PUT create shape (404 live)",
+      "provider must not use the PUT create shape (404 live) or the fs/write API (ENC-1125)",
     );
 
     // Exec: POST .../exec with repeated cmd query params (bash -c <shell>)
@@ -183,21 +179,27 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
     assert.match(argv[2], /echo hello/);
     assert.equal(exec.body, "", "exec sends no JSON command body");
 
-    // Write: PUT /v1/sprites/{name}/fs/write?path=...&mode=0700&mkdir=true
-    const fsWrite = seen.find((r) => r.method === "PUT" && new URL(r.url, "http://x").pathname.endsWith("/fs/write"));
-    assert.ok(fsWrite, "bootstrap file delivered via PUT /fs/write");
-    const fsWriteUrl = new URL(fsWrite.url, "http://x");
-    assert.equal(fsWriteUrl.searchParams.get("path"), "/tmp/.cac-bootstrap-test.sh");
-    assert.equal(fsWriteUrl.searchParams.get("mode"), "0700");
-    assert.equal(fsWriteUrl.searchParams.get("mkdir"), "true");
-    assert.equal(fsWrite.body, "#!/bin/bash\necho hi\n");
+    // Write (ENC-1125): the bootstrap file is delivered through the
+    // exec channel as base64 chunks, never the fs/write API (whose
+    // files belong to root on Sprites 2). Reconstruct it from the
+    // recorded exec shells and check the closing chmod.
+    const delivered = new Map<string, string>();
+    const execShells = seen
+      .filter((r) => r.method === "POST" && new URL(r.url, "http://x").pathname.endsWith("/exec"))
+      .map((r) => new URL(r.url, "http://x").searchParams.getAll("cmd")[2] ?? "");
+    for (const shell of execShells) applyExecFileDelivery(delivered, shell);
+    assert.equal(delivered.get("/tmp/.cac-bootstrap-test.sh"), "#!/bin/bash\necho hi\n");
+    assert.ok(
+      execShells.some((s) => s.includes("chmod 0700 '/tmp/.cac-bootstrap-test.sh'")),
+      "delivery finishes with chmod of the requested mode",
+    );
 
     // Delete: DELETE /v1/sprites/{name}.
     const del = seen.find((r) => r.method === "DELETE");
     assert.ok(del, "sprite destroyed via DELETE");
     assert.equal(new URL(del.url, "http://x").pathname, `/v1/sprites/${session.provider_ref}`);
 
-    // ENC-1123: every request (create, list, exec, fs/write, delete)
+    // ENC-1123: every request (create, list, exec, delete)
     // carries the Sprites 2 API version header.
     assert.ok(seen.length >= 5, "the flow made several API calls");
     for (const r of seen) {
