@@ -814,7 +814,7 @@ function collectWebSources(dir: string): string[] {
   return files;
 }
 
-test("environmentPublishLabel lets published-by-status win over version 0 (ENC-1136)", () => {
+void test("environmentPublishLabel lets published-by-status win over version 0 (ENC-1136)", () => {
   // The default environment: the fold forces status published at version 0.
   assert.deepEqual(environmentPublishLabel({ status: "published", version: 0 }), { meta: "published" });
   assert.deepEqual(environmentPublishLabel({ status: "published", version: 2 }), { meta: "v2 published" });
