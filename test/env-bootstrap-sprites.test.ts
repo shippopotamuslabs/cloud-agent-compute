@@ -101,9 +101,6 @@ test("sprites bootstrap runs through single attached exec (no setsid, no exit po
       } else if (req.method === "GET" && u.pathname === "/v1/sprites") {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ sprites: [...liveSprites].map((name) => ({ name })), org: null }));
-      } else if (req.method === "PUT" && u.pathname.endsWith("/fs/write")) {
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ ok: true }));
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
         const sprite = decodeURIComponent(u.pathname.split("/")[3]);
         const shell = u.searchParams.getAll("cmd")[2] ?? "";

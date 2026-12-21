@@ -79,10 +79,20 @@ export function hashVaultToken(token: string): string {
  *
  * Delivery mechanism (daemon.createSession): after the provider creates
  * the VM, the daemon writes the token through the provider's own file
- * channel (Sprites fs/write API, Fly Machines exec write, local fs
- * write). The write is a provider call, never a session exec, so the
- * token never appears in a tool-call command string and never enters
- * the session event log. The path is tmpfs (/dev/shm) on Linux guests,
+ * channel (Sprites exec-channel write, Fly Machines exec write, local
+ * fs write). The write is a provider call, never a session-agent tool
+ * call, so the token never appears in a tool-call command string and
+ * never enters the session event log. On Sprites the token does
+ * transit inside the exec command itself, base64-encoded: the Sprites
+ * exec API carries the command in the request URL, and the command is
+ * visible in the guest argv during delivery. That exposure is accepted
+ * on three grounds: the token is one-time-use with a 10-minute TTL
+ * (below), the exec API offers no body channel to carry it in instead
+ * (the fs/write API it replaced writes root-owned files on Sprites 2,
+ * which the exec user cannot read at all — ENC-1125), and Fly is the
+ * trusted operator of the guest itself. If a body-carried exec input
+ * reaches the Sprites API, this file's delivery should move to it.
+ * The path is tmpfs (/dev/shm) on Linux guests,
  * so the token lives in RAM and never touches the guest's persistent
  * disk; the file mode is 0400. Sessions replaying an environment
  * script receive the file at the running transition, after the replay

@@ -195,9 +195,6 @@ test("aborted MCP HTTP request mid-publish still finishes once with zero leaked 
       } else if (req.method === "GET" && u.pathname === "/v1/sprites") {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ sprites: [...liveSprites].map((name) => ({ name })), org: null }));
-      } else if (req.method === "PUT" && u.pathname.endsWith("/fs/write")) {
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ ok: true }));
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
         const shell = u.searchParams.getAll("cmd")[2] ?? "";
         res.setHeader("Content-Type", "application/octet-stream");
@@ -392,9 +389,6 @@ test("boot-time orphan sweep reaps orphaned verification VMs across providers, f
         liveSprites.set(name, true);
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ name, status: "running", backend: "sprites_2" }));
-      } else if (req.method === "PUT" && u.pathname.endsWith("/fs/write")) {
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ ok: true }));
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
         const shell = u.searchParams.getAll("cmd")[2] ?? "";
         res.setHeader("Content-Type", "application/octet-stream");

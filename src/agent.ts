@@ -17,17 +17,14 @@
 
 import { randomUUID } from "node:crypto";
 import { posix as pathPosix } from "node:path";
-import type { ExecChannel } from "./channel.js";
+import { shq, type ExecChannel } from "./channel.js";
+
+export { shq };
 import type { Outbox } from "./outbox.js";
 import { redactSecrets } from "./script-safety.js";
 import type { EventType, ExecResult, RestoreFallbackInfo, SessionEvent, SessionStatus } from "./types.js";
 
 export { redactSecrets };
-
-/** Single-quote a string for safe embedding in a bash command. */
-export function shq(s: string): string {
-  return `'${s.replace(/'/g, `'\\''`)}'`;
-}
 
 interface TrackedProcess {
   process_id: string;

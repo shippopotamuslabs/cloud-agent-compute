@@ -7,7 +7,18 @@ export interface BootstrapFile {
   /** Absolute guest path for the bootstrap file (e.g. /tmp/.cac-bootstrap-<nonce>.sh). */
   path: string;
   content: string;
+  /** Octal mode string; providers canonicalize it through normalizeBootstrapMode. */
   mode?: string;
+}
+
+/**
+ * The one canonical reading of BootstrapFile.mode: a 3–4 digit octal
+ * string stands, anything else (including undefined) becomes "0700".
+ * Every provider consumes this result, so an invalid mode lands the
+ * same way on all of them.
+ */
+export function normalizeBootstrapMode(mode: string | undefined): string {
+  return mode !== undefined && /^[0-7]{3,4}$/.test(mode) ? mode : "0700";
 }
 
 export type SessionPurpose = "session" | "verify" | "checkpoint";

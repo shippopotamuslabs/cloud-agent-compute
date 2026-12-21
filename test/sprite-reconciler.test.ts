@@ -68,10 +68,6 @@ async function startMockSprites(): Promise<MockSprites> {
       } else if (req.method === "POST" && url.pathname.endsWith("/exec")) {
         res.setHeader("Content-Type", "application/octet-stream");
         res.end(framedExit0());
-      } else if (req.method === "PUT" && url.pathname.endsWith("/fs/write")) {
-        res.statusCode = 200;
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ ok: true }));
       } else if (req.method === "DELETE" && url.pathname.startsWith("/v1/sprites/")) {
         const name = decodeURIComponent(url.pathname.slice("/v1/sprites/".length));
         mock.deletes.push(name);
