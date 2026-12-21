@@ -44,6 +44,11 @@ export const EVENT_TYPES = [
   "env.publish_started",
   "env.published",
   "env.publish_failed",
+  // ENC-1080: the published checkpoint backing the latest version was
+  // reaped upstream. Payload {environment, checkpoint_ref,
+  // checkpoint_source_ref, reason}; the fold clears the published
+  // checkpoint fields only when checkpoint_ref matches the current one.
+  "env.checkpoint_reaped",
   "env.archived",
   "env.unarchived",
   // Vault scoping (GitHub App auth plan, 2026-12-06): the dashboard binds
@@ -343,6 +348,14 @@ export interface EnvironmentState {
   published_verification_duration_ms: number | null;
   /** Per-stage timings of the latest publish verification replay (ENC-1079). */
   published_verification_stages: BootstrapStageTiming[] | null;
+  /** Checkpoint ref recorded by the latest env.published (ENC-1080); null for legacy publishes. */
+  published_checkpoint_ref: string | null;
+  /** Source checkpoint the published checkpoint was forked from (ENC-1080). */
+  published_checkpoint_source_ref: string | null;
+  /** SHA-256 hex digest of the published checkpoint (ENC-1080). */
+  published_checkpoint_sha256: string | null;
+  /** Checkpoint revision recorded by the latest env.published (ENC-1080). */
+  published_checkpoint_revision: number | null;
   /** Last publish verification failure (cleared when a subsequent publish or script update occurs). */
   last_publish_error: EnvironmentPublishError | null;
   /** In-flight publish verification metadata (non-null while status is "publishing"). */

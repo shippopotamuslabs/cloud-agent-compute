@@ -39,6 +39,7 @@ export interface CacConfigFile {
       reaperGraceMs?: number;
       reaperEnabled?: boolean;
       zombieStaleMs?: number;
+      checkpointEnabled?: boolean;
     };
     flyMachines?: {
       token?: string;
@@ -156,6 +157,8 @@ export interface CacConfig {
       reaperEnabled: boolean;
       /** Zombie session staleness threshold (ENC-999, default 24h); non-secret. */
       zombieStaleMs: number;
+      /** Sprite checkpoint creation on publish (ENC-1080); non-secret. */
+      checkpointEnabled: boolean;
     };
     flyMachines: {
       token?: string;
@@ -406,6 +409,7 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
           sp.zombieStaleMs !== undefined
             ? parseTimeoutMs(sp.zombieStaleMs, "providers.sprites.zombieStaleMs")
             : undefined,
+        checkpointEnabled: optionalBoolean(sp, "checkpointEnabled", "providers.sprites"),
       };
     }
     let flyMachines: NonNullable<CacConfigFile["providers"]>["flyMachines"];
@@ -822,6 +826,11 @@ export function loadConfig(opts?: {
       ? parseTimeoutMs(env.CAC_SPRITE_ZOMBIE_STALE_MS, "CAC_SPRITE_ZOMBIE_STALE_MS")
       : (file.providers?.sprites?.zombieStaleMs ?? 24 * 60 * 60 * 1000);
 
+  const spriteCheckpointEnabled =
+    env.CAC_SPRITE_CHECKPOINT_ENABLED !== undefined && env.CAC_SPRITE_CHECKPOINT_ENABLED !== ""
+      ? env.CAC_SPRITE_CHECKPOINT_ENABLED !== "0"
+      : (file.providers?.sprites?.checkpointEnabled ?? true);
+
   const firebaseProjectId = nonEmpty(env.CAC_FIREBASE_PROJECT_ID) ?? file.firebase?.projectId ?? "enclave-497101";
   const firebaseWebApiKey =
     nonEmpty(env.CAC_FIREBASE_WEB_API_KEY) ?? file.firebase?.webApiKey ?? "AIzaSyD7TJ5IX-uF4w7qiDx5EgX_Tas4LNJylJ0";
@@ -962,6 +971,7 @@ export function loadConfig(opts?: {
         reaperGraceMs: spriteReaperGraceMs,
         reaperEnabled: spriteReaperEnabled,
         zombieStaleMs,
+        checkpointEnabled: spriteCheckpointEnabled,
       },
       flyMachines: {
         token: flyToken,
@@ -1082,6 +1092,7 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
         reaperGraceMs: cfg.providers.sprites.reaperGraceMs,
         reaperEnabled: cfg.providers.sprites.reaperEnabled,
         zombieStaleMs: cfg.providers.sprites.zombieStaleMs,
+        checkpointEnabled: cfg.providers.sprites.checkpointEnabled,
       },
       flyMachines: {
         token: maskSecret(cfg.providers.flyMachines.token),

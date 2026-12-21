@@ -1604,6 +1604,10 @@ export class EventStore {
       published_strategy: null,
       published_verification_duration_ms: null,
       published_verification_stages: null,
+      published_checkpoint_ref: null,
+      published_checkpoint_source_ref: null,
+      published_checkpoint_sha256: null,
+      published_checkpoint_revision: null,
       last_publish_error: null,
       publishing: null,
       script_history: [],
@@ -1735,7 +1739,27 @@ export class EventStore {
         case "env.published": {
           state.status = "published";
           if (typeof p.version === "number") state.version = p.version;
-          if (typeof p.checkpoint_ref === "string") state.checkpoint_ref = p.checkpoint_ref;
+          // ENC-1080: published checkpoint fields describe the latest publish.
+          // Invalid or missing values fold as null so legacy payloads (and a
+          // legacy republish) never keep a superseded checkpoint's fields.
+          const publishedCheckpointRef =
+            typeof p.checkpoint_ref === "string" && p.checkpoint_ref.length > 0 ? p.checkpoint_ref : null;
+          state.published_checkpoint_ref = publishedCheckpointRef;
+          if (publishedCheckpointRef !== null) state.checkpoint_ref = publishedCheckpointRef;
+          state.published_checkpoint_source_ref =
+            typeof p.checkpoint_source_ref === "string" && p.checkpoint_source_ref.length > 0
+              ? p.checkpoint_source_ref
+              : null;
+          state.published_checkpoint_sha256 =
+            typeof p.checkpoint_sha256 === "string" && /^[a-f0-9]{64}$/.test(p.checkpoint_sha256)
+              ? p.checkpoint_sha256
+              : null;
+          state.published_checkpoint_revision =
+            typeof p.checkpoint_revision === "number" &&
+            Number.isInteger(p.checkpoint_revision) &&
+            p.checkpoint_revision >= 1
+              ? p.checkpoint_revision
+              : null;
           const pubRev = typeof p.script_revision === "number" ? p.script_revision : state.approved_script_revision;
           const entry =
             pubRev !== null ? state.script_history.find((h) => h.script_revision === pubRev) : undefined;
@@ -1769,6 +1793,22 @@ export class EventStore {
           if (entry && typeof p.version === "number") entry.published_as_version = p.version;
           break;
         }
+        case "env.checkpoint_reaped":
+          // ENC-1080: clear only when the reaped ref is still the current
+          // published checkpoint; a late reap for a superseded checkpoint
+          // must not clear the newer one. Mirrors into the legacy slot.
+          if (
+            typeof p.checkpoint_ref === "string" &&
+            state.published_checkpoint_ref !== null &&
+            p.checkpoint_ref === state.published_checkpoint_ref
+          ) {
+            state.published_checkpoint_ref = null;
+            state.published_checkpoint_source_ref = null;
+            state.published_checkpoint_sha256 = null;
+            state.published_checkpoint_revision = null;
+            state.checkpoint_ref = null;
+          }
+          break;
         case "env.archived":
           state.archived = true;
           state.archived_at = ev.ts;
