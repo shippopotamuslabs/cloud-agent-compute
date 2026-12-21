@@ -2233,6 +2233,7 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     events: 120,
     payload_bytes: 1048576,
     usage: { sessions: 4, minutes: 60, cost_micros: 2500000, currency: "USD" },
+    current: { sessions: 2, minutes: 30, cost_micros: 1250000, currency: "USD" },
     rate_card_version: "rc-2026-01",
   };
   const dom = await setupReactDomEnv({
@@ -2244,7 +2245,17 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
       }
       if (url === "/api/admin/tenants") {
         tenantsGets += 1;
-        return { ok: true, json: async () => ({ tenants: [tenantRow], budget_bytes: budgetBytes, rate_card: rateCard }) };
+        return {
+          ok: true,
+          json: async () => ({
+            tenants: [tenantRow],
+            period: { from: "2026-11-06T00:00:00.000Z", to: "2026-12-06T00:00:00.000Z" },
+            currentPeriod: { from: "2026-12-01T00:00:00.000Z", to: "2027-01-01T00:00:00.000Z" },
+            totalCurrent: { minutes: 30, cost_micros: 1250000, currency: "USD" },
+            budget_bytes: budgetBytes,
+            rate_card: rateCard,
+          }),
+        };
       }
       if (url === "/api/admin/budget" && init?.method === "POST") {
         const body = JSON.parse(String(init.body || "{}")) as { bytes: number | null };
@@ -2312,12 +2323,21 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     const mainText = view.container.querySelector("main")!.textContent || "";
     assert.ok(mainText.includes("tenant-alpha…"), "tenant id truncated in the rollups table");
     assert.ok(mainText.includes("1 MB"), "payload bytes formatted");
-    assert.ok(mainText.includes("60 min"), "30d minutes formatted");
+    assert.ok(mainText.includes("60 min"), "30d wall-clock minutes formatted");
     assert.ok(mainText.includes("$2.50"), "30d cost formatted from micros");
+    assert.ok(mainText.includes("Current period: Dec 1, 2026 - Jan 1, 2027 (UTC)"), "current period heading states UTC dates (ENC-1140)");
+    assert.ok(mainText.includes("Trailing 30 days (actuals): Nov 6, 2026 - Dec 6, 2026"), "trailing block labelled with dates (ENC-1140)");
+    assert.ok(mainText.includes("Wall-clock minutes"), "minutes columns renamed to wall-clock (ENC-1140)");
+    assert.ok(mainText.includes("Started-to-stopped time including suspended time; cost prorates per second at the rate card."), "minutes helper names suspended time (ENC-1140)");
+    assert.ok(mainText.includes("Estimated at rate card rc-2026-01"), "cost helper cites rate card version (ENC-1140)");
+    assert.ok(mainText.includes("CAC estimate, not the provider invoice."), "cost helper states estimate basis (ENC-1140)");
+    assert.ok(mainText.includes("Total"), "current-period table carries a Total row (ENC-1140)");
+    assert.ok(mainText.includes("$1.25"), "current-period cost formatted from micros (ENC-1140)");
     assert.ok(mainText.includes("No budget set (unlimited)."), "unlimited budget display");
     assert.ok(mainText.includes("Rate card version rc-2026-01"), "rate card version named verbatim");
     assert.ok(mainText.includes("$0.10/hour"), "per-hour cost formatted from micros per hour");
-    assert.ok(mainText.includes("100000"), "raw micros per hour shown");
+    assert.equal(mainText.includes("Micros per hour"), false, "raw micros-per-hour column dropped (ENC-1140)");
+    assert.ok(mainText.includes("Per-tenant event budget in MB/GB."), "budget helper names MB/GB units (ENC-1140)");
     assert.ok(mainText.includes("Secret Manager is configured for project cac-prod."), "vault configured sentence");
     assert.ok(mainText.includes("session.started"), "DLQ panel renders the moved list type");
     assert.ok(mainText.includes("attempts 3"), "DLQ panel renders attempts");
@@ -2338,11 +2358,14 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     const input = view.container.querySelector("#admin-budget-input") as HTMLInputElement;
     assert.ok(input, "budget input rendered");
     assert.equal(byText("Clear budget"), undefined, "no Clear action while no budget is set");
-    dom.fireEvent.change(input, { target: { value: "1048576" } });
+    const unitSelect = view.container.querySelector("#admin-budget-unit") as HTMLSelectElement;
+    assert.ok(unitSelect, "budget unit select rendered (ENC-1140)");
+    assert.equal(unitSelect.value, "MB", "budget defaults to MB (ENC-1140)");
+    dom.fireEvent.change(input, { target: { value: "1" } });
     dom.fireEvent.click(byText("Set budget")!);
     await dom.flush(30);
     const afterAsk = view.container.querySelector("main")!.textContent || "";
-    assert.ok(afterAsk.includes("Set the per-tenant event budget to 1048576 bytes?"), "set confirm prompt names the value");
+    assert.ok(afterAsk.includes("Set the per-tenant event budget to 1 MB (1048576 bytes)?"), "set confirm prompt names human and byte values (ENC-1140)");
     assert.ok(afterAsk.includes("cac.json"), "set confirm names cac.json boot persistence");
     assert.ok(afterAsk.includes("CAC_TENANT_EVENT_BUDGET_BYTES"), "set confirm names the env boot persistence");
     assert.equal(budgetPosts.length, 0, "no POST before the confirm action");
@@ -2350,7 +2373,7 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     dom.fireEvent.click(byText("Set budget")!);
     await dom.flush(30);
     assert.deepEqual(budgetPosts, [{ bytes: 1048576 }], "set posts the plain byte number");
-    assert.ok((view.container.querySelector("#toast-host")!.textContent || "").includes("Per-tenant event budget set to 1048576 bytes."), "set success toast");
+    assert.ok((view.container.querySelector("#toast-host")!.textContent || "").includes("Per-tenant event budget set to 1 MB (1048576 bytes)."), "set success toast");
     assert.ok(tenantsGets > tenantsGetsBeforeSet, "tenants refetched after set");
     const afterSet = view.container.querySelector("main")!.textContent || "";
     assert.ok(afterSet.includes("1 MB"), "budget display updates after set");

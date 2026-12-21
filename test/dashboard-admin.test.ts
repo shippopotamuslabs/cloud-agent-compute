@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { computeCostMicros, type RateCard } from "../src/metering.js";
+import { computeCostMicros, defaultUsagePeriod, type RateCard } from "../src/metering.js";
 import type { SecretManagerLike } from "../src/secret-manager.js";
 import { EventStore } from "../src/store.js";
 import { ADMIN_AUDIT_SESSION_ID, isEventType } from "../src/types.js";
@@ -102,6 +102,24 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
     assert.equal(tenantA.usage.cost_micros, computeCostMicros(3_600_000, "local", CARD));
     assert.equal(tenantA.usage.currency, "USD");
     assert.equal(tenantA.rate_card_version, "test-v1");
+    // ENC-1140: current calendar-month period rides alongside trailing 30d.
+    assert.deepEqual(tenantsBody.currentPeriod, defaultUsagePeriod());
+    assert.ok(Date.parse(tenantsBody.period.from) < Date.parse(tenantsBody.period.to), "trailing period ordered");
+    assert.ok(tenantA.current, "current-period usage present");
+    assert.equal(typeof tenantA.current.minutes, "number");
+    assert.equal(typeof tenantA.current.cost_micros, "number");
+    assert.equal(tenantA.current.currency, "USD");
+    assert.equal(
+      tenantsBody.totalCurrent.cost_micros,
+      tenantsBody.tenants.reduce((sum: number, t: any) => sum + t.current.cost_micros, 0),
+      "totalCurrent sums current cost across tenants",
+    );
+    assert.equal(
+      tenantsBody.totalCurrent.minutes,
+      tenantsBody.tenants.reduce((sum: number, t: any) => sum + t.current.minutes, 0),
+      "totalCurrent sums current minutes across tenants",
+    );
+    assert.equal(tenantsBody.totalCurrent.currency, "USD");
     assert.equal(tenantsBody.budget_bytes, null);
     assert.equal(tenantsBody.rate_card.version, "test-v1");
 

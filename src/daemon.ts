@@ -1021,8 +1021,12 @@ export class Daemon {
       events: number;
       payload_bytes: number;
       usage: { sessions: number; minutes: number; cost_micros: number; currency: string };
+      current: { sessions: number; minutes: number; cost_micros: number; currency: string };
       rate_card_version: string;
     }[];
+    period: { from: string; to: string };
+    currentPeriod: { from: string; to: string };
+    totalCurrent: { minutes: number | null; cost_micros: number | null; currency: string | null };
     budget_bytes: number | null;
     rate_card: {
       version: string;
@@ -1035,23 +1039,44 @@ export class Daemon {
     const to = new Date();
     const from = new Date(to.getTime() - 30 * 24 * 60 * 60 * 1000);
     const period = { from: from.toISOString(), to: to.toISOString() };
+    const currentPeriod = defaultUsagePeriod();
+    const tenants = tenantIds.map((tenantId) => {
+      const usage = this.getUsageForTenant(tenantId, period);
+      const current = this.getUsageForTenant(tenantId, currentPeriod);
+      const storage = storageByTenant.get(tenantId);
+      return {
+        tenant_id: tenantId,
+        events: storage?.events ?? 0,
+        payload_bytes: storage?.payloadBytes ?? 0,
+        usage: {
+          sessions: usage.totals.sessions,
+          minutes: usage.totals.minutes,
+          cost_micros: usage.totals.costMicros,
+          currency: usage.currency,
+        },
+        current: {
+          sessions: current.totals.sessions,
+          minutes: current.totals.minutes,
+          cost_micros: current.totals.costMicros,
+          currency: current.currency,
+        },
+        rate_card_version: this.rateCard.version,
+      };
+    });
+    const currencies = new Set(tenants.map((t) => t.current.currency));
+    const totalCurrent =
+      currencies.size === 1
+        ? {
+            minutes: tenants.reduce((sum, t) => sum + t.current.minutes, 0),
+            cost_micros: tenants.reduce((sum, t) => sum + t.current.cost_micros, 0),
+            currency: tenants[0]?.current.currency ?? null,
+          }
+        : { minutes: null, cost_micros: null, currency: null };
     return {
-      tenants: tenantIds.map((tenantId) => {
-        const usage = this.getUsageForTenant(tenantId, period);
-        const storage = storageByTenant.get(tenantId);
-        return {
-          tenant_id: tenantId,
-          events: storage?.events ?? 0,
-          payload_bytes: storage?.payloadBytes ?? 0,
-          usage: {
-            sessions: usage.totals.sessions,
-            minutes: usage.totals.minutes,
-            cost_micros: usage.totals.costMicros,
-            currency: usage.currency,
-          },
-          rate_card_version: this.rateCard.version,
-        };
-      }),
+      tenants,
+      period,
+      currentPeriod,
+      totalCurrent,
       budget_bytes: this.getTenantEventBudgetBytes(),
       rate_card: this.getAdminRateCard(),
     };

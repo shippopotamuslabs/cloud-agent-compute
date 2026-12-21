@@ -208,6 +208,7 @@ export interface AdminTenantRow {
   events: number;
   payload_bytes: number;
   usage: { sessions: number; minutes: number; cost_micros: number; currency: string };
+  current: { sessions: number; minutes: number; cost_micros: number; currency: string };
   rate_card_version: string;
 }
 
@@ -219,6 +220,9 @@ export interface AdminRateCard {
 
 export interface AdminTenantsPayload {
   tenants: AdminTenantRow[];
+  period: { from: string; to: string };
+  currentPeriod: { from: string; to: string };
+  totalCurrent: { minutes: number | null; cost_micros: number | null; currency: string | null };
   budget_bytes: number | null;
   rate_card: AdminRateCard;
 }

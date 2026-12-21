@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { formatBytes, formatCostMicros, formatDuration, formatMinutes, shortId } from "../../dashboard-format.js";
+import {
+  formatBytes,
+  formatCostMicros,
+  formatDuration,
+  formatMinutes,
+  parseBudgetHuman,
+  shortId,
+  type BudgetUnit,
+} from "../../dashboard-format.js";
 import { api } from "../api.js";
 import { EmptyState } from "../components/EmptyState.js";
 import { IdWithCopy } from "../components/IdWithCopy.js";
@@ -21,6 +29,17 @@ function formatAgeMs(ageMs: number): string {
 }
 
 
+function formatPeriodDate(iso: string): string {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return iso;
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "UTC",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  }).format(new Date(ms));
+}
+
 function PanelError({ message }: { message: string }) {
   return <p className="muted small">{`Unavailable right now (${message}).`}</p>;
 }
@@ -36,15 +55,13 @@ function TenantsPanel({
 }) {
   const { showToast } = useDashboardActions();
   const [budgetInput, setBudgetInput] = useState("");
+  const [budgetUnit, setBudgetUnit] = useState<BudgetUnit>("MB");
   const [confirming, setConfirming] = useState<"set" | "clear" | null>(null);
   const [posting, setPosting] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  const parsedBudget = Number(budgetInput);
-  const budgetValid =
-    budgetInput.trim() !== "" &&
-    Number.isInteger(parsedBudget) &&
-    parsedBudget >= 1;
+  const parsedBudget = parseBudgetHuman(budgetInput, budgetUnit);
+  const budgetValid = parsedBudget !== null;
 
   const postBudget = async (bytes: number | null) => {
     setPosting(true);
@@ -57,7 +74,7 @@ function TenantsPanel({
       showToast(
         res.budget_bytes === null
           ? "Per-tenant event budget cleared."
-          : `Per-tenant event budget set to ${res.budget_bytes} bytes.`,
+          : `Per-tenant event budget set to ${formatBytes(res.budget_bytes)} (${res.budget_bytes} bytes).`,
         "ok",
       );
       setConfirming(null);
@@ -98,65 +115,153 @@ function TenantsPanel({
         {payload.tenants.length === 0 ? (
           <EmptyState title="No tenants yet." />
         ) : (
-          <table className="system-table">
-            <thead>
-              <tr>
-                <th>Tenant</th>
-                <th className="system-num">Events</th>
-                <th className="system-num">Payload bytes</th>
-                <th className="system-num">Sessions (30d)</th>
-                <th className="system-num">Minutes (30d)</th>
-                <th className="system-num">Cost (30d)</th>
-              </tr>
-            </thead>
-            <tbody>
-              {payload.tenants.map((row) => (
-                <tr key={row.tenant_id}>
-                  <td className="mono">
-                    <IdWithCopy id={row.tenant_id} />
-                  </td>
-                  <td className="system-num mono">{row.events}</td>
-                  <td className="system-num mono">{formatBytes(row.payload_bytes)}</td>
-                  <td className="system-num mono">{row.usage.sessions}</td>
-                  <td className="system-num mono">{formatMinutes(row.usage.minutes)}</td>
+          <>
+            <p className="muted small">
+              {`Current period: ${formatPeriodDate(payload.currentPeriod.from)} - ${formatPeriodDate(payload.currentPeriod.to)} (UTC)`}
+            </p>
+            <table className="system-table">
+              <thead>
+                <tr>
+                  <th>Tenant</th>
+                  <th className="system-num">Events</th>
+                  <th className="system-num">Payload bytes</th>
+                  <th className="system-num">Sessions</th>
+                  <th className="system-num">Wall-clock minutes</th>
+                  <th className="system-num">Est. cost</th>
+                </tr>
+              </thead>
+              <tbody>
+                {payload.tenants.map((row) => {
+                  const current = row.current ?? row.usage;
+                  return (
+                    <tr key={row.tenant_id}>
+                      <td className="mono">
+                        <IdWithCopy id={row.tenant_id} />
+                      </td>
+                      <td className="system-num mono">{row.events}</td>
+                      <td className="system-num mono">{formatBytes(row.payload_bytes)}</td>
+                      <td className="system-num mono">{current.sessions}</td>
+                      <td className="system-num mono">{formatMinutes(current.minutes)}</td>
+                      <td className="system-num mono">
+                        {formatCostMicros(current.cost_micros, current.currency)}
+                      </td>
+                    </tr>
+                  );
+                })}
+                <tr>
+                  <td>Total</td>
+                  <td className="system-num mono">{payload.tenants.reduce((sum, r) => sum + r.events, 0)}</td>
                   <td className="system-num mono">
-                    {formatCostMicros(row.usage.cost_micros, row.usage.currency)}
+                    {formatBytes(payload.tenants.reduce((sum, r) => sum + r.payload_bytes, 0))}
+                  </td>
+                  <td className="system-num mono">
+                    {payload.tenants.reduce((sum, r) => sum + (r.current ?? r.usage).sessions, 0)}
+                  </td>
+                  <td className="system-num mono">
+                    {payload.totalCurrent?.minutes !== null && payload.totalCurrent?.minutes !== undefined
+                      ? formatMinutes(payload.totalCurrent.minutes)
+                      : "unavailable"}
+                  </td>
+                  <td className="system-num mono">
+                    {payload.totalCurrent?.cost_micros !== null &&
+                    payload.totalCurrent?.cost_micros !== undefined
+                      ? formatCostMicros(payload.totalCurrent.cost_micros, payload.totalCurrent.currency)
+                      : "unavailable"}
                   </td>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </tbody>
+            </table>
+            <h3 className="sys-subhead">
+              {`Trailing 30 days (actuals): ${formatPeriodDate(payload.period.from)} - ${formatPeriodDate(payload.period.to)}`}
+            </h3>
+            <table className="system-table">
+              <thead>
+                <tr>
+                  <th>Tenant</th>
+                  <th className="system-num">Sessions (30d)</th>
+                  <th className="system-num">Wall-clock minutes (30d)</th>
+                  <th className="system-num">Est. cost (30d)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {payload.tenants.map((row) => (
+                  <tr key={row.tenant_id}>
+                    <td className="mono">
+                      <IdWithCopy id={row.tenant_id} />
+                    </td>
+                    <td className="system-num mono">{row.usage.sessions}</td>
+                    <td className="system-num mono">{formatMinutes(row.usage.minutes)}</td>
+                    <td className="system-num mono">
+                      {formatCostMicros(row.usage.cost_micros, row.usage.currency)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="muted small">
+              Started-to-stopped time including suspended time; cost prorates per second at the
+              rate card.
+            </p>
+            <p className="muted small">
+              {payload.rate_card.version === "v0-unmetered"
+                ? "Unmetered (cost 0): rate card v0-unmetered prices every provider at 0; CAC estimate, not the provider invoice."
+                : `Estimated at rate card ${payload.rate_card.version} (${payload.rate_card.providers
+                    .map(
+                      (p) =>
+                        `${p.provider} ${formatCostMicros(p.micros_per_hour, payload.rate_card.currency)}/hour`,
+                    )
+                    .join(", ")}); CAC estimate, not the provider invoice.`}
+            </p>
+          </>
         )}
 
         <h3 className="sys-subhead">Event budget</h3>
         {budget !== null ? (
           <div className="system-row">
             <span className="system-row-label">Per-tenant event budget</span>
-            <span className="system-row-value mono">{formatBytes(budget)}</span>
+            <span className="system-row-value mono" title={`${budget} bytes`}>
+              {formatBytes(budget)}
+            </span>
           </div>
         ) : (
           <p className="muted">No budget set (unlimited).</p>
         )}
+        <p className="muted small">
+          Per-tenant event budget in MB/GB. Applies immediately in memory; on restart the daemon
+          reads cac.json or CAC_TENANT_EVENT_BUDGET_BYTES.
+        </p>
         <div className="hooks-head">
           <label>
-            <span className="system-row-label">Budget bytes </span>
+            <span className="system-row-label">Budget </span>
             <input
               ref={inputRef}
               id="admin-budget-input"
               type="number"
-              min={1}
-              step={1}
+              min={0}
+              step="any"
               value={budgetInput}
               disabled={posting || confirming !== null}
               onChange={(e) => setBudgetInput(e.target.value)}
             />
           </label>
+          <label>
+            <span className="system-row-label">Unit </span>
+            <select
+              id="admin-budget-unit"
+              value={budgetUnit}
+              disabled={posting || confirming !== null}
+              onChange={(e) => setBudgetUnit(e.target.value as BudgetUnit)}
+            >
+              <option value="MB">MB</option>
+              <option value="GB">GB</option>
+            </select>
+          </label>
           {confirming === "set" ? (
             <InlineConfirm
-              promptText={`Set the per-tenant event budget to ${parsedBudget} bytes? The new budget applies in memory right away and lasts until the daemon restarts. At the next boot the daemon reads the budget from cac.json or CAC_TENANT_EVENT_BUDGET_BYTES. Sessions over budget will have new events rejected until the daemon restarts or this changes.`}
+              promptText={`Set the per-tenant event budget to ${parsedBudget !== null ? formatBytes(parsedBudget) : ""} (${parsedBudget} bytes)? The new budget applies in memory right away and lasts until the daemon restarts. At the next boot the daemon reads the budget from cac.json or CAC_TENANT_EVENT_BUDGET_BYTES. Sessions over budget will have new events rejected until the daemon restarts or this changes.`}
               confirmLabel="Set budget"
               confirmClassName="btn-primary"
-              onConfirm={() => postBudget(parsedBudget)}
+              onConfirm={() => (parsedBudget !== null ? postBudget(parsedBudget) : Promise.resolve())}
               onCancel={() => setConfirming(null)}
             />
           ) : (
@@ -222,7 +327,6 @@ function RateCardPanel({
                   <tr>
                     <th>Provider</th>
                     <th className="system-num">Per hour</th>
-                    <th className="system-num">Micros per hour</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -230,7 +334,6 @@ function RateCardPanel({
                     <tr key={row.provider}>
                       <td>{row.provider}</td>
                       <td className="system-num mono">{`${formatCostMicros(row.micros_per_hour, rateCard.currency)}/hour`}</td>
-                      <td className="system-num mono">{row.micros_per_hour}</td>
                     </tr>
                   ))}
                 </tbody>
