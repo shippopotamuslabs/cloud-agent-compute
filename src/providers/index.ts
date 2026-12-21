@@ -111,7 +111,12 @@ export interface ComputeProvider {
    * session naming schemes both matched) for orphan reconciliation.
    */
   listSessionVms?(): Promise<ProviderVmRef[]>;
-  /** List provider VMs marked as verification VMs for a tenant (for boot-time orphan reaping). */
+  /**
+   * List provider VMs marked as verification VMs for a tenant (for boot-time
+   * orphan reaping). Tenancy proof is provider-specific: an exact tenant
+   * metadata match where the provider supports metadata, a tenant-scoped
+   * name or path otherwise.
+   */
   listVerificationVms?(tenantId: string): Promise<ProviderVmRef[]>;
   /**
    * List retained checkpoint source VMs org-wide (for sprite-quota

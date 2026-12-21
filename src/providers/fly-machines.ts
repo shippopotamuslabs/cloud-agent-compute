@@ -27,10 +27,8 @@ import type { BootstrapFile, ComputeProvider, OrphanVerifyVm, ProviderSession, S
 import { normalizeBootstrapMode } from "./index.js";
 import {
   legacyTenantSegment as sharedLegacyTenantSegment,
-  nameMatchesVerifyPrefix,
   providerVmNameFor,
   tenantNameSegment,
-  verifyVmNamePrefixes,
 } from "./tenant-name.js";
 
 export { tenantNameSegment };
@@ -56,6 +54,8 @@ export interface FlyMachinesOptions {
   cpuKind?: string;
   cpus?: number;
   memoryMb?: number;
+  /** Reports malformed verification metadata. Defaults to stderr. */
+  warn?: (msg: string) => void;
 }
 
 interface MachineRecord {
@@ -64,11 +64,12 @@ interface MachineRecord {
   state?: string;
 }
 
-interface MachineListEntry {
+/** One Fly API list payload entry. Metadata stays untyped here: the payload is untrusted, and listMachines normalizes it at the boundary. */
+export interface MachineListEntry {
   id: string;
   name?: string;
   state?: string;
-  config?: { metadata?: Record<string, string> };
+  config?: { metadata?: Record<string, unknown> };
 }
 
 class FlyMachinesApi {
@@ -193,8 +194,30 @@ class FlyMachinesApi {
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`fly-machines: list in ${this.app} failed: HTTP ${res.status}: ${res.text.slice(0, 300)}`);
     }
-    const parsed = JSON.parse(res.text);
-    return Array.isArray(parsed) ? (parsed as MachineListEntry[]) : [];
+    const parsed: unknown = JSON.parse(res.text);
+    if (!Array.isArray(parsed)) return [];
+    // Normalize the untrusted payload at the boundary: only string fields
+    // and a plain-object metadata map survive into MachineListEntry.
+    const out: MachineListEntry[] = [];
+    for (const raw of parsed) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const entry = raw as Record<string, unknown>;
+      const config =
+        typeof entry.config === "object" && entry.config !== null && !Array.isArray(entry.config)
+          ? (entry.config as Record<string, unknown>)
+          : undefined;
+      const metadata =
+        config && typeof config.metadata === "object" && config.metadata !== null && !Array.isArray(config.metadata)
+          ? (config.metadata as Record<string, unknown>)
+          : undefined;
+      out.push({
+        id: typeof entry.id === "string" ? entry.id : "",
+        name: typeof entry.name === "string" ? entry.name : undefined,
+        state: typeof entry.state === "string" ? entry.state : undefined,
+        ...(metadata ? { config: { metadata } } : {}),
+      });
+    }
+    return out;
   }
 }
 
@@ -227,6 +250,8 @@ export class FlyMachinesProvider implements ComputeProvider {
   private cpuKind: string;
   private cpus: number;
   private memoryMb: number;
+  private warn: (msg: string) => void;
+  private flaggedMalformed = new Set<string>();
 
   constructor(opts: FlyMachinesOptions = {}) {
     let token = opts.token ?? process.env.CAC_FLY_API_TOKEN ?? process.env.FLY_API_TOKEN;
@@ -244,6 +269,7 @@ export class FlyMachinesProvider implements ComputeProvider {
     this.cpuKind = opts.cpuKind ?? "shared";
     this.cpus = opts.cpus ?? 1;
     this.memoryMb = opts.memoryMb ?? 256;
+    this.warn = opts.warn ?? ((msg) => process.stderr.write(`${msg}\n`));
     const baseUrl = (opts.baseUrl ?? process.env.CAC_FLY_MACHINES_API_URL ?? "https://api.machines.dev").replace(
       /\/$/,
       "",
@@ -317,22 +343,32 @@ export class FlyMachinesProvider implements ComputeProvider {
 
   async listVerificationVms(tenantId: string): Promise<OrphanVerifyVm[]> {
     if (!this.api) throw new Error(this.reason ?? "fly-machines provider unavailable");
-    // ENC-987: match the new tenant segment and the legacy segment, so a
-    // mid-publish deploy still reaps verify VMs created before the deploy.
-    // Existing machines stay protected by provider_ref identity in the
-    // daemon sweep; the hashed new prefix keeps colliding tenants apart
-    // when exact-tenant metadata is absent.
-    const prefixes = verifyVmNamePrefixes(tenantId, "default");
+    // ENC-1121: match on exact cac_tenant_id metadata only. Name prefixes
+    // collide across tenants, so a name match proves nothing about tenancy.
     const machines = await this.api.listMachines();
-    return machines
-      .filter((m) => {
-        if (!m.id || m.state === "destroyed") return false;
-        const metaMatch =
-          m.config?.metadata?.cac_purpose === "verify" && m.config?.metadata?.cac_tenant_id === tenantId;
-        const nameMatch = typeof m.name === "string" && nameMatchesVerifyPrefix(m.name, prefixes);
-        return metaMatch || nameMatch;
-      })
-      .map((m) => ({ provider_ref: m.id, label: m.name ?? m.id }));
+    const results: OrphanVerifyVm[] = [];
+    for (const m of machines) {
+      if (!m.id || m.state === "destroyed") continue;
+      const metadata = m.config?.metadata;
+      if (metadata?.cac_purpose !== "verify") continue;
+      const metaTenant = metadata?.cac_tenant_id;
+      if (typeof metaTenant !== "string" || metaTenant.trim().length === 0) {
+        // Fail closed: flag for operator cleanup with the machine id only.
+        // The log carries shapes, so tenant values stay out of it. Each
+        // machine flags once per provider instance; the daemon lists once
+        // per tenant, so a malformed machine meets every tenant sweep.
+        if (!this.flaggedMalformed.has(m.id)) {
+          this.flaggedMalformed.add(m.id);
+          this.warn(
+            `[cac] fly-machines: excluded verification machine ${m.id} with missing cac_tenant_id metadata; operator cleanup required`,
+          );
+        }
+        continue;
+      }
+      if (metaTenant !== tenantId) continue;
+      results.push({ provider_ref: m.id, label: m.name ?? m.id });
+    }
+    return results;
   }
 
   async destroyByRef(providerRef: string): Promise<void> {
