@@ -321,7 +321,22 @@ flow.
 restore (ENC-1080) and the fork fails, creation falls back to the
 script replay and the session record carries `restore_fallback` with
 the attempted checkpoint id and the provider error (ENC-1118),
-readable through `session.get_state`.
+readable through `session.get_state`. A Sprites generation failure
+(ENC-1123, below) is the one exception: it fails the create instead
+of falling back.
+
+**Sprites 2 only (ENC-1123).** CAC runs every sprite on Sprites 2.
+Every Sprites API request carries the `Sprites-Api-Version:
+2026-12-01` header, and sprite creation reads the created sprite's
+generation back. The organization setting chooses the generation;
+the API offers no per-create control. A create that lands on Sprites
+1 deletes the sprite and fails, with the one-time fix named in the
+error. A checkpoint restore whose source sprite sits on Sprites 1
+fails the session create the same way. An organization that already
+used Sprites 1 turns on Sprites 2 once in the Fly.io dashboard
+(organization Settings, Sprites, Turn on Sprites 2). After the
+switch, re-publish each environment so its checkpoint source is
+created on Sprites 2.
 
 Curated environments (ENC-806) are the operator-published environments
 every tenant may read and run: `python-documents-data` and

@@ -97,7 +97,7 @@ test("sprites bootstrap runs through single attached exec (no setsid, no exit po
         const name = (JSON.parse(body) as { name: string }).name;
         liveSprites.add(name);
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ name, status: "running" }));
+        res.end(JSON.stringify({ name, status: "running", backend: "sprites_2" }));
       } else if (req.method === "GET" && u.pathname === "/v1/sprites") {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ sprites: [...liveSprites].map((name) => ({ name })), org: null }));

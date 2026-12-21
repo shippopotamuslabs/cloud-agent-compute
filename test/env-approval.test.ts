@@ -295,7 +295,7 @@ test("startSetupSession validates provider before writing any environment row an
         return;
       }
       res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ name: "mock-sprite" }));
+      res.end(JSON.stringify({ name: "mock-sprite", backend: "sprites_2" }));
     } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
       res.setHeader("Content-Type", "application/octet-stream");
       res.end(Buffer.from([0x03, 0]));

@@ -13,6 +13,8 @@ import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import {
   SpritesProvider,
+  SpritesGenerationError,
+  isSpritesGenerationError,
   legacyTenantSegment,
   parseCheckpointSpriteName,
   parseSessionSpriteName,
@@ -72,13 +74,13 @@ test("sprites exec frame parser treats a missing exit frame as failure", () => {
 });
 
 test("sprites provider speaks the live-verified API shape (mock server)", { timeout: 30_000 }, async () => {
-  const seen: { method: string; url: string; auth: string | undefined; body: string }[] = [];
+  const seen: { method: string; url: string; auth: string | undefined; version: string | string[] | undefined; body: string }[] = [];
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c) => chunks.push(c as Buffer));
     req.on("end", () => {
       const body = Buffer.concat(chunks).toString("utf8");
-      seen.push({ method: req.method!, url: req.url!, auth: req.headers.authorization, body });
+      seen.push({ method: req.method!, url: req.url!, auth: req.headers.authorization, version: req.headers["sprites-api-version"], body });
       const url = new URL(req.url!, "http://127.0.0.1");
       if (req.method === "POST" && url.pathname === "/v1/sprites") {
         const name = (JSON.parse(body) as { name: string }).name;
@@ -90,6 +92,7 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
             status: "running",
             url: `https://${name}.sprites.dev`,
             organization: "test-org",
+            backend: "sprites_2",
           }),
         );
       } else if (req.method === "GET" && url.pathname === "/v1/sprites") {
@@ -199,6 +202,13 @@ test("sprites provider speaks the live-verified API shape (mock server)", { time
     const del = seen.find((r) => r.method === "DELETE");
     assert.ok(del, "sprite destroyed via DELETE");
     assert.equal(new URL(del.url, "http://x").pathname, `/v1/sprites/${session.provider_ref}`);
+
+    // ENC-1123: every request (create, list, exec, fs/write, delete)
+    // carries the Sprites 2 API version header.
+    assert.ok(seen.length >= 5, "the flow made several API calls");
+    for (const r of seen) {
+      assert.equal(r.version, "2026-12-01", `${r.method} ${r.url} carries Sprites-Api-Version`);
+    }
   } finally {
     server.close();
   }
@@ -495,7 +505,7 @@ function ndjson(lines: unknown[]): string {
   return lines.map((l) => JSON.stringify(l)).join("\n") + "\n";
 }
 
-async function startCheckpointMock(opts: { execExit?: number } = {}) {
+async function startCheckpointMock(opts: { execExit?: number; createBackend?: string; sourceBackends?: Record<string, string>; plain404Sources?: string[] } = {}) {
   const seen: SeenReq[] = [];
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -512,7 +522,19 @@ async function startCheckpointMock(opts: { execExit?: number } = {}) {
       };
       if (req.method === "POST" && url.pathname === "/v1/sprites") {
         const name = (JSON.parse(body) as { name: string }).name;
-        sendJson(200, { id: "spr_test", name, status: "running" });
+        sendJson(200, { id: "spr_test", name, status: "running", backend: opts.createBackend ?? "sprites_2" });
+      } else if (req.method === "GET" && parts.length === 3 && parts[0] === "v1" && parts[1] === "sprites") {
+        // Single-sprite read: the ENC-1123 restore pre-flight reads the
+        // checkpoint source generation back here.
+        const name = decodeURIComponent(parts[2]);
+        if ((opts.plain404Sources ?? []).includes(name)) {
+          // The Sprites 1 stack's answer to a Sprites 2 route.
+          res.statusCode = 404;
+          res.setHeader("Content-Type", "text/plain");
+          res.end("404 page not found");
+        } else {
+          sendJson(200, { name, backend: opts.sourceBackends?.[name] ?? "sprites_2" });
+        }
       } else if (req.method === "POST" && parts[3] === "checkpoint") {
         const parsed = body ? (JSON.parse(body) as { id?: string; comment?: string }) : {};
         if (parsed.id === "busy-v1") {
@@ -686,6 +708,84 @@ void test("fork mkdir failure deletes the forked sprite and rejects", { timeout:
     );
     const del = seen.find((r) => r.method === "DELETE" && new URL(r.url, "http://x").pathname === `/v1/sprites/${expectedName}`);
     assert.ok(del, "forked sprite cleanup attempted after mkdir failure");
+  } finally {
+    server.close();
+  }
+});
+
+// ENC-1123: Sprites 2 only. Generation is an organization setting, so
+// the provider reads the generation back and fails closed on Sprites 1.
+void test("create that lands on Sprites 1 fails closed and deletes the sprite (mock server)", { timeout: 30_000 }, async () => {
+  const { server, seen, provider: p } = await startCheckpointMock({ createBackend: "sprites_1" });
+  try {
+    const spec = { tenant_id: "sean", session_id: "12345678-abcd-4abc-8abc-0123456789ab", environment: "default", project: "mock" };
+    const expectedName = spriteNameFor(spec);
+    await assert.rejects(
+      () => p.createSession(spec),
+      (err: unknown) => {
+        assert.ok(isSpritesGenerationError(err), "the refusal is a generation error");
+        assert.ok(err instanceof SpritesGenerationError);
+        assert.match(err.message, /landed on Sprites 1/);
+        assert.match(err.message, /Turn on Sprites 2/);
+        return true;
+      },
+    );
+    const del = seen.find((r) => r.method === "DELETE" && new URL(r.url, "http://x").pathname === `/v1/sprites/${expectedName}`);
+    assert.ok(del, "the gen-1 sprite was deleted");
+    assert.equal(
+      seen.some((r) => r.method === "POST" && new URL(r.url, "http://x").pathname.endsWith("/exec")),
+      false,
+      "no session work ran on the gen-1 sprite",
+    );
+  } finally {
+    server.close();
+  }
+});
+
+void test("restore from a Sprites 1 checkpoint source fails closed before any fork (mock server)", { timeout: 30_000 }, async () => {
+  const { server, seen, provider: p } = await startCheckpointMock({ sourceBackends: { "gen1-source": "sprites_1" } });
+  try {
+    const spec = { tenant_id: "sean", session_id: "87654321-abcd-4abc-8abc-0123456789ab", environment: "default", project: "mock" };
+    await assert.rejects(
+      () => p.createSessionFromCheckpoint(spec, { source_ref: "gen1-source", checkpoint_id: "v1" }),
+      (err: unknown) => {
+        assert.ok(isSpritesGenerationError(err), "the refusal is a generation error");
+        assert.match((err as Error).message, /sits on Sprites 1/);
+        assert.match((err as Error).message, /re-publish the environment/);
+        return true;
+      },
+    );
+    assert.equal(
+      seen.some((r) => r.method === "POST" && new URL(r.url, "http://x").pathname.endsWith("/fork")),
+      false,
+      "no fork attempted against a Sprites 1 source",
+    );
+    const read = seen.find((r) => r.method === "GET" && new URL(r.url, "http://x").pathname === "/v1/sprites/gen1-source");
+    assert.ok(read, "the source generation was read back first");
+    assert.equal(read.version, "2026-12-01");
+  } finally {
+    server.close();
+  }
+});
+
+void test("restore source answered by the Sprites 1 stack (plain-text 404) fails closed as a generation error", { timeout: 30_000 }, async () => {
+  const { server, seen, provider: p } = await startCheckpointMock({ plain404Sources: ["v1stack-source"] });
+  try {
+    const spec = { tenant_id: "sean", session_id: "87654321-abcd-4abc-8abc-0123456789ab", environment: "default", project: "mock" };
+    await assert.rejects(
+      () => p.createSessionFromCheckpoint(spec, { source_ref: "v1stack-source", checkpoint_id: "v1" }),
+      (err: unknown) => {
+        assert.ok(isSpritesGenerationError(err), "the plain-text 404 reads as a generation failure");
+        assert.match((err as Error).message, /404 page not found/);
+        assert.match((err as Error).message, /Turn on Sprites 2/);
+        return true;
+      },
+    );
+    assert.equal(
+      seen.some((r) => r.method === "POST" && new URL(r.url, "http://x").pathname.endsWith("/fork")),
+      false,
+      "no fork attempted",
+    );
   } finally {
     server.close();
   }

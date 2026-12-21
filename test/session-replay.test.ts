@@ -109,7 +109,7 @@ interface MockSprites {
   checkpointCalls: { id: string; comment: string }[];
   execLog: { name: string; shell: string }[];
   deletedNames: string[];
-  state: { creates: number; failRunReplay: boolean; forkFail: boolean };
+  state: { creates: number; failRunReplay: boolean; forkFail: boolean; createBackend: string; sourceBackend: string };
 }
 
 /**
@@ -125,7 +125,7 @@ async function startMockSprites(): Promise<MockSprites> {
   let checkpointSeq = 0;
   const execLog: MockSprites["execLog"] = [];
   const deletedNames: string[] = [];
-  const state = { creates: 0, failRunReplay: false, forkFail: false };
+  const state = { creates: 0, failRunReplay: false, forkFail: false, createBackend: "sprites_2", sourceBackend: "sprites_2" };
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c) => chunks.push(c as Buffer));
@@ -137,7 +137,18 @@ async function startMockSprites(): Promise<MockSprites> {
         const name = (JSON.parse(body) as { name: string }).name;
         liveSprites.set(name, { files: new Map(), cleaned: false });
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ name, status: "running" }));
+        res.end(JSON.stringify({ name, status: "running", backend: state.createBackend }));
+      } else if (req.method === "GET" && u.pathname.startsWith("/v1/sprites/")) {
+        // Single-sprite read (ENC-1123 restore pre-flight reads the
+        // checkpoint source generation back here).
+        const name = decodeURIComponent(u.pathname.split("/")[3]);
+        res.setHeader("Content-Type", "application/json");
+        if (liveSprites.has(name)) {
+          res.end(JSON.stringify({ name, backend: state.sourceBackend }));
+        } else {
+          res.statusCode = 404;
+          res.end(JSON.stringify({ error: { code: "not_found", message: "sprite not found" } }));
+        }
       } else if (req.method === "GET" && u.pathname === "/v1/sprites") {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ sprites: [...liveSprites.keys()].map((name) => ({ name })), org: null }));
@@ -678,8 +689,56 @@ void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish ne
       await callJson(mcp, "session.stop", { session_id: setupId });
       await stopPhase();
     }
+
+    // (e) ENC-1123: the checkpoint source reads back as a Sprites 1
+    // sprite. Session create fails closed with the generation error:
+    // no fork attempt, no replay fallback, no session.
+    {
+      const { mcp } = await startPhase(true);
+      mockSprites.state.sourceBackend = "sprites_1";
+      const forkMark = forkCalls.length;
+      const execMark = execLog.length;
+      await assert.rejects(
+        () => callJson(mcp, "session.create", { environment: "restore-env" }),
+        /Sprites 2 only.*Turn on Sprites 2/,
+        "gen-1 checkpoint source refuses the create with the fix named",
+      );
+      assert.equal(forkCalls.length, forkMark, "no fork attempted against a Sprites 1 source");
+      assert.equal(bootstrapExecsSince(execMark).length, 0, "no replay fallback on a generation failure");
+      mockSprites.state.sourceBackend = "sprites_2";
+      await stopPhase();
+    }
   } finally {
     await stopPhase();
+    mockSprites.server.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+void test("Sprites 1 organization: session create fails closed at the create read-back (ENC-1123)", { timeout: 60_000 }, async () => {
+  const mockSprites = await startMockSprites();
+  mockSprites.state.createBackend = "sprites_1";
+  const dataDir = mkdtempSync(join(tmpdir(), "cac-gen1-create-"));
+  const daemon = new Daemon({
+    dataDir,
+    tenantId: "test-tenant",
+    localProviderEnabled: true,
+    sprites: { token: "sp-tok", baseUrl: `http://127.0.0.1:${mockSprites.port}` },
+    bootstrapPollIntervalMs: 25,
+  });
+  daemon.start();
+  try {
+    const mcp = new McpServer(daemon);
+    await assert.rejects(
+      () => callJson(mcp, "session.create", { provider: "sprites" }),
+      /Sprites 2 only.*Turn on Sprites 2/,
+      "a create that lands on Sprites 1 refuses with the one-time fix named",
+    );
+    assert.equal(mockSprites.state.creates, 1, "one create was attempted");
+    assert.equal(mockSprites.liveSprites.size, 0, "the gen-1 sprite was deleted, never used");
+    assert.ok(mockSprites.deletedNames.length >= 1, "the provider deleted the gen-1 sprite");
+  } finally {
+    await daemon.shutdown();
     mockSprites.server.close();
     rmSync(dataDir, { recursive: true, force: true });
   }
