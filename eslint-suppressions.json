@@ -294,9 +294,6 @@
     "@typescript-eslint/no-floating-promises": {
       "count": 66
     },
-    "@typescript-eslint/no-unnecessary-type-assertion": {
-      "count": 1
-    },
     "@typescript-eslint/require-await": {
       "count": 117
     }
@@ -828,6 +825,11 @@
       "count": 15
     }
   },
+  "test/sprites-delivery.test.ts": {
+    "@typescript-eslint/no-floating-promises": {
+      "count": 1
+    }
+  },
   "test/sprites.test.ts": {
     "@typescript-eslint/no-floating-promises": {
       "count": 11
@@ -955,11 +957,6 @@
     },
     "@typescript-eslint/no-unsafe-return": {
       "count": 4
-    }
-  },
-  "test/sprites-delivery.test.ts": {
-    "@typescript-eslint/no-floating-promises": {
-      "count": 1
     }
   }
 }

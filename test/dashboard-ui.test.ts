@@ -4646,7 +4646,7 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
     const popRows = () =>
       Array.from(panel.querySelectorAll(".wb-ev-types-item:not(.wb-ev-types-all)")).map((el) => ({
         label: el.textContent,
-        checked: (el.querySelector("input[type='checkbox']") as HTMLInputElement | null)?.checked,
+        checked: el.querySelector<HTMLInputElement>("input[type='checkbox']")?.checked,
       }));
     const headerCheckbox = () =>
       view.getByRole("checkbox", { name: "Select all event types" }) as HTMLInputElement;
@@ -5300,10 +5300,15 @@ test("sessions page paged fetch (ENC-1010): envelope totals and facets, load-mor
 
     // A filter change resets to offset 0 with the new params. Via the
     // status menu: uncheck All, then check Done (Done-only).
-    const sessMenuInput = (text: string) =>
-      Array.from(view.container.querySelectorAll(".filter-menu-item"))
-        .find((el) => (el.textContent || "").includes(text))
-        ?.querySelector("input")!;
+    const sessMenuInput = (text: string) => {
+      const item = Array.from(view.container.querySelectorAll(".filter-menu-item")).find((el) =>
+        (el.textContent || "").includes(text),
+      );
+      assert.ok(item, `filter menu item "${text}" renders`);
+      const input = item.querySelector("input");
+      assert.ok(input, `filter menu item "${text}" carries an input`);
+      return input;
+    };
     dom.fireEvent.click(statusBtn);
     await dom.flush(10);
     dom.fireEvent.click(sessMenuInput("All"));
@@ -5321,7 +5326,7 @@ test("sessions page paged fetch (ENC-1010): envelope totals and facets, load-mor
     );
     assert.ok(archiveBtn, "archive finished button renders");
     assert.equal(
-      archiveBtn!.querySelector(".count-badge")?.textContent,
+      archiveBtn.querySelector(".count-badge")?.textContent,
       "2",
       "archive finished carries the envelope archivable_total as a badge",
     );
