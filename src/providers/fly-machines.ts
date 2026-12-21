@@ -55,6 +55,8 @@ export interface FlyMachinesOptions {
   cpuKind?: string;
   cpus?: number;
   memoryMb?: number;
+  /** Reports malformed verification metadata. Defaults to stderr. */
+  warn?: (msg: string) => void;
 }
 
 interface MachineRecord {
@@ -63,11 +65,12 @@ interface MachineRecord {
   state?: string;
 }
 
-interface MachineListEntry {
+/** One Fly API list payload entry. Metadata stays untyped here: the payload is untrusted, and listMachines normalizes it at the boundary. */
+export interface MachineListEntry {
   id: string;
   name?: string;
   state?: string;
-  config?: { metadata?: Record<string, string> };
+  config?: { metadata?: Record<string, unknown> };
 }
 
 class FlyMachinesApi {
@@ -192,8 +195,30 @@ class FlyMachinesApi {
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`fly-machines: list in ${this.app} failed: HTTP ${res.status}: ${res.text.slice(0, 300)}`);
     }
-    const parsed = JSON.parse(res.text);
-    return Array.isArray(parsed) ? (parsed as MachineListEntry[]) : [];
+    const parsed: unknown = JSON.parse(res.text);
+    if (!Array.isArray(parsed)) return [];
+    // Normalize the untrusted payload at the boundary: only string fields
+    // and a plain-object metadata map survive into MachineListEntry.
+    const out: MachineListEntry[] = [];
+    for (const raw of parsed) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const entry = raw as Record<string, unknown>;
+      const config =
+        typeof entry.config === "object" && entry.config !== null && !Array.isArray(entry.config)
+          ? (entry.config as Record<string, unknown>)
+          : undefined;
+      const metadata =
+        config && typeof config.metadata === "object" && config.metadata !== null && !Array.isArray(config.metadata)
+          ? (config.metadata as Record<string, unknown>)
+          : undefined;
+      out.push({
+        id: typeof entry.id === "string" ? entry.id : "",
+        name: typeof entry.name === "string" ? entry.name : undefined,
+        state: typeof entry.state === "string" ? entry.state : undefined,
+        ...(metadata ? { config: { metadata } } : {}),
+      });
+    }
+    return out;
   }
 }
 
@@ -226,6 +251,8 @@ export class FlyMachinesProvider implements ComputeProvider {
   private cpuKind: string;
   private cpus: number;
   private memoryMb: number;
+  private warn: (msg: string) => void;
+  private flaggedMalformed = new Set<string>();
 
   constructor(opts: FlyMachinesOptions = {}) {
     let token = opts.token ?? process.env.CAC_FLY_API_TOKEN ?? process.env.FLY_API_TOKEN;
@@ -243,6 +270,7 @@ export class FlyMachinesProvider implements ComputeProvider {
     this.cpuKind = opts.cpuKind ?? "shared";
     this.cpus = opts.cpus ?? 1;
     this.memoryMb = opts.memoryMb ?? 256;
+    this.warn = opts.warn ?? ((msg) => process.stderr.write(`${msg}\n`));
     const baseUrl = (opts.baseUrl ?? process.env.CAC_FLY_MACHINES_API_URL ?? "https://api.machines.dev").replace(
       /\/$/,
       "",
@@ -324,13 +352,18 @@ export class FlyMachinesProvider implements ComputeProvider {
       if (!m.id || m.state === "destroyed") continue;
       const metadata = m.config?.metadata;
       if (metadata?.cac_purpose !== "verify") continue;
-      const metaTenant: unknown = metadata?.cac_tenant_id;
+      const metaTenant = metadata?.cac_tenant_id;
       if (typeof metaTenant !== "string" || metaTenant.trim().length === 0) {
         // Fail closed: flag for operator cleanup with the machine id only.
-        // The log carries shapes, so tenant values stay out of it.
-        process.stderr.write(
-          `[cac] fly-machines: excluded verification machine ${m.id} with missing cac_tenant_id metadata; operator cleanup required\n`,
-        );
+        // The log carries shapes, so tenant values stay out of it. Each
+        // machine flags once per provider instance; the daemon lists once
+        // per tenant, so a malformed machine meets every tenant sweep.
+        if (!this.flaggedMalformed.has(m.id)) {
+          this.flaggedMalformed.add(m.id);
+          this.warn(
+            `[cac] fly-machines: excluded verification machine ${m.id} with missing cac_tenant_id metadata; operator cleanup required`,
+          );
+        }
         continue;
       }
       if (metaTenant !== tenantId) continue;

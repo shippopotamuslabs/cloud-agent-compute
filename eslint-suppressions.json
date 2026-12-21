@@ -95,11 +95,6 @@
       "count": 14
     }
   },
-  "src/providers/fly-machines.ts": {
-    "@typescript-eslint/no-unsafe-assignment": {
-      "count": 1
-    }
-  },
   "src/providers/local.ts": {
     "@typescript-eslint/require-await": {
       "count": 5

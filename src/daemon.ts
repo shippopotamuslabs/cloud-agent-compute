@@ -2865,8 +2865,9 @@ export class Daemon {
 
     // Boot sweep covers the owner tenant plus every tenant with rows in
     // the store (discovered from the store, never configured per tenant).
-    // Verification VM names embed the tenant (cac-<tenant>-verify-*), so
-    // the reap stays per tenant.
+    // Tenancy proof is provider-specific: exact tenant metadata where the
+    // provider supports metadata, a tenant-scoped name or path otherwise.
+    // The reap stays per tenant.
     const tenants = this.bootTenants();
     let reapedVms = 0;
     for (const tenantId of tenants) {
