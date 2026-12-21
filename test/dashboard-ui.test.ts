@@ -1132,6 +1132,7 @@ test("environments list partitions curated defaults, hides script bodies, shows 
               curated: false,
               curated_default: false,
               display_name: null,
+              repo: "shippopotamuslabs/enclave",
               version: 0,
               current_script: "echo ENCLAVE_BODY_MARKER",
               script_revision: 5,
@@ -1223,6 +1224,21 @@ test("environments list partitions curated defaults, hides script bodies, shows 
     assert.ok(listText.includes("3 sessions"), "session count rendered");
     const tagTexts = Array.from(view.container.querySelectorAll(".env-card .tag")).map((el) => (el.textContent || "").trim());
     assert.deepEqual(tagTexts.filter((t) => t === "Curated").length, 1, "exactly the curated env carries the Curated badge");
+
+    // ENC-1119: sections render as two group cards, curated on top.
+    const groupCards = Array.from(view.container.querySelectorAll(".env-group-card"));
+    assert.equal(groupCards.length, 2, "two env group cards rendered");
+    assert.ok((groupCards[0].textContent || "").includes("Curated defaults"), "top group card holds curated defaults");
+    assert.ok((groupCards[1].textContent || "").includes("Your environments"), "bottom group card holds your environments");
+    assert.ok(groupCards[0].querySelector(".env-card"), "curated env renders inside the top group card");
+    assert.ok(groupCards[1].querySelector(".env-card"), "created env renders inside the bottom group card");
+
+    // ENC-1119: a bound repo shows with the GitHub icon leading; unbound shows nothing.
+    const repoMarks = Array.from(view.container.querySelectorAll(".env-card .env-repo"));
+    assert.equal(repoMarks.length, 1, "exactly the repo-bound env carries a repo mark");
+    assert.equal((repoMarks[0].textContent || "").trim(), "shippopotamuslabs/enclave", "repo slug rendered");
+    assert.ok(repoMarks[0].querySelector("svg.env-repo-icon"), "GitHub icon leads the repo slug");
+    assert.equal((repoMarks[0] as HTMLAnchorElement).getAttribute("href"), "https://github.com/shippopotamuslabs/enclave", "repo mark links to GitHub");
 
     // No script bodies or copy controls on the list.
     assert.equal(listText.includes("CURATED_BODY_MARKER"), false, "curated script body absent from list");
