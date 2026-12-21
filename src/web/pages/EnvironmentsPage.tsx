@@ -392,18 +392,17 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
             </div>
           ) : (
             <>
-              {curatedDefaults.length > 0 && (
-                <section className="env-group-card" aria-label="Curated defaults">
-                  <h3 className="env-section-heading">Curated defaults</h3>
-                  {curatedDefaults.map(renderEnvCard)}
-                </section>
-              )}
-              {yourEnvironments.length > 0 && (
-                <section className="env-group-card" aria-label="Your environments">
-                  <h3 className="env-section-heading">Your environments</h3>
-                  {yourEnvironments.map(renderEnvCard)}
-                </section>
-              )}
+              {[
+                { label: "Curated defaults", envs: curatedDefaults },
+                { label: "Your environments", envs: yourEnvironments },
+              ]
+                .filter((group) => group.envs.length > 0)
+                .map((group) => (
+                  <section key={group.label} className="env-group-card" aria-label={group.label}>
+                    <h3 className="env-section-heading">{group.label}</h3>
+                    {group.envs.map(renderEnvCard)}
+                  </section>
+                ))}
             </>
           )}
         </div>

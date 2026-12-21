@@ -1126,13 +1126,11 @@ export const DASHBOARD_CSS = `
     font-size: 12px;
   }
   .env-section-heading {
-    margin: 32px 0 10px;
     font-size: 20px;
     line-height: 1.3;
     font-weight: 600;
     color: var(--text-secondary);
   }
-  .env-section-heading:first-child { margin-top: 0; }
   .env-group-card {
     margin-top: 28px;
     padding: 18px 20px 8px;
@@ -1198,7 +1196,6 @@ export const DASHBOARD_CSS = `
     .env-group-card { padding: 14px 14px 6px; margin-top: 20px; }
     .env-section-heading {
       font-size: 18px;
-      margin-top: 24px;
     }
     .env-step { display: none; }
     .env-step.is-current { display: inline-flex; }
