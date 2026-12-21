@@ -17,6 +17,21 @@
 //                                       parseSpritesExecFrames.
 //   DELETE /v1/sprites/{name}           destroy, expects 204.
 //
+// SPRITES 2 ONLY (ENC-1123): every request carries the
+// `Sprites-Api-Version: 2026-12-01` header, and sprite creation reads
+// the returned generation (`backend`) back and refuses anything but
+// `sprites_2`. The generation itself is chosen by the Fly
+// organization setting, never by an API parameter: the Sprites 2
+// OpenAPI's CreateSpriteRequest carries no generation field, and the
+// Sprites 2 overview states an organization that already uses Sprites
+// creates new Sprites on Sprites 1 until an admin turns on Sprites 2
+// in its settings. So an un-flipped organization is a misconfiguration
+// this provider fails closed on, with the one-time fix named in the
+// error. The exec/fs wire shapes below were live-verified on Sprites 1
+// (2026-12-05); both endpoints exist in the Sprites 2 OpenAPI with the
+// same paths, and the first live session after the organization switch
+// is their Sprites 2 verification (tracked on ENC-1118).
+//
 // Auth: `Authorization: Bearer <token>` where the token comes from
 // SPRITES_TOKEN or CAC_SPRITES_TOKEN.
 //
@@ -40,6 +55,7 @@ import type {
   ProviderVmRef,
   SessionSpec,
 } from "./index.js";
+import { ProviderFatalError } from "./index.js";
 import {
   nameMatchesVerifyPrefix,
   providerVmNameFor,
@@ -61,6 +77,8 @@ export interface SpriteInfo {
   status?: string;
   url?: string;
   organization?: string;
+  /** Generation the sprite runs on: "sprites_1", "sprites_2", or null when the API names none yet. */
+  backend?: string | null;
 }
 
 export interface SpriteList {
@@ -68,8 +86,107 @@ export interface SpriteList {
   org: Record<string, unknown> | null;
 }
 
-// Fly Sprites 2 API version; sent only on checkpoint/fork calls (ENC-1080).
-const SPRITES_API_VERSION = "2026-12-01";
+// Fly Sprites 2 API version; sent on every Sprites request (ENC-1123).
+// Exported so every caller (the doctor check included) shares this one
+// definition site.
+export const SPRITES_API_VERSION = "2026-12-01";
+
+/**
+ * A Sprites generation failure (ENC-1123): the organization created or
+ * holds a sprite on a generation other than Sprites 2. The daemon
+ * treats this error as fatal for the operation, never as a fallback
+ * signal, because the fix is a one-time organization setting and every
+ * silent retry would land in the same place.
+ */
+export class SpritesGenerationError extends ProviderFatalError {
+  constructor(message: string) {
+    super(message);
+    this.name = "SpritesGenerationError";
+  }
+}
+
+/** A failed Sprites HTTP call with its status and raw body carried
+ * structurally, so callers branch on the status instead of matching
+ * formatted message text (ENC-1123 review). */
+export class SpritesHttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly body: string,
+    op: string,
+  ) {
+    const detail = httpErrorDetail(body);
+    super(
+      `sprites: ${op} failed: HTTP ${status}${detail ? `: ${detail}` : `: ${body.slice(0, 300)}`}`,
+    );
+    this.name = "SpritesHttpError";
+  }
+}
+
+export function isSpritesGenerationError(err: unknown): boolean {
+  return err instanceof SpritesGenerationError;
+}
+
+/** Build a generation error: the observed fact, then the one-time fix. */
+function generationError(fact: string): SpritesGenerationError {
+  return new SpritesGenerationError(
+    `sprites: ${fact}. CAC runs on Sprites 2 only. Turn on Sprites 2 for the organization in the Fly.io dashboard (organization Settings, Sprites, Turn on Sprites 2), then retry.`,
+  );
+}
+
+const SPRITES_2_BACKEND = "sprites_2";
+const REPUBLISH_SUFFIX = "After the organization switch, re-publish the environment so its checkpoint source is created on Sprites 2";
+
+/** How a non-Sprites 2 backend reads in an error message. */
+function backendDescription(backend: string | null | undefined): string {
+  return backend === "sprites_1"
+    ? "Sprites 1"
+    : `an unreported generation (backend: ${backend ?? "missing"})`;
+}
+
+/**
+ * The single Sprites 2 generation gate (ENC-1123): returns when the
+ * sprite is on Sprites 2, throws a SpritesGenerationError otherwise.
+ * Every create and restore path decides through here, so the backend
+ * value and the refusal shape live in exactly one place. `subject`
+ * names the sprite and its role; `extra` carries caller context.
+ */
+function generationGate(info: SpriteInfo, subject: string, extra = ""): void {
+  if (info.backend === SPRITES_2_BACKEND) return;
+  throw generationError(`${subject} is on ${backendDescription(info.backend)}${extra}`);
+}
+
+/**
+ * Parse a sprite object from a create/get response. Fields are read at
+ * the top level first, then inside a `data` repeat (the Sprites 2
+ * OpenAPI describes the response object as repeated under `data` for
+ * clients that read it there).
+ */
+function spriteInfoFrom(j: unknown, fallbackName: string): SpriteInfo {
+  if (!j || typeof j !== "object" || Array.isArray(j)) {
+    // A null or non-object body names no generation; the caller's
+    // generation gate decides on that (backend: null) instead of a
+    // TypeError escaping the provider boundary.
+    return { name: fallbackName, backend: null };
+  }
+  const rec = j as Record<string, unknown>;
+  const data = rec.data && typeof rec.data === "object" && !Array.isArray(rec.data)
+    ? (rec.data as Record<string, unknown>)
+    : null;
+  const pick = (key: string): unknown => (rec[key] !== undefined ? rec[key] : data?.[key]);
+  const str = (key: string): string | undefined => {
+    const v = pick(key);
+    return typeof v === "string" ? v : undefined;
+  };
+  const backendRaw = pick("backend");
+  return {
+    id: str("id"),
+    name: str("name") ?? fallbackName,
+    status: str("status"),
+    url: str("url"),
+    organization: str("organization"),
+    backend: typeof backendRaw === "string" ? backendRaw : null,
+  };
+}
 
 function errorDetailFromValue(value: unknown): string {
   if (typeof value === "string" && value) return value;
@@ -139,8 +256,7 @@ function assertNoNdjsonError(events: Record<string, unknown>[], op: string): voi
 /** Throw the shared non-2xx error for `op`, surfacing the API error detail when present. */
 function assertHttpOk(res: { status: number; text: string }, op: string): void {
   if (res.status >= 200 && res.status < 300) return;
-  const detail = httpErrorDetail(res.text);
-  throw new Error(`sprites: ${op} failed: HTTP ${res.status}${detail ? `: ${detail}` : `: ${res.text.slice(0, 300)}`}`);
+  throw new SpritesHttpError(res.status, res.text, op);
 }
 
 /**
@@ -337,7 +453,7 @@ class SpritesApi {
     try {
       const res = await fetch(url, {
         method: init.method,
-        headers: { Authorization: `Bearer ${this.token}`, ...init.headers },
+        headers: { Authorization: `Bearer ${this.token}`, "Sprites-Api-Version": SPRITES_API_VERSION, ...init.headers },
         body: init.body,
         signal: ctrl.signal,
       });
@@ -356,11 +472,9 @@ class SpritesApi {
     path: string,
     body?: unknown,
     timeoutMs?: number,
-    extraHeaders?: Record<string, string>,
   ): Promise<{ status: number; text: string }> {
     const headers: Record<string, string> = {
       ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-      ...extraHeaders,
     };
     const res = await this.fetchWithTimeout(
       `${this.baseUrl}${path}`,
@@ -374,23 +488,58 @@ class SpritesApi {
     return { status: res.status, text: await res.text() };
   }
 
-  /** POST /v1/sprites with {"name": name}. Returns the created sprite. */
+  /**
+   * POST /v1/sprites with {"name": name}. Returns the created sprite.
+   * The create response carries the sprite's generation (`backend`),
+   * and creation reads it back (ENC-1123): a confirmed result other
+   * than Sprites 2 deletes the new sprite and throws a
+   * SpritesGenerationError, so a gen-1 sprite never lingers as a
+   * billed resource and the caller never proceeds on one. A create
+   * response that names no generation is confirmed by a getSprite
+   * read-back before any delete decision.
+   */
   async createSprite(name: string): Promise<SpriteInfo> {
     const res = await this.requestJson("POST", "/v1/sprites", { name });
     assertHttpOk(res, `create ${name}`);
+    let info: SpriteInfo | null;
     try {
-      const j = JSON.parse(res.text) as Record<string, unknown>;
-      return {
-        id: typeof j.id === "string" ? j.id : undefined,
-        name: typeof j.name === "string" ? j.name : name,
-        status: typeof j.status === "string" ? j.status : undefined,
-        url: typeof j.url === "string" ? j.url : undefined,
-        organization: typeof j.organization === "string" ? j.organization : undefined,
-      };
+      info = spriteInfoFrom(JSON.parse(res.text) as unknown, name);
     } catch {
-      // A 2xx with a non-JSON body still means the sprite was created.
-      return { name };
+      info = null;
     }
+    if (!info || (info.backend !== SPRITES_2_BACKEND && info.backend !== "sprites_1")) {
+      // The create response names no generation (or does not parse at
+      // all): confirm with an authoritative read-back before deciding
+      // the sprite's fate, so a response-shape gap never destroys a
+      // healthy Sprites 2 sprite (ENC-1123 review). A Sprites 2
+      // read-back proceeds; a read-back naming Sprites 1 is
+      // authoritative; only a failed read-back leaves the generation
+      // unconfirmed.
+      const readBack = await this.getSprite(name).catch(() => null);
+      if (readBack?.backend === SPRITES_2_BACKEND) return readBack;
+      if (readBack) info = readBack;
+    }
+    if (!info || info.backend !== SPRITES_2_BACKEND) {
+      const deleteFailure = await this.deleteSprite(name).then(
+        () => null,
+        (err: unknown) => (err instanceof Error ? err.message : String(err)),
+      );
+      const outcome = deleteFailure
+        ? `; deleting it failed too (${deleteFailure})`
+        : "; the sprite was deleted";
+      if (info) generationGate(info, `create ${name}`, outcome);
+      throw generationError(
+        `create ${name} returned an unreadable response, so its generation is unconfirmed${outcome}`,
+      );
+    }
+    return info;
+  }
+
+  /** GET /v1/sprites/{name} → the sprite, including its generation. */
+  async getSprite(name: string): Promise<SpriteInfo> {
+    const res = await this.requestJson("GET", `/v1/sprites/${encodeURIComponent(name)}`);
+    assertHttpOk(res, `get ${name}`);
+    return spriteInfoFrom(JSON.parse(res.text) as unknown, name);
   }
 
   /** GET /v1/sprites → {sprites: [...], org: {...}}. */
@@ -409,10 +558,6 @@ class SpritesApi {
     assertHttpOk(res, `delete ${name}`);
   }
 
-  private versionHeaders(): Record<string, string> {
-    return { "Sprites-Api-Version": SPRITES_API_VERSION };
-  }
-
   /** POST /v1/sprites/{name}/checkpoint; NDJSON progress, final info `ID: <id>`. */
   async createCheckpoint(name: string, opts: CreateCheckpointOpts): Promise<string> {
     const op = `create checkpoint on ${name}`;
@@ -423,8 +568,6 @@ class SpritesApi {
       "POST",
       `/v1/sprites/${encodeURIComponent(name)}/checkpoint`,
       body,
-      undefined,
-      this.versionHeaders(),
     );
     assertHttpOk(res, op);
     return parseCreateCheckpointResult(parseNdjsonEvents(res.text, op), op);
@@ -439,8 +582,6 @@ class SpritesApi {
       "POST",
       `/v1/sprites/${encodeURIComponent(name)}/fork`,
       body,
-      undefined,
-      this.versionHeaders(),
     );
     assertHttpOk(res, op);
     return parseForkResult(parseNdjsonEvents(res.text, op), op);
@@ -452,9 +593,6 @@ class SpritesApi {
     const res = await this.requestJson(
       "GET",
       `/v1/sprites/${encodeURIComponent(name)}/checkpoints`,
-      undefined,
-      undefined,
-      this.versionHeaders(),
     );
     assertHttpOk(res, op);
     return parseCheckpointList(res.text, op);
@@ -466,9 +604,6 @@ class SpritesApi {
     const res = await this.requestJson(
       "DELETE",
       `/v1/sprites/${encodeURIComponent(name)}/checkpoints/${encodeURIComponent(checkpointId)}`,
-      undefined,
-      undefined,
-      this.versionHeaders(),
     );
     assertHttpOk(res, op);
   }
@@ -515,7 +650,7 @@ class SpritesApi {
     try {
       const res = await fetch(url, {
         method: "POST",
-        headers: { Authorization: `Bearer ${this.token}` },
+        headers: { Authorization: `Bearer ${this.token}`, "Sprites-Api-Version": SPRITES_API_VERSION },
         body: "",
         signal: ctrl.signal,
       });
@@ -781,17 +916,55 @@ export class SpritesProvider implements ComputeProvider {
     return { checkpoint_id };
   }
 
+  /**
+   * ENC-1123: refuse a checkpoint restore whose source sprite sits on
+   * Sprites 1, before any fork attempt. Forking exists only on Sprites
+   * 2, and on a Sprites 1 organization the fork route answers a 404
+   * (the live ENC-1118 failure), which reads as a transient provider
+   * error. Reading the source generation back first turns that into a
+   * refusal that names the actual problem and its one-time fix. Any
+   * 404 on the read itself carries the same meaning here: the
+   * Sprites 2 API holds no such source, which is how a Sprites 1
+   * checkpoint source presents, and the re-publish step in the fix
+   * covers a reaped source the same way.
+   */
+  private async assertCheckpointSourceGen2(source_ref: string): Promise<void> {
+    if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
+    let info: SpriteInfo;
+    try {
+      info = await this.api.getSprite(source_ref);
+    } catch (err) {
+      if (err instanceof SpritesHttpError && err.status === 404) {
+        throw generationError(
+          `the Sprites 2 API cannot read checkpoint source ${source_ref} (HTTP 404), which is how a Sprites 1 checkpoint source presents. ${REPUBLISH_SUFFIX}`,
+        );
+      }
+      throw err;
+    }
+    generationGate(
+      info,
+      `checkpoint source ${source_ref}`,
+      `, and forking exists only on Sprites 2. ${REPUBLISH_SUFFIX}`,
+    );
+  }
+
   async createSessionFromCheckpoint(
     spec: SessionSpec,
     source: CheckpointSource,
   ): Promise<ProviderSession> {
     if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
+    await this.assertCheckpointSourceGen2(source.source_ref);
     const name = spriteNameFor(spec);
     try {
       const forkedName = await this.api.forkSprite(source.source_ref, {
         id: source.checkpoint_id,
         new_sprite_name: name,
       });
+      // The fork creates a new sprite; read its generation back too,
+      // so a session never starts on a sprite the gate has not seen
+      // (ENC-1123 review). A refusal lands in the cleanup below.
+      const forked = await this.api.getSprite(forkedName);
+      generationGate(forked, `forked sprite ${forkedName}`);
       return await this.openProvisionedSession(forkedName);
     } catch (err) {
       // Best-effort cleanup of any partial fork under the intended

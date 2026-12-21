@@ -133,6 +133,7 @@ import {
 import type { BootstrapFile, CheckpointSource, ComputeProvider, ProviderSession, ProviderVmRef, SessionSpec } from "./providers/index.js";
 import { LocalProvider } from "./providers/local.js";
 import { parseSessionSpriteName, SpritesProvider, type SpritesOptions } from "./providers/sprites.js";
+import { isProviderFatalError } from "./providers/index.js";
 import { FlyMachinesProvider, type FlyMachinesOptions } from "./providers/fly-machines.js";
 import {
   SpriteReconciler,
@@ -1531,6 +1532,11 @@ export class Daemon {
    * provider capability, forks, and captures the fork window. Any
    * failure is logged and reported as fallback (the provider cleans
    * up its own partial fork); the caller then takes the replay path.
+   * One failure class never falls back (ENC-1123): a provider-fatal
+   * error (ProviderFatalError at the provider interface; the Sprites
+   * generation error is its current member) is a misconfiguration
+   * with a one-time fix, so it fails the create closed and loud
+   * instead of degrading to replay.
    */
   private async tryRestoreCheckpoint(args: {
     provider: ComputeProvider;
@@ -1549,6 +1555,10 @@ export class Daemon {
       return { fallback: false, session, window: { startMs, endMs: Date.now() } };
     } catch (err) {
       const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 500);
+      if (isProviderFatalError(err)) {
+        this.telemetry.log("ERROR", `checkpoint restore refused environment=${environment} checkpoint=${restoreSource.checkpoint_id} error=${detail}`, {environment, checkpoint_ref: restoreSource.checkpoint_id});
+        throw err;
+      }
       this.telemetry.log("WARN", `checkpoint restore fork failed environment=${environment} checkpoint=${restoreSource.checkpoint_id} error=${detail}`, {environment, checkpoint_ref: restoreSource.checkpoint_id});
       // ENC-1118: the caller records the attempt on the session state,
       // so the fallback reason survives without telemetry.
