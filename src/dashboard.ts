@@ -66,7 +66,13 @@ import { handleMcpHttpRequest } from "./mcp-http.js";
 import type { Telemetry } from "./telemetry.js";
 import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
 import { verifyPassword } from "./password.js";
-import { VaultAuthError, VaultValidationError } from "./vault.js";
+import {
+  VAULT_CIPHERTEXT_TENANT_ONLY,
+  VAULT_UNLOCK_TENANT_ONLY,
+  VaultAuthError,
+  VaultValidationError,
+  assertTenantAccountForVault,
+} from "./vault.js";
 import {
   FirebaseAuthError,
   looksLikeJwt,
@@ -773,14 +779,23 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         // ---- tenant vault ciphertext + unlock (ENC-807 decision,
         // Dec 16 2026): the dashboard manages names and bindings only;
         // ciphertext moves as opaque bytes and the DEK stays in daemon
-        // memory. Tenant principals only. Nothing from these bodies is
-        // ever logged.
+        // memory. Tenant and dashboard operator principals; break-glass
+        // stays rejected (ENC-1127). Nothing from these bodies is ever logged.
+        const guardVaultTenantAccount = (message: string): boolean => {
+          try {
+            assertTenantAccountForVault(principal, message);
+            return true;
+          } catch (err) {
+            if (err instanceof VaultValidationError) {
+              sendJson(res, 400, { error: err.message });
+              return false;
+            }
+            throw err;
+          }
+        };
         const vaultCiphertext = path.match(/^\/api\/vault\/secrets\/([^/]+)\/ciphertext$/);
         if (req.method === "POST" && vaultCiphertext) {
-          if (!isTenantPrincipal(principal)) {
-            sendJson(res, 400, { error: "vault ciphertext upload is tenant-only" });
-            return;
-          }
+          if (!guardVaultTenantAccount(VAULT_CIPHERTEXT_TENANT_ONLY)) return;
           const name = decodeURIComponent(vaultCiphertext[1]);
           const body = await readRequestBody(req, res, "vault ciphertext body too large", 32_768);
           if (body === null) return;
@@ -817,10 +832,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           return;
         }
         if (req.method === "POST" && path === "/api/vault/unlock") {
-          if (!isTenantPrincipal(principal)) {
-            sendJson(res, 400, { error: "vault unlock is tenant-only" });
-            return;
-          }
+          if (!guardVaultTenantAccount(VAULT_UNLOCK_TENANT_ONLY)) return;
           const body = await readRequestBody(req, res, "vault unlock body too large");
           if (body === null) return;
           const parsed = parseJsonObject(body, res, "body must be JSON: {\"dek_b64\": \"...\"}");

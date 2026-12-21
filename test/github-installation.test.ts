@@ -16,7 +16,7 @@ import { dashboardOperatorPrincipal, ownerBreakglassPrincipal, tenantPrincipal, 
 import { GITHUB_APP_KEY_SECRET, VaultValidationError, verifyGitHubInstallation } from "../src/vault.js";
 import { EventStore } from "../src/store.js";
 import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
-import { TEST_OWNER_TENANT, makeToken } from "./helpers/firebase-auth.js";
+import { TEST_OWNER_TENANT, makeToken, makeTokenWithClaims } from "./helpers/firebase-auth.js";
 import { fakeGitHubApi, type RecordedGitHubCall } from "./helpers/github-fake.js";
 import {
   encryptTenantSecret,
@@ -620,3 +620,92 @@ void test("vault gate: tenant-kind operator principal needs registration for the
     await cleanup(t);
   }
 });
+
+void test("account HTTP: Firebase dashboard operator principal loads card, registers, unregisters; break-glass stays rejected (ENC-1127)", { timeout: 120_000 }, async () => {
+  const { privatePem } = makeKeypair();
+  const calls: RecordedGitHubCall[] = [];
+  const sm = new InMemorySecretManager();
+  const h = await makeTestHarness({
+    dataDirPrefix: "cac-enc1127-http-",
+    secretManager: sm,
+    vaultEnv: { [GITHUB_APP_KEY_SECRET]: privatePem },
+    github: {
+      appId: "123456",
+      installationId: "987",
+      apiUrl: "https://github.fake",
+      fetchFn: fakeGitHubApi(calls),
+    },
+  });
+  try {
+    const nullShape = { installationId: null, accountLogin: null, accountId: null, registeredAt: null, repositories: [], connected: false };
+    const adminUid = "admin-uid-1127";
+    const asAdmin = { authorization: `Bearer ${makeTokenWithClaims({ admin: true }, { sub: adminUid })}` };
+    const asOwnerAdmin = { authorization: `Bearer ${makeTokenWithClaims({ admin: true }, { sub: TEST_OWNER_TENANT })}` };
+
+    // Non-owner admin-claim operator loads card, registers, reads tracked repos, and unregisters.
+    let res = await fetch(h.base + "/api/account/github-installation", { headers: asAdmin });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), nullShape);
+
+    // Non-owner operator cannot take the daemon's config installation (987): uniform 400.
+    res = await fetch(h.base + "/api/account/github-installation", {
+      method: "POST",
+      headers: { ...asAdmin, "content-type": "application/json" },
+      body: JSON.stringify({ installationId: "987" }),
+    });
+    assert.equal(res.status, 400);
+    assert.deepEqual(await res.json(), { error: UNIFORM });
+
+    res = await fetch(h.base + "/api/account/github-installation", {
+      method: "POST",
+      headers: { ...asAdmin, "content-type": "application/json" },
+      body: JSON.stringify({ installationId: "555" }),
+    });
+    assert.equal(res.status, 201);
+    const registered = (await res.json()) as Record<string, unknown>;
+    assert.equal(registered.installationId, "555");
+    assert.equal(registered.connected, true);
+    assert.equal(h.daemon.store.getGitHubInstallation(adminUid)?.installationId, "555");
+
+    // Tracked repositories surface on the summary for the operator account.
+    h.daemon.store.addGitHubInstallationRepositories(adminUid, ["shippopotamuslabs/enclave"]);
+    res = await fetch(h.base + "/api/account/github-installation", { headers: asAdmin });
+    assert.equal(res.status, 200);
+    assert.deepEqual(((await res.json()) as { repositories: string[] }).repositories, ["shippopotamuslabs/enclave"]);
+
+    res = await fetch(h.base + "/api/account/github-installation/unregister", { method: "POST", headers: asAdmin });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+    assert.equal(h.daemon.store.getGitHubInstallation(adminUid), null);
+
+    // Owner-tenant admin-claim operator may register its own config installation (987).
+    res = await fetch(h.base + "/api/account/github-installation", {
+      method: "POST",
+      headers: { ...asOwnerAdmin, "content-type": "application/json" },
+      body: JSON.stringify({ installationId: "987" }),
+    });
+    assert.equal(res.status, 201);
+    assert.equal(((await res.json()) as { installationId: string }).installationId, "987");
+    res = await fetch(h.base + "/api/account/github-installation/unregister", { method: "POST", headers: asOwnerAdmin });
+    assert.equal(res.status, 200);
+    await res.text();
+
+    // Break-glass stays rejected on every route with the plain tenant-only error.
+    for (const [method, path, body] of [
+      ["GET", "/api/account/github-installation", undefined],
+      ["POST", "/api/account/github-installation", JSON.stringify({ installationId: "666" })],
+      ["POST", "/api/account/github-installation/unregister", undefined],
+    ] as const) {
+      res = await fetch(h.base + path, {
+        method,
+        headers: body ? { ...h.asOwner, "content-type": "application/json" } : h.asOwner,
+        body,
+      });
+      assert.equal(res.status, 400, `${method} ${path} as break-glass`);
+      assert.deepEqual(await res.json(), { error: TENANT_ONLY });
+    }
+  } finally {
+    await cleanupTestHarness(h);
+  }
+});
+

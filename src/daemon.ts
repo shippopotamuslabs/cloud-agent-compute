@@ -38,8 +38,11 @@ import {
   GITHUB_APP_KEY_SECRET,
   GitHubAppMinter,
   VAULT_BOOTSTRAP_TTL_MS,
+  VAULT_CIPHERTEXT_TENANT_ONLY,
+  VAULT_UNLOCK_TENANT_ONLY,
   VaultAuthError,
   VaultValidationError,
+  assertTenantAccountForVault,
   decryptTenantSecret,
   hashVaultToken,
   isRepositorySlug,
@@ -123,7 +126,14 @@ import {
   type RateCard,
 } from "./metering.js";
 import { SpendLedger, UsageLedgerError, UsageLedgerGate } from "./usage-ledger.js";
-import { isDashboardOperator, isOwnerBreakglass, isTenantPrincipal, tenantPrincipal, type Principal } from "./principal.js";
+import {
+  isDashboardOperator,
+  isOwnerBreakglass,
+  isTenantAccount,
+  isTenantPrincipal,
+  tenantPrincipal,
+  type Principal,
+} from "./principal.js";
 import {
   CURATED_ENVIRONMENTS,
   isCuratedEnvironmentSlug,
@@ -1483,16 +1493,16 @@ export class Daemon {
 
   /**
    * Whether this principal may see the curated fallback for this name
-   * (ENC-806): a tenant principal other than the operating tenant,
-   * for an allowlisted slug. Operator principals and the operating
-   * tenant itself are never eligible — they own the curated
-   * environments. Shared by curatedEnvironmentFor (read/run visibility)
-   * and startSetupSession's reservation (eligible tenants are exactly
-   * those who may not create the slug).
+   * (ENC-806, ENC-1127): a tenant or dashboard operator principal other
+   * than the operating tenant, for an allowlisted slug. Break-glass
+   * principals and the operating tenant itself are never eligible —
+   * they own the curated environments. Shared by curatedEnvironmentFor
+   * (read/run visibility) and startSetupSession's reservation (eligible
+   * tenants are exactly those who may not create the slug).
    */
   private maySeeCuratedEnvironment(name: string, principal: Principal): boolean {
     return (
-      isTenantPrincipal(principal) &&
+      isTenantAccount(principal) &&
       principal.tenantId !== this.tenantId &&
       isCuratedEnvironmentSlug(name)
     );
@@ -3129,7 +3139,7 @@ export class Daemon {
       s.vault_secret_names = names;
       return s;
     });
-    if (!isTenantPrincipal(principal)) return own;
+    if (!isTenantAccount(principal)) return own;
     // Curated views follow own states, deduped by name: a slug the
     // tenant has under their own tenant stays their own entry only.
     const seen = new Set(own.map((s) => s.name));
@@ -3153,6 +3163,16 @@ export class Daemon {
   }
 
   /**
+   * Whether vault catalog/binding reads the daemon's env-sourced
+   * values instead of tenant Secret Manager. Break-glass principals and
+   * principals acting on the operator tenant match; every other tenant
+   * (including non-owner dashboard operators) uses Secret Manager.
+   */
+  private isEnvSourcedVaultPrincipal(principal: Principal): boolean {
+    return isOwnerBreakglass(principal) || principal.tenantId === this.tenantId;
+  }
+
+  /**
    * Env-sourced catalog for the operator tenant. Tenant-kind
    * principals on that tenant see the app-key name only once an
    * installation is registered (F2); break-glass and dashboard
@@ -3168,15 +3188,12 @@ export class Daemon {
 
   /**
    * Vault-name catalog for one principal (ENC-807). Break-glass
-   * principals (and a tenant principal acting on the operator tenant)
-   * read the env-sourced catalog. Other tenants read their Secret
-   * Manager names through a 60s per-tenant cache; unconfigured reads
-   * empty. The Firebase dashboard operator kind reads its own tenant
-   * catalog here, like a tenant: env-sourced names stay break-glass
-   * only.
+   * principals (and principals acting on the operator tenant) read the
+   * env-sourced catalog. Other tenants read their Secret Manager names
+   * through a 60s per-tenant cache; unconfigured reads empty.
    */
   async listVaultSecretNamesFor(principal: Principal): Promise<string[]> {
-    if (isOwnerBreakglass(principal) || principal.tenantId === this.tenantId) {
+    if (this.isEnvSourcedVaultPrincipal(principal)) {
       return this.operatorEnvCatalogFor(principal);
     }
     const smNames = this.secretManager ? await this.refreshVaultCatalog(principal.tenantId) : [];
@@ -3185,7 +3202,7 @@ export class Daemon {
 
   /** Synchronous catalog read for env payloads: serve the cache, refresh in the background. */
   private vaultSecretNamesFor(principal: Principal): string[] {
-    if (isOwnerBreakglass(principal) || principal.tenantId === this.tenantId) {
+    if (this.isEnvSourcedVaultPrincipal(principal)) {
       return this.operatorEnvCatalogFor(principal);
     }
     let smNames: string[] = [];
@@ -3239,22 +3256,21 @@ export class Daemon {
   }
 
   /**
-   * Store one unlocked tenant DEK in memory (ENC-807). Tenant
-   * principals only; the buffer is copied and never retained by
-   * reference, and any replaced or expired entry is zeroized.
+   * Store one unlocked tenant DEK in memory (ENC-807). Tenant and
+   * dashboard operator principals (ENC-1127); break-glass stays
+   * rejected. The buffer is copied and never retained by reference, and
+   * any replaced or expired entry is zeroized.
    */
   putVaultDek(principal: Principal, dek: Buffer): { expiresAt: number } {
-    if (!isTenantPrincipal(principal)) {
-      throw new VaultValidationError("vault unlock is tenant-only");
-    }
+    const tenantId = assertTenantAccountForVault(principal, VAULT_UNLOCK_TENANT_ONLY);
     if (!Buffer.isBuffer(dek) || dek.length !== 32) {
       throw new VaultValidationError("vault key must be 32 bytes");
     }
     this.evictExpiredVaultDeks();
-    const previous = this.vaultDeks.get(principal.tenantId);
+    const previous = this.vaultDeks.get(tenantId);
     if (previous) previous.dek.fill(0);
     const expiresAt = Date.now() + this.vaultDekTtlMs;
-    this.vaultDeks.set(principal.tenantId, { dek: Buffer.from(dek), expiresAt });
+    this.vaultDeks.set(tenantId, { dek: Buffer.from(dek), expiresAt });
     return { expiresAt };
   }
 
@@ -3281,10 +3297,11 @@ export class Daemon {
 
   /**
    * Upload one tenant ciphertext to Secret Manager (ENC-807). Tenant
-   * principals only: operator values stay env-sourced. The alias is
-   * recorded in the secret labels and defaults to the vault name
-   * itself, so it must match the alias the encrypting client used.
-   * No event carries ciphertext, key, or plaintext material.
+   * and dashboard operator principals (ENC-1127): break-glass values
+   * stay env-sourced. The alias is recorded in the secret labels and
+   * defaults to the vault name itself, so it must match the alias the
+   * encrypting client used. No event carries ciphertext, key, or
+   * plaintext material.
    */
   async putTenantSecretCiphertext(
     principal: Principal,
@@ -3292,9 +3309,7 @@ export class Daemon {
     alias: string | undefined,
     bytes: Buffer,
   ): Promise<void> {
-    if (!isTenantPrincipal(principal)) {
-      throw new VaultValidationError("vault ciphertext upload is tenant-only");
-    }
+    const tenantId = assertTenantAccountForVault(principal, VAULT_CIPHERTEXT_TENANT_ONLY);
     if (!isVaultSecretName(name)) {
       throw new VaultValidationError(
         `invalid vault secret name: ${String(name)} (vault names carry the CAC_VAULT_ prefix, uppercase letters, digits, underscores)`,
@@ -3320,8 +3335,46 @@ export class Daemon {
     if (!this.secretManager) {
       throw new VaultValidationError("secret store is not configured");
     }
-    await this.secretManager.putCiphertext(principal.tenantId, name, effectiveAlias, bytes);
-    this.vaultCatalogCache.delete(principal.tenantId);
+    await this.secretManager.putCiphertext(tenantId, name, effectiveAlias, bytes);
+    this.vaultCatalogCache.delete(tenantId);
+  }
+
+  /**
+   * Binding availability check (kind x tenant truth table):
+   * - tenant (any tenant) + app key: requires registered installation (ENC-808, ENC-1087 F2)
+   * - operator (non-owner) + app key: requires registered installation
+   * - operator (owner) or break-glass + app key: env-sourced presence check (F2 kept)
+   * - env-sourced (break-glass or owner tenant) + other name: vaultEnv presence check
+   * - non-owner tenant/operator + other name: Secret Manager exists check
+   */
+  private async assertVaultBindingAvailable(principal: Principal, secretName: string): Promise<void> {
+    const tenantId = principal.tenantId;
+    const envSourced = this.isEnvSourcedVaultPrincipal(principal);
+    if (secretName === GITHUB_APP_KEY_SECRET && (isTenantPrincipal(principal) || !envSourced)) {
+      if (!this.store.getGitHubInstallation(tenantId)) {
+        throw new VaultValidationError("no github app installation is registered for this tenant");
+      }
+      return;
+    }
+    if (envSourced) {
+      const value = this.vaultEnv[secretName];
+      if (typeof value !== "string" || value === "") {
+        throw new VaultValidationError(`secret ${secretName} is not set on the daemon; set it first, then bind it`);
+      }
+      return;
+    }
+    if (!this.secretManager) {
+      throw new VaultValidationError("secret store is not configured");
+    }
+    let exists: boolean;
+    try {
+      exists = await this.secretManager.exists(tenantId, secretName);
+    } catch {
+      throw new VaultValidationError("secret store unavailable");
+    }
+    if (!exists) {
+      throw new VaultValidationError(`secret ${secretName} is not set for this tenant; upload it first, then bind it`);
+    }
   }
 
   /**
@@ -3348,48 +3401,7 @@ export class Daemon {
       );
     }
     if (bound) {
-      // Break-glass principals, and a tenant principal on the operator
-      // tenant, keep env-sourced semantics verbatim (ENC-807). Other
-      // tenants bind only names present in their own Secret Manager
-      // catalog, so a binding can never reference operator values or
-      // another tenant's ciphertext.
-      const envSourced = isOwnerBreakglass(principal) || tenantId === this.tenantId;
-      if (isTenantPrincipal(principal) && secretName === GITHUB_APP_KEY_SECRET) {
-        // F2: tenant-kind principals need a registration for the app-key
-        // name on every tenant, operator included; break-glass and
-        // dashboard-operator kinds keep env-sourced semantics below.
-        if (!this.store.getGitHubInstallation(tenantId)) {
-          throw new VaultValidationError("no github app installation is registered for this tenant");
-        }
-      } else if (envSourced) {
-        const value = this.vaultEnv[secretName];
-        if (typeof value !== "string" || value === "") {
-          throw new VaultValidationError(`secret ${secretName} is not set on the daemon; set it first, then bind it`);
-        }
-      } else if (secretName === GITHUB_APP_KEY_SECRET) {
-        // ENC-808 special case: for a non-operator tenant the GitHub
-        // app key name binds iff an installation is registered for
-        // that tenant. No Secret Manager entry and no DEK are
-        // involved; minting reads the operator-held app key from
-        // vaultEnv and the tenant's own installation id from the
-        // store at pull time.
-        if (!this.store.getGitHubInstallation(tenantId)) {
-          throw new VaultValidationError("no github app installation is registered for this tenant");
-        }
-      } else {
-        if (!this.secretManager) {
-          throw new VaultValidationError("secret store is not configured");
-        }
-        let exists: boolean;
-        try {
-          exists = await this.secretManager.exists(tenantId, secretName);
-        } catch {
-          throw new VaultValidationError("secret store unavailable");
-        }
-        if (!exists) {
-          throw new VaultValidationError(`secret ${secretName} is not set for this tenant; upload it first, then bind it`);
-        }
-      }
+      await this.assertVaultBindingAvailable(principal, secretName);
     }
     const already = envState.vault_secrets.includes(secretName);
     if (already === bound) {
@@ -3894,8 +3906,8 @@ export class Daemon {
 
   /**
    * Register the GitHub App installation the caller's tenant will
-   * mint under. Tenant principals only; the operator tenant's own
-   * tenant principal registers like any other tenant (ENC-1087).
+   * mint under. Tenant and dashboard operator principals (ENC-1087,
+   * ENC-1127); break-glass principals stay rejected.
    * The app key stays in vaultEnv and is never logged.
    */
   async registerGitHubInstallation(principal: Principal, installationId: unknown): Promise<GitHubInstallationSummary> {
@@ -3921,7 +3933,7 @@ export class Daemon {
     };
   }
 
-  /** Fresh GitHub authorize URL for a tenant principal (ENC-1023 connect entry). */
+  /** Fresh GitHub authorize URL for a tenant or dashboard operator principal (ENC-1023, ENC-1127). */
   createGitHubConnectUrl(principal: Principal): string {
     return createGitHubConnectUrl(this.store, this.githubOAuthOpts(), principal);
   }
