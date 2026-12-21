@@ -553,7 +553,7 @@ export const DASHBOARD_CSS = `
   .sidebar-settings-item .sidebar-icon { display: block; width: 16px; height: 16px; }
   .sidebar-settings-divider { border-top: 1px solid var(--border-default); margin: 6px 2px; }
   .sidebar-settings-signout-form { margin: 0; }
-  .sidebar[data-collapsed="true"] .sidebar-head { justify-content: center; padding-left: 0; padding-right: 0; }
+  .sidebar[data-collapsed="true"] .sidebar-head { flex-direction: column; align-items: center; gap: 10px; justify-content: center; padding-left: 0; padding-right: 0; }
   .sidebar[data-collapsed="true"] .sidebar-label-text { display: none; }
   .sidebar[data-collapsed="true"] .sidebar-brand { display: flex; justify-content: center; }
   .sidebar[data-collapsed="true"] .sidebar-brand .brand { display: none; }
@@ -562,7 +562,7 @@ export const DASHBOARD_CSS = `
   .sidebar[data-collapsed="true"] .sidebar-settings-btn .nav-badge { display: none; }
   .sidebar[data-collapsed="true"] { overflow: visible; }
   .sidebar[data-collapsed="true"] .sidebar-settings-menu { left: calc(100% + 8px); right: auto; bottom: 0; }
-  .sidebar[data-collapsed="true"] .sidebar .live, .sidebar[data-collapsed="true"] .live { justify-content: center; }
+  .sidebar[data-collapsed="true"] .sidebar .live, .sidebar[data-collapsed="true"] .live { justify-content: center; gap: 0; padding: 4px 6px; }
   .sidebar-icon { width: 20px; height: 20px; flex-shrink: 0; display: none; }
   .sidebar-group .sidebar-icon { display: block; }
   .sidebar[data-collapsed="true"] .sidebar-icon { display: block; }
@@ -577,16 +577,7 @@ export const DASHBOARD_CSS = `
   .sidebar-section-caption .sidebar-icon { display: block; width: 20px; height: 20px; }
   .sidebar-section-caption-chevron { display: inline-block; margin-left: auto; font-size: 14px; line-height: 1; flex-shrink: 0; transition: transform 120ms ease; }
   .sidebar-section-caption-chevron.is-open { transform: rotate(90deg); }
-  .sidebar-section-caption, .sidebar-all-sessions { flex-shrink: 0; }
-  .sidebar-all-sessions {
-    display: flex; align-items: center; gap: 8px; padding: 6px 12px;
-    border-radius: 6px; font-size: 12.5px; font-weight: 600; line-height: 1.25;
-    color: var(--text-tertiary); text-decoration: none;
-    transition: background-color 120ms ease, color 120ms ease;
-  }
-  .sidebar-all-sessions:hover { background: var(--surface-2); color: var(--text-primary); text-decoration: none; }
-  .sidebar-all-sessions.active { background: var(--accent-muted-bg); color: var(--nav-active-text); }
-  .sidebar-all-sessions .sidebar-icon { display: block; width: 16px; height: 16px; }
+  .sidebar-section-caption { flex-shrink: 0; }
   .sidebar[data-collapsed="true"] .sidebar-section-caption { display: none; }
   .sidebar-group-item-sessions.is-section-collapsed { flex: 0 0 auto; }
   .sidebar[data-collapsed="true"] #live-text { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
@@ -2455,7 +2446,7 @@ export const DASHBOARD_CSS = `
     .sidebar .sidebar-section-caption { display: none; }
     .sidebar .sidebar-settings-menu { left: calc(100% + 8px); right: auto; bottom: 0; }
     .sidebar #live-text { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-    .sidebar .live { justify-content: center; }
+    .sidebar .live { justify-content: center; gap: 0; padding: 4px 6px; }
     .sidebar .sidebar-tree { display: none; }
     .sidebar-resize-handle { display: none; }
   }

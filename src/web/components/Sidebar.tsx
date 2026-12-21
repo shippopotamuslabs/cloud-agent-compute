@@ -380,20 +380,6 @@ export function Sidebar({
         </button>
       </div>
       <nav id="sidebar-nav" className="sidebar-nav" aria-label="Primary">
-        <a
-          id="nav-envs"
-          href="/environments"
-          className={`sidebar-group${isEnvs ? " active" : ""}`}
-          aria-label="Environments"
-          title="Environments"
-          aria-current={isEnvs ? "page" : undefined}
-        >
-          <CubeIcon />
-          <span className="sidebar-label-text">Environments</span>
-          <span id="nav-badge-envs" className="nav-badge" hidden={badges.envsPending <= 0}>
-            {badges.envsPending > 0 ? String(badges.envsPending) : ""}
-          </span>
-        </a>
         <button
           type="button"
           id="qj-open"
@@ -408,18 +394,52 @@ export function Sidebar({
             Ctrl+K
           </span>
         </button>
+        <a
+          id="nav-envs"
+          href="/environments"
+          className={`sidebar-group${isEnvs ? " active" : ""}`}
+          aria-label="Environments"
+          title="Environments"
+          aria-current={isEnvs ? "page" : undefined}
+        >
+          <CubeIcon />
+          <span className="sidebar-label-text">Environments</span>
+          <span id="nav-badge-envs" className="nav-badge" hidden={badges.envsPending <= 0}>
+            {badges.envsPending > 0 ? String(badges.envsPending) : ""}
+          </span>
+        </a>
         {collapsed ? (
-          <a
-            id="nav-sessions"
-            href="/"
-            className={`sidebar-group${isSessions ? " active" : ""}`}
-            aria-label="Dashboard"
-            title="Dashboard"
-            aria-current={isSessions ? "page" : undefined}
-          >
-            <ListIcon />
-            <span className="sidebar-label-text">Dashboard</span>
-          </a>
+          <>
+            <button
+              type="button"
+              id="sidebar-sessions-expand"
+              className="sidebar-group sidebar-action-row"
+              title="Sessions"
+              aria-label="Sessions"
+              onClick={onToggleCollapsed}
+            >
+              <SendIcon />
+              <span className="sidebar-label-text">Sessions</span>
+            </button>
+            <a
+              id="nav-sessions"
+              href="/"
+              className={`sidebar-group${isSessions ? " active" : ""}`}
+              aria-label="Dashboard"
+              title="Dashboard"
+              aria-current={isSessions ? "page" : undefined}
+            >
+              <ListIcon />
+              <span className="sidebar-label-text">Dashboard</span>
+              <span
+                id="nav-badge-sessions"
+                className="nav-badge"
+                hidden={badges.sessionsWaiting <= 0}
+              >
+                {badges.sessionsWaiting > 0 ? String(badges.sessionsWaiting) : ""}
+              </span>
+            </a>
+          </>
         ) : (
           <div
             className={`sidebar-group-item-sessions${sessionsExpanded ? "" : " is-section-collapsed"}`}
@@ -441,28 +461,26 @@ export function Sidebar({
                 ›
               </span>
             </button>
+            <a
+              id="nav-sessions"
+              href="/"
+              className={`sidebar-group${isSessions ? " active" : ""}`}
+              aria-current={isSessions ? "page" : undefined}
+              aria-label="Dashboard"
+              title="Dashboard"
+            >
+              <ListIcon />
+              <span className="sidebar-label-text">Dashboard</span>
+              <span
+                id="nav-badge-sessions"
+                className="nav-badge"
+                hidden={badges.sessionsWaiting <= 0}
+              >
+                {badges.sessionsWaiting > 0 ? String(badges.sessionsWaiting) : ""}
+              </span>
+            </a>
             {sessionsExpanded && (
-              <>
-                <a
-                  id="nav-sessions"
-                  href="/"
-                  className={`sidebar-all-sessions${route.page === "sessions" ? " active" : ""}`}
-                  aria-current={route.page === "sessions" ? "page" : undefined}
-                  aria-label="Sessions"
-                  title="Sessions"
-                >
-                  <ListIcon />
-                  <span className="sidebar-label-text">Dashboard</span>
-                  <span
-                    id="nav-badge-sessions"
-                    className="nav-badge"
-                    hidden={badges.sessionsWaiting <= 0}
-                  >
-                    {badges.sessionsWaiting > 0 ? String(badges.sessionsWaiting) : ""}
-                  </span>
-                </a>
-                <SessionTree route={route} refreshTick={refreshTick} zombieStaleMs={zombieStaleMs} />
-              </>
+              <SessionTree route={route} refreshTick={refreshTick} zombieStaleMs={zombieStaleMs} />
             )}
           </div>
         )}
@@ -578,6 +596,8 @@ export function Sidebar({
           type="button"
           id="nav-settings"
           className={`sidebar-group sidebar-action-row sidebar-settings-btn${settingsActive ? " active" : ""}`}
+          aria-label="Settings"
+          title="Settings"
           aria-haspopup="menu"
           aria-expanded={settingsOpen}
           onClick={() => setSettingsOpen((prev) => !prev)}
