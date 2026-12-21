@@ -34,6 +34,7 @@ import { parseUnifiedDiff, type ParsedDiffFile } from "../../dashboard-diff.js";
 import { api } from "../api.js";
 import { CopyButton } from "../components/CopyButton.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
+import { FilterMenuItem, ToolbarFilter, useToolbarMenus } from "../components/controls.js";
 import { StatusBadge } from "../components/StatusBadge.js";
 import { NoteComposer } from "../components/NoteComposer.js";
 import { EventRow, ProcessRow, ToolCallRow } from "../components/SessionDetailRows.js";
@@ -228,14 +229,6 @@ function SortIcon() {
   );
 }
 
-function FunnelIcon() {
-  return (
-    <WbToolbarIcon>
-      <path d="M4 5h16l-6 7v5l-4 2v-7L4 5z" />
-    </WbToolbarIcon>
-  );
-}
-
 function FailedIcon() {
   return (
     <WbToolbarIcon>
@@ -417,8 +410,8 @@ export function SessionDetailPage({
       newestFirst: false,
     };
   });
-  const [evTypesOpen, setEvTypesOpen] = useState(false);
-  const evTypesWrapRef = useRef<HTMLSpanElement | null>(null);
+  const evMenus = useToolbarMenus<"types">();
+  const closeEvMenus = evMenus.close;
   const [msgFilter, setMsgFilter] = useState<{ query: string; newestFirst: boolean }>(() => {
     const parsed = parseSessionViewFromSearch(urlSearch);
     return { query: parsed.tab === "messages" ? parsed.q ?? "" : "", newestFirst: false };
@@ -512,7 +505,7 @@ export function SessionDetailPage({
           }
         : { query: "", selectedTypes: null, newestFirst: false },
     );
-    setEvTypesOpen(false);
+    closeEvMenus();
     setMsgFilter({
       query: parsed.tab === "messages" ? parsed.q ?? "" : "",
       newestFirst: false,
@@ -530,25 +523,7 @@ export function SessionDetailPage({
     setNotePopOpen(false);
     consumedFocusRef.current = "";
     setFocusState(parsed.focus ? { id: parsed.focus } : null);
-  }, [sessionId, draftNotesMap, toolFilterMap]);
-
-  useEffect(() => {
-    if (!evTypesOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setEvTypesOpen(false);
-    };
-    const onMouseDown = (e: MouseEvent) => {
-      const wrap = evTypesWrapRef.current;
-      if (wrap && !wrap.contains(e.target as Node)) setEvTypesOpen(false);
-      else if (!wrap) setEvTypesOpen(false);
-    };
-    document.addEventListener("keydown", onKeyDown);
-    document.addEventListener("mousedown", onMouseDown);
-    return () => {
-      document.removeEventListener("keydown", onKeyDown);
-      document.removeEventListener("mousedown", onMouseDown);
-    };
-  }, [evTypesOpen]);
+  }, [sessionId, draftNotesMap, toolFilterMap, closeEvMenus]);
 
   useEffect(() => {
     const seq = ++reqSeqRef.current;
@@ -1443,6 +1418,9 @@ export function SessionDetailPage({
     else if (kind === "failed") procCounts.failed += 1;
     else procCounts.exited += 1;
   }
+  const canStop = Boolean(st.live || !isFinishedStatus(st.status));
+  const canReap = Boolean(!st.live && zombie);
+  const showDestructive = canStop || canReap;
 
   return (
     <div
@@ -1503,11 +1481,11 @@ export function SessionDetailPage({
             )}
           </span>
           </span>
-          {((st.live || !isFinishedStatus(st.status)) || (!st.live && zombie)) && (
+          {showDestructive && (
             <>
               <span className="wb-action-divider" aria-hidden="true" />
               <span className="wb-action-group" role="group" aria-label="Destructive actions">
-                {(st.live || !isFinishedStatus(st.status)) && (
+                {canStop && (
                   <button
                     type="button"
                     className="btn-danger btn-sm"
@@ -1516,7 +1494,7 @@ export function SessionDetailPage({
                     Stop session
                   </button>
                 )}
-                {!st.live && zombie && (
+                {canReap && (
                   <button
                     type="button"
                     className="btn-danger btn-sm"
@@ -1528,31 +1506,17 @@ export function SessionDetailPage({
               </span>
             </>
           )}
-          {!st.archived && isFinishedStatus(st.status) && (
+          {isFinishedStatus(st.status) && (
             <span className="wb-action-group" role="group" aria-label="Session actions">
               <button
                 type="button"
                 className="btn-ghost btn-sm"
                 disabled={archBusy}
                 onClick={() => {
-                  void handleArchiveToggle(true);
+                  void handleArchiveToggle(!st.archived);
                 }}
               >
-                Archive session
-              </button>
-            </span>
-          )}
-          {st.archived && isFinishedStatus(st.status) && (
-            <span className="wb-action-group" role="group" aria-label="Session actions">
-              <button
-                type="button"
-                className="btn-ghost btn-sm"
-                disabled={archBusy}
-                onClick={() => {
-                  void handleArchiveToggle(false);
-                }}
-              >
-                Restore session
+                {st.archived ? "Restore session" : "Archive session"}
               </button>
             </span>
           )}
@@ -1822,47 +1786,31 @@ export function SessionDetailPage({
                       <SortIcon />
                       {evFilter.newestFirst ? "Newest first" : "Oldest first"}
                     </button>
-                    <span className="wb-ev-types-wrap" ref={evTypesWrapRef}>
-                      <button
-                        type="button"
-                        className="btn-ghost btn-sm"
-                        aria-haspopup="true"
-                        aria-expanded={evTypesOpen}
-                        aria-label="Filter by event type"
-                        onClick={() => setEvTypesOpen((open) => !open)}
+                    <ToolbarFilter
+                      label="Event types"
+                      active={evFilter.selectedTypes !== null}
+                      open={evMenus.isOpen("types")}
+                      onToggle={() => evMenus.toggle("types")}
+                    >
+                      <FilterMenuItem
+                        checked={evTypesAllSelected}
+                        indeterminate={evTypesPartial}
+                        ariaLabel="Select all event types"
+                        onChange={toggleAllEventTypes}
                       >
-                        <FunnelIcon />
-                        Event types
-                        {evFilter.selectedTypes !== null && (
-                          <span className="wb-tab-count">{evFilter.selectedTypes.length}</span>
-                        )}
-                      </button>
-                      {evTypesOpen && (
-                        <span className="wb-ev-types-pop fade-scroll" role="menu" aria-label="Filter by event type">
-                          <label className="wb-ev-types-item wb-ev-types-all">
-                            <input
-                              type="checkbox"
-                              aria-label="Select all event types"
-                              checked={evTypesAllSelected}
-                              ref={(el) => {
-                                if (el) el.indeterminate = evTypesPartial;
-                              }}
-                              onChange={toggleAllEventTypes}
-                            />
-                          </label>
-                          {eventTypeCounts.map(({ type, count }) => (
-                            <label key={type} className="wb-ev-types-item">
-                              <input
-                                type="checkbox"
-                                checked={effectiveEventTypes.includes(type)}
-                                onChange={() => toggleEventType(type)}
-                              />
-                              <span>{`${type} (${count})`}</span>
-                            </label>
-                          ))}
-                        </span>
-                      )}
-                    </span>
+                        {""}
+                      </FilterMenuItem>
+                      {eventTypeCounts.map(({ type, count }) => (
+                        <FilterMenuItem
+                          key={type}
+                          checked={effectiveEventTypes.includes(type)}
+                          count={count}
+                          onChange={() => toggleEventType(type)}
+                        >
+                          {type}
+                        </FilterMenuItem>
+                      ))}
+                    </ToolbarFilter>
                   </div>
                 </div>
               )}

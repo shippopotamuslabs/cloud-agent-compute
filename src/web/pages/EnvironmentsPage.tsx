@@ -14,7 +14,7 @@ import {
   EnvPublishStepper,
   EnvStatusBanners,
 } from "../components/EnvCardParts.js";
-import { ToolbarFilter } from "../components/controls.js";
+import { FilterMenuItem, ToolbarFilter, useToolbarMenus } from "../components/controls.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import { CuratedBadge, StatusBadge } from "../components/StatusBadge.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
@@ -78,25 +78,8 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
   const [newEnvRepo, setNewEnvRepo] = useState("");
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
-  const [openMenu, setOpenMenu] = useState<"status" | "provider" | null>(null);
+  const menus = useToolbarMenus<"status" | "provider">();
   const reqSeqRef = useRef(0);
-
-  useEffect(() => {
-    if (openMenu === null) return;
-    const onDocClick = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (!target?.closest("[data-filter-menu]")) setOpenMenu(null);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpenMenu(null);
-    };
-    document.addEventListener("click", onDocClick);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("click", onDocClick);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [openMenu]);
 
   useEffect(() => {
     document.title = "CAC: Environments";
@@ -130,17 +113,26 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
     [filtered],
   );
   const provOptions = useMemo(() => {
+    // Count over the same base set the status counts use: archived rows
+    // are excluded unless archivedMode is "only" (then archived only).
+    const base = (envs || []).filter((x) =>
+      filter.archivedMode === "only" ? x.archived : filter.archivedMode === "include" ? true : !x.archived,
+    );
     const countsByProvider = new Map<string, number>();
-    for (const x of envs || []) {
+    for (const x of base) {
       if (x.provider) countsByProvider.set(x.provider, (countsByProvider.get(x.provider) || 0) + 1);
     }
     return [
-      { value: "all", label: "All providers", count: (envs || []).length },
+      {
+        value: "all",
+        label: "All providers",
+        count: filter.archivedMode === "only" ? counts.archived : filter.archivedMode === "include" ? base.length : counts.total,
+      },
       ...[...countsByProvider.entries()]
         .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
         .map(([p, count]) => ({ value: p, label: p, count })),
     ];
-  }, [envs]);
+  }, [envs, filter.archivedMode, counts]);
 
   const statusOptions = useMemo(
     () =>
@@ -261,52 +253,52 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
           <ToolbarFilter
             label="Status"
             active={statusFilterActive}
-            open={openMenu === "status"}
-            onToggle={() => setOpenMenu(openMenu === "status" ? null : "status")}
+            open={menus.isOpen("status")}
+            onToggle={() => menus.toggle("status")}
           >
             {statusOptions.map((o) => {
               const checked =
                 o.id === "archived"
                   ? filter.archivedMode === "only"
                   : filter.archivedMode === "exclude" && filter.status === o.id;
-              if (o.count === 0 && !checked) return null;
               return (
-                <label key={o.id} className="filter-menu-item">
-                  <input
-                    type="radio"
-                    name="env-status-filter"
-                    checked={checked}
-                    onChange={() =>
-                      setFilter((prev) =>
-                        o.id === "archived"
-                          ? { ...prev, archivedMode: "only", status: "all" }
-                          : { ...prev, archivedMode: "exclude", status: o.id },
-                      )
-                    }
-                  />
-                  <span>{o.label}</span>
-                  <span className="filter-menu-count tabular-nums">{o.count}</span>
-                </label>
+                <FilterMenuItem
+                  key={o.id}
+                  type="radio"
+                  name="env-status-filter"
+                  checked={checked}
+                  count={o.count}
+                  hideWhenZero
+                  onChange={() =>
+                    setFilter((prev) =>
+                      o.id === "archived"
+                        ? { ...prev, archivedMode: "only", status: "all" }
+                        : { ...prev, archivedMode: "exclude", status: o.id },
+                    )
+                  }
+                >
+                  {o.label}
+                </FilterMenuItem>
               );
             })}
           </ToolbarFilter>
           <ToolbarFilter
             label="Provider"
             active={filter.provider !== "all"}
-            open={openMenu === "provider"}
-            onToggle={() => setOpenMenu(openMenu === "provider" ? null : "provider")}
+            open={menus.isOpen("provider")}
+            onToggle={() => menus.toggle("provider")}
           >
             {provOptions.map((o) => (
-              <label key={o.value} className="filter-menu-item">
-                <input
-                  type="radio"
-                  name="env-provider-filter"
-                  checked={filter.provider === o.value}
-                  onChange={() => setFilter((prev) => ({ ...prev, provider: o.value }))}
-                />
-                <span>{o.label}</span>
-                <span className="filter-menu-count tabular-nums">{o.count}</span>
-              </label>
+              <FilterMenuItem
+                key={o.value}
+                type="radio"
+                name="env-provider-filter"
+                checked={filter.provider === o.value}
+                count={o.count}
+                onChange={() => setFilter((prev) => ({ ...prev, provider: o.value }))}
+              >
+                {o.label}
+              </FilterMenuItem>
             ))}
           </ToolbarFilter>
           <button

@@ -4611,8 +4611,8 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
       "Events sort toggle carries an icon",
     );
 
-    const typesButton = () => view.getByRole("button", { name: "Filter by event type" });
-    const typeBadge = () => typesButton().querySelector(".wb-tab-count")?.textContent;
+    const typesButton = () => view.getByRole("button", { name: "Filter by event types" });
+    const typeDot = () => typesButton().querySelector(".toolbar-filter-dot");
     assert.equal(
       panel.querySelector(".wb-activity-toolbar .wb-type-pills"),
       null,
@@ -4621,9 +4621,9 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
     assert.ok((typesButton().textContent || "").includes("Event types"), "Event types button is present");
     assert.equal(typesButton().getAttribute("aria-haspopup"), "true", "Event types button declares a popup");
     assert.equal(typesButton().getAttribute("aria-expanded"), "false", "type popover starts closed");
-    assert.equal(typeBadge(), undefined, "no count badge in All mode");
+    assert.equal(typeDot(), null, "no active dot in All mode");
     assert.ok(typesButton().querySelector("svg"), "Event types button carries a filter icon");
-    assert.equal(panel.querySelector(".wb-ev-types-pop"), null, "no popover panel before opening");
+    assert.equal(panel.querySelector(".filter-menu-pop"), null, "no popover panel before opening");
     assert.deepEqual(
       rowTypes(),
       ["session.created", "tool_call.started", "session.created", "note.added"],
@@ -4644,8 +4644,9 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
     await dom.flush(10);
     assert.equal(typesButton().getAttribute("aria-expanded"), "true", "button reports the popover open");
     const popRows = () =>
-      Array.from(panel.querySelectorAll(".wb-ev-types-item:not(.wb-ev-types-all)")).map((el) => ({
-        label: el.textContent,
+      Array.from(panel.querySelectorAll(".filter-menu-item")).slice(1).map((el) => ({
+        label: el.querySelector("span")?.textContent,
+        count: el.querySelector(".filter-menu-count")?.textContent,
         checked: el.querySelector<HTMLInputElement>("input[type='checkbox']")?.checked,
       }));
     const headerCheckbox = () =>
@@ -4653,16 +4654,16 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
     assert.deepEqual(
       popRows(),
       [
-        { label: "session.created (2)", checked: true },
-        { label: "note.added (1)", checked: true },
-        { label: "tool_call.started (1)", checked: true },
+        { label: "session.created", count: "2", checked: true },
+        { label: "note.added", count: "1", checked: true },
+        { label: "tool_call.started", count: "1", checked: true },
       ],
       "popover rows carry counts ordered by count desc then name asc, all checked",
     );
-    const headerRow = panel.querySelector(".wb-ev-types-pop .wb-ev-types-all")!;
+    const headerRow = panel.querySelector(".filter-menu-pop .filter-menu-item")!;
     assert.ok(headerRow, "select-all header row renders at the top of the popover");
     assert.equal(
-      panel.querySelector(".wb-ev-types-pop")!.firstElementChild,
+      panel.querySelector(".filter-menu-pop")!.firstElementChild,
       headerRow,
       "header row is the first row in the popover",
     );
@@ -4670,22 +4671,22 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
     assert.equal(headerCheckbox().checked, true, "header starts checked in All mode");
     assert.equal(headerCheckbox().indeterminate, false, "header starts not indeterminate");
 
-    // Unchecking one type hides its rows, gains a badge, and keeps the popover open.
-    dom.fireEvent.click(view.getByRole("checkbox", { name: "session.created (2)" }));
+    // Unchecking one type hides its rows, gains the active dot, and keeps the popover open.
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /session\.created/ }));
     await dom.flush(10);
     assert.deepEqual(rowTypes(), ["tool_call.started", "note.added"], "unchecked type hides its rows");
-    assert.equal(typeBadge(), "2", "badge shows the remaining selected count");
-    assert.ok(panel.querySelector(".wb-ev-types-pop"), "toggling a checkbox does not close the popover");
+    assert.ok(typeDot(), "active dot shows for a partial selection");
+    assert.ok(panel.querySelector(".filter-menu-pop"), "toggling a checkbox does not close the popover");
     assert.equal(popRows()[0].checked, false, "unchecked type stays unchecked in the popover");
     assert.equal(headerCheckbox().indeterminate, true, "header is indeterminate after unchecking one type");
     assert.equal(headerCheckbox().checked, false, "header checked reflects the partial selection");
 
     // Checking it back restores every row. The selection is now an explicit
-    // full set (not the null All mode), so the badge shows the full count.
-    dom.fireEvent.click(view.getByRole("checkbox", { name: "session.created (2)" }));
+    // full set (not the null All mode), so the active dot shows.
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /session\.created/ }));
     await dom.flush(10);
     assert.equal(panel.querySelectorAll(".ev-row").length, 4, "re-checking restores all rows");
-    assert.equal(typeBadge(), "3", "badge shows the full count for an explicit full set");
+    assert.ok(typeDot(), "active dot shows for an explicit full set");
     assert.equal(headerCheckbox().checked, true, "header checked again at the full set");
     assert.equal(headerCheckbox().indeterminate, false, "header not indeterminate at the full set");
 
@@ -4699,7 +4700,7 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
     );
     assert.equal(headerCheckbox().checked, false, "header unchecked when none selected");
     assert.equal(headerCheckbox().indeterminate, false, "header not indeterminate when none selected");
-    assert.equal(typeBadge(), "0", "badge shows 0 for an explicit empty selection");
+    assert.ok(typeDot(), "active dot shows for an explicit empty selection");
     assert.deepEqual(
       popRows().map((r) => r.checked),
       [false, false, false],
@@ -4710,68 +4711,68 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
     dom.fireEvent.click(headerCheckbox());
     await dom.flush(10);
     assert.equal(panel.querySelectorAll(".ev-row").length, 4, "header click from none restores all rows");
-    assert.equal(typeBadge(), undefined, "badge cleared back in All mode");
+    assert.equal(typeDot(), null, "active dot cleared back in All mode");
     assert.equal(headerCheckbox().checked, true, "header checked after re-checking all");
 
     // Clicking the header while indeterminate selects all.
-    dom.fireEvent.click(view.getByRole("checkbox", { name: "session.created (2)" }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /session\.created/ }));
     await dom.flush(10);
     assert.equal(headerCheckbox().indeterminate, true, "header indeterminate before the select-all click");
     dom.fireEvent.click(headerCheckbox());
     await dom.flush(10);
     assert.equal(panel.querySelectorAll(".ev-row").length, 4, "header click while indeterminate selects all rows");
-    assert.equal(typeBadge(), undefined, "badge cleared after header select-all");
+    assert.equal(typeDot(), null, "active dot cleared after header select-all");
     assert.equal(headerCheckbox().checked, true, "header checked after select-all");
     assert.equal(headerCheckbox().indeterminate, false, "header not indeterminate after select-all");
 
     // From All mode, unchecking a second type excludes both.
-    dom.fireEvent.click(view.getByRole("checkbox", { name: "session.created (2)" }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /session\.created/ }));
     await dom.flush(10);
-    dom.fireEvent.click(view.getByRole("checkbox", { name: "tool_call.started (1)" }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /tool_call\.started/ }));
     await dom.flush(10);
     assert.deepEqual(rowTypes(), ["note.added"], "unchecking two types from All excludes both");
-    assert.equal(typeBadge(), "1", "badge shows the single remaining type");
-    dom.fireEvent.click(view.getByRole("checkbox", { name: "session.created (2)" }));
-    dom.fireEvent.click(view.getByRole("checkbox", { name: "tool_call.started (1)" }));
+    assert.ok(typeDot(), "active dot shows for the single remaining type");
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /session\.created/ }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /tool_call\.started/ }));
     await dom.flush(10);
     assert.equal(panel.querySelectorAll(".ev-row").length, 4, "re-checking both restores rows");
-    assert.equal(typeBadge(), "3", "badge shows the full count once the full set is an explicit selection");
+    assert.ok(typeDot(), "active dot shows once the full set is an explicit selection");
 
     // Unchecking every type individually also yields the none state.
-    dom.fireEvent.click(view.getByRole("checkbox", { name: "session.created (2)" }));
-    dom.fireEvent.click(view.getByRole("checkbox", { name: "note.added (1)" }));
-    dom.fireEvent.click(view.getByRole("checkbox", { name: "tool_call.started (1)" }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /session\.created/ }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /note\.added/ }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /tool_call\.started/ }));
     await dom.flush(10);
     assert.equal(panel.querySelectorAll(".ev-row").length, 0, "individual uncheck-to-none leaves no rows");
-    assert.equal(typeBadge(), "0", "badge shows 0 after individual uncheck-to-none");
+    assert.ok(typeDot(), "active dot shows after individual uncheck-to-none");
     assert.equal(headerCheckbox().checked, false, "header unchecked after individual uncheck-to-none");
     assert.equal(headerCheckbox().indeterminate, false, "header not indeterminate after individual uncheck-to-none");
     dom.fireEvent.click(headerCheckbox());
     await dom.flush(10);
     assert.equal(panel.querySelectorAll(".ev-row").length, 4, "header click restores rows from the none state");
-    assert.equal(typeBadge(), undefined, "badge cleared back in All mode after restore");
+    assert.equal(typeDot(), null, "active dot cleared back in All mode after restore");
 
     // Escape closes the popover.
     dom.fireEvent.keyDown(document, { key: "Escape" });
     await dom.flush(10);
-    assert.equal(panel.querySelector(".wb-ev-types-pop"), null, "Escape closes the type popover");
+    assert.equal(panel.querySelector(".filter-menu-pop"), null, "Escape closes the type popover");
     assert.equal(typesButton().getAttribute("aria-expanded"), "false", "button reports closed after Escape");
 
     // A second button click closes it.
     dom.fireEvent.click(typesButton());
     await dom.flush(10);
-    assert.ok(panel.querySelector(".wb-ev-types-pop"), "popover reopens");
+    assert.ok(panel.querySelector(".filter-menu-pop"), "popover reopens");
     dom.fireEvent.click(typesButton());
     await dom.flush(10);
-    assert.equal(panel.querySelector(".wb-ev-types-pop"), null, "second button click closes the popover");
+    assert.equal(panel.querySelector(".filter-menu-pop"), null, "second button click closes the popover");
 
     // Clicking outside closes it.
     dom.fireEvent.click(typesButton());
     await dom.flush(10);
-    assert.ok(panel.querySelector(".wb-ev-types-pop"), "popover reopened for outside-click check");
-    dom.fireEvent.mouseDown(document.body);
+    assert.ok(panel.querySelector(".filter-menu-pop"), "popover reopened for outside-click check");
+    dom.fireEvent.click(document.body);
     await dom.flush(10);
-    assert.equal(panel.querySelector(".wb-ev-types-pop"), null, "outside mousedown closes the popover");
+    assert.equal(panel.querySelector(".filter-menu-pop"), null, "outside click closes the popover");
     assert.equal(typesButton().getAttribute("aria-expanded"), "false", "button reports closed after outside click");
 
     // Sort toggle reverses row order.
@@ -5573,8 +5574,8 @@ test("session detail URL seeding (ENC-1015): tab params seed panels and filters"
   try {
     const panel = evRender.view.container.querySelector('[role="tabpanel"][aria-label="Events"]')!;
     assert.ok(panel, "events panel renders from seeded tab");
-    const badge = panel.querySelector(".wb-ev-types-wrap .wb-tab-count");
-    assert.equal(badge?.textContent, "2", "event type badge counts seeded types");
+    const dot = panel.querySelector("#wb-panel-events .toolbar-filter-btn .toolbar-filter-dot");
+    assert.ok(dot, "event type filter shows the active dot for seeded types");
     assert.equal(panel.querySelectorAll(".ev-row").length, 2, "events filtered to seeded types");
   } finally {
     await evRender.dom.cleanup();

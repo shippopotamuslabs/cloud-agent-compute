@@ -707,7 +707,6 @@ export const DASHBOARD_CSS = `
   .sessions-heading-summary { color: var(--text-tertiary); font-size: 13px; font-variant-numeric: tabular-nums; }
   .sessions-toolbar { min-height: 36px; margin-bottom: 14px; }
   .sessions-toolbar .search-input, .sessions-toolbar .filter-select { min-height: 36px; }
-  .sessions-filter-wrap { position: relative; display: inline-flex; }
   .toolbar-filter-btn {
     min-height: 36px; height: 36px; padding: 0 12px; gap: 6px;
     border-radius: 9999px; border: 1px solid var(--border-default);

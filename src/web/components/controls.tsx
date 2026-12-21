@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 
 /**
  * Shared toolbar controls (ENC-1135): one system across Sessions,
@@ -53,12 +53,12 @@ export interface ToolbarFilterProps {
 /** Funnel + label + chevron filter button with its menu popover. */
 export function ToolbarFilter({ label, active, open, onToggle, children }: ToolbarFilterProps) {
   return (
-    <span className="filter-menu-wrap sessions-filter-wrap" data-filter-menu>
+    <span className="filter-menu-wrap" data-filter-menu>
       <button
         type="button"
         className={`toolbar-filter-btn${active ? " is-active" : ""}${open ? " is-open" : ""}`}
         aria-label={`Filter by ${label.toLowerCase()}`}
-        aria-haspopup="menu"
+        aria-haspopup="true"
         aria-expanded={open}
         onClick={(e) => {
           e.stopPropagation();
@@ -71,7 +71,7 @@ export function ToolbarFilter({ label, active, open, onToggle, children }: Toolb
         {active && <span className="toolbar-filter-dot" aria-hidden="true" />}
       </button>
       {open && (
-        <span className="filter-menu-pop" role="menu" aria-label={`Filter by ${label.toLowerCase()}`}>
+        <span className="filter-menu-pop" role="group" aria-label={`Filter by ${label.toLowerCase()}`}>
           {children}
         </span>
       )}
@@ -84,26 +84,76 @@ export interface FilterMenuItemProps {
   count?: number;
   /** Hide zero-count options the user has not selected (ENC-1135). */
   hideWhenZero?: boolean;
+  type?: "checkbox" | "radio";
+  /** Radio group name, required for correct radio behavior. */
+  name?: string;
+  /** Render the input in the indeterminate state (select-all headers). */
+  indeterminate?: boolean;
+  ariaLabel?: string;
   onChange: () => void;
   children: ReactNode;
 }
 
-/** Checkbox row inside a filter menu, with the count as trailing meta. */
+/** Checkbox or radio row inside a filter menu, with the count as trailing meta. */
 export function FilterMenuItem({
   checked,
   count,
   hideWhenZero = false,
+  type = "checkbox",
+  name,
+  indeterminate = false,
+  ariaLabel,
   onChange,
   children,
 }: FilterMenuItemProps) {
   if (hideWhenZero && count === 0 && !checked) return null;
   return (
     <label className="filter-menu-item">
-      <input type="checkbox" checked={checked} onChange={onChange} />
+      <input
+        type={type}
+        name={name}
+        checked={checked}
+        aria-label={ariaLabel}
+        ref={(el) => {
+          if (el) el.indeterminate = indeterminate;
+        }}
+        onChange={onChange}
+      />
       <span>{children}</span>
       {typeof count === "number" && <span className="filter-menu-count tabular-nums">{count}</span>}
     </label>
   );
+}
+
+/**
+ * Owns which ToolbarFilter popover is open and dismisses it on an
+ * outside click or Escape (ENC-1135). Popovers anchor on
+ * [data-filter-menu], emitted by ToolbarFilter.
+ */
+export function useToolbarMenus<T extends string>() {
+  const [openId, setOpenId] = useState<T | null>(null);
+  useEffect(() => {
+    if (openId === null) return;
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest("[data-filter-menu]")) setOpenId(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenId(null);
+    };
+    document.addEventListener("click", onDocClick);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("click", onDocClick);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openId]);
+  const toggle = useCallback((id: T) => {
+    setOpenId((prev) => (prev === id ? null : id));
+  }, []);
+  const isOpen = useCallback((id: T) => openId === id, [openId]);
+  const close = useCallback(() => setOpenId(null), []);
+  return { openId, toggle, isOpen, close, setOpenId };
 }
 
 export interface SortTextButtonProps {

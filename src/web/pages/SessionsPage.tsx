@@ -21,6 +21,7 @@ import {
   FilterMenuItem,
   SortTextButton,
   ToolbarFilter,
+  useToolbarMenus,
 } from "../components/controls.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import { useDashboardActions } from "../context.js";
@@ -314,7 +315,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [openMenuSessionId, setOpenMenuSessionId] = useState<string | null>(null);
   const [menuOpenUp, setMenuOpenUp] = useState(false);
-  const [openHeaderMenu, setOpenHeaderMenu] = useState<HeaderMenuId | null>(null);
+  const headerMenus = useToolbarMenus<HeaderMenuId>();
   const [groupBy, setGroupBy] = useState<SessionTreeGroupBy>(() => readSessionsGroupBy());
   const [collapsedGroupKeys, setCollapsedGroupKeys] = useState<string[]>(() =>
     readSessionsCollapsedKeys(),
@@ -412,27 +413,6 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
     },
     [openMenuSessionId],
   );
-
-  useEffect(() => {
-    if (openHeaderMenu === null) return;
-    const onDocClick = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (!target?.closest("[data-filter-menu]")) {
-        setOpenHeaderMenu(null);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setOpenHeaderMenu(null);
-      }
-    };
-    document.addEventListener("click", onDocClick);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("click", onDocClick);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [openHeaderMenu]);
 
   useEffect(() => {
     const next = parseSessionsFilterFromSearch(urlSearch);
@@ -979,8 +959,8 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
             <ToolbarFilter
               label="Kind"
               active={filter.kind !== "all"}
-              open={openHeaderMenu === "kind"}
-              onToggle={() => setOpenHeaderMenu(openHeaderMenu === "kind" ? null : "kind")}
+              open={headerMenus.isOpen("kind")}
+              onToggle={() => headerMenus.toggle("kind")}
             >
               {(
                 [
@@ -989,22 +969,22 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
                   ["setup", "Setup"],
                 ] as const
               ).map(([value, text]) => (
-                <label key={value} className="filter-menu-item">
-                  <input
-                    type="radio"
-                    name="sess-kind-filter"
-                    checked={filter.kind === value}
-                    onChange={() => updateFilter((prev) => ({ ...prev, kind: value }))}
-                  />
-                  <span>{text}</span>
-                </label>
+                <FilterMenuItem
+                  key={value}
+                  type="radio"
+                  name="sess-kind-filter"
+                  checked={filter.kind === value}
+                  onChange={() => updateFilter((prev) => ({ ...prev, kind: value }))}
+                >
+                  {text}
+                </FilterMenuItem>
               ))}
             </ToolbarFilter>
             <ToolbarFilter
               label="Status"
               active={statusFilterActive}
-              open={openHeaderMenu === "status"}
-              onToggle={() => setOpenHeaderMenu(openHeaderMenu === "status" ? null : "status")}
+              open={headerMenus.isOpen("status")}
+              onToggle={() => headerMenus.toggle("status")}
             >
               <FilterMenuItem
                 checked={allStatusChecked}
@@ -1042,10 +1022,8 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
             <ToolbarFilter
               label="Environment"
               active={envFilterActive}
-              open={openHeaderMenu === "environment"}
-              onToggle={() =>
-                setOpenHeaderMenu(openHeaderMenu === "environment" ? null : "environment")
-              }
+              open={headerMenus.isOpen("environment")}
+              onToggle={() => headerMenus.toggle("environment")}
             >
               <FilterMenuItem
                 checked={allEnvsChecked}
