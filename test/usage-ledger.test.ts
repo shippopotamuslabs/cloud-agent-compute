@@ -11,7 +11,7 @@ import { EntitlementGate } from "../src/entitlement.js";
 import type { RateCard } from "../src/metering.js";
 import { tenantPrincipal } from "../src/principal.js";
 import {
-  HttpUsageLedgerClient, UsageLedgerError, UsageLedgerGate,
+  HttpUsageLedgerClient, SpendLedger, UsageLedgerError, UsageLedgerGate,
   type ReserveResult, type UsageLedgerClient,
 } from "../src/usage-ledger.js";
 
@@ -143,6 +143,76 @@ void test("heartbeat: concurrent extensions join one release and reserve", async
   assert.equal(ledger.holds.size, 1);
 });
 
+/** Ledger whose second reserve blocks until the test frees it, so a
+ * test can change the local hold while an extension is in flight. */
+class BlockingLedger implements UsageLedgerClient {
+  holds = new Map<string, number>();
+  releasedIds: string[] = [];
+  reserveIds: string[] = [];
+  private reserveCalls = 0;
+  private enteredResolve: (() => void) | null = null;
+  private enteredPromise = new Promise<void>((resolve) => { this.enteredResolve = resolve; });
+  private blockerResolve: (() => void) | null = null;
+  private blockerPromise = new Promise<void>((resolve) => { this.blockerResolve = resolve; });
+  enteredSecondReserve(): Promise<void> { return this.enteredPromise; }
+  freeSecondReserve(): void { this.blockerResolve?.(); }
+  async reserve(args: { estimatedMicroUsd: number; reservationId: string }): Promise<ReserveResult> {
+    this.reserveCalls += 1;
+    if (this.reserveCalls === 2) {
+      this.enteredResolve?.();
+      await this.blockerPromise;
+    }
+    const reservationId = `${args.reservationId}-r${this.reserveCalls}`;
+    this.reserveIds.push(reservationId);
+    this.holds.set(reservationId, args.estimatedMicroUsd);
+    return { reservationId, periodKey: "2026-12", reservedMicroUsd: args.estimatedMicroUsd, expiresAtMillis: 1000 };
+  }
+  settle(args: { reservationId: string }): Promise<void> {
+    this.holds.delete(args.reservationId);
+    return Promise.resolve();
+  }
+  release(args: { reservationId: string }): Promise<void> {
+    this.releasedIds.push(args.reservationId);
+    this.holds.delete(args.reservationId);
+    return Promise.resolve();
+  }
+}
+
+void test("heartbeat: a hold settled mid-extension frees the orphaned re-reserve", async () => {
+  const ledger = new BlockingLedger();
+  let now = 0;
+  const gate = new UsageLedgerGate({ client: ledger, holdTtlMs: 1000, now: () => now });
+  await gate.reserve({ key: "s1", uid: "u1", tenantId: "u1", provider: "local", card: CARD });
+  now = 900;
+  const extending = gate.extendOnActivity("s1", CARD);
+  await ledger.enteredSecondReserve();
+  assert.equal(await gate.settle("s1", 100, "completed"), true, "local hold goes away mid-extension");
+  ledger.freeSecondReserve();
+  assert.equal(await extending, false);
+  assert.deepEqual(ledger.releasedIds, [ledger.reserveIds[0], ledger.reserveIds[1]],
+    "old hold released, then the orphaned new reservation released");
+  assert.equal(ledger.holds.size, 0, "no reservation leaks server-side");
+  assert.equal(gate.getHold("s1"), undefined);
+});
+
+void test("heartbeat: a hold replaced mid-extension keeps the new hold and frees the orphan", async () => {
+  const ledger = new BlockingLedger();
+  let now = 0;
+  const gate = new UsageLedgerGate({ client: ledger, holdTtlMs: 1000, now: () => now });
+  await gate.reserve({ key: "s1", uid: "u1", tenantId: "u1", provider: "local", card: CARD });
+  now = 900;
+  const extending = gate.extendOnActivity("s1", CARD);
+  await ledger.enteredSecondReserve();
+  await gate.settle("s1", 100, "completed");
+  const fresh = await gate.reserve({ key: "s1", uid: "u1", tenantId: "u1", provider: "local", card: CARD });
+  ledger.freeSecondReserve();
+  assert.equal(await extending, true, "a live hold remains");
+  const orphanId = ledger.reserveIds.find((id) => id.includes("-x"))!;
+  assert.ok(ledger.releasedIds.includes(orphanId), "orphaned re-reserve released");
+  assert.equal(gate.getHold("s1")?.reservationId, fresh.reservationId, "the replacement hold is untouched");
+  assert.deepEqual([...ledger.holds.keys()], [fresh.reservationId]);
+});
+
 void test("heartbeat: expired hold with a failed release is lost", async () => {
   const ledger = new FakeLedger();
   let now = 0;
@@ -235,4 +305,78 @@ test("daemon: reserve then stop settles the ledger from the metering record", as
     assert.equal(gate.liveCount("tenant-a"), 0, "hold settled at stop");
     assert.equal(ledger.holds.size, 0);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+void test("spend ledger: a failed settle is reported, not swallowed", async () => {
+  const ledger = new FakeLedger();
+  const gate = gateWith(ledger);
+  await gate.reserve({ key: "s1", uid: "u1", tenantId: "u1", provider: "local", card: CARD });
+  const errors: string[] = [];
+  const spend = new SpendLedger(gate, { onError: (msg) => errors.push(msg) });
+  ledger.failWith = new UsageLedgerError("unavailable", null);
+  spend.settle("s1", 500, "aborted");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /spend ledger settle failed \(session s1\)/);
+  assert.ok(gate.getHold("s1"), "hold kept for the sweeper");
+  ledger.failWith = null;
+  spend.settle("s1", 500, "aborted");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(errors.length, 1, "a successful settle reports nothing");
+  assert.equal(gate.getHold("s1"), undefined);
+});
+
+void test("spend ledger: a failed release is reported, not swallowed", async () => {
+  const ledger = new FakeLedger();
+  const gate = gateWith(ledger);
+  await gate.reserve({ key: "s1", uid: "u1", tenantId: "u1", provider: "local", card: CARD });
+  const errors: string[] = [];
+  const spend = new SpendLedger(gate, { onError: (msg) => errors.push(msg) });
+  ledger.failWith = new UsageLedgerError("unavailable", null);
+  spend.release("s1");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /spend ledger release failed \(session s1\)/);
+  assert.ok(gate.getHold("s1"), "hold kept for the sweeper");
+  ledger.failWith = null;
+  spend.release("s1");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(errors.length, 1, "a successful release reports nothing");
+  assert.equal(gate.getHold("s1"), undefined);
+});
+
+void test("spend ledger: a throwing gate reports settle and release errors with their message", async () => {
+  const errors: string[] = [];
+  const stub = {
+    settle: () => Promise.reject(new Error("ledger unreachable")),
+    release: () => Promise.reject(new Error("ledger unreachable")),
+  } as unknown as UsageLedgerGate;
+  const spend = new SpendLedger(stub, { onError: (msg) => errors.push(msg) });
+  spend.settle("s9", 1, "aborted");
+  spend.release("s9");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(errors.length, 2);
+  assert.match(errors[0], /spend ledger settle failed \(session s9\): ledger unreachable/);
+  assert.match(errors[1], /spend ledger release failed \(session s9\): ledger unreachable/);
+});
+
+void test("spend ledger: failures reach stderr by default", async () => {
+  const ledger = new FakeLedger();
+  const gate = gateWith(ledger);
+  await gate.reserve({ key: "s1", uid: "u1", tenantId: "u1", provider: "local", card: CARD });
+  const spend = new SpendLedger(gate);
+  ledger.failWith = new UsageLedgerError("unavailable", null);
+  const written: string[] = [];
+  const origWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk: string | Uint8Array) => {
+    written.push(chunk.toString());
+    return true;
+  };
+  try {
+    spend.settle("s1", 500, "aborted");
+    await new Promise((r) => setTimeout(r, 10));
+  } finally {
+    process.stderr.write = origWrite;
+  }
+  assert.match(written.join(""), /spend ledger settle failed \(session s1\)/);
 });
