@@ -64,13 +64,16 @@ import {
   sortSessions,
   sortSessionsByActivity,
   wakeConditionLabel,
-  EVENT_DESCRIPTORS,
-  eventDescriptor,
-  toolCallFinishedFailed,
   SYSTEM_PAGES,
   ZOMBIE_STALE_MS,
 } from "../src/dashboard-format.js";
 import { parseUnifiedDiff, splitParsedDiffPath } from "../src/dashboard-diff.js";
+import {
+  EVENT_DESCRIPTORS,
+  eventDescriptor,
+  eventTypeLabel,
+  toolCallFinishedFailed,
+} from "../src/dashboard-event-descriptors.js";
 import {
   buildSearchFromSessionsFilter,
   parseSessionsFilterFromSearch,
@@ -1398,10 +1401,17 @@ void test("event descriptors derive human summaries from real payloads (ENC-1139
 });
 
 void test("eventDescriptor falls back for unknown types (ENC-1139)", () => {
-  const unknown = eventDescriptor("note.added", { text: "hello" });
-  assert.equal(unknown.label, "Unknown event");
+  const unknown = eventDescriptor("note.added");
+  assert.equal(unknown.label, "Unknown event (note.added)");
   assert.equal(unknown.badge, "?");
   assert.equal(unknown.summary({ text: "hello" }), JSON.stringify({ text: "hello" }));
   assert.deepEqual(unknown.fields({ text: "hello" }), [{ label: "text", value: "hello" }]);
   assert.equal(eventDescriptor("session.created").label, "Session created");
+  assert.equal(eventTypeLabel("note.added"), "Unknown event (note.added)");
+  assert.equal(eventTypeLabel("other.unknown"), "Unknown event (other.unknown)");
+  for (const colliding of ["toString", "constructor", "__proto__"]) {
+    const fallback = eventDescriptor(colliding);
+    assert.equal(fallback.badge, "?", `${colliding} falls back instead of resolving a prototype member`);
+    assert.equal(fallback.label, `Unknown event (${colliding})`);
+  }
 });

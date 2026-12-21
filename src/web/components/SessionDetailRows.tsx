@@ -1,10 +1,11 @@
 import { memo, useEffect, useState, type ReactNode } from "react";
+import { eventDescriptor, toolCallFinishedFailed } from "../../dashboard-event-descriptors.js";
 import {
   displayProcessCommand,
-  eventDescriptor,
   formatDuration,
   processDurationMs,
   processStatusKind,
+  shortId,
 } from "../../dashboard-format.js";
 import type { ProcessRecord, ToolCallRecord } from "../../types.js";
 import type { SessionEventRow } from "../types.js";
@@ -80,12 +81,12 @@ export const ToolCallRow = memo(function ToolCallRow({
   else if (c.tool === "session.edit") summary = `${firstLine(c.target)} modified${diffSuffix}`;
   else if (c.tool === "session.read") summary = firstLine(c.target);
   else summary = firstLine(c.target) || c.tool;
-  const isOkExit = c.exit_status === 0 || c.exit_status === "0" || c.exit_status === "ok";
+  const failed = toolCallFinishedFailed({ error: c.error, exit_status: c.exit_status });
   let exitPill: ReactNode;
   if (!c.finished_at) exitPill = <span className="wb-exit-pill is-running">running</span>;
   else if (c.error) exitPill = <span className="wb-exit-pill is-fail">Failed</span>;
   else if (c.exit_status !== undefined) {
-    exitPill = isOkExit ? <span className="wb-exit-pill is-ok">{`✓ exit ${c.exit_status}`}</span> : <span className="wb-exit-pill is-fail">{`exit ${c.exit_status}`}</span>;
+    exitPill = failed ? <span className="wb-exit-pill is-fail">{`exit ${c.exit_status}`}</span> : <span className="wb-exit-pill is-ok">{`✓ exit ${c.exit_status}`}</span>;
   } else exitPill = <span className="wb-exit-pill is-ok">✓ done</span>;
 
   const jumpProcessId =
@@ -224,14 +225,14 @@ export const EventRow = memo(function EventRow({
   onJumpToCall,
   onJumpToProcess,
 }: EventRowProps) {
-  const descriptor = eventDescriptor(ev.type, ev.payload);
+  const descriptor = eventDescriptor(ev.type);
   const summaryText = descriptor.summary(ev.payload ?? {});
   const shownSummary = firstLine(summaryText);
   const payloadCallId = typeof ev.payload?.call_id === "string" && ev.payload.call_id ? ev.payload.call_id : undefined;
   const payloadProcessId = typeof ev.payload?.process_id === "string" && ev.payload.process_id ? ev.payload.process_id : undefined;
   const jumpCallId = payloadCallId && ev.type.startsWith("tool_call.") ? payloadCallId : undefined;
   const jumpProcessId = payloadProcessId && ev.type.startsWith("process.") ? payloadProcessId : undefined;
-  const shortSession = sessionId ? (sessionId.length > 12 ? `${sessionId.slice(0, 12)}…` : sessionId) : "";
+  const shortSession = sessionId ? shortId(sessionId) : "";
   return (
     <div key={rowKey} id={`ev-row-${ev.seq}`} className={`tc-row ev-row${focusHighlight ? " wb-focus-target" : ""}`}>
       <div className="tc-row-main">

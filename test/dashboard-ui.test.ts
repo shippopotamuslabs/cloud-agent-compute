@@ -4459,7 +4459,7 @@ test("session detail activity type pills (ENC-1015): Exec/Edit/Process filter AN
     assert.ok((toolbar.textContent || "").includes("Failed (1)"), "toolbar contains the Failed toggle");
     assert.ok((toolbar.textContent || "").includes("Running"), "toolbar contains the Running toggle");
     assert.ok((toolbar.textContent || "").includes("Oldest first"), "toolbar contains the direction toggle");
-    assert.ok(pill(/Oldest first/).querySelector("svg"), "Tool Calls sort toggle carries an icon");
+    assert.ok(pill(/Oldest first/).querySelector(".toolbar-sort-arrow"), "Tool Calls sort toggle carries a direction arrow");
     assert.ok(pill(/^Failed \(/).querySelector("svg"), "Failed pill carries an icon");
     assert.ok(pill(/^Running$/).querySelector("svg"), "Running pill carries an icon");
     assert.equal(pill(/^All$/).querySelector("svg"), null, "status All pill carries no icon");
@@ -4795,7 +4795,7 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
       popRows(),
       [
         { label: "Session created", count: "2", checked: true },
-        { label: "Unknown event", count: "1", checked: true },
+        { label: "Unknown event (note.added)", count: "1", checked: true },
         { label: "Tool call started", count: "1", checked: true },
       ],
       "popover rows carry counts ordered by count desc then name asc, all checked",
@@ -5137,8 +5137,8 @@ test("session detail messages filter (ENC-1015 pass 4): search, sort, no-match, 
     assert.equal(search.getAttribute("placeholder"), "Search messages", "search placeholder");
     assert.ok(view.getByRole("button", { name: "Oldest first" }), "sort toggle starts at Oldest first");
     assert.ok(
-      view.getByRole("button", { name: "Oldest first" }).querySelector("svg"),
-      "Messages sort toggle carries an icon",
+      view.getByRole("button", { name: "Oldest first" }).querySelector(".toolbar-sort-arrow"),
+      "Messages sort toggle carries a direction arrow",
     );
     assert.ok(cardTexts()[0].includes("Alpha headline"), "default order starts with the first message");
     assert.ok(cardTexts()[1].includes("Beta headline"), "default order keeps the second message second");

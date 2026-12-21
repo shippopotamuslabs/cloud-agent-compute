@@ -1778,10 +1778,6 @@ export const DASHBOARD_CSS = `
   .wb-type-pills { display: contents; }
   .wb-ev-types-wrap { position: relative; display: inline-flex; }
   .wb-ev-types-wrap .btn-ghost { display: inline-flex; align-items: center; gap: 6px; }
-  .wb-ev-types-inner {
-    min-width: 260px; max-height: 320px; overflow-y: auto;
-    display: grid; gap: 2px;
-  }
   .wb-ev-types-item {
     display: flex; align-items: center; gap: 8px;
     min-height: 34px; padding: 6px 10px; border-radius: 8px;
