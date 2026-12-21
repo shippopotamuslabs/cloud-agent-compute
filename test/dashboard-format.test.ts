@@ -41,6 +41,7 @@ import {
   formatDuration,
   formatListTimestamp,
   formatLocalTime,
+  formatPeriodDate,
   formatRelativeTime,
   formatTimestamp,
   groupSessionsForTree,
@@ -224,6 +225,10 @@ void test("parseBudgetHuman and formatBudgetInput round-trip MB/GB budgets (ENC-
   assert.equal(parseBudgetHuman("-1", "GB"), null);
   assert.equal(parseBudgetHuman("1", "KB"), null);
   assert.equal(parseBudgetHuman("1", ""), null);
+  assert.equal(parseBudgetHuman("1e308", "GB"), null, "overflowing budget is rejected (ENC-1140)");
+  assert.equal(formatPeriodDate("2026-12-01T00:00:00.000Z"), "Dec 1, 2026");
+  assert.equal(formatPeriodDate(""), "");
+  assert.equal(formatPeriodDate(null), "");
   assert.deepEqual(formatBudgetInput(1073741824), { value: "1", unit: "GB" });
   assert.deepEqual(formatBudgetInput(1048576), { value: "1", unit: "MB" });
   assert.deepEqual(formatBudgetInput(1610612736), { value: "1.5", unit: "GB" });

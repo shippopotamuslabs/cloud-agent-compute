@@ -1,7 +1,15 @@
 import type { MANAGEMENT_API_VERSION } from "../daemon.js";
 import type { MintedMcpToken } from "../mcp-tokens.js";
 import type { McpTokenSummary } from "../store.js";
-import type { EnvironmentState, SessionDiffInfo, SessionState } from "../types.js";
+import type {
+  AdminTenantTotals,
+  AdminUsageSummary,
+  EnvironmentState,
+  SessionDiffInfo,
+  SessionState,
+} from "../types.js";
+
+export type { AdminTenantTotals, AdminUsageSummary };
 
 export interface SessionSummary {
   session_id: string;
@@ -207,8 +215,9 @@ export interface AdminTenantRow {
   tenant_id: string;
   events: number;
   payload_bytes: number;
-  usage: { sessions: number; minutes: number; cost_micros: number; currency: string };
-  current: { sessions: number; minutes: number; cost_micros: number; currency: string };
+  usage: AdminUsageSummary;
+  /** Optional: payloads from a daemon predating the current-period rollup omit it. */
+  current?: AdminUsageSummary;
   rate_card_version: string;
 }
 
@@ -220,9 +229,10 @@ export interface AdminRateCard {
 
 export interface AdminTenantsPayload {
   tenants: AdminTenantRow[];
-  period: { from: string; to: string };
-  currentPeriod: { from: string; to: string };
-  totalCurrent: { minutes: number | null; cost_micros: number | null; currency: string | null };
+  /** Optional: payloads predating the period labels omit these fields. */
+  period?: { from: string; to: string };
+  currentPeriod?: { from: string; to: string };
+  totalCurrent?: AdminTenantTotals;
   budget_bytes: number | null;
   rate_card: AdminRateCard;
 }

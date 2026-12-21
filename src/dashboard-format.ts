@@ -199,7 +199,24 @@ export function parseBudgetHuman(value: string, unit: string): number | null {
   const amount = Number(trimmed);
   if (!Number.isFinite(amount) || amount <= 0) return null;
   const bytes = Math.round(amount * BUDGET_UNIT_BYTES[normalizedUnit]);
-  return bytes >= 1 ? bytes : null;
+  return Number.isSafeInteger(bytes) && bytes >= 1 ? bytes : null;
+}
+
+/**
+ * Format an ISO timestamp as a UTC short date ("Dec 1, 2026") for period
+ * headings (ENC-1140). Returns "" for missing input and the raw string
+ * for unparseable input.
+ */
+export function formatPeriodDate(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return String(iso);
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "UTC",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  }).format(new Date(ms));
 }
 
 /**

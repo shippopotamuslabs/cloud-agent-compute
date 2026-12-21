@@ -416,3 +416,24 @@ export interface EnvironmentState {
   /** Timestamp of the newest env.* event (null if none yet). */
   updated_at: string | null;
 }
+
+/** One period's usage summary on the admin tenants wire (ENC-1140). */
+export interface AdminUsageSummary {
+  sessions: number;
+  minutes: number;
+  cost_micros: number;
+  currency: string;
+}
+
+/**
+ * Cross-tenant totals for the current period on the admin tenants wire
+ * (ENC-1140). Minutes and cost are null when tenants disagree on currency.
+ */
+export interface AdminTenantTotals {
+  events: number;
+  payload_bytes: number;
+  sessions: number;
+  minutes: number | null;
+  cost_micros: number | null;
+  currency: string | null;
+}

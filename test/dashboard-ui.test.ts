@@ -2251,7 +2251,7 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
             tenants: [tenantRow],
             period: { from: "2026-11-06T00:00:00.000Z", to: "2026-12-06T00:00:00.000Z" },
             currentPeriod: { from: "2026-12-01T00:00:00.000Z", to: "2027-01-01T00:00:00.000Z" },
-            totalCurrent: { minutes: 30, cost_micros: 1250000, currency: "USD" },
+            totalCurrent: { events: 120, payload_bytes: 1048576, sessions: 2, minutes: 30, cost_micros: 1250000, currency: "USD" },
             budget_bytes: budgetBytes,
             rate_card: rateCard,
           }),
@@ -2330,7 +2330,8 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     assert.ok(mainText.includes("Wall-clock minutes"), "minutes columns renamed to wall-clock (ENC-1140)");
     assert.ok(mainText.includes("Started-to-stopped time including suspended time; cost prorates per second at the rate card."), "minutes helper names suspended time (ENC-1140)");
     assert.ok(mainText.includes("Estimated at rate card rc-2026-01"), "cost helper cites rate card version (ENC-1140)");
-    assert.ok(mainText.includes("CAC estimate, not the provider invoice."), "cost helper states estimate basis (ENC-1140)");
+    assert.ok(mainText.includes("CAC estimate at the rate card."), "cost helper states estimate basis (ENC-1140)");
+    assert.equal(mainText.includes("not the provider invoice"), false, "cost helper states the positive case alone (ENC-1140)");
     assert.ok(mainText.includes("Total"), "current-period table carries a Total row (ENC-1140)");
     assert.ok(mainText.includes("$1.25"), "current-period cost formatted from micros (ENC-1140)");
     assert.ok(mainText.includes("No budget set (unlimited)."), "unlimited budget display");
