@@ -1,6 +1,7 @@
 import { memo, useEffect, useState, type ReactNode } from "react";
 import {
   displayProcessCommand,
+  eventDescriptor,
   formatDuration,
   processDurationMs,
   processStatusKind,
@@ -207,6 +208,7 @@ export interface EventRowProps {
   rowKey: string;
   expanded: boolean;
   focusHighlight: boolean;
+  sessionId?: string;
   onToggle: (key: string) => void;
   onJumpToCall?: (callId: string) => void;
   onJumpToProcess?: (processId: string) => void;
@@ -217,25 +219,31 @@ export const EventRow = memo(function EventRow({
   rowKey,
   expanded,
   focusHighlight,
+  sessionId,
   onToggle,
   onJumpToCall,
   onJumpToProcess,
 }: EventRowProps) {
-  const summaryText = eventPayloadText(ev.payload, false);
-  const shownSummary = summaryText.length > 220 ? `${summaryText.slice(0, 217)}...` : summaryText;
+  const descriptor = eventDescriptor(ev.type, ev.payload);
+  const summaryText = descriptor.summary(ev.payload ?? {});
+  const shownSummary = firstLine(summaryText);
   const payloadCallId = typeof ev.payload?.call_id === "string" && ev.payload.call_id ? ev.payload.call_id : undefined;
   const payloadProcessId = typeof ev.payload?.process_id === "string" && ev.payload.process_id ? ev.payload.process_id : undefined;
   const jumpCallId = payloadCallId && ev.type.startsWith("tool_call.") ? payloadCallId : undefined;
   const jumpProcessId = payloadProcessId && ev.type.startsWith("process.") ? payloadProcessId : undefined;
+  const shortSession = sessionId ? (sessionId.length > 12 ? `${sessionId.slice(0, 12)}…` : sessionId) : "";
   return (
     <div key={rowKey} id={`ev-row-${ev.seq}`} className={`tc-row ev-row${focusHighlight ? " wb-focus-target" : ""}`}>
       <div className="tc-row-main">
-        <button type="button" className="tc-expand" aria-expanded={expanded} aria-label={`${expanded ? "Collapse" : "Expand"} ${ev.type} event details`} onClick={() => onToggle(rowKey)}>
+        <button type="button" className="tc-expand" aria-expanded={expanded} aria-label={`${expanded ? "Collapse" : "Expand"} ${descriptor.label} event details`} onClick={() => onToggle(rowKey)}>
           <Chevron />
         </button>
-        <span className="ev-type mono" title={ev.type}>{ev.type}</span>
-        <span className="tc-summary mono ev-summary" title={summaryText || undefined}>{shownSummary}</span>
-        <span className="tc-time"><ListTimestamp iso={ev.ts} /></span>
+        <span className="tc-badge mono ev-badge" title={ev.type}>{descriptor.badge}</span>
+        <span className="tc-summary mono ev-summary" title={summaryText || descriptor.label}>{shownSummary}</span>
+        <span className="tc-time mono">
+          <span className="ev-seq muted">{`#${ev.seq}`}</span>{" "}
+          <ListTimestamp iso={ev.ts} withSeconds />
+        </span>
         {jumpCallId && onJumpToCall && (
           <button type="button" className="btn-ghost btn-sm wb-jump-link" aria-label={`View tool call ${jumpCallId}`} onClick={() => onJumpToCall(jumpCallId)}>
             View tool call
@@ -248,7 +256,26 @@ export const EventRow = memo(function EventRow({
         )}
       </div>
       {expanded && (
-        <pre className="ev-payload mono fade-scroll">{eventPayloadText(ev.payload, true)}</pre>
+        <div className="tc-drawer mono ev-drawer">
+          <dl className="tc-drawer-fields">
+            {descriptor.fields(ev.payload ?? {}).map((field) => (
+              <div key={`${field.label}:${field.value}`}>
+                <dt>{field.label}</dt>
+                <dd>{field.value}</dd>
+              </div>
+            ))}
+            <div><dt>Sequence</dt><dd>{`#${ev.seq}`}</dd></div>
+            <div><dt>Type</dt><dd>{ev.type}</dd></div>
+            <div><dt>Time</dt><dd><TimeDisplay iso={ev.ts} includeRelative /></dd></div>
+            {sessionId && (
+              <div><dt>Session</dt><dd title={sessionId}>{shortSession}</dd></div>
+            )}
+          </dl>
+          <details className="ev-raw">
+            <summary>Raw JSON</summary>
+            <pre className="ev-payload mono fade-scroll">{eventPayloadText(ev.payload, true)}</pre>
+          </details>
+        </div>
       )}
     </div>
   );

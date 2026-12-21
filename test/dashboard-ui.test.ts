@@ -914,7 +914,7 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     // opening the tab is the load control that used to be Load event log.
     dom.fireEvent.click(view.getByRole("tab", { name: /Events/ }));
     await dom.flush(30);
-    assert.ok((mainEl.textContent || "").includes("session.created"));
+    assert.equal(mainEl.querySelector(".ev-badge")?.textContent, "created", "event row shows the descriptor badge, not the raw type code");
 
     // Zombie detail: No live VM pill, Reap and Stop in the header, events in the Events tab
     dom.fireEvent.click(mainEl.querySelector('.wb-backlink[href="/"]')!);
@@ -932,7 +932,7 @@ test("dashboard sessions discovery, live SSE consistency while filtering, manage
     dom.fireEvent.click(view.getByRole("tab", { name: /Events/ }));
     await dom.flush(30);
     const zombieEventsPanel = mainEl.querySelector('#wb-panel-events')!;
-    assert.ok((zombieEventsPanel.textContent || "").includes("tool_call.started"), "Events tab shows the newest event type");
+    assert.ok(Array.from(zombieEventsPanel.querySelectorAll(".ev-badge")).some((el) => el.textContent === "tool+"), "Events tab shows the newest event badge");
     dom.fireEvent.click(view.getByRole("button", { name: "Reap session" }));
     dom.fireEvent.click(view.getByRole("button", { name: "Confirm reap" }));
     await dom.flush(30);
@@ -4654,21 +4654,21 @@ test("session detail rail (ENC-1015): todo progress, sprite row env link, detail
 
     const rows = Array.from(panel.querySelectorAll(".ev-row"));
     assert.equal(rows.length, 3, "one row per event");
-    assert.equal(rows[0].querySelector(".ev-type")?.textContent, "session.created", "row shows the event type");
+    assert.equal(rows[0].querySelector(".ev-badge")?.textContent, "created", "row shows the descriptor badge");
     assert.equal(
       rows[0].querySelector(".ev-summary")?.textContent,
-      JSON.stringify({ project: "demo" }),
-      "row summary is the compact payload JSON",
+      "demo",
+      "row summary is the human payload summary",
     );
     const timeEl = rows[0].querySelector("time")!;
     assert.equal(timeEl.getAttribute("title"), at(7_200_000), "row timestamp title is the exact event ts");
-    assert.equal(rows[1].querySelector(".ev-type")?.textContent, "tool_call.started", "second row shows its type");
-    assert.equal(rows[1].querySelector(".ev-summary")?.textContent, "{}", "empty object payload summarizes as {}");
-    assert.equal(rows[2].querySelector(".ev-summary")?.textContent, "", "missing payload summarizes empty");
+    assert.equal(rows[1].querySelector(".ev-badge")?.textContent, "tool+", "second row shows its badge");
+    assert.equal(rows[1].querySelector(".ev-summary")?.textContent, "Tool call started", "empty payload summarizes from the descriptor");
+    assert.equal(rows[2].querySelector(".ev-summary")?.textContent, "Note left", "missing payload summarizes from the descriptor");
 
     // Expand chevron reveals the pretty payload.
     assert.equal(panel.querySelector(".ev-payload"), null, "payload starts collapsed");
-    const expandBtn = view.getByRole("button", { name: /Expand session\.created event details/ });
+    const expandBtn = view.getByRole("button", { name: /Expand Session created event details/ });
     assert.equal(expandBtn.getAttribute("aria-expanded"), "false", "event row starts collapsed");
     dom.fireEvent.click(expandBtn);
     await dom.flush(10);
@@ -4703,8 +4703,8 @@ test("session detail Events tab (ENC-1015 pass 3): failed load offers Retry rece
     opts.eventsFail = false;
     dom.fireEvent.click(retry);
     await dom.flush(30);
-    assert.ok((panel.textContent || "").includes("session.created"), "retry loads the log");
-    assert.equal(panel.querySelector(".ev-row")?.querySelector(".ev-type")?.textContent, "session.created", "rows render after retry");
+    assert.ok((panel.textContent || "").includes("demo"), "retry loads the log");
+    assert.equal(panel.querySelector(".ev-row")?.querySelector(".ev-badge")?.textContent, "created", "rows render after retry");
   } finally {
     await dom.cleanup();
   }
@@ -4741,14 +4741,14 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
     await dom.flush(30);
     const panel = view.container.querySelector("#wb-panel-events")!;
     const rowTypes = () =>
-      Array.from(panel.querySelectorAll(".ev-row .ev-type")).map((el) => el.textContent);
+      Array.from(panel.querySelectorAll(".ev-row .ev-badge")).map((el) => el.textContent);
     const search = panel.querySelector("#ev-search") as HTMLElement;
     assert.ok(search, "Events toolbar shows the search input once events load");
     assert.equal(search.getAttribute("placeholder"), "Filter events by type or payload", "search placeholder names type and payload");
     assert.ok(view.getByRole("button", { name: "Oldest first" }), "sort toggle starts at Oldest first");
     assert.ok(
-      view.getByRole("button", { name: "Oldest first" }).querySelector("svg"),
-      "Events sort toggle carries an icon",
+      view.getByRole("button", { name: "Oldest first" }).querySelector(".toolbar-sort-arrow"),
+      "Events sort toggle carries a direction arrow",
     );
 
     const typesButton = () => view.getByRole("button", { name: "Filter by event types" });
@@ -4766,7 +4766,7 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
     assert.equal(panel.querySelector(".filter-menu-pop"), null, "no popover panel before opening");
     assert.deepEqual(
       rowTypes(),
-      ["session.created", "tool_call.started", "session.created", "note.added"],
+      ["created", "tool+", "created", "?"],
       "default order is the fetched order",
     );
 
@@ -4774,7 +4774,7 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
     dom.fireEvent.change(search, { target: { value: "demo" } });
     await dom.flush(10);
     assert.equal(panel.querySelectorAll(".ev-row").length, 1, "payload search narrows to one row");
-    assert.equal(rowTypes()[0], "session.created", "remaining row is the demo event");
+    assert.equal(rowTypes()[0], "created", "remaining row is the demo event");
     dom.fireEvent.change(search, { target: { value: "" } });
     await dom.flush(10);
     assert.equal(panel.querySelectorAll(".ev-row").length, 4, "clearing search restores rows");
@@ -4794,9 +4794,9 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
     assert.deepEqual(
       popRows(),
       [
-        { label: "session.created", count: "2", checked: true },
-        { label: "note.added", count: "1", checked: true },
-        { label: "tool_call.started", count: "1", checked: true },
+        { label: "Session created", count: "2", checked: true },
+        { label: "Unknown event", count: "1", checked: true },
+        { label: "Tool call started", count: "1", checked: true },
       ],
       "popover rows carry counts ordered by count desc then name asc, all checked",
     );
@@ -4812,9 +4812,9 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
     assert.equal(headerCheckbox().indeterminate, false, "header starts not indeterminate");
 
     // Unchecking one type hides its rows, gains the active dot, and keeps the popover open.
-    dom.fireEvent.click(view.getByRole("checkbox", { name: /session\.created/ }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /Session created/ }));
     await dom.flush(10);
-    assert.deepEqual(rowTypes(), ["tool_call.started", "note.added"], "unchecked type hides its rows");
+    assert.deepEqual(rowTypes(), ["tool+", "?"], "unchecked type hides its rows");
     assert.ok(typeDot(), "active dot shows for a partial selection");
     assert.ok(panel.querySelector(".filter-menu-pop"), "toggling a checkbox does not close the popover");
     assert.equal(popRows()[0].checked, false, "unchecked type stays unchecked in the popover");
@@ -4823,7 +4823,7 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
 
     // Checking it back restores every row. The selection is now an explicit
     // full set (not the null All mode), so the active dot shows.
-    dom.fireEvent.click(view.getByRole("checkbox", { name: /session\.created/ }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /Session created/ }));
     await dom.flush(10);
     assert.equal(panel.querySelectorAll(".ev-row").length, 4, "re-checking restores all rows");
     assert.ok(typeDot(), "active dot shows for an explicit full set");
@@ -4855,7 +4855,7 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
     assert.equal(headerCheckbox().checked, true, "header checked after re-checking all");
 
     // Clicking the header while indeterminate selects all.
-    dom.fireEvent.click(view.getByRole("checkbox", { name: /session\.created/ }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /Session created/ }));
     await dom.flush(10);
     assert.equal(headerCheckbox().indeterminate, true, "header indeterminate before the select-all click");
     dom.fireEvent.click(headerCheckbox());
@@ -4866,22 +4866,22 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
     assert.equal(headerCheckbox().indeterminate, false, "header not indeterminate after select-all");
 
     // From All mode, unchecking a second type excludes both.
-    dom.fireEvent.click(view.getByRole("checkbox", { name: /session\.created/ }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /Session created/ }));
     await dom.flush(10);
-    dom.fireEvent.click(view.getByRole("checkbox", { name: /tool_call\.started/ }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /Tool call started/ }));
     await dom.flush(10);
-    assert.deepEqual(rowTypes(), ["note.added"], "unchecking two types from All excludes both");
+    assert.deepEqual(rowTypes(), ["?"], "unchecking two types from All excludes both");
     assert.ok(typeDot(), "active dot shows for the single remaining type");
-    dom.fireEvent.click(view.getByRole("checkbox", { name: /session\.created/ }));
-    dom.fireEvent.click(view.getByRole("checkbox", { name: /tool_call\.started/ }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /Session created/ }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /Tool call started/ }));
     await dom.flush(10);
     assert.equal(panel.querySelectorAll(".ev-row").length, 4, "re-checking both restores rows");
     assert.ok(typeDot(), "active dot shows once the full set is an explicit selection");
 
     // Unchecking every type individually also yields the none state.
-    dom.fireEvent.click(view.getByRole("checkbox", { name: /session\.created/ }));
-    dom.fireEvent.click(view.getByRole("checkbox", { name: /note\.added/ }));
-    dom.fireEvent.click(view.getByRole("checkbox", { name: /tool_call\.started/ }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /Session created/ }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /Unknown event/ }));
+    dom.fireEvent.click(view.getByRole("checkbox", { name: /Tool call started/ }));
     await dom.flush(10);
     assert.equal(panel.querySelectorAll(".ev-row").length, 0, "individual uncheck-to-none leaves no rows");
     assert.ok(typeDot(), "active dot shows after individual uncheck-to-none");
@@ -4921,7 +4921,7 @@ test("session detail Events tab filter (ENC-1015 pass 6): search, type popover w
     assert.ok(view.getByRole("button", { name: "Newest first" }), "sort toggle now reads Newest first");
     assert.deepEqual(
       rowTypes(),
-      ["note.added", "session.created", "tool_call.started", "session.created"],
+      ["?", "created", "tool+", "created"],
       "newest-first reverses the fetched order",
     );
     assert.equal(

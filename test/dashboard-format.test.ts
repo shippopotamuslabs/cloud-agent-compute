@@ -10,6 +10,7 @@ import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { TimeDisplay } from "../src/web/components/TimeDisplay.js";
 import { NowContext } from "../src/web/context.js";
 import { setupReactDomEnv } from "./helpers/react-dom-env.js";
+import { EVENT_TYPES } from "../src/types.js";
 import {
   computeEnvironmentCounts,
   computeSessionCounts,
@@ -63,6 +64,9 @@ import {
   sortSessions,
   sortSessionsByActivity,
   wakeConditionLabel,
+  EVENT_DESCRIPTORS,
+  eventDescriptor,
+  toolCallFinishedFailed,
   SYSTEM_PAGES,
   ZOMBIE_STALE_MS,
 } from "../src/dashboard-format.js";
@@ -1352,4 +1356,52 @@ test("parseSessionViewFromSearch and buildSessionViewSearch round-trip tab, filt
   assert.equal(parseSessionViewFromSearch(built).focus, focusId);
   assert.ok(!built.includes("call/with"), "focus is percent-encoded in the search string");
   assert.equal(buildSessionViewSearch({ tab: "notes" }), "?tab=notes");
+});
+
+test("EVENT_DESCRIPTORS covers every EVENT_TYPES entry with label, badge, and summary (ENC-1139)", () => {
+  for (const type of EVENT_TYPES) {
+    const descriptor = EVENT_DESCRIPTORS[type];
+    assert.ok(descriptor, `descriptor exists for ${type}`);
+    assert.ok(descriptor.label.trim().length > 0, `${type} label is non-empty`);
+    assert.ok(descriptor.badge.trim().length > 0, `${type} badge is non-empty`);
+    assert.ok(descriptor.summary({}).trim().length > 0, `${type} summary for {} is non-empty`);
+    assert.ok(Array.isArray(descriptor.fields({})), `${type} fields for {} is an array`);
+  }
+});
+
+test("event descriptors derive human summaries from real payloads (ENC-1139)", () => {
+  assert.ok(
+    EVENT_DESCRIPTORS["session.state_changed"].summary({ from: "running", status: "waiting" }).includes("->"),
+    "state_changed summary shows the transition",
+  );
+  assert.ok(
+    EVENT_DESCRIPTORS["session.state_changed"].summary({ status: "running" }).includes("-> running"),
+    "state_changed with only the new status still shows the transition marker",
+  );
+  assert.equal(toolCallFinishedFailed({ error: "boom" }), true, "error payload is a failed tool call");
+  assert.equal(toolCallFinishedFailed({ exit_status: 2 }), true, "nonzero exit is a failed tool call");
+  assert.equal(toolCallFinishedFailed({ exit_status: 0 }), false, "zero exit is not a failed tool call");
+  assert.ok(
+    EVENT_DESCRIPTORS["tool_call.finished"].summary({ tool: "session.exec", error: "boom" }).startsWith("Failed:"),
+    "failed tool_call.finished summary names the failure",
+  );
+  assert.equal(
+    EVENT_DESCRIPTORS["session.created"].summary({ project: "demo" }),
+    "demo",
+    "session.created summary prefers real payload fields",
+  );
+  assert.equal(
+    EVENT_DESCRIPTORS["todos.updated"].summary({ todos: [{ status: "done" }, { status: "pending" }] }),
+    "1 of 2 todos done",
+    "todos.updated summary counts done over total",
+  );
+});
+
+test("eventDescriptor falls back for unknown types (ENC-1139)", () => {
+  const unknown = eventDescriptor("note.added", { text: "hello" });
+  assert.equal(unknown.label, "Unknown event");
+  assert.equal(unknown.badge, "?");
+  assert.equal(unknown.summary({ text: "hello" }), JSON.stringify({ text: "hello" }));
+  assert.deepEqual(unknown.fields({ text: "hello" }), [{ label: "text", value: "hello" }]);
+  assert.equal(eventDescriptor("session.created").label, "Session created");
 });

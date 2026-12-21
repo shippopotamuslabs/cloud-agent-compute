@@ -1778,12 +1778,8 @@ export const DASHBOARD_CSS = `
   .wb-type-pills { display: contents; }
   .wb-ev-types-wrap { position: relative; display: inline-flex; }
   .wb-ev-types-wrap .btn-ghost { display: inline-flex; align-items: center; gap: 6px; }
-  .wb-ev-types-pop {
-    position: absolute; left: 0; top: calc(100% + 6px); z-index: 50;
-    width: 300px; max-height: 320px; overflow-y: auto;
-    padding: 4px; border-radius: 8px;
-    background: var(--surface-1); border: 1px solid var(--border-subtle);
-    box-shadow: 0 8px 24px rgba(0,0,0,0.28);
+  .wb-ev-types-inner {
+    min-width: 260px; max-height: 320px; overflow-y: auto;
     display: grid; gap: 2px;
   }
   .wb-ev-types-item {
@@ -1975,17 +1971,12 @@ export const DASHBOARD_CSS = `
     padding: 0;
     min-width: 0;
   }
-  .ev-type {
-    flex: 0 1 220px;
-    min-width: 0;
-    font-size: 11.5px;
-    font-weight: 600;
-    color: var(--text-secondary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+  .ev-badge { min-width: 52px; }
+  .ev-seq { margin-right: 6px; }
   .ev-summary { color: var(--text-tertiary); }
+  .ev-raw { margin-top: 8px; }
+  .ev-raw > summary { cursor: pointer; font-size: 12px; color: var(--text-secondary); }
+  .ev-drawer .ev-payload { margin: 8px 0 0; }
   .ev-payload {
     margin: 2px 8px 10px 40px;
     padding: 10px 12px;

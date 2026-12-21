@@ -20,6 +20,7 @@ import {
   filterProcesses,
   filterToolCalls,
   buildSessionViewSearch,
+  eventTypeLabel,
   formatLocalTime,
   formatRelativeTime,
   isFinishedStatus,
@@ -37,6 +38,7 @@ import { InlineConfirm } from "../components/InlineConfirm.js";
 import { FilterMenuItem, ToolbarFilter, useToolbarMenus } from "../components/controls.js";
 import { StatusBadge } from "../components/StatusBadge.js";
 import { NoteComposer } from "../components/NoteComposer.js";
+import { FilterMenuItem, SortTextButton, ToolbarFilter } from "../components/controls.js";
 import { EventRow, ProcessRow, ToolCallRow } from "../components/SessionDetailRows.js";
 import { ListTimestamp, TimeDisplay } from "../components/TimeDisplay.js";
 import { useDashboardActions, useNow } from "../context.js";
@@ -1775,17 +1777,16 @@ export function SessionDetailPage({
                         setEvFilter((prev) => ({ ...prev, query: e.target.value }));
                       }}
                     />
-                    <button
-                      type="button"
-                      className="btn-ghost btn-sm"
+                    <SortTextButton
+                      label={evFilter.newestFirst ? "Newest first" : "Oldest first"}
+                      active
+                      dir={evFilter.newestFirst ? "desc" : "asc"}
+                      ariaLabel={evFilter.newestFirst ? "Newest first" : "Oldest first"}
                       onClick={() => {
                         setFocusState(null);
                         setEvFilter((prev) => ({ ...prev, newestFirst: !prev.newestFirst }));
                       }}
-                    >
-                      <SortIcon />
-                      {evFilter.newestFirst ? "Newest first" : "Oldest first"}
-                    </button>
+                    />
                     <ToolbarFilter
                       label="Event types"
                       active={evFilter.selectedTypes !== null}
@@ -1807,7 +1808,7 @@ export function SessionDetailPage({
                           count={count}
                           onChange={() => toggleEventType(type)}
                         >
-                          {type}
+                          {eventTypeLabel(type)}
                         </FilterMenuItem>
                       ))}
                     </ToolbarFilter>
@@ -1846,6 +1847,7 @@ export function SessionDetailPage({
                           rowKey={rowKey}
                           expanded={expandedEvents.has(rowKey)}
                           focusHighlight={focusHighlightId === rowKey}
+                          sessionId={sessionId}
                           onToggle={toggleEvent}
                           onJumpToCall={handleJumpToCall}
                           onJumpToProcess={handleJumpToProcess}
