@@ -44,9 +44,7 @@
 // CAC_SPRITES_API_URL overrides the base URL (used by the mock-server test).
 
 import { readFileSync } from "node:fs";
-import { posix as pathPosix } from "node:path";
-import { shq } from "../agent.js";
-import type { ExecChannel } from "../channel.js";
+import { deliverFileViaExec, type ExecChannel } from "../channel.js";
 import type { ExecResult } from "../types.js";
 import type {
   BootstrapFile,
@@ -58,7 +56,7 @@ import type {
   ProviderVmRef,
   SessionSpec,
 } from "./index.js";
-import { ProviderFatalError } from "./index.js";
+import { normalizeBootstrapMode, ProviderFatalError } from "./index.js";
 import {
   nameMatchesVerifyPrefix,
   providerVmNameFor,
@@ -887,7 +885,7 @@ export class SpritesProvider implements ComputeProvider {
 
   /**
    * Deliver a bootstrap file through the session's exec channel
-   * (base64 chunks decoded in the guest), never the fs/write API.
+   * (deliverFileViaExec in channel.ts), never the fs/write API.
    * On Sprites 2 the file API writes files that belong to root —
    * Fly's Sprites 2 docs state it outright and route file work
    * through exec — so the mode-0700 bootstrap script delivered that
@@ -897,35 +895,20 @@ export class SpritesProvider implements ComputeProvider {
    * vault token file broke at the same seam). A file the exec user
    * writes itself carries exactly the requested mode and owner on
    * both generations, and the owner can delete it from a sticky
-   * /tmp afterward. The channel's stdin delivery uses the same
-   * base64 shape. Chunks stay on 4-char base64 boundaries so each
-   * decodes independently, and the create runs under umask 077 so
-   * the file is never more permissive than 0600 before the chmod
-   * lands the requested mode.
+   * /tmp afterward.
    */
   async writeBootstrapFile(session: ProviderSession, file: BootstrapFile): Promise<string> {
     if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
-    const mode = file.mode && /^[0-7]{3,4}$/.test(file.mode) ? file.mode : "0700";
-    const dir = pathPosix.dirname(file.path);
-    const b64 = Buffer.from(file.content, "utf8").toString("base64");
-    const CHUNK_CHARS = 4096;
-    const chunks: string[] = [];
-    for (let i = 0; i < b64.length; i += CHUNK_CHARS) chunks.push(b64.slice(i, i + CHUNK_CHARS));
-    if (chunks.length === 0) chunks.push("");
-    const run = async (cmd: string): Promise<void> => {
-      const res = await session.channel.run(cmd, { timeout_ms: 30_000 });
-      if (res.exit_code !== 0) {
-        throw new Error(
-          `sprites: writeBootstrapFile ${file.path} on ${session.provider_ref} failed: exit ${res.exit_code}: ${res.stderr.slice(0, 300)}`,
-        );
-      }
-    };
-    for (const [idx, chunk] of chunks.entries()) {
-      const create = idx === 0 ? `mkdir -p ${shq(dir)} && umask 077 && ` : "";
-      const redirect = idx === 0 ? ">" : ">>";
-      await run(`${create}printf '%s' ${shq(chunk)} | base64 -d ${redirect} ${shq(file.path)}`);
+    const failed = await deliverFileViaExec(session.channel, {
+      path: file.path,
+      content: file.content,
+      mode: normalizeBootstrapMode(file.mode),
+    });
+    if (failed) {
+      throw new Error(
+        `sprites: writeBootstrapFile ${file.path} on ${session.provider_ref} failed: exit ${failed.exit_code}: ${failed.stderr.slice(0, 300)}`,
+      );
     }
-    await run(`chmod ${mode} ${shq(file.path)}`);
     return file.path;
   }
 

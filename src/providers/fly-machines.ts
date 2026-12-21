@@ -21,11 +21,10 @@
 // network calls unless both a token and CAC_FLY_MACHINES_APP are configured.
 
 import { readFileSync } from "node:fs";
-import { posix as pathPosix } from "node:path";
-import { shq } from "../agent.js";
-import type { ExecChannel } from "../channel.js";
+import { deliverFileViaExec, type ExecChannel } from "../channel.js";
 import type { ExecResult } from "../types.js";
 import type { BootstrapFile, ComputeProvider, OrphanVerifyVm, ProviderSession, SessionSpec } from "./index.js";
+import { normalizeBootstrapMode } from "./index.js";
 import {
   legacyTenantSegment as sharedLegacyTenantSegment,
   nameMatchesVerifyPrefix,
@@ -347,14 +346,13 @@ export class FlyMachinesProvider implements ComputeProvider {
   }
 
   async writeBootstrapFile(session: ProviderSession, file: BootstrapFile): Promise<string> {
-    const dir = pathPosix.dirname(file.path);
-    const mode = file.mode ?? "0700";
-    const res = await session.channel.run(
-      `mkdir -p ${shq(dir)} && base64 -d > ${shq(file.path)} && chmod ${shq(mode)} ${shq(file.path)}`,
-      { input: Buffer.from(file.content, "utf8").toString("base64") },
-    );
-    if (res.exit_code !== 0) {
-      throw new Error(`fly-machines: writeBootstrapFile ${file.path} failed: ${res.stderr.slice(0, 300)}`);
+    const failed = await deliverFileViaExec(session.channel, {
+      path: file.path,
+      content: file.content,
+      mode: normalizeBootstrapMode(file.mode),
+    });
+    if (failed) {
+      throw new Error(`fly-machines: writeBootstrapFile ${file.path} failed: ${failed.stderr.slice(0, 300)}`);
     }
     return file.path;
   }
