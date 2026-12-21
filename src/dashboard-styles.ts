@@ -577,7 +577,6 @@ export const DASHBOARD_CSS = `
   .sidebar-section-caption .sidebar-icon { display: block; width: 20px; height: 20px; }
   .sidebar-section-caption-chevron { display: inline-block; margin-left: auto; font-size: 14px; line-height: 1; flex-shrink: 0; transition: transform 120ms ease; }
   .sidebar-section-caption-chevron.is-open { transform: rotate(90deg); }
-  .sidebar-section-caption { flex-shrink: 0; }
   .sidebar[data-collapsed="true"] .sidebar-section-caption { display: none; }
   .sidebar-group-item-sessions.is-section-collapsed { flex: 0 0 auto; }
   .sidebar[data-collapsed="true"] #live-text { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
@@ -2434,6 +2433,7 @@ export const DASHBOARD_CSS = `
       padding: 12px 8px;
     }
     .sidebar-toggle { display: none; }
+    .sidebar #sidebar-sessions-expand { display: none; }
     .sidebar { overflow: visible; }
     .sidebar-head { justify-content: center; padding-left: 0; padding-right: 0; }
     .sidebar .sidebar-label-text { display: none; }

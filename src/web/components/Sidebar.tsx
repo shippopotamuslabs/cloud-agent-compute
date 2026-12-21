@@ -198,6 +198,31 @@ function ExitIcon() {
   );
 }
 
+function DashboardNavLink({
+  isSessions,
+  sessionsWaiting,
+}: {
+  isSessions: boolean;
+  sessionsWaiting: number;
+}) {
+  return (
+    <a
+      id="nav-sessions"
+      href="/"
+      className={`sidebar-group${isSessions ? " active" : ""}`}
+      aria-label="Dashboard"
+      title="Dashboard"
+      aria-current={isSessions ? "page" : undefined}
+    >
+      <ListIcon />
+      <span className="sidebar-label-text">Dashboard</span>
+      <span id="nav-badge-sessions" className="nav-badge" hidden={sessionsWaiting <= 0}>
+        {sessionsWaiting > 0 ? String(sessionsWaiting) : ""}
+      </span>
+    </a>
+  );
+}
+
 export interface SidebarProps {
   route: DashboardRoute;
   accountKind: "tenant" | "operator" | null;
@@ -265,6 +290,20 @@ export function Sidebar({
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsWrapRef = useRef<HTMLDivElement | null>(null);
+  const sidebarToggleRef = useRef<HTMLButtonElement | null>(null);
+  const pendingExpandFocusRef = useRef(false);
+
+  useEffect(() => {
+    if (!collapsed && pendingExpandFocusRef.current) {
+      pendingExpandFocusRef.current = false;
+      sidebarToggleRef.current?.focus();
+    }
+  }, [collapsed]);
+
+  const handleSessionsExpand = () => {
+    pendingExpandFocusRef.current = true;
+    onToggleCollapsed();
+  };
 
   useEffect(() => {
     setSettingsOpen(false);
@@ -367,6 +406,7 @@ export function Sidebar({
           </span>
         </div>
         <button
+          ref={sidebarToggleRef}
           type="button"
           id="sidebar-toggle"
           className="btn-ghost btn-sm sidebar-toggle"
@@ -416,29 +456,12 @@ export function Sidebar({
               className="sidebar-group sidebar-action-row"
               title="Sessions"
               aria-label="Sessions"
-              onClick={onToggleCollapsed}
+              onClick={handleSessionsExpand}
             >
               <SendIcon />
               <span className="sidebar-label-text">Sessions</span>
             </button>
-            <a
-              id="nav-sessions"
-              href="/"
-              className={`sidebar-group${isSessions ? " active" : ""}`}
-              aria-label="Dashboard"
-              title="Dashboard"
-              aria-current={isSessions ? "page" : undefined}
-            >
-              <ListIcon />
-              <span className="sidebar-label-text">Dashboard</span>
-              <span
-                id="nav-badge-sessions"
-                className="nav-badge"
-                hidden={badges.sessionsWaiting <= 0}
-              >
-                {badges.sessionsWaiting > 0 ? String(badges.sessionsWaiting) : ""}
-              </span>
-            </a>
+            <DashboardNavLink isSessions={isSessions} sessionsWaiting={badges.sessionsWaiting} />
           </>
         ) : (
           <div
@@ -461,24 +484,7 @@ export function Sidebar({
                 ›
               </span>
             </button>
-            <a
-              id="nav-sessions"
-              href="/"
-              className={`sidebar-group${isSessions ? " active" : ""}`}
-              aria-current={isSessions ? "page" : undefined}
-              aria-label="Dashboard"
-              title="Dashboard"
-            >
-              <ListIcon />
-              <span className="sidebar-label-text">Dashboard</span>
-              <span
-                id="nav-badge-sessions"
-                className="nav-badge"
-                hidden={badges.sessionsWaiting <= 0}
-              >
-                {badges.sessionsWaiting > 0 ? String(badges.sessionsWaiting) : ""}
-              </span>
-            </a>
+            <DashboardNavLink isSessions={isSessions} sessionsWaiting={badges.sessionsWaiting} />
             {sessionsExpanded && (
               <SessionTree route={route} refreshTick={refreshTick} zombieStaleMs={zombieStaleMs} />
             )}

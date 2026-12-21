@@ -2730,6 +2730,8 @@ test("sidebar sessions caption is one whole-row button, Dashboard links home, ma
     "sessions caption hidden in the collapsed rail",
   );
   assert.ok(DASHBOARD_CSS.includes(".sidebar .sidebar-section-caption { display: none; }"), "sessions caption hidden in the 760px rail");
+  assert.ok(DASHBOARD_CSS.includes(".sidebar #sidebar-sessions-expand { display: none; }"), "collapsed Sessions expand button hidden in the 760px rail where it cannot expand anything");
+  assert.equal(DASHBOARD_CSS.includes(".sidebar-section-caption { flex-shrink: 0; }"), false, "redundant standalone caption flex-shrink rule removed (main caption rule already sets it)");
   assert.equal(DASHBOARD_CSS.includes("sidebar-section-toggle"), false, "old caret-only section toggles removed");
   assert.equal(DASHBOARD_CSS.includes("sidebar-group-head"), false, "old group heads removed");
   assert.equal(DASHBOARD_CSS.includes(".sidebar-footer"), false, "old sidebar footer styles removed");
@@ -2949,6 +2951,7 @@ void test("collapsed sidebar keeps Sessions and Settings reachable with names an
     view.rerender(React.createElement(Sidebar, { ...baseProps, collapsed: false }));
     await dom.flush(20);
     assert.equal(view.container.querySelector("#sidebar-sessions-expand"), null, "expanded sidebar renders no collapsed-only Sessions button");
+    assert.equal((view.container.ownerDocument.activeElement as HTMLElement | null)?.id, "sidebar-toggle", "expanding via collapsed Sessions moves focus to the sidebar toggle instead of dropping it to the body");
     assert.equal(view.container.querySelector("#nav-settings")!.getAttribute("aria-label"), "Settings", "expanded Settings keeps its accessible name");
     assert.equal(view.container.querySelector("#nav-settings")!.getAttribute("title"), "Settings", "expanded Settings keeps its tooltip");
   } finally {
