@@ -24,6 +24,7 @@ import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
   DEFAULT_TENANT,
   type BootstrapStageTiming,
+  type EnvironmentCheckpointError,
   type EnvironmentState,
   type EventType,
   type SessionEvent,
@@ -2481,6 +2482,75 @@ export class Daemon {
     };
   }
 
+  /**
+   * Capture a checkpoint of the verified sprite for a publish
+   * (ENC-1080/ENC-1093). The provider issues its own checkpoint id;
+   * the requested id sent with the capture is a label. A capture
+   * failure (provider error, or an empty/missing returned id) yields
+   * a checkpoint-less result with the failure shaped below; the
+   * publish proceeds and the verify sprite is destroyed by the
+   * caller. When capture is inactive, the result is all null/false.
+   */
+  private async capturePublishCheckpoint(args: {
+    tenantId: string;
+    name: string;
+    provider: ComputeProvider;
+    verifySession: ProviderSession | null;
+    checkpointActive: boolean;
+    scriptRevision: number;
+    expectedSha256: string;
+    targetVersion: number;
+  }): Promise<{
+    checkpointId: string | null;
+    checkpointError: Omit<EnvironmentCheckpointError, "at"> | null;
+    priorCheckpoint: { ref: string; sourceRef: string } | null;
+    retainVerifySprite: boolean;
+  }> {
+    const inactive = {
+      checkpointId: null,
+      checkpointError: null,
+      priorCheckpoint: null,
+      retainVerifySprite: false,
+    };
+    const { tenantId, name, provider, verifySession, checkpointActive, scriptRevision, expectedSha256, targetVersion } = args;
+    if (!checkpointActive || !verifySession || !provider.createCheckpoint) {
+      return inactive;
+    }
+    let priorCheckpoint: { ref: string; sourceRef: string } | null = null;
+    const prior = this.store.foldEnvironmentState(tenantId, name);
+    if (prior?.published_checkpoint_ref && prior.published_checkpoint_source_ref) {
+      priorCheckpoint = {
+        ref: prior.published_checkpoint_ref,
+        sourceRef: prior.published_checkpoint_source_ref,
+      };
+    }
+    const requestedId = `cac-r${scriptRevision}-${expectedSha256}`;
+    const comment = `env=${name} rev=${scriptRevision} sha256=${expectedSha256} version=${targetVersion}`;
+    try {
+      const captured = await provider.createCheckpoint(verifySession.provider_ref, {
+        id: requestedId,
+        comment,
+      });
+      const capturedId =
+        typeof captured.checkpoint_id === "string" ? captured.checkpoint_id.trim() : "";
+      if (!capturedId) {
+        throw new Error("checkpoint id missing from provider response");
+      }
+      return { checkpointId: capturedId, checkpointError: null, priorCheckpoint, retainVerifySprite: true };
+    } catch (err) {
+      // Verification passed, so the publish proceeds checkpoint-less
+      // and records the capture failure (ENC-1093).
+      const errMsg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
+      const checkpointError: Omit<EnvironmentCheckpointError, "at"> = {
+        message: errMsg,
+        script_revision: scriptRevision,
+        script_sha256: expectedSha256,
+      };
+      this.telemetry.log("ERROR", `env checkpoint capture failed environment=${name} error=${errMsg}`, {environment: name});
+      return { checkpointId: null, checkpointError, priorCheckpoint, retainVerifySprite: false };
+    }
+  }
+
   private async runPublishVerification(args: {
     principal: Principal;
     tenantId: string;
@@ -2660,51 +2730,13 @@ export class Daemon {
       // ENC-1080: capture a checkpoint of the verified sprite before the
       // publish outcome emits. A crash between capture and publish leaks
       // the ckpt-named source; the later orphan sweep is its backstop.
-      let checkpointId: string | null = null;
-      let checkpointError: { message: string; script_revision: number; script_sha256: string } | null = null;
-      let priorCheckpoint: { ref: string; sourceRef: string } | null = null;
-      if (checkpointActive && verifySession && provider.createCheckpoint) {
-        const prior = this.store.foldEnvironmentState(tenantId, name);
-        if (prior?.published_checkpoint_ref && prior.published_checkpoint_source_ref) {
-          priorCheckpoint = {
-            ref: prior.published_checkpoint_ref,
-            sourceRef: prior.published_checkpoint_source_ref,
-          };
-        }
-        const requestedId = `cac-r${scriptRevision}-${expectedSha256}`;
-        const comment = `env=${name} rev=${scriptRevision} sha256=${expectedSha256} version=${targetVersion}`;
-        try {
-          const captured = await provider.createCheckpoint(verifySession.provider_ref, {
-            id: requestedId,
-            comment,
-          });
-          // The provider issues its own checkpoint id (ENC-1093); the
-          // requested id above is a label. Store the returned id, bound
-          // to this revision and script hash by the publish event.
-          const capturedId =
-            typeof captured.checkpoint_id === "string" ? captured.checkpoint_id.trim() : "";
-          if (!capturedId) {
-            throw new Error("checkpoint id missing from provider response");
-          }
-          checkpointId = capturedId;
-          retainVerifySprite = true;
-          this.store.updateEnvironmentCheckpoint(tenantId, name, capturedId);
-        } catch (err) {
-          // ENC-1093: verification passed, so the publish proceeds
-          // checkpoint-less and records the capture failure. The verify
-          // sprite is destroyed below since retainVerifySprite stays false.
-          const errMsg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096);
-          checkpointError = {
-            message: errMsg,
-            script_revision: scriptRevision,
-            script_sha256: expectedSha256,
-          };
-          this.store.updateEnvironmentCheckpoint(tenantId, name, null);
-          this.telemetry.log("ERROR", `env checkpoint capture failed environment=${name} error=${errMsg}`, {environment: name});
-        }
-      } else {
-        this.store.updateEnvironmentCheckpoint(tenantId, name, null);
-      }
+      const { checkpointId, checkpointError, priorCheckpoint, retainVerifySprite: capturedRetain } =
+        await this.capturePublishCheckpoint({
+          tenantId, name, provider, verifySession, checkpointActive,
+          scriptRevision, expectedSha256, targetVersion,
+        });
+      retainVerifySprite = capturedRetain;
+      this.store.updateEnvironmentCheckpoint(tenantId, name, checkpointId);
 
       if (outcomeEmitted) return;
       outcomeEmitted = true;
@@ -2737,7 +2769,7 @@ export class Daemon {
 
       // Reap the superseded checkpoint after the publish settles. Failures
       // here never fail the published publish; the orphan sweep backstops.
-      if (priorCheckpoint && checkpointId !== null && priorCheckpoint.ref !== checkpointId) {
+      if (priorCheckpoint && priorCheckpoint.ref !== checkpointId) {
         try {
           if (provider.destroyByRef) {
             await provider.destroyByRef(priorCheckpoint.sourceRef);

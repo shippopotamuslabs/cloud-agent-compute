@@ -501,6 +501,65 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
     assert.equal(liveSprites.size, emBefore);
     await mcp.callTool("session.stop", { session_id: emSetup.session_id });
 
+    // ENC-1093 review: a checkpoint-less republish (capture failure)
+    // publishes checkpoint-less AND reaps the superseded prior source.
+    const priorCkptName = [...liveSprites.keys()].find((n) => parseCheckpointSpriteName(n) !== null);
+    assert.ok(priorCkptName, "prior checkpoint source present before capture-failure republish");
+    assert.equal(liveSprites.size, 1, "only the prior checkpoint source remains");
+    checkpointFailMode = "http500";
+    const rpSetup = parseTool(await mcp.callTool("env.setup_start", { environment: "sp-env", provider: "sprites" })) as {
+      session_id: string;
+    };
+    const rpScript = "#!/bin/bash\necho capture-fail-republish\n";
+    const rpSet = parseTool(await mcp.callTool("env.set_script", { session_id: rpSetup.session_id, script: rpScript })) as {
+      script_revision: number;
+      script_sha256: string;
+    };
+    await mcp.callTool("env.request_approval", { session_id: rpSetup.session_id });
+    const rpApp = await fetch(`${base}/api/environments/sp-env/approve`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ script_revision: rpSet.script_revision, script_sha256: rpSet.script_sha256 }),
+    });
+    assert.equal(rpApp.status, 201);
+    await rpApp.text();
+    const rpPub = parseTool(await mcp.callTool("env.publish", { session_id: rpSetup.session_id })) as { status: string };
+    assert.equal(rpPub.status, "publishing");
+    const rpAfter = (await waitForPublishSettled(mcp, "sp-env")) as {
+      status: string;
+      version: number;
+      last_publish_error: unknown;
+      last_checkpoint_error: { message: string } | null;
+      published_checkpoint_ref: string | null;
+      published_checkpoint_source_ref: string | null;
+      checkpoint_ref: string | null;
+    };
+    assert.equal(rpAfter.status, "published", "capture-failure republish still publishes");
+    assert.equal(rpAfter.version, 3, "capture-failure republish bumps the version");
+    assert.equal(rpAfter.last_publish_error, null);
+    assert.ok(rpAfter.last_checkpoint_error, "capture failure recorded on republish");
+    assert.equal(rpAfter.published_checkpoint_ref, null, "checkpoint ref cleared on capture-failure republish");
+    assert.equal(rpAfter.published_checkpoint_source_ref, null, "checkpoint source ref cleared on capture-failure republish");
+    assert.equal(rpAfter.checkpoint_ref, null, "legacy checkpoint ref cleared on capture-failure republish");
+    // The reap lands after env.published settles; poll for both the
+    // sprite destruction and the checkpoint_reaped event.
+    const rpDeadline = Date.now() + 15_000;
+    let reapedEvent = false;
+    while (Date.now() < rpDeadline) {
+      reapedEvent = daemon.store.getEnvironmentEvents("test-tenant").some(
+        (e) => e.type === "env.checkpoint_reaped" && e.payload.environment === "sp-env" && e.payload.checkpoint_ref === "provider-issued-ckpt-2",
+      );
+      if (!liveSprites.has(priorCkptName) && reapedEvent) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(liveSprites.has(priorCkptName), false, "prior checkpoint source reaped on capture-failure republish");
+    assert.equal(reapedEvent, true, "env.checkpoint_reaped emitted for the prior checkpoint");
+    assert.equal([...liveSprites.keys()].filter((n) => parseCheckpointSpriteName(n) !== null).length, 0, "no checkpoint source retained after capture-failure republish");
+    assert.equal(liveSprites.size, 1, "only the republish setup sprite remains");
+    checkpointFailMode = "off";
+    await mcp.callTool("session.stop", { session_id: rpSetup.session_id });
+    assert.equal(liveSprites.size, 0);
+
     // Fly Machines success (script delivered via config.files)
     const flSetup = parseTool(await mcp.callTool("env.setup_start", { environment: "fl-env", provider: "fly-machines" }));
     const flScript = "#!/bin/bash\necho fly-ok\n";
