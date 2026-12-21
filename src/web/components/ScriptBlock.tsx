@@ -15,7 +15,17 @@ export function ScriptBlock({ labelText, fullSha, scriptText }: ScriptBlockProps
           <div className="env-script-label" title={fullSha || undefined}>
             {labelText || "Script"}
           </div>
-          {scriptText != null && <CopyButton text={scriptText} label="Copy script" />}
+          <div className="row-actions">
+            {fullSha && (
+              <CopyButton
+                text={fullSha}
+                label="Copy SHA"
+                ariaLabel="Copy full SHA-256"
+                title={fullSha}
+              />
+            )}
+            {scriptText != null && <CopyButton text={scriptText} label="Copy script" />}
+          </div>
         </div>
       )}
       <pre className="script">{scriptText != null ? scriptText : "No setup script recorded yet."}</pre>

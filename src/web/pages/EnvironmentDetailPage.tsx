@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   environmentDisplayName,
-  environmentPublishInfo,
+  environmentPublishLabel,
   formatDuration,
   isCuratedDefaultEnvironment,
   shortId,
@@ -84,7 +84,9 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
     return <p className="muted">Loading...</p>;
   }
 
-  const publishInfo = environmentPublishInfo(env);
+  // ENC-1137: standalone value cell carries the label's own casing.
+  const publishLabel = environmentPublishLabel(env);
+  const publishDisplay = publishLabel.charAt(0).toUpperCase() + publishLabel.slice(1);
 
   return (
     <>
@@ -98,7 +100,12 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
         <StatusBadge status={env.status} />
         {isCuratedDefaultEnvironment(env) && <CuratedBadge />}
         {env.archived && <span className="tag tag-archived">Archived</span>}
-        {env.provider && <span className="muted small">{env.provider}</span>}
+        {env.provider && (
+          <span className="env-detail-field">
+            <span className="kv-label">Provider</span>
+            <span className="env-detail-field-val">{env.provider}</span>
+          </span>
+        )}
       </div>
 
       <section className="env-detail-section">
@@ -111,13 +118,7 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
             </div>
             <div className="kv-card">
               <div className="kv-label">Published version</div>
-              <div className="kv-val">
-                {publishInfo.version !== null
-                  ? `v${publishInfo.version}`
-                  : publishInfo.published
-                    ? "Published"
-                    : "Unpublished"}
-              </div>
+              <div className="kv-val">{publishDisplay}</div>
             </div>
             {env.published_strategy && (
               <div className="kv-card">
@@ -142,7 +143,7 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
             {env.script_sha256 && (
               <div className="kv-card">
                 <div className="kv-label">Current SHA-256</div>
-                <div className="kv-val">
+                <div className="kv-val kv-val-sha">
                   <div className="env-actions">
                     <span className="mono small">{shortSha(env.script_sha256)}</span>
                     <CopyButton text={env.script_sha256} label="Copy" />
@@ -234,7 +235,16 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
                         </>
                       )}
                       <span className="meta">
-                        {`  · ${shortSha(rev.script_sha256)} · `}
+                        {"  · "}
+                        <span className="mono">{shortSha(rev.script_sha256)}</span>
+                        {rev.script_sha256 && (
+                          <CopyButton
+                            text={rev.script_sha256}
+                            label="Copy SHA"
+                            ariaLabel={`Copy full SHA-256 for revision ${rev.script_revision}`}
+                          />
+                        )}
+                        {" · "}
                         <TimeDisplay iso={rev.ts} includeRelative />
                       </span>
                     </div>

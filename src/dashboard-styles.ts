@@ -1360,24 +1360,36 @@ export const DASHBOARD_CSS = `
     padding: 20px 24px;
     margin-bottom: 24px;
   }
-  .env-detail-section > h2 { padding: 0 0 12px; }
-  .env-detail-section > .body { padding-top: 16px; }
+  .env-detail-section > h2 { padding: 0 0 12px; margin: 0; }
+  .env-detail-section > .body { padding-top: 12px; }
+  .env-detail-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 22px;
+    white-space: nowrap;
+  }
+  .env-detail-field-val { font-size: 13px; font-weight: 600; color: var(--text-secondary); }
   @media (max-width: 640px) {
     .env-detail-section { padding: 16px; }
   }
   .env-detail-section .kv-grid {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
     gap: 14px 20px;
     margin-bottom: 20px;
   }
-  .env-detail-section .kv-card { padding: 16px 4px; }
+  .env-detail-section .kv-card { padding: 12px 4px; }
   .env-detail-section .kv-label { line-height: 1.4; }
   .env-detail-section .kv-val {
     margin-top: 6px;
     line-height: 1.5;
+    word-break: normal;
+    overflow-wrap: normal;
   }
+  .env-detail-section .kv-val-sha { overflow-wrap: anywhere; }
   .env-detail-section .kv-val .env-actions { margin-top: 6px; }
   .env-detail-section .env-actions { gap: 10px; margin-top: 12px; }
-  .env-detail-section .call { padding: 16px 0; }
+  .env-detail-section .call { padding: 12px 0; }
   .env-detail-section .code-head {
     gap: 10px 16px;
     margin-bottom: 10px;
@@ -1387,7 +1399,7 @@ export const DASHBOARD_CSS = `
     padding: 16px 18px;
     line-height: 1.6;
   }
-  .env-detail-section .env-script-block + .env-script-block { margin-top: 20px; }
+  .env-detail-section .env-script-block + .env-script-block { margin-top: 16px; }
   .env-detail-section .mgmt-row { margin-bottom: 16px; }
   .note-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
   .mgmt-row { margin: 0 0 10px; }
