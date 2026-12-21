@@ -8,14 +8,36 @@
 //                                       404 "sprite not found" — the product
 //                                       page shows that shape, it is wrong)
 //   GET    /v1/sprites                  list: {sprites: [...], org: {...}}
-//   POST   /v1/sprites/{name}/exec      command as repeated `cmd` query
-//                                       params, one per argv element, NO
-//                                       JSON body (a {"command": ...} body
-//                                       runs nothing). Response is
-//                                       application/octet-stream framed
-//                                       with one-byte markers — see
-//                                       parseSpritesExecFrames.
+//   POST   /v1/sprites/{name}/exec      JSON body {"argv": ["bash", "-c",
+//                                       <command>], "timeout_ms": <ms>,
+//                                       "output_encoding": "base64"}
+//                                       (the Sprites 2 OpenAPI shape).
+//                                       Response is an NDJSON event
+//                                       stream — see parseSpritesExecEvents.
 //   DELETE /v1/sprites/{name}           destroy, expects 204.
+//
+// EXEC TIMEOUT (ENC-1126): exec originally used the Sprites 1 shape
+// (repeated `cmd` query params, empty body, framed octet-stream
+// response). That shape has no timeout field — the Sprites 1 spec
+// (default version 2026-01-09) lists only cmd/path/stdin/env/dir — so
+// the daemon's client-side abort timer was the only limit and
+// multi-minute attached execs (the bootstrap) ran fine. The Sprites 2
+// API kills every command after 30 seconds unless the request sets
+// `timeout_ms` (ExecRequest: default 30000, max 600000, a kill ends
+// the stream with an `exec_timeout` error), and the legacy shape
+// silently inherits that default: the first Sprites 2 publish died
+// mid-bootstrap at exactly 30s. Fly's own sprites-js SDK confirms the
+// framed HTTP shape carries no server timeout knob (its execFileHTTP
+// timeout is a client-side AbortSignal only). So exec sends the
+// documented Sprites 2 JSON shape and forwards the caller's timeout,
+// clamped to the API maximum. The client-side timer is armed with the
+// caller's value clamped to the range setTimeout can actually arm
+// (and skipped for a non-finite value, where the API cap is the only
+// bound). A caller budget past the 600s API cap cannot be honored on
+// Sprites: when the API's kill preempts the longer caller timeout,
+// exec surfaces it as an AbortError — the shape the client timer
+// produces — so a timeout kill never reads as an ordinary command
+// failure to a timeout-aware caller.
 //
 // SPRITES 2 ONLY (ENC-1123): every request carries the
 // `Sprites-Api-Version: 2026-12-01` header, and sprite creation reads
@@ -27,8 +49,9 @@
 // creates new Sprites on Sprites 1 until an admin turns on Sprites 2
 // in its settings. So an un-flipped organization is a misconfiguration
 // this provider fails closed on, with the one-time fix named in the
-// error. The exec wire shape below was live-verified on Sprites 1
-// (2026-12-05) and carries the Sprites 2 flows. Bootstrap files are
+// error. The exec wire shape is the Sprites 2 OpenAPI shape
+// (ENC-1126, above); its first live run is the publish that follows
+// that change, per the repo's mock-tested-only rule. Bootstrap files are
 // delivered through exec, never the fs/write API: on Sprites 2 the
 // file API writes files that belong to root, so a mode-0700 bootstrap
 // delivered that way is unreadable by the exec user (ENC-1125).
@@ -62,8 +85,20 @@ import {
   providerVmNameFor,
   tenantNameSegment,
 } from "./tenant-name.js";
+import {
+  execApiTimeoutMs,
+  foldSpritesExecEvents,
+  httpErrorDetail,
+  parseCheckpointList,
+  parseCreateCheckpointResult,
+  parseForkResult,
+  parseNdjsonEvents,
+} from "./sprites-wire.js";
 
 export { legacyTenantSegment, tenantNameSegment } from "./tenant-name.js";
+// The NDJSON wire folds live in sprites-wire.ts; the two exec helpers
+// stay importable from here, where existing callers and tests look.
+export { execApiTimeoutMs, parseSpritesExecEvents, SPRITES_EXEC_MAX_TIMEOUT_MS } from "./sprites-wire.js";
 
 export interface SpritesOptions {
   token?: string;
@@ -129,6 +164,12 @@ export function isSpritesGenerationError(err: unknown): boolean {
   return err instanceof SpritesGenerationError;
 }
 
+/** Throw the shared non-2xx error for `op`, surfacing the API error detail when present. */
+function assertHttpOk(res: { status: number; text: string }, op: string): void {
+  if (res.status >= 200 && res.status < 300) return;
+  throw new SpritesHttpError(res.status, res.text, op);
+}
+
 /** Build a generation error: the observed fact, then the one-time fix. */
 function generationError(fact: string): SpritesGenerationError {
   return new SpritesGenerationError(
@@ -191,223 +232,22 @@ function spriteInfoFrom(j: unknown, fallbackName: string): SpriteInfo {
   };
 }
 
-function errorDetailFromValue(value: unknown): string {
-  if (typeof value === "string" && value) return value;
-  if (value && typeof value === "object") {
-    const e = value as Record<string, unknown>;
-    const code = typeof e.code === "string" ? e.code : "";
-    const message = typeof e.message === "string" ? e.message : typeof e.error === "string" ? e.error : "";
-    const detail = [code, message].filter(Boolean).join(": ");
-    if (detail) return detail;
-  }
-  return "";
-}
 
-/** Detail for an NDJSON error event, or null when the event is not an error. */
-function ndjsonErrorDetail(event: unknown): string | null {
-  if (!event || typeof event !== "object" || Array.isArray(event)) return null;
-  const e = event as Record<string, unknown>;
-  if (e.type === "error") {
-    return errorDetailFromValue(e.error) || errorDetailFromValue(e) || "unknown error";
-  }
-  // Top-level {code, error} error shape (create-by-name).
-  if ("error" in e && e.error !== undefined && e.error !== null) {
-    if (typeof e.code === "string" || typeof e.error === "string" || (e.error !== null && typeof e.error === "object")) {
-      return errorDetailFromValue(e.error) || errorDetailFromValue(e) || "unknown error";
-    }
-  }
-  return null;
-}
-
-function httpErrorDetail(text: string): string {
-  try {
-    const j = JSON.parse(text) as Record<string, unknown>;
-    return errorDetailFromValue(j.error) || errorDetailFromValue(j);
-  } catch {
-    return "";
-  }
-}
-
-function parseNdjsonEvents(text: string, op: string): Record<string, unknown>[] {
-  const events: Record<string, unknown>[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      throw new Error(`sprites: ${op} failed: invalid NDJSON line: ${trimmed.slice(0, 300)}`);
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error(`sprites: ${op} failed: unexpected NDJSON event: ${trimmed.slice(0, 300)}`);
-    }
-    events.push(parsed as Record<string, unknown>);
-  }
-  return events;
-}
-
-function assertNoNdjsonError(events: Record<string, unknown>[], op: string): void {
-  for (const event of events) {
-    const detail = ndjsonErrorDetail(event);
-    if (detail !== null) {
-      throw new Error(`sprites: ${op} failed: ${detail}`);
-    }
-  }
-}
-
-/** Throw the shared non-2xx error for `op`, surfacing the API error detail when present. */
-function assertHttpOk(res: { status: number; text: string }, op: string): void {
-  if (res.status >= 200 && res.status < 300) return;
-  throw new SpritesHttpError(res.status, res.text, op);
-}
+/** Largest delay setTimeout accepts without overflowing to about 1ms (2^31 - 1). */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 /**
- * Checkpoint-create result. Accepted shapes, in order: the documented
- * final info event carrying `ID: <id>` in `data`, then a final event
- * carrying `checkpoint_id` or `id`. Anything else fails loudly.
+ * The client-side abort timer delay for an exec request: the caller's
+ * timeout clamped into the range setTimeout can actually arm. A
+ * non-finite request means the caller set no real limit, so no client
+ * timer is armed at all (null) and the API-side timeout_ms, clamped
+ * by execApiTimeoutMs, is the only bound. A finite request past the
+ * setTimeout ceiling would otherwise overflow Node's timer to about
+ * 1ms and abort the exec almost immediately.
  */
-function parseCreateCheckpointResult(events: Record<string, unknown>[], op: string): string {
-  assertNoNdjsonError(events, op);
-  for (let i = events.length - 1; i >= 0; i--) {
-    const e = events[i];
-    if (typeof e.data === "string") {
-      const m = /^ID:\s*(\S.*)$/.exec(e.data.trim());
-      if (m && m[1].trim()) return m[1].trim();
-    }
-  }
-  for (let i = events.length - 1; i >= 0; i--) {
-    const e = events[i];
-    for (const key of ["checkpoint_id", "id"]) {
-      const value = e[key];
-      if (typeof value === "string" && value.trim()) return value.trim();
-    }
-  }
-  throw new Error(`sprites: ${op} failed: missing final checkpoint ID`);
-}
-
-/**
- * Fork result: the forked sprite name. Accepted shapes, in order: the
- * documented final `{type: "fork", sprite_name}` event, then a fork
- * event carrying `sprite: {name}`. Anything else fails loudly.
- */
-function parseForkResult(events: Record<string, unknown>[], op: string): string {
-  assertNoNdjsonError(events, op);
-  for (let i = events.length - 1; i >= 0; i--) {
-    const e = events[i];
-    if (e.type !== "fork") continue;
-    const spriteRaw = e.sprite && typeof e.sprite === "object" && !Array.isArray(e.sprite)
-      ? (e.sprite as Record<string, unknown>)
-      : null;
-    const spriteName = typeof e.sprite_name === "string" && e.sprite_name.trim()
-      ? e.sprite_name.trim()
-      : spriteRaw && typeof spriteRaw.name === "string" && spriteRaw.name.trim()
-        ? spriteRaw.name.trim()
-        : "";
-    if (!spriteName) {
-      throw new Error(`sprites: ${op} failed: fork event missing sprite_name`);
-    }
-    return spriteName;
-  }
-  throw new Error(`sprites: ${op} failed: missing final fork event`);
-}
-
-/**
- * Checkpoint-list result: checkpoint ids from a `{checkpoints: [...]}`
- * or `{items: [...]}` body whose entries are id strings or objects
- * carrying `id` or `checkpoint_id`. The live list shape is unverified,
- * so both envelopes stay accepted here, defensively, in this one place.
- */
-function parseCheckpointList(text: string, op: string): string[] {
-  let j: unknown;
-  try {
-    j = JSON.parse(text);
-  } catch {
-    throw new Error(`sprites: ${op} failed: unrecognized response shape`);
-  }
-  if (!j || typeof j !== "object" || Array.isArray(j)) {
-    throw new Error(`sprites: ${op} failed: unrecognized response shape`);
-  }
-  const root = j as Record<string, unknown>;
-  const entries = Array.isArray(root.checkpoints)
-    ? root.checkpoints
-    : Array.isArray(root.items)
-      ? root.items
-      : null;
-  if (!entries) {
-    throw new Error(`sprites: ${op} failed: unrecognized response shape`);
-  }
-  const ids: string[] = [];
-  for (const entry of entries) {
-    if (typeof entry === "string" && entry.trim()) {
-      ids.push(entry.trim());
-    } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-      const rec = entry as Record<string, unknown>;
-      const id = typeof rec.id === "string" && rec.id.trim()
-        ? rec.id.trim()
-        : typeof rec.checkpoint_id === "string" && rec.checkpoint_id.trim()
-          ? rec.checkpoint_id.trim()
-          : "";
-      if (!id) throw new Error(`sprites: ${op} failed: unrecognized response shape`);
-      ids.push(id);
-    } else {
-      throw new Error(`sprites: ${op} failed: unrecognized response shape`);
-    }
-  }
-  return ids;
-}
-
-/**
- * Parse a Sprites exec response body into stdout / stderr / exit_code.
- *
- * The response is application/octet-stream framed with ONE-BYTE markers:
- * 0x01 prefixes a stdout chunk, 0x02 prefixes a stderr chunk, and a final
- * 0x03 frame's second byte is the exit code. The byte stream carries NO
- * length prefixes, so frame splitting follows the marker bytes themselves:
- * a chunk's payload runs until the next byte that can start a frame. This
- * is exactly the approach the live-verified connector helper
- * (sprites_api.py) takes — text output rarely contains these control
- * bytes, so treating them as boundaries is reliable in practice — and it
- * is deliberately NOT a length-prefixed parser; do not "improve" it into
- * one, the wire format has no lengths to read.
- */
-export function parseSpritesExecFrames(raw: Buffer): ExecResult {
-  const stdoutParts: Buffer[] = [];
-  const stderrParts: Buffer[] = [];
-  let exitCode: number | null = null;
-  let i = 0;
-  while (i < raw.length) {
-    const marker = raw[i];
-    if (marker === 0x03) {
-      exitCode = i + 1 < raw.length ? raw[i + 1] : null;
-      break;
-    }
-    // Collect this chunk's payload until the next plausible frame start:
-    // a marker byte that is followed by at least one more byte. (A marker
-    // value as the very last byte of the stream is payload, not a frame —
-    // same rule as the verified helper.)
-    let j = i + 1;
-    const buf: number[] = [];
-    while (j < raw.length) {
-      const b = raw[j];
-      if ((b === 0x01 || b === 0x02 || b === 0x03) && j + 1 < raw.length) break;
-      buf.push(b);
-      j += 1;
-    }
-    if (marker === 0x01) stdoutParts.push(Buffer.from(buf));
-    else if (marker === 0x02) stderrParts.push(Buffer.from(buf));
-    i = j > i ? j : i + 1;
-  }
-  const stdout = Buffer.concat(stdoutParts).toString("utf8");
-  let stderr = Buffer.concat(stderrParts).toString("utf8");
-  if (exitCode === null) {
-    // No exit frame: the stream ended abnormally. Report failure rather
-    // than guessing success.
-    if (stderr && !stderr.endsWith("\n")) stderr += "\n";
-    stderr += "sprites exec: response stream ended without an exit frame";
-    exitCode = 1;
-  }
-  return { stdout, stderr, exit_code: exitCode };
+export function execClientTimerDelayMs(requestedMs: number): number | null {
+  if (!Number.isFinite(requestedMs)) return null;
+  return Math.min(Math.max(1, Math.round(requestedMs)), MAX_TIMER_DELAY_MS);
 }
 
 export class SpritesExecChannel implements ExecChannel {
@@ -612,30 +452,57 @@ class SpritesApi {
   }
 
   /**
-   * POST /v1/sprites/{name}/exec with the command as repeated `cmd` query
-   * parameters — argv is ["bash", "-c", command], matching the verified
-   * helper, since this provider's channel runs shell command strings.
-   * The request body is empty; the response is the framed octet stream
-   * parsed by parseSpritesExecFrames.
+   * POST /v1/sprites/{name}/exec in the Sprites 2 shape: a JSON body
+   * with argv ["bash", "-c", command] (this provider's channel runs
+   * shell command strings), the caller's timeout forwarded as
+   * `timeout_ms`, and base64 output encoding so command output
+   * survives byte-exact. The response is the NDJSON event stream
+   * folded by foldSpritesExecEvents (sprites-wire.ts).
+   *
+   * The `timeout_ms` forward is the point (ENC-1126): the API kills
+   * any command that runs past it and defaults to 30 seconds when it
+   * is absent, while the Sprites 1 shape this replaces had no timeout
+   * field at all, so a long attached exec (the bootstrap) died at
+   * exactly 30s on Sprites 2 while its daemon-side budget was 600s.
+   * execApiTimeoutMs clamps the value into the API's range; the
+   * client-side abort timer below is armed through
+   * execClientTimerDelayMs, so a huge or non-finite caller value
+   * cannot overflow it. When the API's kill preempts a longer caller
+   * timeout (the caller's budget passes the API cap), the kill
+   * surfaces as an AbortError, the shape the client timer produces,
+   * instead of an exit-1 result: a caller budget past the cap cannot
+   * be honored on Sprites, and a timeout-aware caller must see the
+   * timeout it effectively got. A kill at or under the caller's own
+   * timeout is that timeout enforced server-side and still folds to
+   * exit 1 with the exec_timeout detail on stderr.
    */
   async exec(name: string, command: string, timeoutMs?: number, signal?: AbortSignal): Promise<ExecResult> {
     if (signal?.aborted) {
       throw new DOMException("The operation was aborted.", "AbortError");
     }
-    const params = new URLSearchParams();
-    for (const part of ["bash", "-c", command]) params.append("cmd", part);
-    const url = `${this.baseUrl}/v1/sprites/${encodeURIComponent(name)}/exec?${params.toString()}`;
+    const requestedMs = timeoutMs ?? this.timeoutMs;
+    const grantedMs = execApiTimeoutMs(requestedMs);
+    const url = `${this.baseUrl}/v1/sprites/${encodeURIComponent(name)}/exec`;
     const ctrl = new AbortController();
     const onAbort = () => ctrl.abort();
     signal?.addEventListener("abort", onAbort, { once: true });
     // Keep the timer armed across both response headers and streaming body
     // download so a long attached exec still enforces its timeout.
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs ?? this.timeoutMs);
+    const timerDelay = execClientTimerDelayMs(requestedMs);
+    const timer = timerDelay === null ? null : setTimeout(() => ctrl.abort(), timerDelay);
     try {
       const res = await fetch(url, {
         method: "POST",
-        headers: { Authorization: `Bearer ${this.token}`, "Sprites-Api-Version": SPRITES_API_VERSION },
-        body: "",
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          "Sprites-Api-Version": SPRITES_API_VERSION,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          argv: ["bash", "-c", command],
+          timeout_ms: grantedMs,
+          output_encoding: "base64",
+        }),
         signal: ctrl.signal,
       });
       this.report(res.status < 400 ? "ok" : "http_error", res.status);
@@ -647,12 +514,19 @@ class SpritesApi {
           exit_code: 1,
         };
       }
-      return parseSpritesExecFrames(raw);
+      const folded = foldSpritesExecEvents(raw.toString("utf8"));
+      if (folded.apiTimedOut && !(requestedMs <= grantedMs)) {
+        throw new DOMException(
+          `sprites exec: the API killed the command at its ${grantedMs}ms timeout cap, before the caller's ${requestedMs}ms timeout`,
+          "AbortError",
+        );
+      }
+      return folded.result;
     } catch (err) {
       this.report("network_error");
       throw err;
     } finally {
-      clearTimeout(timer);
+      if (timer !== null) clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
     }
   }

@@ -18,6 +18,7 @@ import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { sha256Hex } from "../src/store.js";
 import { tenantNameSegment } from "../src/providers/sprites.js";
+import { execShellFromBody, ndjsonExec } from "./helpers/mock-sprites.js";
 
 const DASH_TOKEN = "async-pub-dash-token";
 const MCP_TOKEN = "async-pub-mcp-token";
@@ -28,13 +29,7 @@ function parseTool(result: any): any {
   return JSON.parse(text);
 }
 
-function framed(chunks: { stdout?: string; stderr?: string }, exitCode: number): Buffer {
-  const parts: Buffer[] = [];
-  if (chunks.stdout) parts.push(Buffer.from([0x01]), Buffer.from(chunks.stdout, "utf8"));
-  if (chunks.stderr) parts.push(Buffer.from([0x02]), Buffer.from(chunks.stderr, "utf8"));
-  parts.push(Buffer.from([0x03, exitCode]));
-  return Buffer.concat(parts);
-}
+
 
 async function waitForPublishSettled(mcp: McpServer, environment: string, timeoutMs = 15_000): Promise<any> {
   const deadline = Date.now() + timeoutMs;
@@ -197,26 +192,26 @@ test("aborted MCP HTTP request mid-publish still finishes once with zero leaked 
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ sprites: [...liveSprites].map((name) => ({ name })), org: null }));
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
-        const shell = u.searchParams.getAll("cmd")[2] ?? "";
-        res.setHeader("Content-Type", "application/octet-stream");
+        const shell = execShellFromBody(body);
+        res.setHeader("Content-Type", "application/x-ndjson");
         if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) {
           if (verifyGateReleased) {
-            res.end(framed({}, 0));
+            res.end(ndjsonExec({}, 0));
           } else {
             const iv = setInterval(() => {
               if (verifyGateReleased) {
                 clearInterval(iv);
-                if (!res.writableEnded) res.end(framed({}, 0));
+                if (!res.writableEnded) res.end(ndjsonExec({}, 0));
               }
             }, 15);
             res.on("close", () => clearInterval(iv));
           }
         } else if (shell.includes("setsid bash -c")) {
-          res.end(framed({ stdout: "8181\n" }, 0));
+          res.end(ndjsonExec({ stdout: "8181\n" }, 0));
         } else if (shell.includes('echo "EXIT')) {
-          res.end(framed({ stdout: verifyGateReleased ? "EXIT 0\n" : "RUNNING\n" }, 0));
+          res.end(ndjsonExec({ stdout: verifyGateReleased ? "EXIT 0\n" : "RUNNING\n" }, 0));
         } else {
-          res.end(framed({}, 0));
+          res.end(ndjsonExec({}, 0));
         }
       } else if (req.method === "DELETE" && u.pathname.startsWith("/v1/sprites/")) {
         const name = decodeURIComponent(u.pathname.split("/")[3]);
@@ -393,12 +388,12 @@ test("boot-time orphan sweep reaps orphaned verification VMs across providers, f
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ name, status: "running", backend: "sprites_2" }));
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
-        const shell = u.searchParams.getAll("cmd")[2] ?? "";
-        res.setHeader("Content-Type", "application/octet-stream");
-        if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) res.end(framed({}, 0));
-        else if (shell.includes("setsid bash -c")) res.end(framed({ stdout: "1234\n" }, 0));
-        else if (shell.includes('echo "EXIT')) res.end(framed({ stdout: "EXIT 0\n" }, 0));
-        else res.end(framed({}, 0));
+        const shell = execShellFromBody(body);
+        res.setHeader("Content-Type", "application/x-ndjson");
+        if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) res.end(ndjsonExec({}, 0));
+        else if (shell.includes("setsid bash -c")) res.end(ndjsonExec({ stdout: "1234\n" }, 0));
+        else if (shell.includes('echo "EXIT')) res.end(ndjsonExec({ stdout: "EXIT 0\n" }, 0));
+        else res.end(ndjsonExec({}, 0));
       } else if (req.method === "DELETE" && u.pathname.startsWith("/v1/sprites/")) {
         const name = decodeURIComponent(u.pathname.split("/")[3]);
         liveSprites.delete(name);

@@ -191,6 +191,11 @@ function buildScrubbedEnvExecCmd(
   );
 }
 
+/** True for the AbortError shape every exec channel uses to report an abort. */
+function isAbortError(err: unknown): boolean {
+  return typeof err === "object" && err !== null && (err as { name?: unknown }).name === "AbortError";
+}
+
 async function runAttachedBootstrap(ctx: {
   opts: BootstrapRunOptions;
   runDir: string;
@@ -246,6 +251,15 @@ async function runAttachedBootstrap(ctx: {
   } finally {
     clearTimeout(timer);
     opts.signal?.removeEventListener("abort", onAbort);
+  }
+
+  if (!timedOut && !aborted && execErr !== null && isAbortError(execErr)) {
+    // The channel aborted the exec on its own side: its timer fired,
+    // or the provider's API-side cap killed the command before this
+    // run's budget elapsed (Sprites surfaces that kill as an abort).
+    // Either way the run ended on a timeout, so take the timedOut
+    // path below instead of reporting an exec failure.
+    timedOut = true;
   }
 
   if (aborted || opts.signal?.aborted) {

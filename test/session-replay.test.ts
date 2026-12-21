@@ -16,7 +16,7 @@ import { ownerBreakglassPrincipal } from "../src/principal.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { waitFor } from "./helpers/dashboard-harness.js";
-import { applyExecFileDelivery, framedExec as framed, startMockSpritesServer } from "./helpers/mock-sprites.js";
+import { applyExecFileDelivery, execShellFromBody, ndjsonExec, startMockSpritesServer } from "./helpers/mock-sprites.js";
 import { sha256Hex } from "../src/store.js";
 
 const TOKEN = "replay-test-token";
@@ -109,7 +109,7 @@ interface MockSprites {
  * Daemon-level mock Sprites state on top of the shared mock factory
  * (test/helpers/mock-sprites.ts): the factory owns the create/list/
  * read/delete surface and the generation fields; this wrapper adds
- * the stateful routes the daemon flows exercise (exec file delivery, framed
+ * the stateful routes the daemon flows exercise (exec file delivery, NDJSON
  * exec for bootstrap replay, setsid keepalive, EXIT probes, temp
  * cleanup, checkpoint create, checkpoint fork). Failure modes are
  * toggled per test via `state`.
@@ -162,27 +162,27 @@ async function startMockSprites(): Promise<MockSprites> {
       }
       if (req.method === "POST" && url.pathname.endsWith("/exec")) {
         const name = decodeURIComponent(url.pathname.split("/")[3]);
-        const shell = url.searchParams.getAll("cmd")[2] ?? "";
+        const shell = execShellFromBody(body);
         execLog.push({ name, shell });
         const sp = liveSprites.get(name);
-        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Type", "application/x-ndjson");
         if (sp && applyExecFileDelivery(sp.files, shell)) {
-          res.end(framed({}, 0));
+          res.end(ndjsonExec({}, 0));
           return true;
         }
         if (shell.includes("bash -euo pipefail") && !shell.includes("setsid")) {
-          res.end(framed({}, state.failRunReplay ? 9 : 0));
+          res.end(ndjsonExec({}, state.failRunReplay ? 9 : 0));
         } else if (shell.includes("setsid bash -c")) {
-          res.end(framed({ stdout: "9001\\n" }, 0));
+          res.end(ndjsonExec({ stdout: "9001\\n" }, 0));
         } else if (shell.includes('echo "EXIT')) {
-          res.end(framed({ stdout: `EXIT ${state.failRunReplay ? 9 : 0}\\n` }, 0));
+          res.end(ndjsonExec({ stdout: `EXIT ${state.failRunReplay ? 9 : 0}\\n` }, 0));
         } else if (shell.includes("tail -c")) {
-          res.end(framed({ stdout: state.failRunReplay ? "sprite replay error\\n" : "" }, 0));
+          res.end(ndjsonExec({ stdout: state.failRunReplay ? "sprite replay error\\n" : "" }, 0));
         } else if (shell.includes("rm -rf --")) {
           if (sp) sp.cleaned = true;
-          res.end(framed({}, 0));
+          res.end(ndjsonExec({}, 0));
         } else {
-          res.end(framed({}, 0));
+          res.end(ndjsonExec({}, 0));
         }
         return true;
       }
