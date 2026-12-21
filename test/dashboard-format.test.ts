@@ -117,7 +117,7 @@ test("formatListTimestamp: today shows the clock, recent days show relative, old
   assert.equal(formatListTimestamp("not-a-timestamp", now, utc), "not-a-timestamp", "invalid input renders raw");
 });
 
-test("formatEventTimestamp: same day shows clock with seconds, recent days relative, older shows date with time and seconds (ENC-1142)", () => {
+void test("formatEventTimestamp: same day shows clock with seconds, recent days relative, older shows date with time and seconds (ENC-1142)", () => {
   const now = Date.parse("2026-12-06T17:58:00.000Z");
   const utc = { locale: "en-US", timeZone: "UTC" };
 
@@ -130,7 +130,7 @@ test("formatEventTimestamp: same day shows clock with seconds, recent days relat
   assert.equal(formatEventTimestamp("not-a-timestamp", now, utc), "not-a-timestamp", "invalid input renders raw");
 });
 
-test("environmentRefLabel disambiguates the built-in default environment (ENC-1142)", () => {
+void test("environmentRefLabel disambiguates the built-in default environment (ENC-1142)", () => {
   assert.equal(environmentRefLabel("default"), "default (built-in)");
   assert.equal(environmentRefLabel("my-env"), "my-env");
   assert.equal(environmentRefLabel(""), "");
