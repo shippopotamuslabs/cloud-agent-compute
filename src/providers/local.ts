@@ -42,7 +42,8 @@ export class LocalProvider implements ComputeProvider {
 
   async createSession(spec: SessionSpec): Promise<ProviderSession> {
     if (!this.enabled) throw new Error(`local provider: ${this.unavailableReason()}`);
-    const dirName = spec.purpose === "verify" ? `verify-${spec.session_id}` : spec.session_id;
+    const dirName =
+      spec.purpose === "verify" || spec.purpose === "checkpoint" ? `verify-${spec.session_id}` : spec.session_id;
     const workdir = join(tenantWorkspaceDir(this.rootDir, spec.tenant_id), "sessions", dirName, "workspace");
     mkdirSync(workdir, { recursive: true });
     return { provider_ref: workdir, channel: new LocalExecChannel(workdir) };

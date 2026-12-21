@@ -275,6 +275,16 @@ test("parseSessionSpriteName accepts new and legacy session names, excludes veri
     purpose: "verify",
   });
   assert.equal(parseSessionSpriteName(freshVerify), null);
+  // Checkpoint-scheme names are likewise neither session nor verify sprites.
+  const freshCkpt = spriteNameFor({
+    tenant_id: "sean",
+    session_id: sid,
+    environment: "default",
+    project: "x",
+    purpose: "checkpoint",
+  });
+  assert.match(freshCkpt, /-ckpt-[a-f0-9]{16}$/);
+  assert.equal(parseSessionSpriteName(freshCkpt), null);
   // Ambiguous legacy name: `cac-sean-verify-<unique16>` is also the legacy
   // session shape for a tenant whose segment is `sean-verify`, so the
   // session parse wins (see parseSessionSpriteName). The reconciler still

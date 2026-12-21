@@ -52,6 +52,16 @@ void test("provider VM names satisfy the shared shape invariants", () => {
     }
     assert.match(session, /^cac-[a-z0-9-]+-[a-f0-9]{16}$/);
     assert.match(verify, /^cac-[a-z0-9-]+-verify-[a-f0-9]{16}$/);
+    const checkpoint = providerVmNameFor({
+      tenant_id: tenant,
+      session_id: sid,
+      environment: "default",
+      project: "x",
+      purpose: "checkpoint",
+    });
+    assert.match(checkpoint, /^cac-[a-z0-9-]+-ckpt-[a-f0-9]{16}$/);
+    assert.notEqual(checkpoint, session);
+    assert.notEqual(checkpoint, verify);
     assert.notEqual(session, verify);
     assert.equal(
       providerVmNameFor({ tenant_id: tenant, session_id: sid, environment: "default", project: "x" }),

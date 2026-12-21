@@ -369,6 +369,117 @@ test("env fold cache matches full replay across interleaved setup sessions; regi
   }
 });
 
+test("published checkpoint fields fold from env.published and clear only on a matching reap (ENC-1080)", () => {
+  const store = new EventStore(":memory:");
+  try {
+    reg(store, T, "setup-cp", "setup");
+    store.upsertEnvironment(T, "cp-main", "sprites");
+    store.upsertEnvironment(T, "cp-legacy", "sprites");
+    store.upsertEnvironment(T, "cp-invalid", "sprites");
+    const sha = "a".repeat(64);
+    store.appendEvent(
+      ev(T, "setup-cp", 1, "env.published", {
+        environment: "cp-main",
+        version: 1,
+        script_revision: 1,
+        checkpoint_ref: "ck-1",
+        checkpoint_source_ref: "src-1",
+        checkpoint_sha256: sha,
+        checkpoint_revision: 3,
+        provider: "sprites",
+      }),
+    );
+    let state = store.foldEnvironmentState(T, "cp-main")!;
+    assert.equal(state.published_checkpoint_ref, "ck-1");
+    assert.equal(state.published_checkpoint_source_ref, "src-1");
+    assert.equal(state.published_checkpoint_sha256, sha);
+    assert.equal(state.published_checkpoint_revision, 3);
+    assert.equal(state.checkpoint_ref, "ck-1");
+
+    // A reap for a superseded checkpoint leaves the current one intact.
+    store.appendEvent(
+      ev(T, "setup-cp", 2, "env.checkpoint_reaped", {
+        environment: "cp-main",
+        checkpoint_ref: "ck-old",
+        checkpoint_source_ref: "src-0",
+        reason: "superseded",
+      }),
+    );
+    state = store.foldEnvironmentState(T, "cp-main")!;
+    assert.equal(state.published_checkpoint_ref, "ck-1");
+    assert.equal(state.published_checkpoint_revision, 3);
+    assert.equal(state.checkpoint_ref, "ck-1");
+
+    // A matching reap clears the published fields and the legacy slot.
+    store.appendEvent(
+      ev(T, "setup-cp", 3, "env.checkpoint_reaped", {
+        environment: "cp-main",
+        checkpoint_ref: "ck-1",
+        checkpoint_source_ref: "src-1",
+        reason: "reaped upstream",
+      }),
+    );
+    state = store.foldEnvironmentState(T, "cp-main")!;
+    assert.equal(state.published_checkpoint_ref, null);
+    assert.equal(state.published_checkpoint_source_ref, null);
+    assert.equal(state.published_checkpoint_sha256, null);
+    assert.equal(state.published_checkpoint_revision, null);
+    assert.equal(state.checkpoint_ref, null);
+
+    // Legacy publish without checkpoint fields folds nulls, no throw.
+    store.appendEvent(
+      ev(T, "setup-cp", 4, "env.published", {
+        environment: "cp-legacy",
+        version: 1,
+        script_revision: 1,
+        provider: "local",
+      }),
+    );
+    const legacy = store.foldEnvironmentState(T, "cp-legacy")!;
+    assert.equal(legacy.published_checkpoint_ref, null);
+    assert.equal(legacy.published_checkpoint_source_ref, null);
+    assert.equal(legacy.published_checkpoint_sha256, null);
+    assert.equal(legacy.published_checkpoint_revision, null);
+
+    // Invalid checkpoint values fold as null field by field.
+    store.appendEvent(
+      ev(T, "setup-cp", 5, "env.published", {
+        environment: "cp-invalid",
+        version: 1,
+        script_revision: 1,
+        checkpoint_ref: "ck-bad",
+        checkpoint_source_ref: "",
+        checkpoint_sha256: "not-hex",
+        checkpoint_revision: 0,
+        provider: "sprites",
+      }),
+    );
+    const invalid = store.foldEnvironmentState(T, "cp-invalid")!;
+    assert.equal(invalid.published_checkpoint_ref, "ck-bad");
+    assert.equal(invalid.published_checkpoint_source_ref, null);
+    assert.equal(invalid.published_checkpoint_sha256, null);
+    assert.equal(invalid.published_checkpoint_revision, null);
+
+    // A legacy republish clears both slots, legacy slot included.
+    store.appendEvent(
+      ev(T, "setup-cp", 6, "env.published", {
+        environment: "cp-invalid",
+        version: 2,
+        script_revision: 1,
+        provider: "local",
+      }),
+    );
+    const republished = store.foldEnvironmentState(T, "cp-invalid")!;
+    assert.equal(republished.published_checkpoint_ref, null);
+    assert.equal(republished.published_checkpoint_source_ref, null);
+    assert.equal(republished.published_checkpoint_sha256, null);
+    assert.equal(republished.published_checkpoint_revision, null);
+    assert.equal(republished.checkpoint_ref, null);
+  } finally {
+    store.close();
+  }
+});
+
 test("tenant budget boundary: exact-limit append passes, one byte over throws and does not persist", () => {
   const p1 = { text: "x" };
   const p2 = { text: "yy" };
