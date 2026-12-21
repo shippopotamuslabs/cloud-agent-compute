@@ -831,7 +831,7 @@ void test("environmentPublishInfo is the shared published/version core (ENC-1136
   assert.deepEqual(environmentPublishInfo(null), { published: false, version: null });
 });
 
-test("environmentPublishLabel capitalized for standalone value cells (ENC-1137)", () => {
+void test("environmentPublishLabel capitalized for standalone value cells (ENC-1137)", () => {
   // The detail summary cell has no "Published:" field prefix, so the
   // value itself carries the casing; the list meta line keeps lowercase.
   const display = (env: Parameters<typeof environmentPublishLabel>[0]) => {
