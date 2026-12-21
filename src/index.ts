@@ -154,6 +154,7 @@ const daemon = new Daemon({
     token: cfg.providers.sprites.token,
     baseUrl: cfg.providers.sprites.apiUrl,
   },
+  spriteCheckpointEnabled: cfg.providers.sprites.checkpointEnabled,
   spriteReaper: {
     intervalMs: cfg.providers.sprites.reaperIntervalMs,
     graceMs: cfg.providers.sprites.reaperGraceMs,

@@ -42,7 +42,9 @@ export function legacyTenantSegment(tenantId: string): string {
 }
 
 export function machineNameFor(spec: SessionSpec): string {
-  return providerVmNameFor(spec);
+  // Checkpoint capture is Sprites-only and capability-gated in the daemon;
+  // checkpoint purpose falls back to verify naming here.
+  return providerVmNameFor(spec.purpose === "checkpoint" ? { ...spec, purpose: "verify" } : spec);
 }
 
 export interface FlyMachinesOptions {
@@ -273,7 +275,7 @@ export class FlyMachinesProvider implements ComputeProvider {
       raw_value: Buffer.from(f.content, "utf8").toString("base64"),
     }));
     const metadata =
-      spec.purpose === "verify"
+      spec.purpose === "verify" || spec.purpose === "checkpoint"
         ? {
             cac_purpose: "verify",
             cac_tenant_id: spec.tenant_id,

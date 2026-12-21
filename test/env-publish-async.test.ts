@@ -239,6 +239,7 @@ test("aborted MCP HTTP request mid-publish still finishes once with zero leaked 
     dataDir,
     tenantId: "sean",
     localProviderEnabled: false,
+    spriteCheckpointEnabled: false,
     sprites: { token: "sp-tok", baseUrl: `http://127.0.0.1:${spritePort}` },
     bootstrapPollIntervalMs: 25,
   });

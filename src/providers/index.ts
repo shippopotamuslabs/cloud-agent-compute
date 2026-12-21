@@ -10,7 +10,7 @@ export interface BootstrapFile {
   mode?: string;
 }
 
-export type SessionPurpose = "session" | "verify";
+export type SessionPurpose = "session" | "verify" | "checkpoint";
 
 export interface SessionSpec {
   tenant_id: string;

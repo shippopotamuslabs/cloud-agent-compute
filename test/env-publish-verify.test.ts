@@ -153,6 +153,8 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
   const liveSprites = new Map<string, { files: Map<string, string>; cleaned: boolean }>();
   const liveMachines = new Map<string, { files: Map<string, string>; cleaned: boolean }>();
   let failSpriteVerify = false;
+  const checkpointCalls: { name: string; id: string; comment: string; version: string | undefined }[] = [];
+  let checkpointFailMode: "off" | "http500" = "off";
 
   const spriteServer: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -168,6 +170,24 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
       } else if (req.method === "GET" && u.pathname === "/v1/sprites") {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ sprites: [...liveSprites.keys()].map((name) => ({ name })), org: null }));
+      } else if (req.method === "POST" && u.pathname.endsWith("/checkpoint")) {
+        const name = decodeURIComponent(u.pathname.split("/")[3]);
+        const parsed = JSON.parse(body) as { id: string; comment: string };
+        const versionHeader = req.headers["sprites-api-version"];
+        checkpointCalls.push({
+          name,
+          id: parsed.id,
+          comment: parsed.comment,
+          version: Array.isArray(versionHeader) ? versionHeader[0] : versionHeader,
+        });
+        if (checkpointFailMode === "http500") {
+          res.statusCode = 500;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ error: "checkpoint exploded" }));
+        } else {
+          res.setHeader("Content-Type", "application/x-ndjson");
+          res.end(`${JSON.stringify({ data: `ID: ${parsed.id}` })}\n`);
+        }
       } else if (req.method === "PUT" && u.pathname.endsWith("/fs/write")) {
         const name = decodeURIComponent(u.pathname.split("/")[3]);
         const path = u.searchParams.get("path") ?? "";
@@ -300,12 +320,104 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
     assert.equal(spOk.status, "publishing");
     assert.equal(spOk.target_version, 1);
     assert.equal(spOk.provider, "sprites");
-    const spAfterOk = await waitForPublishSettled(mcp, "sp-env");
+    const spAfterOk = (await waitForPublishSettled(mcp, "sp-env")) as {
+      status: string;
+      version: number;
+      published_checkpoint_ref: string | null;
+      published_checkpoint_source_ref: string | null;
+      published_checkpoint_sha256: string | null;
+      published_checkpoint_revision: number | null;
+      checkpoint_ref: string | null;
+    };
     assert.equal(spAfterOk.status, "published");
     assert.equal(spAfterOk.version, 1);
-    assert.equal(liveSprites.size, 1, "verify sprite destroyed after success");
+    // ENC-1080 (a): checkpoint captured; source retained, no verify sprite.
+    const spCkptName = [...liveSprites.keys()].find((n) => n.includes("-ckpt-"));
+    assert.ok(spCkptName, "checkpoint source sprite retained after publish");
+    assert.equal(liveSprites.size, 2, "setup sprite + retained checkpoint source");
+    assert.equal([...liveSprites.keys()].filter((n) => n.includes("-verify-")).length, 0, "no verify-named sprite");
+    assert.equal(checkpointCalls.length, 1);
+    assert.equal(checkpointCalls[0].name, spCkptName);
+    assert.equal(checkpointCalls[0].id, `cac-r1-${sha256Hex(spScript)}`);
+    assert.ok(checkpointCalls[0].version, "Sprites-Api-Version header sent");
+    assert.equal(spAfterOk.published_checkpoint_ref, `cac-r1-${sha256Hex(spScript)}`);
+    assert.equal(spAfterOk.published_checkpoint_source_ref, spCkptName);
+    assert.equal(spAfterOk.published_checkpoint_sha256, sha256Hex(spScript));
+    assert.equal(spAfterOk.published_checkpoint_revision, 1);
+    assert.equal(spAfterOk.checkpoint_ref, `cac-r1-${sha256Hex(spScript)}`);
     await mcp.callTool("session.stop", { session_id: spSetup.session_id });
-    assert.equal(liveSprites.size, 0);
+    assert.equal(liveSprites.size, 1, "only retained checkpoint source remains");
+
+    // ENC-1080 (d): republish captures a new checkpoint and reaps the prior.
+    const spSetup2 = parseTool(await mcp.callTool("env.setup_start", { environment: "sp-env", provider: "sprites" })) as {
+      session_id: string;
+    };
+    const spScript2 = "#!/bin/bash\napt-get update && apt-get install -y jq\n";
+    const spSet2 = parseTool(await mcp.callTool("env.set_script", { session_id: spSetup2.session_id, script: spScript2 })) as {
+      script_revision: number;
+      script_sha256: string;
+    };
+    await mcp.callTool("env.request_approval", { session_id: spSetup2.session_id });
+    const spApp2 = await fetch(`${base}/api/environments/sp-env/approve`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ script_revision: spSet2.script_revision, script_sha256: spSet2.script_sha256 }),
+    });
+    assert.equal(spApp2.status, 201);
+    await spApp2.text();
+    const spOk2 = parseTool(await mcp.callTool("env.publish", { session_id: spSetup2.session_id })) as { status: string };
+    assert.equal(spOk2.status, "publishing");
+    const spAfterOk2 = (await waitForPublishSettled(mcp, "sp-env")) as {
+      status: string;
+      version: number;
+      published_checkpoint_ref: string | null;
+      published_checkpoint_revision: number | null;
+    };
+    assert.equal(spAfterOk2.status, "published");
+    assert.equal(spAfterOk2.version, 2);
+    assert.equal(checkpointCalls.length, 2);
+    assert.equal(checkpointCalls[1].id, `cac-r2-${sha256Hex(spScript2)}`);
+    assert.equal(liveSprites.has(spCkptName), false, "prior checkpoint source reaped");
+    assert.equal(liveSprites.size, 2, "second setup sprite + new checkpoint source");
+    assert.equal([...liveSprites.keys()].filter((n) => n.includes("-ckpt-")).length, 1);
+    assert.equal(spAfterOk2.published_checkpoint_ref, `cac-r2-${sha256Hex(spScript2)}`, "stale reap leaves new fields intact");
+    assert.equal(spAfterOk2.published_checkpoint_revision, 2);
+    await mcp.callTool("session.stop", { session_id: spSetup2.session_id });
+    assert.equal(liveSprites.size, 1);
+
+    // ENC-1080 (b): checkpoint-create failure fails the publish, source destroyed.
+    checkpointFailMode = "http500";
+    const fbSetup = parseTool(await mcp.callTool("env.setup_start", { environment: "sp-fail-env", provider: "sprites" })) as {
+      session_id: string;
+    };
+    const fbScript = "#!/bin/bash\necho fail-env\n";
+    const fbSet = parseTool(await mcp.callTool("env.set_script", { session_id: fbSetup.session_id, script: fbScript })) as {
+      script_revision: number;
+      script_sha256: string;
+    };
+    await mcp.callTool("env.request_approval", { session_id: fbSetup.session_id });
+    const fbApp = await fetch(`${base}/api/environments/sp-fail-env/approve`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ script_revision: fbSet.script_revision, script_sha256: fbSet.script_sha256 }),
+    });
+    assert.equal(fbApp.status, 201);
+    await fbApp.text();
+    const fbBefore = liveSprites.size;
+    const fbPub = parseTool(await mcp.callTool("env.publish", { session_id: fbSetup.session_id })) as { status: string };
+    assert.equal(fbPub.status, "publishing");
+    const fbAfter = (await waitForPublishSettled(mcp, "sp-fail-env")) as {
+      status: string;
+      version: number;
+      last_publish_error: unknown;
+    };
+    assert.equal(fbAfter.status, "approved", "checkpoint failure returns env to approved");
+    assert.equal(fbAfter.version, 0, "checkpoint failure leaves version unchanged");
+    assert.ok(fbAfter.last_publish_error);
+    assert.equal(liveSprites.size, fbBefore, "failed checkpoint source destroyed");
+    assert.equal([...liveSprites.keys()].filter((n) => n.includes("-ckpt-")).length, 1, "no new checkpoint source retained");
+    checkpointFailMode = "off";
+    await mcp.callTool("session.stop", { session_id: fbSetup.session_id });
 
     // Fly Machines success (script delivered via config.files)
     const flSetup = parseTool(await mcp.callTool("env.setup_start", { environment: "fl-env", provider: "fly-machines" }));
@@ -329,6 +441,62 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
     assert.equal(liveMachines.size, 1, "only setup machine remains; verify machine destroyed");
     await mcp.callTool("session.stop", { session_id: flSetup.session_id });
     assert.equal(liveMachines.size, 0);
+
+    // ENC-1080 (c): kill-switch off keeps the exact legacy publish path.
+    const legacyDataDir = mkdtempSync(join(tmpdir(), "cac-pub-legacy-"));
+    const legacyDaemon = new Daemon({
+      dataDir: legacyDataDir,
+      tenantId: "test-tenant",
+      localProviderEnabled: false,
+      spriteCheckpointEnabled: false,
+      sprites: { token: "sp-tok", baseUrl: `http://127.0.0.1:${spritePort}` },
+      bootstrapPollIntervalMs: 25,
+    });
+    legacyDaemon.start();
+    const legacyMcp = new McpServer(legacyDaemon);
+    let legacyDash: RunningDashboard | null = null;
+    try {
+      legacyDash = await startDashboard(legacyDaemon, { token: TOKEN, port: 0 });
+      const legacyBase = `http://127.0.0.1:${legacyDash.port}`;
+      const lgSetup = parseTool(await legacyMcp.callTool("env.setup_start", { environment: "sp-legacy-env", provider: "sprites" })) as {
+        session_id: string;
+      };
+      const lgScript = "#!/bin/bash\necho legacy\n";
+      const lgSet = parseTool(await legacyMcp.callTool("env.set_script", { session_id: lgSetup.session_id, script: lgScript })) as {
+        script_revision: number;
+        script_sha256: string;
+      };
+      await legacyMcp.callTool("env.request_approval", { session_id: lgSetup.session_id });
+      const lgApp = await fetch(`${legacyBase}/api/environments/sp-legacy-env/approve`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ script_revision: lgSet.script_revision, script_sha256: lgSet.script_sha256 }),
+      });
+      assert.equal(lgApp.status, 201);
+      await lgApp.text();
+      const callsBefore = checkpointCalls.length;
+      const spritesBefore = liveSprites.size;
+      const lgPub = parseTool(await legacyMcp.callTool("env.publish", { session_id: lgSetup.session_id })) as { status: string };
+      assert.equal(lgPub.status, "publishing");
+      const lgAfter = (await waitForPublishSettled(legacyMcp, "sp-legacy-env")) as {
+        status: string;
+        version: number;
+        published_checkpoint_ref: string | null;
+        checkpoint_ref: string | null;
+      };
+      assert.equal(lgAfter.status, "published");
+      assert.equal(lgAfter.version, 1);
+      assert.equal(checkpointCalls.length, callsBefore, "no checkpoint call with kill-switch off");
+      assert.equal(liveSprites.size, spritesBefore, "verify sprite destroyed on legacy path");
+      assert.equal(lgAfter.published_checkpoint_ref, null);
+      assert.equal(lgAfter.checkpoint_ref, null);
+      await legacyMcp.callTool("session.stop", { session_id: lgSetup.session_id });
+      assert.equal(liveSprites.size, spritesBefore - 1);
+    } finally {
+      if (legacyDash) await legacyDash.close();
+      await legacyDaemon.shutdown();
+      rmSync(legacyDataDir, { recursive: true, force: true });
+    }
   } finally {
     if (dash) await dash.close();
     await daemon.shutdown();

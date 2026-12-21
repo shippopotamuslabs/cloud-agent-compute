@@ -448,13 +448,13 @@
       "count": 6
     },
     "@typescript-eslint/no-unsafe-assignment": {
-      "count": 32
+      "count": 31
     },
     "@typescript-eslint/no-unsafe-call": {
       "count": 4
     },
     "@typescript-eslint/no-unsafe-member-access": {
-      "count": 74
+      "count": 72
     }
   },
   "test/env-renames.test.ts": {
