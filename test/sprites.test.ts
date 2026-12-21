@@ -449,7 +449,7 @@ void test("checkpoint create/list/delete and fork happy path (mock server)", { t
       environment: "default",
       project: "mock",
     });
-    const cp = await p.createCheckpoint(source, { id: "v1", comment: "snap" });
+    const cp = await p.createCheckpoint(source.provider_ref, { id: "v1", comment: "snap" });
     assert.equal(cp.checkpoint_id, "v1");
     const cpReq = seen.find((r) => r.method === "POST" && new URL(r.url, "http://x").pathname.endsWith("/checkpoint"));
     assert.ok(cpReq, "checkpoint called");
@@ -501,7 +501,7 @@ void test("checkpoint in-stream error at HTTP 200 rejects", { timeout: 30_000 },
       tenant_id: "sean", session_id: "12345678-abcd-4abc-8abc-0123456789ab", environment: "default", project: "mock",
     });
     await assert.rejects(
-      () => p.createCheckpoint(source, { id: "err-v1" }),
+      () => p.createCheckpoint(source.provider_ref, { id: "err-v1" }),
       /checkpoint_failed.*boom/,
     );
   } finally {
@@ -516,7 +516,7 @@ void test("checkpoint HTTP 503 rejects and surfaces the error code", { timeout: 
       tenant_id: "sean", session_id: "12345678-abcd-4abc-8abc-0123456789ab", environment: "default", project: "mock",
     });
     await assert.rejects(
-      () => p.createCheckpoint(source, { id: "busy-v1" }),
+      () => p.createCheckpoint(source.provider_ref, { id: "busy-v1" }),
       /HTTP 503.*storage_busy/,
     );
   } finally {

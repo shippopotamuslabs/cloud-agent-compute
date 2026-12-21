@@ -45,6 +45,18 @@ export interface ProviderSession {
 
 export type BootstrapExecutionStrategy = "detached" | "attached";
 
+/** Options for creating a checkpoint on a source VM. */
+export interface CreateCheckpointOpts {
+  id?: string;
+  comment?: string;
+}
+
+/** Source VM and checkpoint a new session VM is forked from. */
+export interface CheckpointSource {
+  source_ref: string;
+  checkpoint_id: string;
+}
+
 export interface ComputeProvider {
   readonly name: string;
   /** How clean-room bootstrap scripts execute on this provider (default: "detached"). */
@@ -85,13 +97,13 @@ export interface ComputeProvider {
   // Checkpoint capability (optional; absent = replay-only provider).
   // A checkpoint captures a session VM's state for later forking.
   createCheckpoint?(
-    session: ProviderSession,
-    opts: { id?: string; comment?: string },
+    source_ref: string,
+    opts: CreateCheckpointOpts,
   ): Promise<{ checkpoint_id: string }>;
   /** Create a new session VM as a fork of `checkpoint_id` on the source VM. */
   createSessionFromCheckpoint?(
     spec: SessionSpec,
-    source: { source_ref: string; checkpoint_id: string },
+    source: CheckpointSource,
   ): Promise<ProviderSession>;
   deleteCheckpoint?(source_ref: string, checkpoint_id: string): Promise<void>;
   listCheckpoints?(source_ref: string): Promise<string[]>;
