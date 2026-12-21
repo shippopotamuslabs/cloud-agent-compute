@@ -40,6 +40,30 @@ async function waitForPublishSettled(mcp: McpServer, environment: string, timeou
   throw new Error(`environment ${environment} stayed in publishing past ${timeoutMs}ms`);
 }
 
+// The superseded-checkpoint reap lands AFTER env.published settles: the
+// daemon emits env.published first, then destroys the prior source and
+// emits env.checkpoint_reaped. Asserting the reap at settle time races
+// that ordering, so wait on both reap conditions themselves.
+async function waitForCheckpointReaped(
+  daemon: Daemon,
+  tenantId: string,
+  liveSprites: ReadonlyMap<string, unknown>,
+  spriteName: string,
+  environment: string,
+  checkpointRef: string,
+  timeoutMs = 15_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const reapedEvent = daemon.store.getEnvironmentEvents(tenantId).some(
+      (e) => e.type === "env.checkpoint_reaped" && e.payload.environment === environment && e.payload.checkpoint_ref === checkpointRef,
+    );
+    if (!liveSprites.has(spriteName) && reapedEvent) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`checkpoint ${checkpointRef} for ${environment} not reaped within ${timeoutMs}ms`);
+}
+
 test("local clean-room publish verifies in scrubbed fresh session, cleans up VM, and handles transient failure + timeout", { timeout: 60_000 }, async () => {
   process.env.CAC_VERIFY_HOST_LEAK_GUARD = "must-not-appear-in-verify";
   const dataDir = mkdtempSync(join(tmpdir(), "cac-pub-local-"));
@@ -387,6 +411,9 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
     assert.equal(spAfterOk2.version, 2);
     assert.equal(checkpointCalls.length, 2);
     assert.equal(checkpointCalls[1].id, `cac-r2-${sha256Hex(spScript2)}`);
+    // The reap lands after env.published settles; poll for both the
+    // sprite destruction and the checkpoint_reaped event.
+    await waitForCheckpointReaped(daemon, "test-tenant", liveSprites, spCkptName, "sp-env", "provider-issued-ckpt-1");
     assert.equal(liveSprites.has(spCkptName), false, "prior checkpoint source reaped");
     assert.equal(liveSprites.size, 2, "second setup sprite + new checkpoint source");
     assert.equal([...liveSprites.keys()].filter((n) => parseCheckpointSpriteName(n) !== null).length, 1);
@@ -543,17 +570,15 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
     assert.equal(rpAfter.checkpoint_ref, null, "legacy checkpoint ref cleared on capture-failure republish");
     // The reap lands after env.published settles; poll for both the
     // sprite destruction and the checkpoint_reaped event.
-    const rpDeadline = Date.now() + 15_000;
-    let reapedEvent = false;
-    while (Date.now() < rpDeadline) {
-      reapedEvent = daemon.store.getEnvironmentEvents("test-tenant").some(
-        (e) => e.type === "env.checkpoint_reaped" && e.payload.environment === "sp-env" && e.payload.checkpoint_ref === "provider-issued-ckpt-2",
-      );
-      if (!liveSprites.has(priorCkptName) && reapedEvent) break;
-      await new Promise((r) => setTimeout(r, 25));
-    }
+    await waitForCheckpointReaped(daemon, "test-tenant", liveSprites, priorCkptName, "sp-env", "provider-issued-ckpt-2");
     assert.equal(liveSprites.has(priorCkptName), false, "prior checkpoint source reaped on capture-failure republish");
-    assert.equal(reapedEvent, true, "env.checkpoint_reaped emitted for the prior checkpoint");
+    assert.equal(
+      daemon.store.getEnvironmentEvents("test-tenant").some(
+        (e) => e.type === "env.checkpoint_reaped" && e.payload.environment === "sp-env" && e.payload.checkpoint_ref === "provider-issued-ckpt-2",
+      ),
+      true,
+      "env.checkpoint_reaped emitted for the prior checkpoint",
+    );
     assert.equal([...liveSprites.keys()].filter((n) => parseCheckpointSpriteName(n) !== null).length, 0, "no checkpoint source retained after capture-failure republish");
     assert.equal(liveSprites.size, 1, "only the republish setup sprite remains");
     checkpointFailMode = "off";
