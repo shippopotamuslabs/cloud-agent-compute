@@ -1133,6 +1133,27 @@ export const DASHBOARD_CSS = `
     color: var(--text-secondary);
   }
   .env-section-heading:first-child { margin-top: 0; }
+  .env-group-card {
+    margin-top: 28px;
+    padding: 18px 20px 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: var(--surface-1);
+  }
+  .env-group-card:first-child { margin-top: 0; }
+  .env-group-card .env-section-heading { margin: 0 0 4px; }
+  .env-repo {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 4px;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    text-decoration: none;
+  }
+  .env-repo:hover { color: var(--text-primary); text-decoration: underline; }
+  .env-repo-icon { flex: none; }
   .env-stepper { margin-top: 14px; }
   .env-stepper-track {
     display: flex;
@@ -1174,6 +1195,7 @@ export const DASHBOARD_CSS = `
   }
   @media (max-width: 640px) {
     .env-card { padding: 16px 0; }
+    .env-group-card { padding: 14px 14px 6px; margin-top: 20px; }
     .env-section-heading {
       font-size: 18px;
       margin-top: 24px;
