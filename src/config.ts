@@ -304,6 +304,11 @@ function nonEmpty(v: string | undefined): string | undefined {
   return v !== undefined && v !== "" ? v : undefined;
 }
 
+/** Sprite env-boolean flag: unset/empty env falls back to the file value (or true); only "0" disables. */
+function envEnabledFlag(envValue: string | undefined, fileValue: boolean | undefined): boolean {
+  return envValue !== undefined && envValue !== "" ? envValue !== "0" : (fileValue ?? true);
+}
+
 function optionalString(obj: Record<string, unknown>, key: string, ctx: string): string | undefined {
   const v = obj[key];
   if (v === undefined) return undefined;
@@ -816,20 +821,20 @@ export function loadConfig(opts?: {
       ? parseTimeoutMs(env.CAC_SPRITE_REAPER_GRACE_MS, "CAC_SPRITE_REAPER_GRACE_MS")
       : (file.providers?.sprites?.reaperGraceMs ?? 600_000);
 
-  const spriteReaperEnabled =
-    env.CAC_SPRITE_REAPER_ENABLED !== undefined && env.CAC_SPRITE_REAPER_ENABLED !== ""
-      ? env.CAC_SPRITE_REAPER_ENABLED !== "0"
-      : (file.providers?.sprites?.reaperEnabled ?? true);
+  const spriteReaperEnabled = envEnabledFlag(
+    env.CAC_SPRITE_REAPER_ENABLED,
+    file.providers?.sprites?.reaperEnabled,
+  );
 
   const zombieStaleMs =
     env.CAC_SPRITE_ZOMBIE_STALE_MS !== undefined && env.CAC_SPRITE_ZOMBIE_STALE_MS !== ""
       ? parseTimeoutMs(env.CAC_SPRITE_ZOMBIE_STALE_MS, "CAC_SPRITE_ZOMBIE_STALE_MS")
       : (file.providers?.sprites?.zombieStaleMs ?? 24 * 60 * 60 * 1000);
 
-  const spriteCheckpointEnabled =
-    env.CAC_SPRITE_CHECKPOINT_ENABLED !== undefined && env.CAC_SPRITE_CHECKPOINT_ENABLED !== ""
-      ? env.CAC_SPRITE_CHECKPOINT_ENABLED !== "0"
-      : (file.providers?.sprites?.checkpointEnabled ?? true);
+  const spriteCheckpointEnabled = envEnabledFlag(
+    env.CAC_SPRITE_CHECKPOINT_ENABLED,
+    file.providers?.sprites?.checkpointEnabled,
+  );
 
   const firebaseProjectId = nonEmpty(env.CAC_FIREBASE_PROJECT_ID) ?? file.firebase?.projectId ?? "enclave-497101";
   const firebaseWebApiKey =

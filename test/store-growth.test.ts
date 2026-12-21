@@ -459,6 +459,22 @@ test("published checkpoint fields fold from env.published and clear only on a ma
     assert.equal(invalid.published_checkpoint_source_ref, null);
     assert.equal(invalid.published_checkpoint_sha256, null);
     assert.equal(invalid.published_checkpoint_revision, null);
+
+    // A legacy republish clears both slots, legacy slot included.
+    store.appendEvent(
+      ev(T, "setup-cp", 6, "env.published", {
+        environment: "cp-invalid",
+        version: 2,
+        script_revision: 1,
+        provider: "local",
+      }),
+    );
+    const republished = store.foldEnvironmentState(T, "cp-invalid")!;
+    assert.equal(republished.published_checkpoint_ref, null);
+    assert.equal(republished.published_checkpoint_source_ref, null);
+    assert.equal(republished.published_checkpoint_sha256, null);
+    assert.equal(republished.published_checkpoint_revision, null);
+    assert.equal(republished.checkpoint_ref, null);
   } finally {
     store.close();
   }

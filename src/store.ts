@@ -62,6 +62,58 @@ export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+/** Validated published-checkpoint quartet from an env.published payload (ENC-1080). */
+interface PublishedCheckpointFields {
+  ref: string | null;
+  source_ref: string | null;
+  sha256: string | null;
+  revision: number | null;
+}
+
+function parsePublishedCheckpoint(p: Record<string, unknown>): PublishedCheckpointFields {
+  return {
+    ref: typeof p.checkpoint_ref === "string" && p.checkpoint_ref.length > 0 ? p.checkpoint_ref : null,
+    source_ref:
+      typeof p.checkpoint_source_ref === "string" && p.checkpoint_source_ref.length > 0
+        ? p.checkpoint_source_ref
+        : null,
+    sha256:
+      typeof p.checkpoint_sha256 === "string" && /^[a-f0-9]{64}$/.test(p.checkpoint_sha256)
+        ? p.checkpoint_sha256
+        : null,
+    revision:
+      typeof p.checkpoint_revision === "number" &&
+      Number.isInteger(p.checkpoint_revision) &&
+      p.checkpoint_revision >= 1
+        ? p.checkpoint_revision
+        : null,
+  };
+}
+
+function applyPublishedCheckpoint(state: EnvironmentState, fields: PublishedCheckpointFields): void {
+  state.published_checkpoint_ref = fields.ref;
+  state.published_checkpoint_source_ref = fields.source_ref;
+  state.published_checkpoint_sha256 = fields.sha256;
+  state.published_checkpoint_revision = fields.revision;
+  // The legacy slot always mirrors the latest publish, so a legacy or
+  // checkpoint-less republish clears a stale superseded ref.
+  state.checkpoint_ref = fields.ref;
+}
+
+function clearPublishedCheckpoint(state: EnvironmentState): void {
+  applyPublishedCheckpoint(state, { ref: null, source_ref: null, sha256: null, revision: null });
+}
+
+/** Clear the published checkpoint only when the reaped ref is still current. */
+function reapPublishedCheckpoint(state: EnvironmentState, ref: unknown): void {
+  if (typeof ref !== "string" || ref.length === 0) return;
+  if (state.published_checkpoint_ref !== null && ref === state.published_checkpoint_ref) {
+    clearPublishedCheckpoint(state);
+  } else if (state.checkpoint_ref !== null && ref === state.checkpoint_ref) {
+    state.checkpoint_ref = null;
+  }
+}
+
 
 export class EventValidationError extends Error {}
 
@@ -1739,27 +1791,9 @@ export class EventStore {
         case "env.published": {
           state.status = "published";
           if (typeof p.version === "number") state.version = p.version;
-          // ENC-1080: published checkpoint fields describe the latest publish.
-          // Invalid or missing values fold as null so legacy payloads (and a
-          // legacy republish) never keep a superseded checkpoint's fields.
-          const publishedCheckpointRef =
-            typeof p.checkpoint_ref === "string" && p.checkpoint_ref.length > 0 ? p.checkpoint_ref : null;
-          state.published_checkpoint_ref = publishedCheckpointRef;
-          if (publishedCheckpointRef !== null) state.checkpoint_ref = publishedCheckpointRef;
-          state.published_checkpoint_source_ref =
-            typeof p.checkpoint_source_ref === "string" && p.checkpoint_source_ref.length > 0
-              ? p.checkpoint_source_ref
-              : null;
-          state.published_checkpoint_sha256 =
-            typeof p.checkpoint_sha256 === "string" && /^[a-f0-9]{64}$/.test(p.checkpoint_sha256)
-              ? p.checkpoint_sha256
-              : null;
-          state.published_checkpoint_revision =
-            typeof p.checkpoint_revision === "number" &&
-            Number.isInteger(p.checkpoint_revision) &&
-            p.checkpoint_revision >= 1
-              ? p.checkpoint_revision
-              : null;
+          // ENC-1080: published checkpoint fields describe the latest publish;
+          // invalid or missing values fold as null.
+          applyPublishedCheckpoint(state, parsePublishedCheckpoint(p));
           const pubRev = typeof p.script_revision === "number" ? p.script_revision : state.approved_script_revision;
           const entry =
             pubRev !== null ? state.script_history.find((h) => h.script_revision === pubRev) : undefined;
@@ -1794,20 +1828,7 @@ export class EventStore {
           break;
         }
         case "env.checkpoint_reaped":
-          // ENC-1080: clear only when the reaped ref is still the current
-          // published checkpoint; a late reap for a superseded checkpoint
-          // must not clear the newer one. Mirrors into the legacy slot.
-          if (
-            typeof p.checkpoint_ref === "string" &&
-            state.published_checkpoint_ref !== null &&
-            p.checkpoint_ref === state.published_checkpoint_ref
-          ) {
-            state.published_checkpoint_ref = null;
-            state.published_checkpoint_source_ref = null;
-            state.published_checkpoint_sha256 = null;
-            state.published_checkpoint_revision = null;
-            state.checkpoint_ref = null;
-          }
+          reapPublishedCheckpoint(state, p.checkpoint_ref);
           break;
         case "env.archived":
           state.archived = true;
