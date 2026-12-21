@@ -2890,14 +2890,14 @@ test("sidebar sessions caption is one whole-row button, Dashboard links home, ma
   }
 });
 
-test("collapsed sidebar keeps Sessions and Settings reachable with names and tooltips (ENC-1138)", { timeout: 30_000 }, async () => {
+void test("collapsed sidebar keeps Sessions and Settings reachable with names and tooltips (ENC-1138)", { timeout: 30_000 }, async () => {
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/",
-    fetchImpl: async (url: string) => {
+    fetchImpl: (url: string) => {
       if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) {
-        return { ok: true, json: async () => [] };
+        return Promise.resolve({ ok: true, json: () => Promise.resolve([]) });
       }
-      throw new Error(`unexpected fetch: ${url}`);
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
     },
   });
   try {
