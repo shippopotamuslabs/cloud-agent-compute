@@ -35,10 +35,14 @@ import { parseUnifiedDiff, type ParsedDiffFile } from "../../dashboard-diff.js";
 import { api } from "../api.js";
 import { CopyButton } from "../components/CopyButton.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
-import { FilterMenuItem, ToolbarFilter, useToolbarMenus } from "../components/controls.js";
+import {
+  FilterMenuItem,
+  SortTextButton,
+  ToolbarFilter,
+  useToolbarMenus,
+} from "../components/controls.js";
 import { StatusBadge } from "../components/StatusBadge.js";
 import { NoteComposer } from "../components/NoteComposer.js";
-import { FilterMenuItem, SortTextButton, ToolbarFilter } from "../components/controls.js";
 import { EventRow, ProcessRow, ToolCallRow } from "../components/SessionDetailRows.js";
 import { ListTimestamp, TimeDisplay } from "../components/TimeDisplay.js";
 import { useDashboardActions, useNow } from "../context.js";

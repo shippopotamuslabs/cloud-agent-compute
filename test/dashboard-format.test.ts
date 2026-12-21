@@ -1358,7 +1358,7 @@ test("parseSessionViewFromSearch and buildSessionViewSearch round-trip tab, filt
   assert.equal(buildSessionViewSearch({ tab: "notes" }), "?tab=notes");
 });
 
-test("EVENT_DESCRIPTORS covers every EVENT_TYPES entry with label, badge, and summary (ENC-1139)", () => {
+void test("EVENT_DESCRIPTORS covers every EVENT_TYPES entry with label, badge, and summary (ENC-1139)", () => {
   for (const type of EVENT_TYPES) {
     const descriptor = EVENT_DESCRIPTORS[type];
     assert.ok(descriptor, `descriptor exists for ${type}`);
@@ -1369,7 +1369,7 @@ test("EVENT_DESCRIPTORS covers every EVENT_TYPES entry with label, badge, and su
   }
 });
 
-test("event descriptors derive human summaries from real payloads (ENC-1139)", () => {
+void test("event descriptors derive human summaries from real payloads (ENC-1139)", () => {
   assert.ok(
     EVENT_DESCRIPTORS["session.state_changed"].summary({ from: "running", status: "waiting" }).includes("->"),
     "state_changed summary shows the transition",
@@ -1397,7 +1397,7 @@ test("event descriptors derive human summaries from real payloads (ENC-1139)", (
   );
 });
 
-test("eventDescriptor falls back for unknown types (ENC-1139)", () => {
+void test("eventDescriptor falls back for unknown types (ENC-1139)", () => {
   const unknown = eventDescriptor("note.added", { text: "hello" });
   assert.equal(unknown.label, "Unknown event");
   assert.equal(unknown.badge, "?");
