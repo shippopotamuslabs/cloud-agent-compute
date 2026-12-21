@@ -30,14 +30,55 @@ function framed(chunks: { stdout?: string; stderr?: string }, exitCode: number):
   return Buffer.concat(parts);
 }
 
-async function waitForPublishSettled(mcp: McpServer, environment: string, timeoutMs = 15_000): Promise<any> {
+// The one polling policy for this file: check, then sleep 25ms, until the
+// deadline. Returns whether the condition held in time; callers keep
+// their own timeout errors and messages.
+async function pollUntil(check: () => boolean | Promise<boolean>, timeoutMs = 15_000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const st = parseTool(await mcp.callTool("env.get", { environment }));
-    if (st.status !== "publishing") return st;
+    if (await check()) return true;
     await new Promise((r) => setTimeout(r, 25));
   }
-  throw new Error(`environment ${environment} stayed in publishing past ${timeoutMs}ms`);
+  return false;
+}
+
+async function waitForPublishSettled(mcp: McpServer, environment: string, timeoutMs = 15_000): Promise<any> {
+  const ok = await pollUntil(async () => {
+    const st = parseTool(await mcp.callTool("env.get", { environment }));
+    return st.status !== "publishing";
+  }, timeoutMs);
+  if (!ok) throw new Error(`environment ${environment} stayed in publishing past ${timeoutMs}ms`);
+  return parseTool(await mcp.callTool("env.get", { environment }));
+}
+
+// The superseded-checkpoint reap lands AFTER env.published settles: the
+// daemon emits env.published first, then destroys the prior source and
+// emits env.checkpoint_reaped. Asserting the reap at settle time races
+// that ordering, so wait on both reap conditions themselves.
+async function waitForCheckpointReaped(opts: {
+  daemon: Daemon;
+  tenantId: string;
+  liveSprites: ReadonlyMap<string, unknown>;
+  spriteName: string;
+  environment: string;
+  checkpointRef: string;
+  timeoutMs?: number;
+}): Promise<void> {
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const reaped = await pollUntil(
+    () =>
+      !opts.liveSprites.has(opts.spriteName) &&
+      opts.daemon.store
+        .getEnvironmentEvents(opts.tenantId)
+        .some(
+          (e) =>
+            e.type === "env.checkpoint_reaped" &&
+            e.payload.environment === opts.environment &&
+            e.payload.checkpoint_ref === opts.checkpointRef,
+        ),
+    timeoutMs,
+  );
+  if (!reaped) throw new Error(`checkpoint ${opts.checkpointRef} for ${opts.environment} not reaped within ${timeoutMs}ms`);
 }
 
 test("local clean-room publish verifies in scrubbed fresh session, cleans up VM, and handles transient failure + timeout", { timeout: 60_000 }, async () => {
@@ -387,7 +428,16 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
     assert.equal(spAfterOk2.version, 2);
     assert.equal(checkpointCalls.length, 2);
     assert.equal(checkpointCalls[1].id, `cac-r2-${sha256Hex(spScript2)}`);
-    assert.equal(liveSprites.has(spCkptName), false, "prior checkpoint source reaped");
+    // The reap lands after env.published settles; the wait throws if
+    // the prior source and its checkpoint_reaped event never land.
+    await waitForCheckpointReaped({
+      daemon,
+      tenantId: "test-tenant",
+      liveSprites,
+      spriteName: spCkptName,
+      environment: "sp-env",
+      checkpointRef: "provider-issued-ckpt-1",
+    });
     assert.equal(liveSprites.size, 2, "second setup sprite + new checkpoint source");
     assert.equal([...liveSprites.keys()].filter((n) => parseCheckpointSpriteName(n) !== null).length, 1);
     assert.equal(spAfterOk2.published_checkpoint_ref, "provider-issued-ckpt-2", "stale reap leaves new fields intact");
@@ -484,13 +534,11 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
 
     // Session create replays the script (no checkpoint to fork from).
     const emRun = parseTool(await mcp.callTool("session.create", { environment: "sp-empty-env" })) as { session_id: string };
-    const emDeadline = Date.now() + 15_000;
     let emReady: { status?: string } = {};
-    while (Date.now() < emDeadline) {
+    await pollUntil(async () => {
       emReady = parseTool(await mcp.callTool("session.get_state", { session_id: emRun.session_id })) as { status?: string };
-      if (emReady.status !== "provisioning") break;
-      await new Promise((r) => setTimeout(r, 25));
-    }
+      return emReady.status !== "provisioning";
+    });
     assert.equal(emReady.status, "running", "checkpoint-less publish replays on session.create");
     assert.equal(liveSprites.size, emReplaySize, "replayed session sprite is live");
     assert.ok(
@@ -541,19 +589,16 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
     assert.equal(rpAfter.published_checkpoint_ref, null, "checkpoint ref cleared on capture-failure republish");
     assert.equal(rpAfter.published_checkpoint_source_ref, null, "checkpoint source ref cleared on capture-failure republish");
     assert.equal(rpAfter.checkpoint_ref, null, "legacy checkpoint ref cleared on capture-failure republish");
-    // The reap lands after env.published settles; poll for both the
-    // sprite destruction and the checkpoint_reaped event.
-    const rpDeadline = Date.now() + 15_000;
-    let reapedEvent = false;
-    while (Date.now() < rpDeadline) {
-      reapedEvent = daemon.store.getEnvironmentEvents("test-tenant").some(
-        (e) => e.type === "env.checkpoint_reaped" && e.payload.environment === "sp-env" && e.payload.checkpoint_ref === "provider-issued-ckpt-2",
-      );
-      if (!liveSprites.has(priorCkptName) && reapedEvent) break;
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    assert.equal(liveSprites.has(priorCkptName), false, "prior checkpoint source reaped on capture-failure republish");
-    assert.equal(reapedEvent, true, "env.checkpoint_reaped emitted for the prior checkpoint");
+    // The reap lands after env.published settles; the wait throws if
+    // the prior source and its checkpoint_reaped event never land.
+    await waitForCheckpointReaped({
+      daemon,
+      tenantId: "test-tenant",
+      liveSprites,
+      spriteName: priorCkptName,
+      environment: "sp-env",
+      checkpointRef: "provider-issued-ckpt-2",
+    });
     assert.equal([...liveSprites.keys()].filter((n) => parseCheckpointSpriteName(n) !== null).length, 0, "no checkpoint source retained after capture-failure republish");
     assert.equal(liveSprites.size, 1, "only the republish setup sprite remains");
     checkpointFailMode = "off";
