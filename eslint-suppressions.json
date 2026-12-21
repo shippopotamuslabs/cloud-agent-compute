@@ -903,7 +903,7 @@
       "count": 9
     },
     "@typescript-eslint/require-await": {
-      "count": 5
+      "count": 3
     }
   },
   "test/vault.test.ts": {
