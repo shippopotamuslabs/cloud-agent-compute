@@ -251,22 +251,22 @@
       "count": 13
     },
     "@typescript-eslint/no-floating-promises": {
-      "count": 12
+      "count": 13
     },
     "@typescript-eslint/no-unsafe-argument": {
       "count": 3
     },
     "@typescript-eslint/no-unsafe-assignment": {
-      "count": 29
+      "count": 28
     },
     "@typescript-eslint/no-unsafe-call": {
       "count": 7
     },
     "@typescript-eslint/no-unsafe-member-access": {
-      "count": 80
+      "count": 79
     },
     "@typescript-eslint/require-await": {
-      "count": 3
+      "count": 5
     }
   },
   "test/dashboard-paging.test.ts": {
@@ -821,7 +821,7 @@
       "count": 10
     },
     "@typescript-eslint/no-floating-promises": {
-      "count": 23
+      "count": 26
     },
     "@typescript-eslint/no-unsafe-call": {
       "count": 4
@@ -830,12 +830,12 @@
       "count": 10
     },
     "@typescript-eslint/require-await": {
-      "count": 9
+      "count": 15
     }
   },
   "test/sprites.test.ts": {
     "@typescript-eslint/no-floating-promises": {
-      "count": 11
+      "count": 12
     }
   },
   "test/store-growth.test.ts": {

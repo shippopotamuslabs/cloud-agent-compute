@@ -669,7 +669,7 @@ test("published checkpoint fields survive re-key byte for byte (ENC-1080)", () =
   const dataDir = mkdtempSync(join(tmpdir(), "cac-rekey-ckpt-"));
   const eventsDbPath = join(dataDir, "events.db");
   const sha = "b".repeat(64);
-  const sourceRef = "cac-sean-0123456789abcdef-ckpt-1111222233334444";
+  const sourceRef = "cac-sean-0123456789abcdef-1111222233334444-ckpt";
   try {
     const store = new EventStore(eventsDbPath);
     store.upsertEnvironment(FROM, "cp-env", "sprites");

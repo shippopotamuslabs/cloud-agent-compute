@@ -817,7 +817,7 @@ test("checkpoint-scheme sprite is never a reconciler reap candidate (ENC-1080)",
       // directly (bypassing the provider-side parser filter) must
       // never make it a reap candidate: attribution parses it as a
       // non-session name and skips it.
-      listSessionVms: async () => [{ provider_ref: ckptName }],
+      listSessionVms: async () => [{ provider_ref: ckptName }, { provider_ref: "cac-sean-ckpt-1111222233334444" }],
       destroyByRef: async (ref: string) => {
         destroyed.push(ref);
       },
@@ -833,6 +833,62 @@ test("checkpoint-scheme sprite is never a reconciler reap candidate (ENC-1080)",
   const result = await reconciler.reconcileOnce();
   assert.equal(result.reaped, 0);
   assert.deepEqual(destroyed, [], "checkpoint source sprite is never reaped by the session reconciler");
+});
+
+test("checkpoint sweep aborts on referenced-set error and deletes nothing (ENC-1080)", { timeout: 30_000 }, async () => {
+  const { sweepOrphanedCheckpointSources } = await import("../src/sprite-reconciler.js");
+  const destroyed: string[] = [];
+  let listed = 0;
+  const result = await sweepOrphanedCheckpointSources({
+    providerName: "sprites",
+    listCheckpointVms: async () => { listed += 1; return [{ provider_ref: "cac-a-1111222233334444-ckpt" }]; },
+    destroyByRef: async (ref: string) => { destroyed.push(ref); },
+    referencedSourceRefs: () => { throw new Error("fold boom"); },
+    publishActive: () => false,
+  });
+  assert.deepEqual(result, { reapedCheckpointSources: 0 });
+  assert.deepEqual(destroyed, [], "incomplete reference set deletes nothing");
+  assert.equal(listed, 0, "listing never starts after a reference build failure");
+});
+
+test("checkpoint sweep aborts remaining deletions when a publish becomes active (ENC-1080)", { timeout: 30_000 }, async () => {
+  const { sweepOrphanedCheckpointSources } = await import("../src/sprite-reconciler.js");
+  const destroyed: string[] = [];
+  let publishActive = false;
+  const result = await sweepOrphanedCheckpointSources({
+    providerName: "sprites",
+    listCheckpointVms: async () => [
+      { provider_ref: "cac-a-1111222233334444-ckpt" },
+      { provider_ref: "cac-a-2222333344445555-ckpt" },
+      { provider_ref: "cac-a-3333444455556666-ckpt" },
+    ],
+    destroyByRef: async (ref: string) => { destroyed.push(ref); publishActive = true; },
+    referencedSourceRefs: () => new Set<string>(),
+    publishActive: () => publishActive,
+  });
+  assert.equal(result.reapedCheckpointSources, 1);
+  assert.deepEqual(destroyed, ["cac-a-1111222233334444-ckpt"], "remaining deletions aborted after publish became active");
+});
+
+test("checkpoint sweep rechecks references before each deletion (ENC-1080)", { timeout: 30_000 }, async () => {
+  const { sweepOrphanedCheckpointSources } = await import("../src/sprite-reconciler.js");
+  const destroyed: string[] = [];
+  let referenced = new Set<string>();
+  const result = await sweepOrphanedCheckpointSources({
+    providerName: "sprites",
+    listCheckpointVms: async () => [
+      { provider_ref: "cac-a-1111222233334444-ckpt" },
+      { provider_ref: "cac-a-2222333344445555-ckpt" },
+    ],
+    destroyByRef: async (ref: string) => {
+      destroyed.push(ref);
+      referenced = new Set(["cac-a-2222333344445555-ckpt"]);
+    },
+    referencedSourceRefs: () => referenced,
+    publishActive: () => false,
+  });
+  assert.equal(result.reapedCheckpointSources, 1);
+  assert.deepEqual(destroyed, ["cac-a-1111222233334444-ckpt"], "newly referenced source is kept");
 });
 
 test("ENC-999 zombie sweep: reaped candidate records count, ring entry, and exact log line", { timeout: 30_000 }, async () => {

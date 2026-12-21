@@ -1867,6 +1867,20 @@ export class EventStore {
     return structuredClone(state);
   }
 
+  /**
+   * Exact published checkpoint source refs across the given tenants.
+   * List/fold errors propagate so destructive callers fail closed.
+   */
+  listPublishedCheckpointSourceRefs(tenantIds: readonly string[]): Set<string> {
+    const refs = new Set<string>();
+    for (const tenantId of tenantIds) {
+      for (const state of this.listEnvironmentStates(tenantId)) {
+        if (state.published_checkpoint_source_ref) refs.add(state.published_checkpoint_source_ref);
+      }
+    }
+    return refs;
+  }
+
   /** Folded state for every registered environment of the tenant. */
   listEnvironmentStates(tenantId: string): EnvironmentState[] {
     const out: EnvironmentState[] = [];

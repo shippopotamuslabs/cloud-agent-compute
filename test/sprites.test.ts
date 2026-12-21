@@ -284,7 +284,7 @@ test("parseSessionSpriteName accepts new and legacy session names, excludes veri
     project: "x",
     purpose: "checkpoint",
   });
-  assert.match(freshCkpt, /-ckpt-[a-f0-9]{16}$/);
+  assert.match(freshCkpt, /-[a-f0-9]{16}-ckpt$/);
   assert.equal(parseSessionSpriteName(freshCkpt), null);
   // Ambiguous legacy name: `cac-sean-verify-<unique16>` is also the legacy
   // session shape for a tenant whose segment is `sean-verify`, so the
@@ -382,7 +382,7 @@ test("parseCheckpointSpriteName accepts checkpoint names, excludes session/verif
   });
   // Legacy checkpoint name (short tenant segment, long enough that the
   // unstripped segment cannot be a legacy session segment).
-  const legacyCkpt = `cac-${legacyTenantSegment("alice-tenant-0001")}-ckpt-aaaaaaaaaaaaaaaa`;
+  const legacyCkpt = `cac-${legacyTenantSegment("alice-tenant-0001")}-aaaaaaaaaaaaaaaa-ckpt`;
   assert.deepEqual(parseCheckpointSpriteName(legacyCkpt), {
     scheme: "legacy",
     segment: legacyTenantSegment("alice-tenant-0001"),
@@ -410,14 +410,16 @@ test("parseCheckpointSpriteName accepts checkpoint names, excludes session/verif
     scheme: "new",
     segment: tenantNameSegment("other-tenant"),
   });
-  // Ambiguous legacy name: `cac-acme-ckpt-<unique16>` is also the legacy
-  // session shape for tenant `acme-ckpt`; the session parse wins and
-  // the checkpoint parse declines, keeping the parsers disjoint.
-  assert.equal(parseCheckpointSpriteName("cac-acme-ckpt-1111222233334444"), null);
-  assert.deepEqual(parseSessionSpriteName("cac-acme-ckpt-1111222233334444"), {
+  // Legacy infix form (`cac-<seg>-ckpt-<unique16>`) classifies as
+  // checkpoint, never session, so stragglers sweep/count as checkpoint.
+  assert.deepEqual(parseCheckpointSpriteName("cac-acme-ckpt-1111222233334444"), {
     scheme: "legacy",
-    segment: "acme-ckpt",
+    segment: "acme",
   });
+  assert.equal(parseSessionSpriteName("cac-acme-ckpt-1111222233334444"), null);
+  // Suffix form is likewise checkpoint-only.
+  assert.equal(parseSessionSpriteName(freshCkpt), null);
+  assert.notEqual(parseCheckpointSpriteName(freshCkpt), null);
   // Foreign and malformed names.
   assert.equal(parseCheckpointSpriteName("other-app-x"), null);
   assert.equal(parseCheckpointSpriteName("cac-sean-ckpt-short"), null);
@@ -430,7 +432,8 @@ test("listCheckpointVms lists checkpoint sprites org-wide and disjoint from sess
   const B = "bob-tenant-0000002";
   const names = [
     spriteNameFor({ tenant_id: A, session_id: sid, environment: "default", project: "x", purpose: "checkpoint" }),
-    `cac-${legacyTenantSegment(A)}-ckpt-aaaaaaaaaaaaaaaa`,
+    `cac-${legacyTenantSegment(A)}-aaaaaaaaaaaaaaaa-ckpt`,
+    "cac-sean-ckpt-bbbbbbbbbbbbbbbb",
     spriteNameFor({ tenant_id: B, session_id: sid, environment: "default", project: "x", purpose: "checkpoint" }),
     spriteNameFor({ tenant_id: A, session_id: sid, environment: "default", project: "x" }),
     spriteNameFor({ tenant_id: A, session_id: sid, environment: "default", project: "x", purpose: "verify" }),
@@ -447,11 +450,39 @@ test("listCheckpointVms lists checkpoint sprites org-wide and disjoint from sess
     const ckpts = (await p.listCheckpointVms()).map((v) => v.provider_ref).sort();
     assert.deepEqual(
       ckpts,
-      [names[0], names[1], names[2]].sort(),
+      [names[0], names[1], names[2], names[3]].sort(),
       "new + legacy checkpoint sprites for every tenant, nothing else",
     );
     const sessions = (await p.listSessionVms()).map((s) => s.provider_ref);
-    assert.deepEqual(sessions, [names[3]], "checkpoint names never appear as session sprites");
+    assert.deepEqual(sessions, [names[4]], "checkpoint names never appear as session sprites");
+  } finally {
+    server.close();
+  }
+});
+
+test("listQuotaVms partitions sessions and checkpoints in one listing fetch", { timeout: 30_000 }, async () => {
+  const sid = "12345678-abcd-4abc-8abc-0123456789ab";
+  const names = [
+    spriteNameFor({ tenant_id: "sean", session_id: sid, environment: "default", project: "x" }),
+    spriteNameFor({ tenant_id: "sean", session_id: sid, environment: "default", project: "x", purpose: "checkpoint" }),
+    "cac-sean-ckpt-bbbbbbbbbbbbbbbb",
+    spriteNameFor({ tenant_id: "sean", session_id: sid, environment: "default", project: "x", purpose: "verify" }),
+    "unrelated-sprite",
+  ];
+  let listings = 0;
+  const server: Server = createServer((req, res) => {
+    listings += 1;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ sprites: names.map((name) => ({ name })), org: { name: "test-org" } }));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const p = new SpritesProvider({ token: "test-token", baseUrl: `http://127.0.0.1:${port}` });
+    const partitioned = await p.listQuotaVms();
+    assert.equal(listings, 1, "one underlying GET /v1/sprites per quota listing");
+    assert.deepEqual(partitioned.sessions.map((v) => v.provider_ref), [names[0]]);
+    assert.deepEqual(partitioned.checkpoints.map((v) => v.provider_ref).sort(), [names[1], names[2]].sort());
   } finally {
     server.close();
   }
