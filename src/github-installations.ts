@@ -39,6 +39,8 @@ export type GitHubInstallationStore = Pick<
 
 /** Everything registration needs besides the store and the caller. */
 export interface GitHubInstallationOptions {
+  /** Tenant owning the config installation; only that tenant may register/connect the config id. Absent: nobody may (fail-safe). */
+  operatorTenantId?: string;
   /** The operator's config installation id, rejected through the same normalization as caller input. */
   configInstallationId?: string;
   appId?: string;
@@ -49,6 +51,18 @@ export interface GitHubInstallationOptions {
 }
 
 const UNIFORM_FAILURE = "github app installation could not be verified";
+const TENANT_ONLY = "github installation registration is tenant-only";
+
+/** The one tenant-kind predicate for GitHub registration/connect surfaces. */
+export function isGitHubTenantPrincipal(principal: Principal): principal is Extract<Principal, { kind: "tenant" }> {
+  return isTenantPrincipal(principal);
+}
+
+/** Tenant-kind guard for GitHub surfaces; returns the caller's tenant id. */
+export function assertGitHubTenantPrincipal(principal: Principal): string {
+  if (!isGitHubTenantPrincipal(principal)) throw new VaultValidationError(TENANT_ONLY);
+  return principal.tenantId;
+}
 
 /**
  * The one synchronous live-connection rule (ENC-1023 P2-B): the
@@ -86,10 +100,7 @@ export function getGitHubInstallationFor(
   store: GitHubInstallationStore,
   principal: Principal,
 ): GitHubInstallationSummary {
-  if (!isTenantPrincipal(principal)) {
-    throw new VaultValidationError("github installation registration is tenant-only");
-  }
-  const tenantId = principal.tenantId;
+  const tenantId = assertGitHubTenantPrincipal(principal);
   const row = store.getGitHubInstallation(tenantId);
   if (!row) {
     return { installationId: null, accountLogin: null, accountId: null, registeredAt: null, repositories: [], connected: false };
@@ -120,14 +131,11 @@ export async function registerGitHubInstallation(
   principal: Principal,
   installationId: unknown,
 ): Promise<GitHubInstallationSummary> {
-  if (!isTenantPrincipal(principal)) {
-    throw new VaultValidationError("github installation registration is tenant-only");
-  }
-  const tenantId = principal.tenantId;
+  const tenantId = assertGitHubTenantPrincipal(principal);
   const uniform = UNIFORM_FAILURE;
   const id = normalizeGitHubInstallationId(installationId);
   const configInstallationId = normalizeGitHubInstallationIdOrNull(opts.configInstallationId);
-  if (configInstallationId !== null && id === configInstallationId) {
+  if (configInstallationId !== null && id === configInstallationId && tenantId !== opts.operatorTenantId) {
     throw new VaultValidationError(uniform);
   }
   if (store.getGitHubInstallation(tenantId) || store.isGitHubInstallationTaken(id)) {
@@ -162,8 +170,5 @@ export function unregisterGitHubInstallation(
   store: GitHubInstallationStore,
   principal: Principal,
 ): boolean {
-  if (!isTenantPrincipal(principal)) {
-    throw new VaultValidationError("github installation registration is tenant-only");
-  }
-  return store.unregisterGitHubInstallation(principal.tenantId);
+  return store.unregisterGitHubInstallation(assertGitHubTenantPrincipal(principal));
 }

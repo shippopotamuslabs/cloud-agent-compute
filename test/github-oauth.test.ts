@@ -146,5 +146,14 @@ void test("operator-tenant tenant principal: connect URL minted and nudge return
 
     // Break-glass keeps its config-only path: no nudge, as before.
     assert.equal(await d.githubConnectUrlIfRequired(ownerBreakglassPrincipal(TEST_OWNER_TENANT)), null);
+
+    // F3: the operator tenant may connect its config installation (987)
+    // via OAuth; a non-operator tenant is still uniformly rejected for it.
+    let cb = await callback(h, `code=code-987&state=${encodeURIComponent(await connectState(h, h.asB))}`);
+    assert.equal(cb.status, 400); assert.match(await cb.text(), /could not be completed/);
+    assert.equal(d.store.getGitHubInstallation("tenant-b"), null);
+    cb = await callback(h, `code=code-987&state=${encodeURIComponent(await connectState(h, asOperatorTenant))}`);
+    assert.equal(cb.status, 200, await cb.clone().text().catch(() => ""));
+    assert.equal(d.store.getGitHubInstallation(TEST_OWNER_TENANT)?.installationId, "987");
   } finally { await cleanupTestHarness(h); }
 });

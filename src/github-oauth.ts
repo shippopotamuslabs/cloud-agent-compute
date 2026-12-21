@@ -3,8 +3,8 @@
 // encrypted in the tenant vault and exist only in memory at pull time.
 // The manual installation route (ENC-808) stays the fallback.
 import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
-import { isLiveGitHubConnection, normalizeGitHubInstallationIdOrNull, type GitHubInstallationOptions } from "./github-installations.js";
-import { isTenantPrincipal, type Principal } from "./principal.js";
+import { assertGitHubTenantPrincipal, isGitHubTenantPrincipal, isLiveGitHubConnection, normalizeGitHubInstallationIdOrNull, type GitHubInstallationOptions } from "./github-installations.js";
+import type { Principal } from "./principal.js";
 import type { SecretManagerLike } from "./secret-manager.js";
 import type { EventStore } from "./store.js";
 import { VaultValidationError, decryptTenantSecret, encryptTenantSecret, verifyGitHubInstallation } from "./vault.js";
@@ -17,6 +17,7 @@ const FAIL = "github connection could not be completed", REFRESH_MARGIN_MS = 60_
 /** Raised when a tenant must reconnect; callers surface a fresh connect URL only. */
 export class GitHubReconnectError extends Error {}
 
+/** Inherited operatorTenantId gates the config id: only that tenant may connect it. */
 export interface GitHubOAuthOptions extends GitHubInstallationOptions {
   oauthClientId?: string;
   oauthClientSecret?: string;
@@ -39,10 +40,7 @@ const signState = (secret: string, body: string) => createHmac("sha256", secret)
 
 /** Mint a fresh connect URL for a tenant principal (the operator tenant's included, ENC-1087). */
 export function createGitHubConnectUrl(store: Store, opts: GitHubOAuthOptions, principal: Principal): string {
-  if (!isTenantPrincipal(principal)) {
-    throw new VaultValidationError("github installation registration is tenant-only");
-  }
-  const tenantId = principal.tenantId;
+  const tenantId = assertGitHubTenantPrincipal(principal);
   assertConfigured(opts);
   const now = (opts.now ?? Date.now)(), nonce = randomBytes(24).toString("base64url");
   const payload = { t: tenantId, n: nonce, e: now + GITHUB_OAUTH_STATE_TTL_MS }, body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
@@ -117,7 +115,7 @@ export async function handleGitHubOAuthCallback(
     const list = ((await res.json()) as { installations?: { id?: unknown }[] }).installations ?? [];
     if (!list.some((i) => normalizeGitHubInstallationIdOrNull(i.id) === installationId)) return uniform();
   } catch { return uniform(); }
-  if (normalizeGitHubInstallationIdOrNull(opts.configInstallationId) === installationId) uniform();
+  if (normalizeGitHubInstallationIdOrNull(opts.configInstallationId) === installationId && tenantId !== opts.operatorTenantId) uniform();
   if (existing ? existing.installationId !== installationId : store.isGitHubInstallationTaken(installationId)) uniform();
   let verified;
   try { verified = await verifyGitHubInstallation({ appId: opts.appId, privateKeyPem: opts.privateKeyPem, apiUrl: opts.apiUrl, fetchFn: opts.fetchFn }, installationId); } catch { return uniform(); }
@@ -163,7 +161,7 @@ async function getFreshGitHubAccessTokenInner(store: Store, secretManager: Secre
 }
 /** MCP gate: fresh connect URL when the tenant must (re)connect, else null. Manual-only keeps ENC-808 fallback; the operator tenant's tenant principal is nudged like any tenant (ENC-1087). */
 export async function githubConnectUrlIfRequired(store: Store, secretManager: SecretManagerLike | undefined, opts: GitHubOAuthOptions, principal: Principal): Promise<string | null> {
-  if (!isTenantPrincipal(principal)) return null;
+  if (!isGitHubTenantPrincipal(principal)) return null;
   const tenantId = principal.tenantId, conn = store.getGitHubOAuthConnection(tenantId);
   if (!conn && store.getGitHubInstallation(tenantId)) return null;
   if (isLiveGitHubConnection(conn, store.getGitHubInstallation(tenantId)?.installationId)) {
