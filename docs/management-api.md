@@ -512,6 +512,9 @@ after a failed publish the failed replay's stages ride on
 `published_checkpoint_sha256`, and `published_checkpoint_revision`
 (ENC-1080) describe the checkpoint recorded by the latest publish; each
 is null for a publish that recorded no checkpoint.
+`last_checkpoint_error` (ENC-1093) records a checkpoint-capture failure
+of the latest publish, which still published checkpoint-less; it is
+null after a clean checkpointed publish.
 Errors: 401.
 
 #### POST /api/environments

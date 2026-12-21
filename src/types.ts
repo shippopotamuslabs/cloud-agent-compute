@@ -267,6 +267,18 @@ export interface EnvScriptVersion {
   published_as_version: number | null;
 }
 
+/**
+ * Checkpoint-capture failure recorded by the latest env.published
+ * (ENC-1093). The publish itself succeeded checkpoint-less; this is
+ * cleared by the next env.published without a capture failure.
+ */
+export interface EnvironmentCheckpointError {
+  message: string;
+  script_revision: number | null;
+  script_sha256: string | null;
+  at: string;
+}
+
 /** Most recent verification failure recorded by env.publish_failed. */
 export interface EnvironmentPublishError {
   message: string;
@@ -358,6 +370,8 @@ export interface EnvironmentState {
   published_checkpoint_revision: number | null;
   /** Last publish verification failure (cleared when a subsequent publish or script update occurs). */
   last_publish_error: EnvironmentPublishError | null;
+  /** Checkpoint-capture failure of the latest publish (ENC-1093); null when that publish captured a checkpoint or none was attempted. */
+  last_checkpoint_error: EnvironmentCheckpointError | null;
   /** In-flight publish verification metadata (non-null while status is "publishing"). */
   publishing: EnvironmentPublishingInfo | null;
   /** Every recorded script revision, oldest first. */

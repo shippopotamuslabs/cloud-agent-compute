@@ -533,6 +533,7 @@
       "published_checkpoint_sha256": null,
       "published_checkpoint_revision": null,
       "last_publish_error": null,
+      "last_checkpoint_error": null,
       "publishing": null,
       "script_history": [
         {
@@ -586,6 +587,7 @@
     "published_checkpoint_sha256": null,
     "published_checkpoint_revision": null,
     "last_publish_error": null,
+    "last_checkpoint_error": null,
     "publishing": null,
     "script_history": [
       {

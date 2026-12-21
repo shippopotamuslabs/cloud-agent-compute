@@ -155,7 +155,8 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
   const liveMachines = new Map<string, { files: Map<string, string>; cleaned: boolean }>();
   let failSpriteVerify = false;
   const checkpointCalls: { name: string; id: string; comment: string; version: string | undefined }[] = [];
-  let checkpointFailMode: "off" | "http500" = "off";
+  let checkpointFailMode: "off" | "http500" | "empty" = "off";
+  let checkpointSeq = 0;
 
   const spriteServer: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -185,9 +186,15 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
           res.statusCode = 500;
           res.setHeader("Content-Type", "application/json");
           res.end(JSON.stringify({ error: "checkpoint exploded" }));
-        } else {
+        } else if (checkpointFailMode === "empty") {
           res.setHeader("Content-Type", "application/x-ndjson");
-          res.end(`${JSON.stringify({ data: `ID: ${parsed.id}` })}\n`);
+          res.end(`${JSON.stringify({ checkpoint_id: "   " })}\n`);
+        } else {
+          // The live provider issues its own checkpoint id, distinct
+          // from the requested label (ENC-1080 follow-up).
+          const providerId = `provider-issued-ckpt-${++checkpointSeq}`;
+          res.setHeader("Content-Type", "application/x-ndjson");
+          res.end(`${JSON.stringify({ data: `ID: ${providerId}` })}\n`);
         }
       } else if (req.method === "PUT" && u.pathname.endsWith("/fs/write")) {
         const name = decodeURIComponent(u.pathname.split("/")[3]);
@@ -329,9 +336,11 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
       published_checkpoint_sha256: string | null;
       published_checkpoint_revision: number | null;
       checkpoint_ref: string | null;
+      last_checkpoint_error: unknown;
     };
     assert.equal(spAfterOk.status, "published");
     assert.equal(spAfterOk.version, 1);
+    assert.equal(spAfterOk.last_checkpoint_error, null, "clean checkpointed publish carries no checkpoint error");
     // ENC-1080 (a): checkpoint captured; source retained, no verify sprite.
     const spCkptName = [...liveSprites.keys()].find((n) => parseCheckpointSpriteName(n) !== null);
     assert.ok(spCkptName, "checkpoint source sprite retained after publish");
@@ -341,11 +350,11 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
     assert.equal(checkpointCalls[0].name, spCkptName);
     assert.equal(checkpointCalls[0].id, `cac-r1-${sha256Hex(spScript)}`);
     assert.ok(checkpointCalls[0].version, "Sprites-Api-Version header sent");
-    assert.equal(spAfterOk.published_checkpoint_ref, `cac-r1-${sha256Hex(spScript)}`);
+    assert.equal(spAfterOk.published_checkpoint_ref, "provider-issued-ckpt-1", "provider-issued id stored, not the requested label");
     assert.equal(spAfterOk.published_checkpoint_source_ref, spCkptName);
     assert.equal(spAfterOk.published_checkpoint_sha256, sha256Hex(spScript));
     assert.equal(spAfterOk.published_checkpoint_revision, 1);
-    assert.equal(spAfterOk.checkpoint_ref, `cac-r1-${sha256Hex(spScript)}`);
+    assert.equal(spAfterOk.checkpoint_ref, "provider-issued-ckpt-1");
     await mcp.callTool("session.stop", { session_id: spSetup.session_id });
     assert.equal(liveSprites.size, 1, "only retained checkpoint source remains");
 
@@ -381,12 +390,13 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
     assert.equal(liveSprites.has(spCkptName), false, "prior checkpoint source reaped");
     assert.equal(liveSprites.size, 2, "second setup sprite + new checkpoint source");
     assert.equal([...liveSprites.keys()].filter((n) => parseCheckpointSpriteName(n) !== null).length, 1);
-    assert.equal(spAfterOk2.published_checkpoint_ref, `cac-r2-${sha256Hex(spScript2)}`, "stale reap leaves new fields intact");
+    assert.equal(spAfterOk2.published_checkpoint_ref, "provider-issued-ckpt-2", "stale reap leaves new fields intact");
     assert.equal(spAfterOk2.published_checkpoint_revision, 2);
     await mcp.callTool("session.stop", { session_id: spSetup2.session_id });
     assert.equal(liveSprites.size, 1);
 
-    // ENC-1080 (b): checkpoint-create failure fails the publish, source destroyed.
+    // ENC-1080 (b) + ENC-1093: checkpoint-create failure publishes
+    // checkpoint-less, records last_checkpoint_error, source destroyed.
     checkpointFailMode = "http500";
     const fbSetup = parseTool(await mcp.callTool("env.setup_start", { environment: "sp-fail-env", provider: "sprites" })) as {
       session_id: string;
@@ -411,14 +421,144 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
       status: string;
       version: number;
       last_publish_error: unknown;
+      last_checkpoint_error: { message: string; script_revision: number | null; script_sha256: string | null } | null;
+      published_checkpoint_ref: string | null;
+      checkpoint_ref: string | null;
     };
-    assert.equal(fbAfter.status, "approved", "checkpoint failure returns env to approved");
-    assert.equal(fbAfter.version, 0, "checkpoint failure leaves version unchanged");
-    assert.ok(fbAfter.last_publish_error);
-    assert.equal(liveSprites.size, fbBefore, "failed checkpoint source destroyed");
+    assert.equal(fbAfter.status, "published", "checkpoint failure still publishes (ENC-1093)");
+    assert.equal(fbAfter.version, 1, "checkpoint failure bumps the published version");
+    assert.equal(fbAfter.last_publish_error, null, "checkpoint failure is not a publish failure");
+    assert.ok(fbAfter.last_checkpoint_error, "checkpoint capture failure recorded");
+    assert.match(fbAfter.last_checkpoint_error.message, /checkpoint/i);
+    assert.equal(fbAfter.last_checkpoint_error.script_revision, 1);
+    assert.equal(fbAfter.last_checkpoint_error.script_sha256, sha256Hex(fbScript));
+    assert.equal(fbAfter.published_checkpoint_ref, null, "no checkpoint ref recorded on capture failure");
+    assert.equal(fbAfter.checkpoint_ref, null, "no legacy checkpoint ref recorded on capture failure");
+    assert.equal(liveSprites.size, fbBefore, "verify sprite destroyed on checkpoint failure");
     assert.equal([...liveSprites.keys()].filter((n) => parseCheckpointSpriteName(n) !== null).length, 1, "no new checkpoint source retained");
     checkpointFailMode = "off";
     await mcp.callTool("session.stop", { session_id: fbSetup.session_id });
+
+    // ENC-1093: a whitespace checkpoint id from the provider publishes
+    // checkpoint-less: no checkpoint fields, error recorded, source
+    // destroyed, and session.create takes the replay path.
+    checkpointFailMode = "empty";
+    const emSetup = parseTool(await mcp.callTool("env.setup_start", { environment: "sp-empty-env", provider: "sprites" })) as {
+      session_id: string;
+    };
+    const emScript = "#!/bin/bash\necho empty-ckpt\n";
+    const emSet = parseTool(await mcp.callTool("env.set_script", { session_id: emSetup.session_id, script: emScript })) as {
+      script_revision: number;
+      script_sha256: string;
+    };
+    await mcp.callTool("env.request_approval", { session_id: emSetup.session_id });
+    const emApp = await fetch(`${base}/api/environments/sp-empty-env/approve`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ script_revision: emSet.script_revision, script_sha256: emSet.script_sha256 }),
+    });
+    assert.equal(emApp.status, 201);
+    await emApp.text();
+    const emBefore: number = liveSprites.size;
+    const emReplaySize = emBefore + 1;
+    const emPub = parseTool(await mcp.callTool("env.publish", { session_id: emSetup.session_id })) as { status: string };
+    assert.equal(emPub.status, "publishing");
+    const emAfter = (await waitForPublishSettled(mcp, "sp-empty-env")) as {
+      status: string;
+      version: number;
+      last_publish_error: unknown;
+      last_checkpoint_error: { message: string } | null;
+      published_checkpoint_ref: string | null;
+      checkpoint_ref: string | null;
+    };
+    assert.equal(emAfter.status, "published", "empty checkpoint id still publishes (ENC-1093)");
+    assert.equal(emAfter.version, 1, "empty checkpoint id bumps the published version");
+    assert.equal(emAfter.last_publish_error, null, "empty checkpoint id is not a publish failure");
+    assert.ok(emAfter.last_checkpoint_error, "empty checkpoint id recorded as checkpoint error");
+    assert.match(emAfter.last_checkpoint_error.message, /checkpoint/i);
+    assert.equal(emAfter.published_checkpoint_ref, null, "no checkpoint ref recorded on empty id");
+    assert.equal(emAfter.checkpoint_ref, null, "no legacy checkpoint ref recorded on empty id");
+    assert.equal(liveSprites.size, emBefore, "verify sprite destroyed, not retained, on empty id");
+    assert.equal([...liveSprites.keys()].filter((n) => parseCheckpointSpriteName(n) !== null).length, 1, "no new checkpoint source retained on empty id");
+    checkpointFailMode = "off";
+
+    // Session create replays the script (no checkpoint to fork from).
+    const emRun = parseTool(await mcp.callTool("session.create", { environment: "sp-empty-env" })) as { session_id: string };
+    const emDeadline = Date.now() + 15_000;
+    let emReady: { status?: string } = {};
+    while (Date.now() < emDeadline) {
+      emReady = parseTool(await mcp.callTool("session.get_state", { session_id: emRun.session_id })) as { status?: string };
+      if (emReady.status !== "provisioning") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(emReady.status, "running", "checkpoint-less publish replays on session.create");
+    assert.equal(liveSprites.size, emReplaySize, "replayed session sprite is live");
+    assert.ok(
+      [...liveSprites.values()].some((s) => [...s.files.values()].includes(emScript)),
+      "bootstrap script delivered via replay",
+    );
+    await mcp.callTool("session.stop", { session_id: emRun.session_id });
+    assert.equal(liveSprites.size, emBefore);
+    await mcp.callTool("session.stop", { session_id: emSetup.session_id });
+
+    // ENC-1093 review: a checkpoint-less republish (capture failure)
+    // publishes checkpoint-less AND reaps the superseded prior source.
+    const priorCkptName = [...liveSprites.keys()].find((n) => parseCheckpointSpriteName(n) !== null);
+    assert.ok(priorCkptName, "prior checkpoint source present before capture-failure republish");
+    assert.equal(liveSprites.size, 1, "only the prior checkpoint source remains");
+    checkpointFailMode = "http500";
+    const rpSetup = parseTool(await mcp.callTool("env.setup_start", { environment: "sp-env", provider: "sprites" })) as {
+      session_id: string;
+    };
+    const rpScript = "#!/bin/bash\necho capture-fail-republish\n";
+    const rpSet = parseTool(await mcp.callTool("env.set_script", { session_id: rpSetup.session_id, script: rpScript })) as {
+      script_revision: number;
+      script_sha256: string;
+    };
+    await mcp.callTool("env.request_approval", { session_id: rpSetup.session_id });
+    const rpApp = await fetch(`${base}/api/environments/sp-env/approve`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ script_revision: rpSet.script_revision, script_sha256: rpSet.script_sha256 }),
+    });
+    assert.equal(rpApp.status, 201);
+    await rpApp.text();
+    const rpPub = parseTool(await mcp.callTool("env.publish", { session_id: rpSetup.session_id })) as { status: string };
+    assert.equal(rpPub.status, "publishing");
+    const rpAfter = (await waitForPublishSettled(mcp, "sp-env")) as {
+      status: string;
+      version: number;
+      last_publish_error: unknown;
+      last_checkpoint_error: { message: string } | null;
+      published_checkpoint_ref: string | null;
+      published_checkpoint_source_ref: string | null;
+      checkpoint_ref: string | null;
+    };
+    assert.equal(rpAfter.status, "published", "capture-failure republish still publishes");
+    assert.equal(rpAfter.version, 3, "capture-failure republish bumps the version");
+    assert.equal(rpAfter.last_publish_error, null);
+    assert.ok(rpAfter.last_checkpoint_error, "capture failure recorded on republish");
+    assert.equal(rpAfter.published_checkpoint_ref, null, "checkpoint ref cleared on capture-failure republish");
+    assert.equal(rpAfter.published_checkpoint_source_ref, null, "checkpoint source ref cleared on capture-failure republish");
+    assert.equal(rpAfter.checkpoint_ref, null, "legacy checkpoint ref cleared on capture-failure republish");
+    // The reap lands after env.published settles; poll for both the
+    // sprite destruction and the checkpoint_reaped event.
+    const rpDeadline = Date.now() + 15_000;
+    let reapedEvent = false;
+    while (Date.now() < rpDeadline) {
+      reapedEvent = daemon.store.getEnvironmentEvents("test-tenant").some(
+        (e) => e.type === "env.checkpoint_reaped" && e.payload.environment === "sp-env" && e.payload.checkpoint_ref === "provider-issued-ckpt-2",
+      );
+      if (!liveSprites.has(priorCkptName) && reapedEvent) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(liveSprites.has(priorCkptName), false, "prior checkpoint source reaped on capture-failure republish");
+    assert.equal(reapedEvent, true, "env.checkpoint_reaped emitted for the prior checkpoint");
+    assert.equal([...liveSprites.keys()].filter((n) => parseCheckpointSpriteName(n) !== null).length, 0, "no checkpoint source retained after capture-failure republish");
+    assert.equal(liveSprites.size, 1, "only the republish setup sprite remains");
+    checkpointFailMode = "off";
+    await mcp.callTool("session.stop", { session_id: rpSetup.session_id });
+    assert.equal(liveSprites.size, 0);
 
     // Fly Machines success (script delivered via config.files)
     const flSetup = parseTool(await mcp.callTool("env.setup_start", { environment: "fl-env", provider: "fly-machines" }));
