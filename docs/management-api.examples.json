@@ -110,6 +110,14 @@
       "activeMinutes": 61.01666666666667,
       "costMicros": 61000000
     },
+    "legacy": {
+      "sessions": 0,
+      "setupSessions": 0,
+      "verifyRuns": 0,
+      "lifetimeMs": 0,
+      "minutes": 0,
+      "costMicros": 0
+    },
     "byProvider": [
       {
         "provider": "local",
@@ -118,7 +126,20 @@
         "activeMs": 3661000,
         "costMicros": 61000000
       }
-    ]
+    ],
+    "byRateCard": [
+      {
+        "rateCardVersion": "v1",
+        "currency": "USD",
+        "sessions": 2,
+        "setupSessions": 1,
+        "verifyRuns": 1,
+        "activeMs": 3661000,
+        "activeMinutes": 61.01666666666667,
+        "costMicros": 61000000
+      }
+    ],
+    "windowBasis": "started_at"
   },
   "GET /api/sessions": [
     {

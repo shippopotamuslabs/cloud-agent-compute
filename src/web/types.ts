@@ -1,16 +1,18 @@
 import type { MANAGEMENT_API_VERSION } from "../daemon.js";
-import type { UsageProviderRow, UsageTotals } from "../metering.js";
+import type { TenantUsage } from "../metering.js";
 import type { MintedMcpToken } from "../mcp-tokens.js";
 import type { McpTokenSummary } from "../store.js";
 import type {
+  AdminRateCardUsageRow,
   AdminTenantTotals,
   AdminUsageSummary,
   EnvironmentState,
   SessionDiffInfo,
   SessionState,
+  UsageWindowBasis,
 } from "../types.js";
 
-export type { AdminTenantTotals, AdminUsageSummary };
+export type { AdminRateCardUsageRow, AdminTenantTotals, AdminUsageSummary, UsageWindowBasis };
 
 export interface SessionSummary {
   session_id: string;
@@ -133,16 +135,9 @@ export interface SystemPayload {
   };
 }
 
-export type { UsageProviderRow, UsageTotals } from "../metering.js";
+export type { LegacyUsageTotals, UsageProviderRow, UsageRateCardRow, UsageTotals } from "../metering.js";
 
-export interface UsagePayload {
-  tenantId: string;
-  period: { from: string; to: string };
-  rateCardVersion: string;
-  currency: string;
-  totals: UsageTotals;
-  byProvider: UsageProviderRow[];
-}
+export type UsagePayload = TenantUsage;
 
 export interface AccountInfo {
   tenantId: string;
@@ -207,6 +202,8 @@ export interface AdminTenantRow {
   usage: AdminUsageSummary;
   /** Optional: payloads from a daemon predating the current-period rollup omit it. */
   current?: AdminUsageSummary;
+  /** Optional: true when both windows selected the identical record set (ENC-1143). */
+  usage_windows_identical?: boolean;
   rate_card_version: string;
 }
 
@@ -221,6 +218,9 @@ export interface AdminTenantsPayload {
   /** Optional: payloads predating the period labels omit these fields. */
   period?: { from: string; to: string };
   currentPeriod?: { from: string; to: string };
+  /** Optional: window basis ids (ENC-1143); trailing is stopped_at, current is started_at. */
+  periodBasis?: UsageWindowBasis;
+  currentPeriodBasis?: UsageWindowBasis;
   totalCurrent?: AdminTenantTotals;
   budget_bytes: number | null;
   rate_card: AdminRateCard;
