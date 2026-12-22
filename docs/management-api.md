@@ -812,6 +812,17 @@ entries (`sprite_name` is null when the session had no sprite to
 destroy). The Admin page renders the zombie fields only when present,
 so a daemon predating this deploy shows the panel unchanged.
 
+### Event log storage budget
+
+`POST /api/admin/budget` (operator-only) sets one stored-payload byte
+cap that applies to each tenant individually; the Admin page scopes
+its form and its stored-vs-budget usage line to a selected tenant.
+The runtime change applies in memory right away and lasts until the
+daemon restarts. At the next boot the daemon reads the budget from
+`cac.json` (`storage.tenantEventBudgetBytes`) or the
+`CAC_TENANT_EVENT_BUDGET_BYTES` environment variable (the env value
+wins when both are set); `null` clears the cap.
+
 ## Worked boundary cases
 
 - `POST /api/sessions` answers 405 `{"error": "method not allowed on
