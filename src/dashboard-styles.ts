@@ -1449,6 +1449,8 @@ export const DASHBOARD_CSS = `
   .system-table .system-num { text-align: right; white-space: nowrap; }
   .system-table th.system-num { text-align: right; }
   .hooks-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding-bottom: 4px; }
+  .admin-budget-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; }
+  .admin-budget-row label { display: flex; flex-direction: column; gap: 4px; }
   @media (max-width: 640px) {
     .system-panel { padding: 16px; }
   }

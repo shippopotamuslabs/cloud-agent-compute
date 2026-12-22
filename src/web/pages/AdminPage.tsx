@@ -80,7 +80,7 @@ function TenantUsageTable({
                 <td className="system-num mono">{formatBytes(row.payload_bytes)}</td>
               ) : null}
               <td className="system-num mono">{usage.sessions}</td>
-              <td className="system-num mono">{formatMinutes(usage.minutes)}</td>
+              <td className="system-num mono">{formatMinutes(usage.active_minutes)}</td>
               <td className="system-num mono">{formatCostMicros(usage.cost_micros, usage.currency)}</td>
             </tr>
           );
@@ -94,7 +94,7 @@ function TenantUsageTable({
             ) : null}
             <td className="system-num mono">{totals.sessions}</td>
             <td className="system-num mono">
-              {totals.minutes !== null ? formatMinutes(totals.minutes) : "unavailable"}
+              {totals.active_minutes !== null ? formatMinutes(totals.active_minutes) : "unavailable"}
             </td>
             <td className="system-num mono">{formatCostMicros(totals.cost_micros, totals.currency)}</td>
           </tr>
@@ -199,7 +199,7 @@ function TenantsPanel({
               showStorage
               totals={payload.totalCurrent ?? null}
               sessionsLabel="Sessions"
-              minutesLabel="Wall-clock minutes"
+              minutesLabel="Active minutes"
               costLabel="Est. cost"
             />
             <h3 className="sys-subhead">
@@ -211,12 +211,12 @@ function TenantsPanel({
               tenants={payload.tenants}
               getUsage={(row) => row.usage}
               sessionsLabel="Sessions (30d)"
-              minutesLabel="Wall-clock minutes (30d)"
+              minutesLabel="Active minutes (30d)"
               costLabel="Est. cost (30d)"
             />
             <p className="muted small">
-              Started-to-stopped time including suspended time; cost prorates per second at the
-              rate card.
+              Active minutes count heartbeat-supported execution time; suspended time is
+              excluded. Records settled before active metering count wall-clock time.
             </p>
             <p className="muted small">
               {payload.rate_card.version === "v0-unmetered"
@@ -246,7 +246,7 @@ function TenantsPanel({
           Per-tenant event budget in MB/GB. Applies immediately in memory; on restart the daemon
           reads cac.json or CAC_TENANT_EVENT_BUDGET_BYTES.
         </p>
-        <div className="hooks-head">
+        <div className="admin-budget-row">
           <label>
             <span className="system-row-label">Budget </span>
             <input

@@ -121,11 +121,13 @@ import type { McpTokenSummary } from "./store.js";
 import { EntitlementGate, type EntitlementStatus } from "./entitlement.js";
 import {
   buildMeteringRecord,
+  settlementActiveMs,
   DEFAULT_RATE_CARD,
   defaultUsagePeriod,
   type MeteringSource,
   type PublishAttribution,
   type RateCard,
+  type UsageSummary,
 } from "./metering.js";
 import { SpendLedger, UsageLedgerError, UsageLedgerGate } from "./usage-ledger.js";
 import {
@@ -1043,11 +1045,12 @@ export class Daemon {
     const period = { from: from.toISOString(), to: to.toISOString() };
     const currentPeriod = defaultUsagePeriod();
     const toUsageSummary = (usage: {
-      totals: { sessions: number; minutes: number; costMicros: number };
+      totals: UsageSummary["totals"];
       currency: string;
     }): AdminUsageSummary => ({
       sessions: usage.totals.sessions,
       minutes: usage.totals.minutes,
+      active_minutes: usage.totals.activeMinutes,
       cost_micros: usage.totals.costMicros,
       currency: usage.currency,
     });
@@ -1069,6 +1072,7 @@ export class Daemon {
       payload_bytes: tenants.reduce((sum, t) => sum + t.payload_bytes, 0),
       sessions: tenants.reduce((sum, t) => sum + t.current.sessions, 0),
       minutes: singleCurrency ? tenants.reduce((sum, t) => sum + t.current.minutes, 0) : null,
+      active_minutes: singleCurrency ? tenants.reduce((sum, t) => sum + t.current.active_minutes, 0) : null,
       cost_micros: singleCurrency ? tenants.reduce((sum, t) => sum + t.current.cost_micros, 0) : null,
       currency: singleCurrency ? (tenants[0]?.current.currency ?? null) : null,
     };
@@ -1293,6 +1297,17 @@ export class Daemon {
   }
 
   /**
+   * Active ms for one settlement, derived from the persisted session
+   * events (ENC-1140). Verify VMs run the publish script provider-side
+   * with no session event log under the verify id, and a registered
+   * session can settle with fewer than two usable events persisted;
+   * metering owns that fallback policy (wall-clock lifetime).
+   */
+  private activeMsForSettlement(tenantId: string, sessionId: string, startedAt: string, stoppedAt: string): number {
+    return settlementActiveMs(this.store.getEvents(tenantId, sessionId), startedAt, stoppedAt);
+  }
+
+  /**
    * ENC-810 settlement seam (ENC-809 reconciler calls this with
    * source "reconcile"; nothing wires billing there yet): record one
    * session lifetime under the current card. Idempotent, and NEVER
@@ -1316,6 +1331,7 @@ export class Daemon {
         provider: reg.provider,
         startedAt: reg.created_at,
         stoppedAt: stoppedAtIso,
+        activeMs: this.activeMsForSettlement(tenantId, sessionId, reg.created_at, stoppedAtIso),
         source,
         card: this.rateCard,
       });
@@ -1353,6 +1369,7 @@ export class Daemon {
           provider: args.provider,
           startedAt: args.startedAt,
           stoppedAt: args.stoppedAt,
+          activeMs: this.activeMsForSettlement(args.tenantId, args.attribution.verifySessionId, args.startedAt, args.stoppedAt),
           source: args.source,
           attribution: args.attribution,
           card: this.rateCard,
@@ -1378,16 +1395,7 @@ export class Daemon {
     period: { from: string; to: string };
     rateCardVersion: string;
     currency: string;
-    totals: {
-      sessions: number;
-      setupSessions: number;
-      verifyRuns: number;
-      lifetimeMs: number;
-      minutes: number;
-      costMicros: number;
-    };
-    byProvider: { provider: string; sessions: number; lifetimeMs: number; costMicros: number }[];
-  } {
+  } & UsageSummary {
     return this.getUsageForTenant(principal.tenantId, opts);
   }
 
@@ -1397,16 +1405,7 @@ export class Daemon {
     period: { from: string; to: string };
     rateCardVersion: string;
     currency: string;
-    totals: {
-      sessions: number;
-      setupSessions: number;
-      verifyRuns: number;
-      lifetimeMs: number;
-      minutes: number;
-      costMicros: number;
-    };
-    byProvider: { provider: string; sessions: number; lifetimeMs: number; costMicros: number }[];
-  } {
+  } & UsageSummary {
     const defaults = defaultUsagePeriod();
     const from = opts?.from ?? defaults.from;
     const to = opts?.to ?? defaults.to;
@@ -1427,7 +1426,7 @@ export class Daemon {
       period: { from: fromIso, to: toIso },
       rateCardVersion: this.rateCard.version,
       currency: this.rateCard.currency,
-      totals: { ...totals, minutes: totals.lifetimeMs / 60_000 },
+      totals,
       byProvider,
     };
   }

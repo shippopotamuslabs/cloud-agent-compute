@@ -420,7 +420,9 @@ export interface EnvironmentState {
 /** One period's usage summary on the admin tenants wire (ENC-1140). */
 export interface AdminUsageSummary {
   sessions: number;
+  /** Wall-clock lifetime minutes (legacy v1 basis, kept additive alongside active_minutes). */
   minutes: number;
+  active_minutes: number;
   cost_micros: number;
   currency: string;
 }
@@ -434,6 +436,7 @@ export interface AdminTenantTotals {
   payload_bytes: number;
   sessions: number;
   minutes: number | null;
+  active_minutes: number | null;
   cost_micros: number | null;
   currency: string | null;
 }
