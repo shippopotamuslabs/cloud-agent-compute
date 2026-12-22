@@ -16,6 +16,13 @@ import {
 } from "../../dashboard-format.js";
 import { api, copyToClipboard } from "../api.js";
 import { Chevron } from "../components/Chevron.js";
+import {
+  CountBadge,
+  FilterMenuItem,
+  SortTextButton,
+  ToolbarFilter,
+  useToolbarMenus,
+} from "../components/controls.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import { useDashboardActions } from "../context.js";
 import type { SessionFacets, SessionSummary, SessionsFilterState } from "../types.js";
@@ -275,26 +282,12 @@ function writeSessionsStorage(key: string, value: string): void {
   }
 }
 
-function FunnelIcon() {
-  return (
-    <svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true">
-      <path
-        d="M3 5h18l-7 8v5l-4 2v-7L3 5z"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.8"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
-
 type PendingConfirm =
   | { kind: "stop"; sessionId: string }
   | { kind: "reap"; sessionId: string }
   | { kind: "bulk_archive"; count: number };
 
-type HeaderMenuId = "status" | "environment";
+type HeaderMenuId = "kind" | "status" | "environment";
 
 export interface SessionsPageProps {
   urlSearch: string;
@@ -322,7 +315,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [openMenuSessionId, setOpenMenuSessionId] = useState<string | null>(null);
   const [menuOpenUp, setMenuOpenUp] = useState(false);
-  const [openHeaderMenu, setOpenHeaderMenu] = useState<HeaderMenuId | null>(null);
+  const headerMenus = useToolbarMenus<HeaderMenuId>();
   const [groupBy, setGroupBy] = useState<SessionTreeGroupBy>(() => readSessionsGroupBy());
   const [collapsedGroupKeys, setCollapsedGroupKeys] = useState<string[]>(() =>
     readSessionsCollapsedKeys(),
@@ -420,27 +413,6 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
     },
     [openMenuSessionId],
   );
-
-  useEffect(() => {
-    if (openHeaderMenu === null) return;
-    const onDocClick = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (!target?.closest("[data-filter-menu]")) {
-        setOpenHeaderMenu(null);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setOpenHeaderMenu(null);
-      }
-    };
-    document.addEventListener("click", onDocClick);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("click", onDocClick);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [openHeaderMenu]);
 
   useEffect(() => {
     const next = parseSessionsFilterFromSearch(urlSearch);
@@ -984,174 +956,112 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
               value={filter.query}
               onChange={(e) => updateFilter((prev) => ({ ...prev, query: e.target.value }))}
             />
-            <select
-              id="sess-kind-filter"
-              className="filter-select"
-              aria-label="Session kind"
-              value={filter.kind}
-              onChange={(e) => updateFilter((prev) => ({ ...prev, kind: e.target.value }))}
+            <ToolbarFilter
+              label="Kind"
+              active={filter.kind !== "all"}
+              open={headerMenus.isOpen("kind")}
+              onToggle={() => headerMenus.toggle("kind")}
             >
-              <option value="all">All kinds</option>
-              <option value="run">Run</option>
-              <option value="setup">Setup</option>
-            </select>
-            <div className="sessions-status-pills" role="group" aria-label="Status categories">
-              <button
-                type="button"
-                className={`sessions-status-pill${allStatusChecked ? " is-active" : ""}`}
-                aria-pressed={allStatusChecked}
-                onClick={() =>
-                  updateFilter((prev) => ({ ...prev, statusCategories: [...ALL_STATUS_CATEGORIES] }))
+              {(
+                [
+                  ["all", "All kinds"],
+                  ["run", "Run"],
+                  ["setup", "Setup"],
+                ] as const
+              ).map(([value, text]) => (
+                <FilterMenuItem
+                  key={value}
+                  type="radio"
+                  name="sess-kind-filter"
+                  checked={filter.kind === value}
+                  onChange={() => updateFilter((prev) => ({ ...prev, kind: value }))}
+                >
+                  {text}
+                </FilterMenuItem>
+              ))}
+            </ToolbarFilter>
+            <ToolbarFilter
+              label="Status"
+              active={statusFilterActive}
+              open={headerMenus.isOpen("status")}
+              onToggle={() => headerMenus.toggle("status")}
+            >
+              <FilterMenuItem
+                checked={allStatusChecked}
+                onChange={() =>
+                  updateFilter((prev) => ({
+                    ...prev,
+                    statusCategories: allStatusChecked ? [] : [...ALL_STATUS_CATEGORIES],
+                  }))
                 }
               >
                 All
-              </button>
-              {SESSION_STATUS_CATEGORIES.map((c) => {
-                const pillActive =
-                  filter.statusCategories.length === 1 && filter.statusCategories[0] === c.id;
-                return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    className={`sessions-status-pill${pillActive ? " is-active" : ""}`}
-                    aria-pressed={pillActive}
-                    onClick={() =>
-                      updateFilter((prev) => ({ ...prev, statusCategories: [c.id] }))
-                    }
-                  >
-                    {c.label}
-                  </button>
-                );
-              })}
-            </div>
-            <span className="filter-menu-wrap sessions-filter-wrap" data-filter-menu>
-              <button
-                type="button"
-                className={`toolbar-filter-btn${statusFilterActive ? " is-active" : ""}`}
-                aria-label="Filter by status"
-                aria-haspopup="menu"
-                aria-expanded={openHeaderMenu === "status"}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setOpenHeaderMenu(openHeaderMenu === "status" ? null : "status");
-                }}
+              </FilterMenuItem>
+              {SESSION_STATUS_CATEGORIES.map((c) => (
+                <FilterMenuItem
+                  key={c.id}
+                  checked={filter.statusCategories.includes(c.id)}
+                  count={statusCounts.byCategory[c.id] || 0}
+                  hideWhenZero
+                  onChange={() => toggleStatusCategory(c.id)}
+                >
+                  {c.label}
+                </FilterMenuItem>
+              ))}
+              <FilterMenuItem
+                checked={filter.includeArchived}
+                count={statusCounts.archived}
+                hideWhenZero
+                onChange={() =>
+                  updateFilter((prev) => ({ ...prev, includeArchived: !prev.includeArchived }))
+                }
               >
-                <FunnelIcon />
-                <span>Status</span>
-                {statusFilterActive && <span className="toolbar-filter-dot" aria-hidden="true" />}
-              </button>
-              {openHeaderMenu === "status" && (
-                <span className="filter-menu-pop" role="menu" aria-label="Filter by status">
-                  <label className="filter-menu-item">
-                    <input
-                      type="checkbox"
-                      checked={allStatusChecked}
-                      onChange={(e) =>
-                        updateFilter((prev) => ({
-                          ...prev,
-                          statusCategories: e.target.checked ? [...ALL_STATUS_CATEGORIES] : [],
-                        }))
-                      }
-                    />
-                    <span>All</span>
-                  </label>
-                  {SESSION_STATUS_CATEGORIES.map((c) => (
-                    <label key={c.id} className="filter-menu-item">
-                      <input
-                        type="checkbox"
-                        checked={filter.statusCategories.includes(c.id)}
-                        onChange={() => toggleStatusCategory(c.id)}
-                      />
-                      <span>{`${c.label} (${statusCounts.byCategory[c.id] || 0})`}</span>
-                    </label>
-                  ))}
-                  <label className="filter-menu-item">
-                    <input
-                      type="checkbox"
-                      checked={filter.includeArchived}
-                      onChange={(e) =>
-                        updateFilter((prev) => ({ ...prev, includeArchived: e.target.checked }))
-                      }
-                    />
-                    <span>{`Archived (${statusCounts.archived})`}</span>
-                  </label>
-                </span>
-              )}
-            </span>
-            <span className="filter-menu-wrap sessions-filter-wrap" data-filter-menu>
-              <button
-                type="button"
-                className={`toolbar-filter-btn${envFilterActive ? " is-active" : ""}`}
-                aria-label="Filter by environment"
-                aria-haspopup="menu"
-                aria-expanded={openHeaderMenu === "environment"}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setOpenHeaderMenu(openHeaderMenu === "environment" ? null : "environment");
-                }}
+                Archived
+              </FilterMenuItem>
+            </ToolbarFilter>
+            <ToolbarFilter
+              label="Environment"
+              active={envFilterActive}
+              open={headerMenus.isOpen("environment")}
+              onToggle={() => headerMenus.toggle("environment")}
+            >
+              <FilterMenuItem
+                checked={allEnvsChecked}
+                onChange={() =>
+                  updateFilter((prev) => ({
+                    ...prev,
+                    environments: allEnvsChecked ? [] : null,
+                  }))
+                }
               >
-                <FunnelIcon />
-                <span>Environment</span>
-                {envFilterActive && <span className="toolbar-filter-dot" aria-hidden="true" />}
-              </button>
-              {openHeaderMenu === "environment" && (
-                <span className="filter-menu-pop" role="menu" aria-label="Filter by environment">
-                  <label className="filter-menu-item">
-                    <input
-                      type="checkbox"
-                      checked={allEnvsChecked}
-                      onChange={(e) =>
-                        updateFilter((prev) => ({
-                          ...prev,
-                          environments: e.target.checked ? null : [],
-                        }))
-                      }
-                    />
-                    <span>All</span>
-                  </label>
-                  {envMenuOptions.map((o) => (
-                    <label key={o.name} className="filter-menu-item">
-                      <input
-                        type="checkbox"
-                        checked={
-                          filter.environments === null || filter.environments.includes(o.name)
-                        }
-                        onChange={() => toggleEnvironment(o.name)}
-                      />
-                      <span>{`${o.name} (${o.count})`}</span>
-                    </label>
-                  ))}
-                </span>
-              )}
-            </span>
-            <button
-              type="button"
-              className={`toolbar-sort-btn${filter.sortBy === "project" ? " is-active" : ""}`}
-              aria-pressed={filter.sortBy === "project"}
-              aria-label="Sort by project"
+                All
+              </FilterMenuItem>
+              {envMenuOptions.map((o) => (
+                <FilterMenuItem
+                  key={o.name}
+                  checked={filter.environments === null || filter.environments.includes(o.name)}
+                  count={o.count}
+                  hideWhenZero
+                  onChange={() => toggleEnvironment(o.name)}
+                >
+                  {o.name}
+                </FilterMenuItem>
+              ))}
+            </ToolbarFilter>
+            <SortTextButton
+              label="Project"
+              active={filter.sortBy === "project"}
+              dir={filter.sortDir}
+              ariaLabel="Sort by project"
               onClick={() => toggleSort("project")}
-            >
-              Project
-              {filter.sortBy === "project" && (
-                <span className="toolbar-sort-arrow" aria-hidden="true">
-                  {filter.sortDir === "asc" ? "↑" : "↓"}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              className={`toolbar-sort-btn${filter.sortBy === "activity" ? " is-active" : ""}`}
-              aria-pressed={filter.sortBy === "activity"}
-              aria-label="Sort by last activity"
+            />
+            <SortTextButton
+              label="Activity"
+              active={filter.sortBy === "activity"}
+              dir={filter.sortDir}
+              ariaLabel="Sort by last activity"
               onClick={() => toggleSort("activity")}
-            >
-              Activity
-              {filter.sortBy === "activity" && (
-                <span className="toolbar-sort-arrow" aria-hidden="true">
-                  {filter.sortDir === "asc" ? "↑" : "↓"}
-                </span>
-              )}
-            </button>
+            />
             <button
               type="button"
               className="btn-ghost btn-sm"
@@ -1160,6 +1070,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
             >
               Clear filters
             </button>
+            <span className="toolbar-spacer" aria-hidden="true" />
             {!(filter.includeArchived && filter.statusCategories.length === 0) && archivableTotal > 0 && (
               <button
                 type="button"
@@ -1171,7 +1082,8 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
                   })
                 }
               >
-                {`Archive finished (${archivableTotal})`}
+                <span>Archive finished</span>
+                <CountBadge count={archivableTotal} />
               </button>
             )}
           </div>
