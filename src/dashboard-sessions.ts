@@ -12,6 +12,7 @@ import type { Principal } from "./principal.js";
 import { SessionWorkingDiffError, type SessionWorkingDiffErrorCode } from "./working-diff.js";
 import {
   SESSION_STATUS_CATEGORIES,
+  countSessionRowTitles,
   deriveSessionFacets,
   filterSessions,
   isArchivableSession,
@@ -226,6 +227,9 @@ export async function handleDashboardSessions(request: DashboardSessionsRequest)
   });
   sendJson(res, 200, {
     sessions: sorted.slice(offset, offset + limit),
+    // Duplicate row-title counts over the full filtered set, so a
+    // duplicate sitting on an unloaded page still disambiguates.
+    duplicate_title_counts: Object.fromEntries(countSessionRowTitles(sorted)),
     total: sorted.length,
     limit,
     offset,

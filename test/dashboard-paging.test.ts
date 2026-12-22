@@ -112,6 +112,7 @@ test("dashboard paging (ENC-1010): sessions envelope, filters, sorts, facets, va
     assert.equal(page1.status, 200);
     assert.deepEqual(Object.keys(page1.body).sort(), [
       "archivable_total",
+      "duplicate_title_counts",
       "facets",
       "limit",
       "offset",
@@ -130,6 +131,7 @@ test("dashboard paging (ENC-1010): sessions envelope, filters, sorts, facets, va
     assert.deepEqual(page1.body.facets.status, { active: 1, waiting: 1, done: 2, failed: 1, stopped: 1 });
     assert.deepEqual(page1.body.facets.environments, { "env-a": 4, "env-b": 3 });
     assert.equal(page1.body.facets.archived, 1);
+    assert.deepEqual(page1.body.duplicate_title_counts, { alpha: 2, beta: 2, delta: 1, gamma: 1 }, "duplicate counts cover the full filtered set, not the loaded page");
 
     const page2 = await get("/api/sessions?limit=2&offset=2");
     assert.deepEqual(ids(page2.body.sessions), ["s-failed", "s-done"]);
