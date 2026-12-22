@@ -216,7 +216,7 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
       });
     }
     return (
-      <div key={env.name} className="call env-card">
+      <div key={env.name} className="env-card">
         <div className="env-card-head">
           <div className="env-card-title-block">
             <div className="env-card-title">
