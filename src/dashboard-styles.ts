@@ -1206,7 +1206,7 @@ export const DASHBOARD_CSS = `
     color: var(--text-secondary);
   }
   @media (max-width: 640px) {
-    .env-card { padding: 14px 14px; }
+    .env-card { padding: 16px 18px; }
     .env-group-card { padding: 14px 14px 14px; margin-top: 20px; }
     .env-section-heading {
       font-size: 18px;
@@ -1290,7 +1290,6 @@ export const DASHBOARD_CSS = `
     text-decoration: none;
   }
   .env-page .env-card .env-stepper { margin-top: 12px; }
-  .env-page .env-card { padding: 16px 18px; }
   .env-create-form {
     display: grid;
     gap: 14px;

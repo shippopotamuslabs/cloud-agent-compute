@@ -5381,8 +5381,9 @@ test("session detail workbench CSS (ENC-1015 pass 2 + pass 3): one scroller per 
   assert.match(DASHBOARD_CSS, /\.ev-drawer \.tc-drawer-fields dt\s*\{[^}]*flex:\s*0 1 188px[^}]*min-width:\s*0[^}]*white-space:\s*nowrap[^}]*overflow-wrap:\s*anywhere/, "event drawer labels keep one line in the widened shrinkable 188px column (ENC-1139)");
   assert.match(DASHBOARD_CSS, /@media \(max-width:\s*640px\)\s*\{\s*\.ev-drawer \.tc-drawer-fields dt\s*\{[^}]*flex:\s*0 1 112px[^}]*white-space:\s*normal/, "event drawer labels shrink and wrap on narrow viewports (ENC-1139)");
   assert.match(DASHBOARD_CSS, /\.tc-drawer-fields dt\s*\{[^}]*flex:\s*0 0 64px/, "tool-call drawer labels keep the short 64px column (ENC-1139)");
-  assert.match(DASHBOARD_CSS, /\.env-page \.env-card\s*\{[^}]*padding:\s*16px 18px/, "env cards keep >=16px padding on every side inside .env-page; the two-class selector (0,2,0) beats the later .call padding: 9px 0 (0,1,0) and the mobile .env-card rule at any width (ENC-1136)");
+  assert.doesNotMatch(DASHBOARD_CSS, /\.env-page \.env-card\s*\{[^}]*padding:/, "no redundant .env-page .env-card padding override duplicates the canonical .env-card rule (ENC-1136)");
   assert.match(DASHBOARD_CSS, /^\s*\.env-card\s*\{[^}]*padding:\s*16px 18px/m, "base env-card padding is 16px 18px (ENC-1136)");
+  assert.match(DASHBOARD_CSS, /@media \(max-width: 640px\) \{[\s\S]*?\.env-card \{ padding: 16px 18px; \}/, "mobile env-card padding stays 16px 18px so cards keep >=16px padding at every width (ENC-1136)");
   assert.match(DASHBOARD_CSS, /\.diff-block\s*\{[^}]*overflow-x:\s*auto/, "diff block scrolls horizontally");
 
   // Height chain at desktop width: the detail main column is locked to the
