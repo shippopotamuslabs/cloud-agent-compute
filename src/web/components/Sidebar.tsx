@@ -199,20 +199,20 @@ function ExitIcon() {
 }
 
 function DashboardNavLink({
-  isSessions,
+  isDashboard,
   sessionsWaiting,
 }: {
-  isSessions: boolean;
+  isDashboard: boolean;
   sessionsWaiting: number;
 }) {
   return (
     <a
       id="nav-sessions"
       href="/"
-      className={`sidebar-group${isSessions ? " active" : ""}`}
+      className={`sidebar-group${isDashboard ? " active" : ""}`}
       aria-label="Dashboard"
       title="Dashboard"
-      aria-current={isSessions ? "page" : undefined}
+      aria-current={isDashboard ? "page" : undefined}
     >
       <ListIcon />
       <span className="sidebar-label-text">Dashboard</span>
@@ -254,7 +254,7 @@ export function Sidebar({
   refreshTick,
   zombieStaleMs,
 }: SidebarProps) {
-  const isSessions = route.page === "sessions" || route.page === "session_detail";
+  const isDashboard = route.page === "sessions";
   const isEnvs = route.page === "environments" || route.page === "environment_detail";
   const isSys = isSystemRoute(route.page);
   const isTokens = route.page === "tokens";
@@ -461,7 +461,7 @@ export function Sidebar({
               <SendIcon />
               <span className="sidebar-label-text">Sessions</span>
             </button>
-            <DashboardNavLink isSessions={isSessions} sessionsWaiting={badges.sessionsWaiting} />
+            <DashboardNavLink isDashboard={isDashboard} sessionsWaiting={badges.sessionsWaiting} />
           </>
         ) : (
           <div
@@ -484,9 +484,11 @@ export function Sidebar({
                 ›
               </span>
             </button>
-            <DashboardNavLink isSessions={isSessions} sessionsWaiting={badges.sessionsWaiting} />
             {sessionsExpanded && (
-              <SessionTree route={route} refreshTick={refreshTick} zombieStaleMs={zombieStaleMs} />
+              <>
+                <DashboardNavLink isDashboard={isDashboard} sessionsWaiting={badges.sessionsWaiting} />
+                <SessionTree route={route} refreshTick={refreshTick} zombieStaleMs={zombieStaleMs} />
+              </>
             )}
           </div>
         )}
