@@ -23,6 +23,8 @@ import { isFinishedStatus } from "./dashboard-format.js";
 import { WakeEngine, type WakeWebhookOptions } from "./wake.js";
 import {
   DEFAULT_TENANT,
+  type AdminTenantTotals,
+  type AdminUsageSummary,
   type BootstrapStageTiming,
   type EnvironmentCheckpointError,
   type EnvironmentState,
@@ -1020,9 +1022,13 @@ export class Daemon {
       tenant_id: string;
       events: number;
       payload_bytes: number;
-      usage: { sessions: number; minutes: number; cost_micros: number; currency: string };
+      usage: AdminUsageSummary;
+      current: AdminUsageSummary;
       rate_card_version: string;
     }[];
+    period: { from: string; to: string };
+    currentPeriod: { from: string; to: string };
+    totalCurrent: AdminTenantTotals;
     budget_bytes: number | null;
     rate_card: {
       version: string;
@@ -1035,23 +1041,42 @@ export class Daemon {
     const to = new Date();
     const from = new Date(to.getTime() - 30 * 24 * 60 * 60 * 1000);
     const period = { from: from.toISOString(), to: to.toISOString() };
+    const currentPeriod = defaultUsagePeriod();
+    const toUsageSummary = (usage: {
+      totals: { sessions: number; minutes: number; costMicros: number };
+      currency: string;
+    }): AdminUsageSummary => ({
+      sessions: usage.totals.sessions,
+      minutes: usage.totals.minutes,
+      cost_micros: usage.totals.costMicros,
+      currency: usage.currency,
+    });
+    const tenants = tenantIds.map((tenantId) => {
+      const storage = storageByTenant.get(tenantId);
+      return {
+        tenant_id: tenantId,
+        events: storage?.events ?? 0,
+        payload_bytes: storage?.payloadBytes ?? 0,
+        usage: toUsageSummary(this.getUsageForTenant(tenantId, period)),
+        current: toUsageSummary(this.getUsageForTenant(tenantId, currentPeriod)),
+        rate_card_version: this.rateCard.version,
+      };
+    });
+    const currencies = new Set(tenants.map((t) => t.current.currency));
+    const singleCurrency = currencies.size === 1;
+    const totalCurrent: AdminTenantTotals = {
+      events: tenants.reduce((sum, t) => sum + t.events, 0),
+      payload_bytes: tenants.reduce((sum, t) => sum + t.payload_bytes, 0),
+      sessions: tenants.reduce((sum, t) => sum + t.current.sessions, 0),
+      minutes: singleCurrency ? tenants.reduce((sum, t) => sum + t.current.minutes, 0) : null,
+      cost_micros: singleCurrency ? tenants.reduce((sum, t) => sum + t.current.cost_micros, 0) : null,
+      currency: singleCurrency ? (tenants[0]?.current.currency ?? null) : null,
+    };
     return {
-      tenants: tenantIds.map((tenantId) => {
-        const usage = this.getUsageForTenant(tenantId, period);
-        const storage = storageByTenant.get(tenantId);
-        return {
-          tenant_id: tenantId,
-          events: storage?.events ?? 0,
-          payload_bytes: storage?.payloadBytes ?? 0,
-          usage: {
-            sessions: usage.totals.sessions,
-            minutes: usage.totals.minutes,
-            cost_micros: usage.totals.costMicros,
-            currency: usage.currency,
-          },
-          rate_card_version: this.rateCard.version,
-        };
-      }),
+      tenants,
+      period,
+      currentPeriod,
+      totalCurrent,
       budget_bytes: this.getTenantEventBudgetBytes(),
       rate_card: this.getAdminRateCard(),
     };
