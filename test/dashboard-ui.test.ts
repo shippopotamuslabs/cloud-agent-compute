@@ -2332,19 +2332,24 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     assert.ok(mainText.includes("60 min"), "30d active minutes formatted");
     assert.ok(mainText.includes("$2.50"), "30d cost formatted from micros");
     assert.ok(mainText.includes("Current period: Dec 1, 2026 - Jan 1, 2027 (UTC)"), "current period heading states UTC dates (ENC-1140)");
-    assert.ok(mainText.includes("Trailing 30 days (actuals): Nov 6, 2026 - Dec 6, 2026"), "trailing block labelled with dates (ENC-1140)");
+    assert.ok(mainText.includes("Trailing 30 days (by settlement): Nov 6, 2026 - Dec 6, 2026"), "trailing block states settlement basis with dates (ENC-1143)");
     assert.ok(mainText.includes("Active minutes"), "minutes columns renamed to active minutes (ENC-1140)");
-    assert.ok(mainText.includes("Active minutes count heartbeat-supported execution time; suspended time is excluded. Records settled before active metering count wall-clock time."), "active minutes helper states derivation and legacy fallback (ENC-1140)");
-    assert.ok(mainText.includes("Estimated at rate card rc-2026-01"), "cost helper cites rate card version (ENC-1140)");
-    assert.ok(mainText.includes("CAC estimate at the rate card."), "cost helper states estimate basis (ENC-1140)");
+    assert.ok(mainText.includes("Active minutes count heartbeat-supported execution time, and legacy records show on their own line."), "one-sentence footer states active minutes and the legacy separation (ENC-1143)");
+    assert.equal(mainText.includes("Estimated at rate card"), false, "rate-card estimate paragraph removed (ENC-1143)");
+    assert.equal(mainText.includes("CAC estimate at the rate card."), false, "stale estimate sentence removed (ENC-1143)");
     assert.equal(mainText.includes("not the provider invoice"), false, "cost helper states the positive case alone (ENC-1140)");
     assert.ok(mainText.includes("Total"), "current-period table carries a Total row (ENC-1140)");
     assert.ok(mainText.includes("$1.25"), "current-period cost formatted from micros (ENC-1140)");
-    assert.ok(mainText.includes("No budget set (unlimited)."), "unlimited budget display");
+    assert.ok(mainText.includes("Event log storage budget"), "storage budget heading renamed (ENC-1143)");
+    assert.ok(mainText.includes("No budget set for tenant-alpha-12345"), "unlimited budget usage line names the selected tenant (ENC-1143)");
     assert.ok(mainText.includes("Rate card version rc-2026-01"), "rate card version named verbatim");
     assert.ok(mainText.includes("$0.10/hour"), "per-hour cost formatted from micros per hour");
     assert.equal(mainText.includes("Micros per hour"), false, "raw micros-per-hour column dropped (ENC-1140)");
-    assert.ok(mainText.includes("Per-tenant event budget in MB/GB."), "budget helper names MB/GB units (ENC-1140)");
+    assert.ok(mainText.includes("Caps stored event payload bytes for each tenant."), "budget helper states what the cap covers (ENC-1143)");
+    assert.ok(view.container.querySelector("#admin-budget-tenant"), "tenant selector rendered for the storage budget form (ENC-1143)");
+    assert.equal(mainText.includes("CAC_TENANT_EVENT_BUDGET_BYTES"), false, "rendered admin text carries no env var name (ENC-1143)");
+    assert.equal(mainText.includes("cac.json"), false, "rendered admin text carries no config filename (ENC-1143)");
+    assert.equal(mainText.toLowerCase().includes("restart"), false, "rendered admin text carries no restart wording (ENC-1143)");
     assert.ok(mainText.includes("Secret Manager is configured for project cac-prod."), "vault configured sentence");
     assert.ok(mainText.includes("session.started"), "DLQ panel renders the moved list type");
     assert.ok(mainText.includes("attempts 3"), "DLQ panel renders attempts");
@@ -2376,9 +2381,9 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     dom.fireEvent.click(byText("Set budget")!);
     await dom.flush(30);
     const afterAsk = view.container.querySelector("main")!.textContent || "";
-    assert.ok(afterAsk.includes("Set the per-tenant event budget to 1 MB (1048576 bytes)?"), "set confirm prompt names human and byte values (ENC-1140)");
-    assert.ok(afterAsk.includes("cac.json"), "set confirm names cac.json boot persistence");
-    assert.ok(afterAsk.includes("CAC_TENANT_EVENT_BUDGET_BYTES"), "set confirm names the env boot persistence");
+    assert.ok(afterAsk.includes("Set the budget to 1 MB (1048576 bytes)?"), "set confirm prompt names human and byte values (ENC-1143)");
+    assert.equal(afterAsk.includes("cac.json"), false, "set confirm carries no config filename (ENC-1143)");
+    assert.equal(afterAsk.includes("CAC_TENANT_EVENT_BUDGET_BYTES"), false, "set confirm carries no env var name (ENC-1143)");
     assert.equal(budgetPosts.length, 0, "no POST before the confirm action");
     const tenantsGetsBeforeSet = tenantsGets;
     dom.fireEvent.click(byText("Set budget")!);
@@ -2392,12 +2397,12 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
 
     dom.fireEvent.click(byText("Clear budget")!);
     await dom.flush(30);
-    assert.ok((view.container.querySelector("main")!.textContent || "").includes("Clear the per-tenant event budget?"), "clear confirm prompt");
+    assert.ok((view.container.querySelector("main")!.textContent || "").includes("Clear the budget?"), "clear confirm prompt (ENC-1143)");
     dom.fireEvent.click(byText("Clear budget")!);
     await dom.flush(30);
     assert.deepEqual(budgetPosts, [{ bytes: 1048576 }, { bytes: null }], "clear posts null bytes");
     assert.ok((view.container.querySelector("#toast-host")!.textContent || "").includes("Per-tenant event budget cleared."), "clear success toast");
-    assert.ok((view.container.querySelector("main")!.textContent || "").includes("No budget set (unlimited)."), "budget display returns to unlimited after clear");
+    assert.ok((view.container.querySelector("main")!.textContent || "").includes("No budget set for tenant-alpha-12345"), "budget display returns to unlimited after clear (ENC-1143)");
     assert.ok(fetchedPaths.includes("/api/admin/tenants"), "tenants endpoint fetched");
     assert.equal(fetchedPaths.includes("/api/admin/rate-card"), false, "rate card comes from the tenants payload, never the standalone endpoint");
   } finally {
@@ -2434,6 +2439,254 @@ test("admin page: vault waiting state, DLQ empty state, and reconciler empty sta
     assert.ok(text.includes("No sprites reaped yet."), "reconciler empty state");
     assert.ok(text.includes("The reconciler has not run yet."), "reconciler never-run line");
     assert.equal(text.includes("Zombie sessions reaped"), false, "zombie section absent when the daemon omits the fields");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+async function renderAdminWithPayload(payload: unknown) {
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/admin",
+    fetchImpl: (url: string) => {
+      if (url === "/api/admin/tenants") return Promise.resolve({ ok: true, json: () => Promise.resolve(payload) });
+      if (url === "/api/admin/vault-status") {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ secret_manager_configured: false, project_id: null }) });
+      }
+      if (url === "/api/admin/reconciler") {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ last_run_at: null, last_reaped: 0, inflight: false, candidates: 0, recent_reaps: [] }) });
+      }
+      if (url === "/api/system") return Promise.resolve({ ok: true, json: () => Promise.resolve({ dlq_count: 0, dlq: [] }) });
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    },
+  });
+  const view = dom.render(React.createElement(AdminPage));
+  await dom.flush(30);
+  return { dom, view };
+}
+
+const LEGACY_LABEL_TEXT = "Legacy (pre-metering, wall-clock, not billed)";
+const FOOTER_SENTENCE =
+  "Active minutes count heartbeat-supported execution time, and legacy records show on their own line.";
+
+function fullUsage(over: Record<string, unknown> = {}) {
+  return {
+    sessions: 2,
+    minutes: 90,
+    active_minutes: 60,
+    cost_micros: 2500000,
+    currency: "USD",
+    legacy_sessions: 0,
+    legacy_minutes: 0,
+    legacy_cost_micros: 0,
+    by_rate_card: [
+      { rate_card_version: "rc-2026-01", currency: "USD", sessions: 2, active_minutes: 60, cost_micros: 2500000 },
+    ],
+    window_basis: "started_at",
+    ...over,
+  };
+}
+
+void test("admin tenants (ENC-1143 golden with legacy): legacy lines, mixed rate cards, deduped trailing table, scoped budget form", { timeout: 30_000 }, async () => {
+  const alphaCurrent = fullUsage({
+    legacy_sessions: 1,
+    legacy_minutes: 18220.5,
+    legacy_cost_micros: 4560000,
+    by_rate_card: [
+      { rate_card_version: "rc-2026-01", currency: "USD", sessions: 1, active_minutes: 60, cost_micros: 2500000 },
+      { rate_card_version: "v0-unmetered", currency: "USD", sessions: 1, active_minutes: 45, cost_micros: 0 },
+    ],
+  });
+  const alphaTrailing = fullUsage({
+    sessions: 3,
+    active_minutes: 90,
+    cost_micros: 3000000,
+    legacy_sessions: 1,
+    legacy_minutes: 18220.5,
+    legacy_cost_micros: 4560000,
+    by_rate_card: [
+      { rate_card_version: "rc-2026-01", currency: "USD", sessions: 3, active_minutes: 90, cost_micros: 3000000 },
+    ],
+    window_basis: "stopped_at",
+  });
+  const betaUsage = fullUsage({
+    sessions: 1,
+    minutes: 30,
+    active_minutes: 30,
+    cost_micros: 1250000,
+    by_rate_card: [
+      { rate_card_version: "rc-2026-01", currency: "USD", sessions: 1, active_minutes: 30, cost_micros: 1250000 },
+    ],
+  });
+  const { dom, view } = await renderAdminWithPayload({
+    tenants: [
+      {
+        tenant_id: "tenant-alpha-12345",
+        events: 10,
+        payload_bytes: 1048576,
+        usage: alphaTrailing,
+        current: alphaCurrent,
+        usage_windows_identical: false,
+        rate_card_version: "rc-panel-v9",
+      },
+      {
+        tenant_id: "tenant-beta-67890",
+        events: 5,
+        payload_bytes: 2097152,
+        usage: betaUsage,
+        current: betaUsage,
+        usage_windows_identical: true,
+        rate_card_version: "rc-panel-v9",
+      },
+    ],
+    period: { from: "2026-11-06T00:00:00.000Z", to: "2026-12-06T00:00:00.000Z" },
+    currentPeriod: { from: "2026-12-01T00:00:00.000Z", to: "2027-01-01T00:00:00.000Z" },
+    periodBasis: "stopped_at",
+    currentPeriodBasis: "started_at",
+    totalCurrent: {
+      events: 15,
+      payload_bytes: 3145728,
+      sessions: 3,
+      minutes: 120,
+      active_minutes: 90,
+      cost_micros: 3750000,
+      legacy_sessions: 1,
+      legacy_minutes: 18220.5,
+      legacy_cost_micros: 4560000,
+      currency: "USD",
+    },
+    budget_bytes: 10485760,
+    rate_card: { version: "rc-panel-v9", currency: "USD", providers: [] },
+  });
+  try {
+    const text = view.container.textContent || "";
+    const tables = Array.from(view.container.querySelectorAll(".system-panel table"));
+    assert.equal(tables.length, 2, "current and trailing tables render (no rate-card table with no providers)");
+    const [currentTable, trailingTable] = tables;
+    assert.ok(text.includes("Trailing 30 days (by settlement)"), "trailing heading states settlement basis");
+    assert.ok(trailingTable.textContent?.includes("tenant-alpha…"), "differing tenant keeps its trailing row");
+    assert.equal(trailingTable.textContent?.includes("tenant-beta-…"), false, "identical-windows tenant omitted from trailing table");
+    assert.ok(currentTable.textContent?.includes("tenant-beta-…"), "identical-windows tenant still shows in current table");
+
+    const legacyRows = Array.from(view.container.querySelectorAll("tr.legacy-row"));
+    assert.equal(legacyRows.length, 3, "one legacy line per tenant group plus the total line");
+    for (const row of legacyRows) {
+      assert.ok((row.textContent || "").includes(LEGACY_LABEL_TEXT), "legacy line carries the exact label");
+      assert.ok((row.textContent || "").includes("18220.5 min"), "legacy line shows wall-clock minutes");
+      assert.ok((row.textContent || "").includes("$4.56"), "legacy line shows settled cost in dollars");
+    }
+    const totalRow = Array.from(currentTable.querySelectorAll("tr")).find((tr) =>
+      (tr.textContent || "").startsWith("Total"),
+    );
+    assert.ok(totalRow, "current table total row present");
+    assert.ok((totalRow.textContent || "").includes("$3.75"), "total row shows metered cost only");
+    assert.equal((totalRow.textContent || "").includes("$4.56"), false, "legacy cost stays out of the metered total row");
+    assert.equal((totalRow.textContent || "").includes("18220.5"), false, "legacy minutes stay out of the metered total row");
+
+    assert.ok(text.includes("v0-unmetered · 45 min · $0.00"), "zero-cost card portion visible with its minutes");
+    assert.ok(text.includes("rc-2026-01 · 60 min · $2.50"), "mixed-card portion visible under the cost figure");
+    assert.equal(trailingTable.textContent?.includes("90 min · $3.00"), false, "single ordinary card stays implicit in the trailing total");
+    assert.equal(text.toLowerCase().includes("micros"), false, "no micros wording in rendered admin text");
+
+    assert.equal(text.split(FOOTER_SENTENCE).length - 1, 1, "exactly one footer sentence under the tables");
+    assert.equal(text.includes("CAC_TENANT_EVENT_BUDGET_BYTES"), false, "no env var name on the admin page");
+    assert.equal(text.includes("cac.json"), false, "no config filename on the admin page");
+    assert.equal(text.toLowerCase().includes("restart"), false, "no restart wording on the admin page");
+
+    assert.ok(text.includes("Event log storage budget"), "storage budget heading");
+    const selector = view.container.querySelector("#admin-budget-tenant") as HTMLSelectElement;
+    assert.ok(selector, "tenant selector present in the budget form");
+    assert.equal(selector.value, "tenant-alpha-12345", "selector defaults to the first tenant");
+    assert.ok(text.includes("1 MB stored of 10 MB budget for tenant-alpha-12345"), "usage line scopes to the selected tenant");
+    dom.fireEvent.change(selector, { target: { value: "tenant-beta-67890" } });
+    await dom.flush(30);
+    const after = view.container.textContent || "";
+    assert.ok(after.includes("2 MB stored of 10 MB budget for tenant-beta-67890"), "usage line follows the selector");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+void test("admin tenants (ENC-1143 golden without legacy): no legacy lines, identical windows render no trailing table", { timeout: 30_000 }, async () => {
+  const usage = fullUsage();
+  const { dom, view } = await renderAdminWithPayload({
+    tenants: [
+      {
+        tenant_id: "tenant-gamma-13579",
+        events: 3,
+        payload_bytes: 524288,
+        usage,
+        current: usage,
+        usage_windows_identical: true,
+        rate_card_version: "rc-panel-v9",
+      },
+    ],
+    period: { from: "2026-11-06T00:00:00.000Z", to: "2026-12-06T00:00:00.000Z" },
+    currentPeriod: { from: "2026-12-01T00:00:00.000Z", to: "2027-01-01T00:00:00.000Z" },
+    totalCurrent: {
+      events: 3,
+      payload_bytes: 524288,
+      sessions: 2,
+      minutes: 90,
+      active_minutes: 60,
+      cost_micros: 2500000,
+      legacy_sessions: 0,
+      legacy_minutes: 0,
+      legacy_cost_micros: 0,
+      currency: "USD",
+    },
+    budget_bytes: null,
+    rate_card: { version: "rc-panel-v9", currency: "USD", providers: [] },
+  });
+  try {
+    const text = view.container.textContent || "";
+    assert.equal(text.includes(LEGACY_LABEL_TEXT), false, "no legacy line without legacy records");
+    assert.equal(view.container.querySelectorAll("tr.legacy-row").length, 0, "no legacy rows rendered");
+    assert.equal(text.includes("Trailing 30 days (by settlement)"), false, "all-identical windows render no trailing table");
+    assert.ok(text.includes("tenant-gamma…"), "current table still renders the tenant");
+    assert.ok(text.includes("$2.50"), "metered cost unchanged without legacy records");
+    assert.equal(text.split(FOOTER_SENTENCE).length - 1, 1, "one footer sentence still renders");
+    assert.ok(text.includes("No budget set for tenant-gamma-13579"), "unset budget states No budget set for the selected tenant");
+    assert.equal(text.includes("rc-2026-01 · 60 min"), false, "single ordinary card stays implicit");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+void test("account usage footer matches the legacy separation (ENC-1143)", { timeout: 30_000 }, async () => {
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/account",
+    fetchImpl: (url: string) => {
+      if (url.startsWith("/api/usage?")) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({
+            tenantId: "tenant-a",
+            period: { from: "2026-11-06T00:00:00.000Z", to: "2026-12-06T00:00:00.000Z" },
+            rateCardVersion: "rc-2026-01",
+            currency: "USD",
+            totals: { sessions: 2, setupSessions: 0, verifyRuns: 0, lifetimeMs: 5400000, activeMs: 3600000, minutes: 90, activeMinutes: 60, costMicros: 2500000 },
+            legacy: { sessions: 1, setupSessions: 0, verifyRuns: 0, lifetimeMs: 3600000, minutes: 60, costMicros: 1000000 },
+            byProvider: [{ provider: "sprites", sessions: 2, lifetimeMs: 5400000, activeMs: 3600000, costMicros: 2500000 }],
+            byRateCard: [],
+            windowBasis: "started_at",
+          }),
+        });
+      }
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    },
+  });
+  try {
+    const view = dom.render(
+      React.createElement(AccountPage, {
+        account: { tenantId: "tenant-a", kind: "tenant", entitlement: "entitled", managementApiVersion: 1 },
+        accountResolved: true,
+      }),
+    );
+    await dom.flush(30);
+    const text = view.container.textContent || "";
+    assert.ok(text.includes(FOOTER_SENTENCE), "account footer states the separation in one sentence");
+    assert.equal(text.includes("count wall-clock time"), false, "stale wall-clock-inside-active wording removed");
+    assert.equal(text.includes("$2.50") && text.includes("Total"), true, "metered totals render without legacy cost folded in");
   } finally {
     await dom.cleanup();
   }

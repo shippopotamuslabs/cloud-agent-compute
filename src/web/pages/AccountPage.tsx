@@ -105,8 +105,8 @@ function UsagePanel() {
               </table>
             )}
             <p className="muted small">
-              Active minutes count heartbeat-supported execution time; suspended time is
-              excluded. Records settled before active metering count wall-clock time.
+              Active minutes count heartbeat-supported execution time, and legacy records show on
+              their own line.
             </p>
           </>
         )}
