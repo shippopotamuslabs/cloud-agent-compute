@@ -3,10 +3,12 @@ import {
   environmentDisplayName,
   formatDuration,
   isCuratedDefaultEnvironment,
+  shortId,
   sortSessionsByActivity,
 } from "../../dashboard-format.js";
 import { api } from "../api.js";
 import { CopyButton } from "../components/CopyButton.js";
+import { IdWithCopy } from "../components/IdWithCopy.js";
 import {
   EnvManagementControls,
   EnvPublishStepper,
@@ -143,13 +145,10 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
               <div className="kv-card">
                 <div className="kv-label">Setup session</div>
                 <div className="kv-val">
-                  <a
-                    className="mono small"
+                  <IdWithCopy
+                    id={env.setup_session_id}
                     href={`/sessions/${encodeURIComponent(env.setup_session_id)}`}
-                    title={env.setup_session_id}
-                  >
-                    {`${env.setup_session_id.slice(0, 8)}…`}
-                  </a>
+                  />
                 </div>
               </div>
             )}
@@ -285,10 +284,12 @@ export function EnvironmentDetailPage({ envName, refreshTick }: EnvironmentDetai
                       </td>
                       <td>
                         <a className="mono" href={`/sessions/${encodeURIComponent(sess.session_id)}`}>
-                          {`${sess.session_id.slice(0, 8)}…`}
+                          {shortId(sess.session_id, 8)}
                         </a>
                       </td>
-                      <td className="env-sess-project">{sess.project || "default"}</td>
+                      <td className="env-sess-project" title={sess.project ? undefined : "Default project"}>
+                        {sess.project || "default"}
+                      </td>
                       <td className="env-sess-time">
                         <TimeDisplay iso={sess.last_activity_at} includeRelative className="ts" />
                       </td>

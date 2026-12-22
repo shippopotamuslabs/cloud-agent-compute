@@ -2,8 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   SESSION_STATUS_CATEGORIES,
   deriveSessionFacets,
-  formatRelativeTime,
-  formatTimestamp,
+  environmentRefLabel,
   filterSessions,
   groupSessionsForTree,
   isArchivableSession,
@@ -23,6 +22,8 @@ import {
   ToolbarFilter,
   useToolbarMenus,
 } from "../components/controls.js";
+import { EmptyState } from "../components/EmptyState.js";
+import { ListTimestamp } from "../components/TimeDisplay.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import { useDashboardActions } from "../context.js";
 import type { SessionFacets, SessionSummary, SessionsFilterState } from "../types.js";
@@ -685,15 +686,12 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
       .filter(Boolean)
       .join(" ");
     const exactTime = sess.last_activity_at || "";
-    const relativeTime = exactTime ? formatRelativeTime(exactTime, nowMs) : null;
-    const timeText = exactTime
-      ? relativeTime ?? formatTimestamp(exactTime).absolute ?? exactTime
-      : "-";
     // Suppress the row environment only when the group title already says it
     // (environment grouping); a project/status label that happens to match
     // the environment name must not hide the tag.
     const showEnv =
       Boolean(sess.environment) && !(groupBy === "environment" && sess.environment === groupLabel);
+    const envLabel = environmentRefLabel(sess.environment);
     return (
       <div key={sess.session_id} className={`session-row-wrap${isExpanded ? " is-expanded" : ""}`}>
         <div
@@ -766,12 +764,12 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
                 <a
                   className="session-row-env"
                   href={`/environments/${encodeURIComponent(sess.environment || "")}`}
-                  title={sess.environment || ""}
+                  title={envLabel}
                 >
                   {sess.environment}
                 </a>
               ) : (
-                <span className="session-row-env" title={sess.environment || ""}>
+                <span className="session-row-env" title={envLabel}>
                   {sess.environment}
                 </span>
               )
@@ -791,9 +789,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
               {shortId}
             </button>
             {exactTime ? (
-              <time className="session-row-time ts" dateTime={exactTime} title={exactTime}>
-                {timeText}
-              </time>
+              <ListTimestamp iso={exactTime} className="session-row-time ts" />
             ) : (
               <span className="muted session-row-time">-</span>
             )}
@@ -1153,14 +1149,19 @@ triggerRefresh();
 
           <div>
             {sessionTotal === 0 ? (
-              <p className="muted">No sessions yet. Start a session through MCP and it shows up here.</p>
+              <EmptyState
+                title="No sessions yet."
+                hint="Start a session through MCP and it shows up here."
+              />
             ) : (total ?? sessions.length) === 0 ? (
-              <div className="env-actions">
-                <span className="muted">No sessions match these filters.</span>
-                <button type="button" className="btn-ghost btn-sm" onClick={resetFilters}>
-                  Reset filters
-                </button>
-              </div>
+              <EmptyState
+                title="No sessions match these filters."
+                action={
+                  <button type="button" className="btn-ghost btn-sm" onClick={resetFilters}>
+                    Reset filters
+                  </button>
+                }
+              />
             ) : groupBy === "none" ? (
               <section className="session-group-card is-flat">
                 <div className="session-group-rows">
