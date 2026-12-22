@@ -14,6 +14,7 @@ import {
   HttpUsageLedgerClient, SpendLedger, UsageLedgerError, UsageLedgerGate,
   type ReserveResult, type UsageLedgerClient,
 } from "../src/usage-ledger.js";
+import { captureStderr } from "./helpers/capture-stderr.js";
 
 const CARD: RateCard = { version: "t1", currency: "USD", perMinuteMicros: { local: 60_000 } };
 
@@ -434,16 +435,12 @@ void test("spend ledger: failures reach stderr by default", async () => {
   const spend = new SpendLedger(gate);
   ledger.failWith = new UsageLedgerError("unavailable", null);
   const written: string[] = [];
-  const origWrite = process.stderr.write.bind(process.stderr);
-  process.stderr.write = (chunk: string | Uint8Array) => {
-    written.push(chunk.toString());
-    return true;
-  };
+  const restoreStderr = captureStderr(written);
   try {
     spend.settle("s1", 500, "aborted");
     await new Promise((r) => setTimeout(r, 10));
   } finally {
-    process.stderr.write = origWrite;
+    restoreStderr();
   }
   assert.match(written.join(""), /spend ledger settle failed \(session s1\)/);
 });
