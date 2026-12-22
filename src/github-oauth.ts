@@ -91,6 +91,20 @@ export function describeGitHubOAuthCallbackError(err: unknown): { reason: GitHub
 function assertConfigured(opts: GitHubOAuthOptions): asserts opts is ConfiguredGitHubOAuthOptions {
   if (!opts.oauthClientId || !opts.oauthClientSecret || !opts.oauthStateSecret || !opts.appId || !opts.privateKeyPem) throw new VaultValidationError("github oauth is not configured on the daemon");
 }
+
+/**
+ * Startup gate (ENC-1147): connected tokens live only in the secret
+ * manager, so a daemon with GitHub OAuth configured and no secret
+ * manager mints connect URLs it can never complete, and the failure
+ * surfaces only at the first callback (secret_manager_missing). The
+ * entry point calls this before booting so the misconfiguration
+ * fails at startup with a named error.
+ */
+export function assertGitHubOAuthSecretManager(opts: { oauthClientId?: string; oauthClientSecret?: string }, secretManager: SecretManagerLike | undefined): void {
+  if (opts.oauthClientId && opts.oauthClientSecret && !secretManager) {
+    throw new Error("github oauth is configured (oauth client id and secret present) but no secret manager is configured: set the CAC_GCP secret manager settings so connected github tokens have encrypted storage");
+  }
+}
 const signState = (secret: string, body: string) => createHmac("sha256", secret).update(body, "utf8").digest("base64url");
 
 /** Mint a fresh connect URL for a tenant or dashboard operator principal (ENC-1087, ENC-1127). */

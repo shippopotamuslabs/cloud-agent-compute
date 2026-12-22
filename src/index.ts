@@ -26,6 +26,7 @@ import { FirebaseIdpExchanger, GoogleOidcFlow } from "./google-oidc.js";
 import { assertionKeyringFromConfig } from "./tenant-assertion.js";
 import { EntitlementGate, HttpEntitlementClient } from "./entitlement.js";
 import { SecretManagerClient, type SecretManagerLike } from "./secret-manager.js";
+import { assertGitHubOAuthSecretManager } from "./github-oauth.js";
 import { HttpUsageLedgerClient, ServiceAccountIdTokenProvider, UsageLedgerGate } from "./usage-ledger.js";
 import type { Broker } from "./broker.js";
 
@@ -109,6 +110,9 @@ const secretManager: SecretManagerLike | undefined =
         privateKeyPem: cfg.gcp.serviceAccountPrivateKeyPem,
       })
     : undefined;
+// ENC-1147: GitHub OAuth with no secret manager can mint connect URLs
+// but never completes a callback; refuse to boot in that shape.
+assertGitHubOAuthSecretManager(cfg.github, secretManager);
 const telemetry = new Telemetry({endpoint: cfg.telemetry.endpoint, username: cfg.telemetry.username, password: cfg.telemetry.password, serviceVersion: packageVersion});
 if (telemetry.enabled) {
   telemetry.start(cfg.telemetry.exportIntervalMs);
