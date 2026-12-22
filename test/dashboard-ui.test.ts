@@ -505,8 +505,13 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     assert.deepEqual(fetchedPaths, ["/api/sessions/sess-11112222", "/api/sessions/sess-11112222/events"]);
     assert.equal(
       view.container.querySelector("#nav-sessions")!.classList.contains("active"),
+      true,
+      "Dashboard row is active on session detail as on the sessions list (ENC-1138)",
+    );
+    assert.equal(
+      view.container.querySelector(".sidebar-section-caption")!.classList.contains("active"),
       false,
-      "All sessions row is active only on the sessions list route, not session detail (ENC-1012)",
+      "Sessions caption is never filled, even on session detail (ENC-1138)",
     );
     assert.equal(sectionTitles().includes("Environments"), false);
     assert.equal(sectionTitles().includes("System"), false);
@@ -2725,6 +2730,8 @@ test("sidebar sessions caption is one whole-row button, Dashboard links home, ma
     "sessions caption hidden in the collapsed rail",
   );
   assert.ok(DASHBOARD_CSS.includes(".sidebar .sidebar-section-caption { display: none; }"), "sessions caption hidden in the 760px rail");
+  assert.ok(DASHBOARD_CSS.includes(".sidebar #sidebar-sessions-expand { display: none; }"), "collapsed Sessions expand button hidden in the 760px rail where it cannot expand anything");
+  assert.equal(DASHBOARD_CSS.includes(".sidebar-section-caption { flex-shrink: 0; }"), false, "redundant standalone caption flex-shrink rule removed (main caption rule already sets it)");
   assert.equal(DASHBOARD_CSS.includes("sidebar-section-toggle"), false, "old caret-only section toggles removed");
   assert.equal(DASHBOARD_CSS.includes("sidebar-group-head"), false, "old group heads removed");
   assert.equal(DASHBOARD_CSS.includes(".sidebar-footer"), false, "old sidebar footer styles removed");
@@ -2738,6 +2745,15 @@ test("sidebar sessions caption is one whole-row button, Dashboard links home, ma
   assert.match(DASHBOARD_CSS, /\.sidebar-tree-picker\s*\{[^}]*justify-content:\s*space-between[^}]*width:\s*100%/, "picker is a full-width space-between row");
   assert.ok(DASHBOARD_CSS.includes(".sidebar-tree-picker-label"), "picker label style exists");
   assert.match(DASHBOARD_CSS, /\.sidebar-group-item-sessions\.is-section-collapsed\s*\{\s*flex:\s*0 0 auto/, "collapsed sessions section gives up flex growth");
+  assert.equal(DASHBOARD_CSS.includes("sidebar-all-sessions"), false, "indented smaller Dashboard row styles removed; Dashboard uses sidebar-group (ENC-1138)");
+  assert.ok(
+    DASHBOARD_CSS.includes('.sidebar[data-collapsed="true"] .sidebar-head { flex-direction: column; align-items: center; gap: 10px;'),
+    "collapsed head stacks brand and toggle in a centered column with a real gap (ENC-1138)",
+  );
+  assert.ok(
+    DASHBOARD_CSS.includes('.sidebar[data-collapsed="true"] .live { justify-content: center; gap: 0; padding: 4px 6px; }'),
+    "collapsed live pill centers the dot without the sr-only text affecting layout (ENC-1138)",
+  );
 
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/",
@@ -2783,6 +2799,19 @@ test("sidebar sessions caption is one whole-row button, Dashboard links home, ma
     const navSessionsEl = view.container.querySelector("#nav-sessions")!;
     assert.equal(navSessionsEl.getAttribute("href"), "/", "Dashboard links home");
     assert.ok((navSessionsEl.textContent || "").includes("Dashboard"), "Dashboard link label");
+    assert.equal(navSessionsEl.classList.contains("sidebar-group"), true, "Dashboard is a top-level sidebar-group row (ENC-1138)");
+    assert.equal(navSessionsEl.classList.contains("sidebar-all-sessions"), false, "Dashboard no longer uses the indented smaller row (ENC-1138)");
+    assert.equal(navSessionsEl.getAttribute("aria-label"), "Dashboard", "Dashboard keeps its accessible name (ENC-1138)");
+    assert.equal(navSessionsEl.getAttribute("title"), "Dashboard", "Dashboard carries its tooltip (ENC-1138)");
+    assert.equal(navSessionsEl.classList.contains("active"), true, "Dashboard fills on the sessions route (ENC-1138)");
+    assert.equal(caption().classList.contains("active"), false, "Sessions caption stays unfilled on the sessions route (ENC-1138)");
+    {
+      const nav = view.container.querySelector("#sidebar-nav")!;
+      const order = Array.from(nav.querySelectorAll("#qj-open, #nav-envs, .sidebar-section-caption, #nav-sessions, .sidebar-tree")).map(
+        (el) => el.id || el.getAttribute("data-section") || "tree",
+      );
+      assert.deepEqual(order, ["qj-open", "nav-envs", "sessions", "nav-sessions", "tree"], "expanded order is Search, Environments, Sessions, Dashboard, tree (ENC-1138)");
+    }
     view.rerender(
       React.createElement(Sidebar, { ...sidebarProps, badges: { sessionsWaiting: 2, envsPending: 0, systemDlq: 0 } }),
     );
@@ -2823,7 +2852,7 @@ test("sidebar sessions caption is one whole-row button, Dashboard links home, ma
     assert.equal(caption().getAttribute("aria-expanded"), "false", "label click collapses the caption button");
     assert.equal(caption().getAttribute("aria-label"), "Expand Sessions section");
     assert.equal(view.container.querySelector(".sidebar-tree"), null, "collapsed Sessions hides the tree");
-    assert.equal(view.container.querySelector("#nav-sessions"), null, "collapsed Sessions hides the All sessions row");
+    assert.ok(view.container.querySelector("#nav-sessions"), "Dashboard stays as a top-level row when Sessions section is collapsed (ENC-1138)");
     assert.ok(
       (dom.win.localStorage.getItem("cac_sidebar_sections_collapsed") || "").includes("sessions"),
       "collapsed sessions section persisted",
@@ -2838,7 +2867,7 @@ test("sidebar sessions caption is one whole-row button, Dashboard links home, ma
     dom.fireEvent.click(caption().querySelector(".sidebar-section-caption-chevron")!);
     await dom.flush(15);
     assert.equal(caption().getAttribute("aria-expanded"), "true", "caret click expands the caption button");
-    assert.ok(view.container.querySelector("#nav-sessions"), "All sessions row returns on expand");
+    assert.ok(view.container.querySelector("#nav-sessions"), "Dashboard row is present on expand");
     assert.ok(view.container.querySelector(".sidebar-tree"), "tree returns on expand");
 
     // Manual toggle wins over the route: collapse, then rerender on a sessions route keeps it collapsed.
@@ -2858,6 +2887,73 @@ test("sidebar sessions caption is one whole-row button, Dashboard links home, ma
     await dom.flush(15);
     assert.equal(caption().getAttribute("aria-expanded"), "true", "caption click expands on the sessions route");
     assert.ok(view.container.querySelector(".sidebar-tree"), "tree returns on toggle");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+void test("collapsed sidebar keeps Sessions and Settings reachable with names and tooltips (ENC-1138)", { timeout: 30_000 }, async () => {
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/",
+    fetchImpl: (url: string) => {
+      if ((url === "/api/sessions" || url.startsWith("/api/sessions?"))) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve([]) });
+      }
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    },
+  });
+  try {
+    let toggles = 0;
+    const baseProps = {
+      route: { page: "sessions" as const, sessionId: null },
+      accountKind: "operator" as const,
+      badges: { sessionsWaiting: 1, envsPending: 0, systemDlq: 0 },
+      themePref: "auto" as const,
+      onCycleTheme: () => {},
+      onOpenQuickJump: () => {},
+      liveState: "on" as const,
+      liveText: "Live",
+      hashMode: false,
+      collapsed: true,
+      onToggleCollapsed: () => {
+        toggles += 1;
+      },
+      refreshTick: 0,
+    };
+    const view = dom.render(React.createElement(Sidebar, baseProps));
+    await dom.flush(20);
+
+    assert.equal(view.container.querySelector(".sidebar-section-caption"), null, "rail renders no caption button");
+    const sessionsBtn = view.container.querySelector("#sidebar-sessions-expand")!;
+    assert.ok(sessionsBtn, "rail renders a collapsed-only Sessions row");
+    assert.equal(sessionsBtn.tagName, "BUTTON", "collapsed Sessions row is a button that expands the sidebar");
+    assert.equal(sessionsBtn.classList.contains("sidebar-group"), true, "collapsed Sessions row uses sidebar-group so its icon displays");
+    assert.ok(sessionsBtn.querySelector("svg.sidebar-icon"), "collapsed Sessions row carries the SendIcon");
+    assert.equal(sessionsBtn.getAttribute("aria-label"), "Sessions", "collapsed Sessions row has an accessible name");
+    assert.equal(sessionsBtn.getAttribute("title"), "Sessions", "collapsed Sessions row has a tooltip");
+    dom.fireEvent.click(sessionsBtn);
+    await dom.flush(15);
+    assert.equal(toggles, 1, "clicking collapsed Sessions expands the sidebar");
+
+    assert.equal(view.container.querySelector("#nav-envs")!.getAttribute("title"), "Environments", "collapsed Environments keeps its tooltip");
+    assert.equal(view.container.querySelector("#qj-open")!.getAttribute("title"), "Quick jump (Ctrl+K)", "collapsed Search keeps its tooltip");
+    const railDashboard = view.container.querySelector("#nav-sessions")!;
+    assert.equal(railDashboard.getAttribute("href"), "/", "collapsed Dashboard links home");
+    assert.equal(railDashboard.getAttribute("aria-label"), "Dashboard", "collapsed Dashboard keeps its accessible name");
+    assert.equal(railDashboard.getAttribute("title"), "Dashboard", "collapsed Dashboard keeps its tooltip");
+    assert.equal((view.container.querySelector("#nav-badge-sessions") as HTMLElement).textContent, "1", "collapsed Dashboard keeps the waiting badge");
+
+    const settingsBtn = view.container.querySelector("#nav-settings")!;
+    assert.equal(settingsBtn.getAttribute("aria-label"), "Settings", "Settings keeps an accessible name when its label text is hidden in the rail");
+    assert.equal(settingsBtn.getAttribute("title"), "Settings", "Settings carries its tooltip in the rail");
+
+    // Expanded: no collapsed-only Sessions button; Settings keeps its name too.
+    view.rerender(React.createElement(Sidebar, { ...baseProps, collapsed: false }));
+    await dom.flush(20);
+    assert.equal(view.container.querySelector("#sidebar-sessions-expand"), null, "expanded sidebar renders no collapsed-only Sessions button");
+    assert.equal((view.container.ownerDocument.activeElement as HTMLElement | null)?.id, "sidebar-toggle", "expanding via collapsed Sessions moves focus to the sidebar toggle instead of dropping it to the body");
+    assert.equal(view.container.querySelector("#nav-settings")!.getAttribute("aria-label"), "Settings", "expanded Settings keeps its accessible name");
+    assert.equal(view.container.querySelector("#nav-settings")!.getAttribute("title"), "Settings", "expanded Settings keeps its tooltip");
   } finally {
     await dom.cleanup();
   }
@@ -3034,6 +3130,8 @@ test("sidebar settings popup holds system rows, theme, and sign out; closes on e
     view.rerender(React.createElement(Sidebar, { ...baseProps, collapsed: true }));
     await dom.flush(15);
     assert.equal(view.container.querySelector(".sidebar-section-caption"), null, "rail renders no caption button");
+    assert.equal(view.container.querySelector("#sidebar-sessions-expand")!.getAttribute("aria-label"), "Sessions", "rail keeps a Sessions icon row that expands the sidebar (ENC-1138)");
+    assert.equal(view.container.querySelector("#nav-settings")!.getAttribute("aria-label"), "Settings", "rail Settings keeps its accessible name (ENC-1138)");
     const railSessions = view.container.querySelector("#nav-sessions")!;
     assert.equal(railSessions.getAttribute("href"), "/");
     assert.equal(railSessions.getAttribute("aria-label"), "Dashboard");
