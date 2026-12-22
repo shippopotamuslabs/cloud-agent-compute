@@ -80,7 +80,7 @@ function UsagePanel() {
                   <tr>
                     <th>Provider</th>
                     <th className="system-num">Sessions</th>
-                    <th className="system-num">Minutes</th>
+                    <th className="system-num">Active minutes</th>
                     <th className="system-num">Cost</th>
                   </tr>
                 </thead>
@@ -89,7 +89,7 @@ function UsagePanel() {
                     <tr key={row.provider}>
                       <td>{row.provider}</td>
                       <td className="system-num mono">{row.sessions}</td>
-                      <td className="system-num mono">{formatMinutes(row.lifetimeMs / 60_000)}</td>
+                      <td className="system-num mono">{formatMinutes(row.activeMs / 60_000)}</td>
                       <td className="system-num mono">{formatCostMicros(row.costMicros, usage.currency)}</td>
                     </tr>
                   ))}
@@ -98,12 +98,16 @@ function UsagePanel() {
                   <tr>
                     <td>Total</td>
                     <td className="system-num mono">{usage.totals.sessions}</td>
-                    <td className="system-num mono">{formatMinutes(usage.totals.minutes)}</td>
+                    <td className="system-num mono">{formatMinutes(usage.totals.activeMinutes)}</td>
                     <td className="system-num mono">{formatCostMicros(usage.totals.costMicros, usage.currency)}</td>
                   </tr>
                 </tfoot>
               </table>
             )}
+            <p className="muted small">
+              Active minutes count heartbeat-supported execution time; suspended time is
+              excluded. Records settled before active metering count wall-clock time.
+            </p>
           </>
         )}
       </div>

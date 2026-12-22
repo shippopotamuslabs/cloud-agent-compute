@@ -1,4 +1,5 @@
 import type { MANAGEMENT_API_VERSION } from "../daemon.js";
+import type { UsageProviderRow, UsageTotals } from "../metering.js";
 import type { MintedMcpToken } from "../mcp-tokens.js";
 import type { McpTokenSummary } from "../store.js";
 import type {
@@ -132,26 +133,14 @@ export interface SystemPayload {
   };
 }
 
-export interface UsageProviderRow {
-  provider: string;
-  sessions: number;
-  lifetimeMs: number;
-  costMicros: number;
-}
+export type { UsageProviderRow, UsageTotals } from "../metering.js";
 
 export interface UsagePayload {
   tenantId: string;
   period: { from: string; to: string };
   rateCardVersion: string;
   currency: string;
-  totals: {
-    sessions: number;
-    setupSessions: number;
-    verifyRuns: number;
-    lifetimeMs: number;
-    minutes: number;
-    costMicros: number;
-  };
+  totals: UsageTotals;
   byProvider: UsageProviderRow[];
 }
 

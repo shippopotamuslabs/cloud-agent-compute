@@ -15,7 +15,7 @@ const USAGE = {
   period: { from: "2026-11-17T00:00:00.000Z", to: "2026-12-17T00:00:00.000Z" },
   rateCardVersion: "v1-10c-per-hour",
   currency: "USD",
-  totals: { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, minutes: 0, costMicros: 0 },
+  totals: { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, activeMs: 0, minutes: 0, activeMinutes: 0, costMicros: 0 },
   byProvider: [],
 };
 

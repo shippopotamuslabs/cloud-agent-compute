@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
 import { formatRedactedConfig, loadConfig } from "../src/config.js";
-import { computeCostMicros, type RateCard } from "../src/metering.js";
+import { ACTIVE_GAP_CAP_MS, buildMeteringRecord, computeActiveMs, computeCostMicros, effectiveActiveMs, settlementActiveMs, type MeteringEvent, type RateCard } from "../src/metering.js";
 import { sha256Hex } from "../src/store.js";
 import { ownerBreakglassPrincipal, tenantPrincipal, type Principal } from "../src/principal.js";
 import type { SessionEvent } from "../src/types.js";
@@ -86,6 +86,113 @@ test("metering810 computeCostMicros: ceil-to-second integer math, unknown provid
   assert.equal(computeCostMicros(60_000, "local", { version: "z", currency: "USD", perMinuteMicros: {} }), 0);
 });
 
+void test("metering1140 computeActiveMs: gaps under cap credited fully, long suspended gap capped, fewer than 2 events is 0", () => {
+  const at = (ms: number) => new Date(ms).toISOString();
+  const ev = (seq: number, type: SessionEvent["type"], ms: number): MeteringEvent => ({ seq, type, ts: at(ms), payload: {} });
+  assert.equal(computeActiveMs([]), 0);
+  assert.equal(computeActiveMs([ev(1, "session.created", 0)]), 0);
+  // Gaps under the cap credit in full.
+  assert.equal(
+    computeActiveMs([ev(1, "session.created", 0), ev(2, "message.posted", 10_000), ev(3, "message.posted", 25_000)]),
+    25_000,
+  );
+  // A 12.7-day suspended gap credits only the cap.
+  const day = 86_400_000;
+  assert.equal(
+    computeActiveMs([ev(1, "session.created", 0), ev(2, "message.posted", 12.7 * day)]),
+    ACTIVE_GAP_CAP_MS,
+  );
+  // Custom cap override.
+  assert.equal(
+    computeActiveMs([ev(1, "session.created", 0), ev(2, "message.posted", 100_000)], { gapCapMs: 5_000 }),
+    5_000,
+  );
+});
+
+void test("metering1140 computeActiveMs: tool and process spans credited in full, unioned without double count", () => {
+  const at = (ms: number) => new Date(ms).toISOString();
+  const toolStart: MeteringEvent = { seq: 2, type: "tool_call.started", ts: at(10_000), payload: { call_id: "c1" } };
+  const toolEnd: MeteringEvent = { seq: 3, type: "tool_call.finished", ts: at(610_000), payload: { call_id: "c1" } };
+  // 600s tool span (over the 75s cap) credited in full; surrounding gaps
+  // 0->10s and 610s->620s add 20s. Union is 620s, not span plus capped gaps.
+  assert.equal(
+    computeActiveMs([
+      { seq: 1, type: "session.created", ts: at(0), payload: {} },
+      toolStart,
+      toolEnd,
+      { seq: 4, type: "message.posted", ts: at(620_000), payload: {} },
+    ]),
+    620_000,
+  );
+  // Background process span credited in full past the cap.
+  assert.equal(
+    computeActiveMs([
+      { seq: 1, type: "session.created", ts: at(0), payload: {} },
+      { seq: 2, type: "process.started", ts: at(0), payload: { process_id: "p1" } },
+      { seq: 3, type: "process.exited", ts: at(300_000), payload: { process_id: "p1" } },
+    ]),
+    300_000,
+  );
+});
+
+void test("metering1140 buildMeteringRecord prices active ms, not wall-clock lifetime", () => {
+  const startedAt = "2026-01-01T00:00:00.000Z";
+  const stoppedAt = new Date(Date.parse(startedAt) + 12.7 * 86_400_000).toISOString();
+  const rec = buildMeteringRecord({
+    tenantId: "meter-tenant",
+    sessionId: "sess-suspended",
+    kind: "session",
+    environment: "default",
+    provider: "local",
+    startedAt,
+    stoppedAt,
+    activeMs: 30 * 60_000,
+    source: "stop",
+    card: CARD_V1,
+  });
+  assert.equal(rec.lifetimeMs, Math.round(12.7 * 86_400_000));
+  assert.equal(rec.activeMs, 1_800_000);
+  // 1800s at 60_000 micros/min = 1_800_000 micros exactly.
+  assert.equal(rec.costMicros, 1_800_000);
+});
+
+void test("metering1140 settlementActiveMs: fewer than two usable events falls back to lifetime, clamp bounds billing", () => {
+  const startedAt = "2026-01-01T00:00:00.000Z";
+  const stoppedAt = "2026-01-01T01:00:00.000Z";
+  const lifetime = 3_600_000;
+  const ev = (seq: number, ms: number): MeteringEvent => ({ seq, type: "session.created", ts: new Date(Date.parse(startedAt) + ms).toISOString(), payload: {} });
+  assert.equal(settlementActiveMs(null, startedAt, stoppedAt), lifetime);
+  assert.equal(settlementActiveMs([], startedAt, stoppedAt), lifetime);
+  assert.equal(settlementActiveMs([ev(1, 0)], startedAt, stoppedAt), lifetime, "single-event session settles at lifetime, not zero");
+  // Two usable events inside the window derive active time.
+  assert.equal(settlementActiveMs([ev(1, 0), ev(2, 10_000)], startedAt, stoppedAt), 10_000);
+  // Forged future timestamps outside the window are ignored, leaving <2 usable.
+  assert.equal(settlementActiveMs([ev(1, 0), ev(2, 10 * lifetime)], startedAt, stoppedAt), lifetime);
+  // The centralized effective fallback: null counts lifetime, both clamped.
+  assert.equal(effectiveActiveMs({ activeMs: null, lifetimeMs: lifetime }), lifetime);
+  assert.equal(effectiveActiveMs({ activeMs: 99 * lifetime, lifetimeMs: lifetime }), lifetime);
+  assert.equal(effectiveActiveMs({ activeMs: -5, lifetimeMs: lifetime }), 0);
+});
+
+void test("metering1140 buildMeteringRecord clamps activeMs above lifetime and gap cap is a direct 75s policy constant", () => {
+  assert.equal(ACTIVE_GAP_CAP_MS, 75_000, "gap cap is an explicit metering policy constant, decoupled from SSE keepalive");
+  const rec = buildMeteringRecord({
+    tenantId: "meter-tenant",
+    sessionId: "sess-skew",
+    kind: "session",
+    environment: "default",
+    provider: "local",
+    startedAt: "2026-01-01T00:00:00.000Z",
+    stoppedAt: "2026-01-01T01:00:00.000Z",
+    activeMs: 10 * 3_600_000,
+    source: "stop",
+    card: CARD_V1,
+  });
+  assert.equal(rec.lifetimeMs, 3_600_000);
+  assert.equal(rec.activeMs, 3_600_000, "activeMs clamped to the lifetime window");
+  assert.equal(rec.costMicros, computeCostMicros(3_600_000, "local", CARD_V1));
+});
+
 test("metering810 session stop settles exactly one record with exact cost; settle is idempotent", { timeout: 60_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-meter-stop-"));
   const daemon = makeDaemon(dataDir, CARD_V1);
@@ -106,7 +213,7 @@ test("metering810 session stop settles exactly one record with exact cost; settl
     assert.equal(rec.currency, "USD");
     assert.ok(Date.parse(rec.stoppedAt) >= Date.parse(rec.startedAt));
     assert.equal(rec.lifetimeMs, Date.parse(rec.stoppedAt) - Date.parse(rec.startedAt));
-    assert.equal(rec.costMicros, computeCostMicros(rec.lifetimeMs, "local", CARD_V1));
+    assert.equal(rec.costMicros, computeCostMicros(rec.activeMs ?? rec.lifetimeMs, "local", CARD_V1));
 
     // Double-settle and stop-then-reconcile keep the first row only.
     assert.equal(daemon.settleSession("meter-tenant", created.session_id, new Date().toISOString(), "stop"), false);
@@ -302,21 +409,24 @@ test("metering810 rows keep cited card versions across a card swap; usage sums c
     assert.equal(records.length, 2);
     const byId = new Map(records.map((r) => [r.sessionId, r]));
     assert.equal(byId.get(first.session_id)?.rateCardVersion, "test-v1");
-    assert.equal(byId.get(first.session_id)?.costMicros, computeCostMicros(byId.get(first.session_id)!.lifetimeMs, "local", CARD_V1));
+    assert.equal(byId.get(first.session_id)?.costMicros, computeCostMicros(byId.get(first.session_id)!.activeMs ?? byId.get(first.session_id)!.lifetimeMs, "local", CARD_V1));
     assert.equal(byId.get(second.session_id)?.rateCardVersion, "test-v2");
-    assert.equal(byId.get(second.session_id)?.costMicros, computeCostMicros(byId.get(second.session_id)!.lifetimeMs, "local", CARD_V2));
+    assert.equal(byId.get(second.session_id)?.costMicros, computeCostMicros(byId.get(second.session_id)!.activeMs ?? byId.get(second.session_id)!.lifetimeMs, "local", CARD_V2));
 
     const usage = daemon.getUsage(owner, WIDE);
     assert.equal(usage.rateCardVersion, "test-v2", "response carries the current card version");
     assert.equal(usage.totals.sessions, 2);
     assert.equal(usage.totals.costMicros, records.reduce((sum, r) => sum + r.costMicros, 0), "no repricing");
     assert.equal(usage.totals.lifetimeMs, records.reduce((sum, r) => sum + r.lifetimeMs, 0));
-    assert.equal(usage.totals.minutes, usage.totals.lifetimeMs / 60_000);
+    assert.equal(usage.totals.activeMs, records.reduce((sum, r) => sum + (r.activeMs ?? r.lifetimeMs), 0));
+    assert.equal(usage.totals.activeMinutes, usage.totals.activeMs / 60_000);
+    assert.equal(usage.totals.minutes, usage.totals.lifetimeMs / 60_000, "legacy v1 minutes restored alongside activeMinutes");
     assert.deepEqual(usage.byProvider, [
       {
         provider: "local",
         sessions: 2,
         lifetimeMs: usage.totals.lifetimeMs,
+        activeMs: usage.totals.activeMs,
         costMicros: usage.totals.costMicros,
       },
     ]);
@@ -349,6 +459,7 @@ test("metering810 getUsage normalizes offset/date-only/no-millis bounds to canon
       startedAt: "2026-12-01T00:00:00.000Z",
       stoppedAt: "2026-12-01T01:00:00.000Z",
       lifetimeMs: 3_600_000,
+      activeMs: 3_600_000,
       rateCardVersion: "test-v1",
       costMicros: computeCostMicros(3_600_000, "local", CARD_V1),
       currency: "USD",
@@ -478,7 +589,9 @@ test("metering810 cross-tenant: B never sees A's usage; tenant comes from the pr
       setupSessions: 0,
       verifyRuns: 0,
       lifetimeMs: 0,
+      activeMs: 0,
       minutes: 0,
+      activeMinutes: 0,
       costMicros: 0,
     });
     assert.deepEqual(usageB.byProvider, []);

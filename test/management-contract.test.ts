@@ -487,6 +487,9 @@ test("management contract805: documented GETs match the fixture; account carries
     assertStructural(fixture["GET /api/usage"], usage.body, "GET /api/usage");
     assert.equal(usage.body.tenantId, TENANT_A);
     assert.equal(usage.body.totals.sessions, 1);
+    // totals.minutes (legacy v1) rides alongside activeMinutes: the
+    // structural fixture check above pins its presence; the typed
+    // value assert lives in metering.test.ts.
 
     // Operator reconciler status (ENC-999 zombie fields additive):
     // fixture and doc carry the full key set including

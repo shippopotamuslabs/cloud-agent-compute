@@ -75,6 +75,7 @@ function seedUsage(h: Harness, tenantId: string, sessionId: string): void {
     startedAt,
     stoppedAt,
     lifetimeMs: 3_600_000,
+    activeMs: null,
     rateCardVersion: CARD.version,
     costMicros: computeCostMicros(3_600_000, "local", CARD),
     currency: "USD",
@@ -99,7 +100,8 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
     assert.equal(tenantA.events, 1);
     assert.ok(tenantA.payload_bytes > 0);
     assert.equal(tenantA.usage.sessions, 1);
-    assert.equal(tenantA.usage.minutes, 60);
+    assert.equal(tenantA.usage.active_minutes, 60, "legacy row with null active_ms falls back to wall-clock lifetime");
+    assert.equal(tenantA.usage.minutes, 60, "legacy v1 minutes restored alongside active_minutes");
     assert.equal(tenantA.usage.cost_micros, computeCostMicros(3_600_000, "local", CARD));
     assert.equal(tenantA.usage.currency, "USD");
     assert.equal(tenantA.rate_card_version, "test-v1");
@@ -107,7 +109,7 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
     assert.deepEqual(tenantsBody.currentPeriod, defaultUsagePeriod());
     assert.ok(Date.parse(tenantsBody.period?.from ?? "") < Date.parse(tenantsBody.period?.to ?? ""), "trailing period ordered");
     assert.ok(tenantA.current, "current-period usage present");
-    assert.equal(typeof tenantA.current?.minutes, "number");
+    assert.equal(typeof tenantA.current?.active_minutes, "number");
     assert.equal(typeof tenantA.current?.cost_micros, "number");
     assert.equal(tenantA.current?.currency, "USD");
     assert.equal(
@@ -116,9 +118,9 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
       "totalCurrent sums current cost across tenants",
     );
     assert.equal(
-      tenantsBody.totalCurrent?.minutes,
-      tenantsBody.tenants.reduce((sum, t) => sum + (t.current?.minutes ?? 0), 0),
-      "totalCurrent sums current minutes across tenants",
+      tenantsBody.totalCurrent?.active_minutes,
+      tenantsBody.tenants.reduce((sum, t) => sum + (t.current?.active_minutes ?? 0), 0),
+      "totalCurrent sums current active minutes across tenants",
     );
     assert.equal(tenantsBody.totalCurrent?.currency, "USD");
     assert.equal(tenantsBody.totalCurrent?.events, tenantsBody.tenants.reduce((sum, t) => sum + t.events, 0), "totalCurrent sums events");
@@ -185,6 +187,47 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
     assert.deepEqual(await clearBudget.json(), { ok: true, budget_bytes: null });
     const afterClear = (await (await fetch(h.base + "/api/admin/tenants", { headers: h.asOwner })).json());
     assert.equal(afterClear.budget_bytes, null, "cleared budget readback via GET tenants");
+  } finally {
+    await cleanupTestHarness(h);
+  }
+});
+
+void test("admin1140 rollup active minutes sum active_ms with legacy null fallback to lifetime", { timeout: 60_000 }, async () => {
+  const h = await makeHarness(false);
+  try {
+    seedTenantSession(h, "tenant-a", randomUUID());
+    const [session] = h.daemon.store.listSessions("tenant-a");
+    const now = Date.now();
+    const insert = (sessionId: string, lifetimeMs: number, activeMs: number | null): void => {
+      assert.equal(h.daemon.store.insertMeteringRecord({
+        tenantId: "tenant-a",
+        sessionId,
+        kind: "session",
+        environment: "default",
+        provider: "local",
+        startedAt: new Date(now - lifetimeMs).toISOString(),
+        stoppedAt: new Date(now).toISOString(),
+        lifetimeMs,
+        activeMs,
+        rateCardVersion: CARD.version,
+        costMicros: computeCostMicros(activeMs ?? lifetimeMs, "local", CARD),
+        currency: "USD",
+        source: "stop",
+        attribution: null,
+      }), true);
+    };
+    // 12.7 days wall-clock, 30 active minutes; plus a legacy 60m row.
+    insert(session, Math.round(12.7 * 86_400_000), 30 * 60_000);
+    insert(randomUUID(), 3_600_000, null);
+
+    const res = await fetch(h.base + "/api/admin/tenants", { headers: h.asOwner });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as AdminTenantsPayload;
+    const tenantA = body.tenants.find((t) => t.tenant_id === "tenant-a");
+    assert.ok(tenantA, "tenant-a rollup present");
+    assert.equal(tenantA.usage.sessions, 2);
+    assert.equal(tenantA.usage.active_minutes, 90, "30 active minutes plus 60 legacy fallback minutes");
+    assert.equal(tenantA.usage.minutes, (Math.round(12.7 * 86_400_000) + 3_600_000) / 60_000, "minutes stays wall-clock lifetime alongside active minutes");
   } finally {
     await cleanupTestHarness(h);
   }

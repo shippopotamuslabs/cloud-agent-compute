@@ -1,9 +1,13 @@
 // Usage metering (ENC-810): versioned rate card + settlement records.
-// Money is integer micro-USD; cost prorates per second (ceil lifetime
-// to seconds, then seconds * perMinuteMicros / 60, integer math).
+// Money is integer micro-USD; cost prorates per second (ceil active ms
+// to seconds, then seconds * perMinuteMicros / 60, integer math). The
+// billed duration is active time (ENC-1140); wall-clock lifetimeMs stays
+// on the record for display and history.
 // Unknown/unpriced providers cost 0 and are still recorded. The
 // default card prices everything at zero: real minutes at cost 0
 // means "unconfigured", never "free compute".
+
+import type { SessionEvent } from "./types.js";
 
 /** A versioned price list. `perMinuteMicros` maps provider name to integer micros per minute. */
 export interface RateCard {
@@ -32,6 +36,159 @@ export interface PublishAttribution {
   scriptRevision: number | null;
 }
 
+/**
+ * Maximum gap between consecutive persisted events credited as active
+ * time. This is a metering pricing policy, independent of any transport
+ * cadence: a 75s gap absorbs brief pauses (roughly three missed 25s
+ * heartbeat beats), while longer idle or suspended stretches credit
+ * only the cap. Tool spans are credited in full regardless, so long
+ * executions never depend on heartbeat events existing.
+ */
+export const ACTIVE_GAP_CAP_MS = 75_000;
+
+/** Minimal persisted-event shape active-time derivation reads, derived from the canonical event type. */
+export type MeteringEvent = Pick<SessionEvent, "seq" | "type" | "ts" | "payload">;
+
+/** Shared usage aggregates: one shape for the store, daemon, and web layers. */
+export interface UsageTotals {
+  sessions: number;
+  setupSessions: number;
+  verifyRuns: number;
+  lifetimeMs: number;
+  activeMs: number;
+  /** Wall-clock lifetime minutes (legacy v1 basis, kept additive). */
+  minutes: number;
+  activeMinutes: number;
+  costMicros: number;
+}
+
+export interface UsageProviderRow {
+  provider: string;
+  sessions: number;
+  lifetimeMs: number;
+  activeMs: number;
+  costMicros: number;
+}
+
+export interface UsageSummary {
+  totals: UsageTotals;
+  byProvider: UsageProviderRow[];
+}
+
+/** Wall-clock lifetime between two ISO timestamps, floored at 0. */
+export function lifetimeMsBetween(startedAt: string, stoppedAt: string): number {
+  return Math.max(0, Date.parse(stoppedAt) - Date.parse(startedAt));
+}
+
+function clampToLifetime(activeMs: number, lifetimeMs: number): number {
+  return Math.min(Math.max(0, activeMs), lifetimeMs);
+}
+
+/**
+ * The one effective-active-ms fallback: a row's stored active ms, or its
+ * wall-clock lifetime when active metering did not record one (legacy
+ * NULL rows), clamped to [0, lifetimeMs] so publisher clock skew or
+ * forged timestamps can never bill past the lifetime window.
+ */
+export function effectiveActiveMs(rec: { activeMs: number | null; lifetimeMs: number }): number {
+  return clampToLifetime(rec.activeMs ?? rec.lifetimeMs, rec.lifetimeMs);
+}
+
+/**
+ * Settlement active ms for one lifetime. With no usable event log (no
+ * events at all, or fewer than two events with parseable timestamps in
+ * the lifetime window) the wall-clock lifetime stands, matching the
+ * legacy pricing those rows would have carried; otherwise active time
+ * derived from the log, clamped to the lifetime window.
+ */
+export function settlementActiveMs(
+  events: MeteringEvent[] | null,
+  startedAt: string,
+  stoppedAt: string,
+): number {
+  const lifetimeMs = lifetimeMsBetween(startedAt, stoppedAt);
+  if (!events || events.length === 0) return lifetimeMs;
+  const startMs = Date.parse(startedAt);
+  const endMs = Date.parse(stoppedAt);
+  const usable = events.filter((ev) => {
+    const at = Date.parse(ev.ts);
+    return Number.isFinite(at) && at >= startMs && at <= endMs;
+  });
+  if (usable.length < 2) return lifetimeMs;
+  return clampToLifetime(computeActiveMs(events, { bounds: { startMs, endMs } }), lifetimeMs);
+}
+
+/**
+ * Active execution time (ms) derived from a session's persisted events in
+ * seq order. Tool spans (`tool_call.started`->`tool_call.finished`, and
+ * `process.started`->`process.exited`) are credited in full; every other
+ * consecutive-event gap is credited up to ACTIVE_GAP_CAP_MS. The credited
+ * intervals are unioned, so a tool span inside a capped gap never double
+ * counts. Fewer than two usable events means 0 active ms.
+ */
+export function computeActiveMs(
+  events: MeteringEvent[],
+  opts?: { gapCapMs?: number; bounds?: { startMs: number; endMs: number } },
+): number {
+  const cap = opts?.gapCapMs ?? ACTIVE_GAP_CAP_MS;
+  // Defensive ordering: the production caller passes seq-ordered store
+  // output, but direct callers (tests, future seams) may not.
+  const ordered = [...events].sort((a, b) => a.seq - b.seq);
+  const points: { type: string; at: number; id: string | null }[] = [];
+  for (const ev of ordered) {
+    const at = Date.parse(ev.ts);
+    if (!Number.isFinite(at)) continue;
+    if (opts?.bounds && (at < opts.bounds.startMs || at > opts.bounds.endMs)) continue;
+    const rawId = ev.type === "tool_call.started" || ev.type === "tool_call.finished"
+      ? ev.payload?.call_id
+      : ev.type === "process.started" || ev.type === "process.exited"
+        ? ev.payload?.process_id
+        : undefined;
+    points.push({ type: ev.type, at, id: typeof rawId === "string" ? rawId : null });
+  }
+  if (points.length < 2) return 0;
+
+  const intervals: [number, number][] = [];
+  // Capped consecutive-event gaps.
+  for (let i = 0; i + 1 < points.length; i++) {
+    const from = points[i].at;
+    const to = points[i + 1].at;
+    if (to > from) intervals.push([from, Math.min(to, from + cap)]);
+  }
+  // Tool/process spans in full, paired FIFO per span kind (keyed when the
+  // payload carries an id, anonymous queue otherwise).
+  const open = new Map<string, number[]>();
+  const keyFor = (p: { type: string; id: string | null }): string =>
+    p.type.startsWith("tool_call.") ? `tool:${p.id ?? ""}` : `proc:${p.id ?? ""}`;
+  for (const p of points) {
+    if (p.type === "tool_call.started" || p.type === "process.started") {
+      const key = keyFor(p);
+      const queue = open.get(key) ?? [];
+      queue.push(p.at);
+      open.set(key, queue);
+    } else if (p.type === "tool_call.finished" || p.type === "process.exited") {
+      const queue = open.get(keyFor(p));
+      const startedAt = queue?.shift();
+      if (startedAt !== undefined && p.at > startedAt) intervals.push([startedAt, p.at]);
+    }
+  }
+  if (intervals.length === 0) return 0;
+  intervals.sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let [curStart, curEnd] = intervals[0];
+  for (let i = 1; i < intervals.length; i++) {
+    const [start, end] = intervals[i];
+    if (start <= curEnd) {
+      curEnd = Math.max(curEnd, end);
+    } else {
+      total += curEnd - curStart;
+      curStart = start;
+      curEnd = end;
+    }
+  }
+  return total + (curEnd - curStart);
+}
+
 /** One settled lifetime: one row per session (or verify VM), keyed by (tenant, session, kind). */
 export interface MeteringRecord {
   tenantId: string;
@@ -42,6 +199,8 @@ export interface MeteringRecord {
   startedAt: string;
   stoppedAt: string;
   lifetimeMs: number;
+  /** Heartbeat-supported active ms; null on rows settled before active metering. */
+  activeMs: number | null;
   rateCardVersion: string;
   costMicros: number;
   currency: string;
@@ -90,14 +249,15 @@ export function validateRateCard(raw: unknown, source: string): RateCard {
 }
 
 /**
- * Cost for one lifetime under a card: ceil to whole seconds, then
+ * Cost for one billed duration under a card: ceil to whole seconds, then
  * seconds * perMinuteMicros / 60 in integer math. Unknown or unpriced
- * providers cost 0.
+ * providers cost 0. Callers pass active ms for settled records; the
+ * usage ledger passes elapsed hold time for estimates.
  */
-export function computeCostMicros(lifetimeMs: number, provider: string, card: RateCard): number {
+export function computeCostMicros(billedMs: number, provider: string, card: RateCard): number {
   const perMinute = card.perMinuteMicros[provider] ?? 0;
-  if (perMinute <= 0 || lifetimeMs <= 0) return 0;
-  const seconds = Math.ceil(lifetimeMs / 1000);
+  if (perMinute <= 0 || billedMs <= 0) return 0;
+  const seconds = Math.ceil(billedMs / 1000);
   return Math.floor((seconds * perMinute) / 60);
 }
 
@@ -110,11 +270,14 @@ export function buildMeteringRecord(args: {
   provider: string;
   startedAt: string;
   stoppedAt: string;
+  /** Active ms from computeActiveMs; null prices and records as legacy lifetime. */
+  activeMs?: number | null;
   source: MeteringSource;
   attribution?: PublishAttribution | null;
   card: RateCard;
 }): MeteringRecord {
-  const lifetimeMs = Math.max(0, Date.parse(args.stoppedAt) - Date.parse(args.startedAt));
+  const lifetimeMs = lifetimeMsBetween(args.startedAt, args.stoppedAt);
+  const activeMs = args.activeMs == null ? null : clampToLifetime(args.activeMs, lifetimeMs);
   return {
     tenantId: args.tenantId,
     sessionId: args.sessionId,
@@ -124,8 +287,9 @@ export function buildMeteringRecord(args: {
     startedAt: args.startedAt,
     stoppedAt: args.stoppedAt,
     lifetimeMs,
+    activeMs,
     rateCardVersion: args.card.version,
-    costMicros: computeCostMicros(lifetimeMs, args.provider, args.card),
+    costMicros: computeCostMicros(effectiveActiveMs({ activeMs, lifetimeMs }), args.provider, args.card),
     currency: args.card.currency,
     source: args.source,
     attribution: args.attribution ?? null,
