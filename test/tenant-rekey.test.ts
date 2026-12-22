@@ -158,6 +158,7 @@ async function seed(opts: { targetSession?: boolean } = {}): Promise<SeedResult>
     startedAt: TS,
     stoppedAt: TS,
     lifetimeMs: 0,
+    activeMs: null,
     rateCardVersion: "v0-unmetered",
     costMicros: 0,
     currency: "USD",

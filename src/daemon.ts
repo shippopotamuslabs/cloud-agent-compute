@@ -121,6 +121,7 @@ import type { McpTokenSummary } from "./store.js";
 import { EntitlementGate, type EntitlementStatus } from "./entitlement.js";
 import {
   buildMeteringRecord,
+  computeActiveMs,
   DEFAULT_RATE_CARD,
   defaultUsagePeriod,
   type MeteringSource,
@@ -1043,11 +1044,11 @@ export class Daemon {
     const period = { from: from.toISOString(), to: to.toISOString() };
     const currentPeriod = defaultUsagePeriod();
     const toUsageSummary = (usage: {
-      totals: { sessions: number; minutes: number; costMicros: number };
+      totals: { sessions: number; activeMinutes: number; costMicros: number };
       currency: string;
     }): AdminUsageSummary => ({
       sessions: usage.totals.sessions,
-      minutes: usage.totals.minutes,
+      active_minutes: usage.totals.activeMinutes,
       cost_micros: usage.totals.costMicros,
       currency: usage.currency,
     });
@@ -1068,7 +1069,7 @@ export class Daemon {
       events: tenants.reduce((sum, t) => sum + t.events, 0),
       payload_bytes: tenants.reduce((sum, t) => sum + t.payload_bytes, 0),
       sessions: tenants.reduce((sum, t) => sum + t.current.sessions, 0),
-      minutes: singleCurrency ? tenants.reduce((sum, t) => sum + t.current.minutes, 0) : null,
+      active_minutes: singleCurrency ? tenants.reduce((sum, t) => sum + t.current.active_minutes, 0) : null,
       cost_micros: singleCurrency ? tenants.reduce((sum, t) => sum + t.current.cost_micros, 0) : null,
       currency: singleCurrency ? (tenants[0]?.current.currency ?? null) : null,
     };
@@ -1299,6 +1300,22 @@ export class Daemon {
    * throws into callers (logs and continues like notifySpend), so
    * settlement can never break stop or publish.
    */
+  /**
+   * Active ms for one settlement, derived from the persisted session
+   * events (ENC-1140). Verify VMs run the publish script provider-side
+   * with no session event log under the verify id, and a registered
+   * session can settle with no events persisted; where no events are
+   * available the wall-clock lifetime is the fallback, matching the
+   * legacy pricing those rows would have carried.
+   */
+  private activeMsForSettlement(tenantId: string, sessionId: string, startedAt: string, stoppedAt: string): number {
+    const events = this.store.getEvents(tenantId, sessionId);
+    if (events.length === 0) {
+      return Math.max(0, Date.parse(stoppedAt) - Date.parse(startedAt));
+    }
+    return computeActiveMs(events);
+  }
+
   settleSession(
     tenantId: string,
     sessionId: string,
@@ -1316,6 +1333,7 @@ export class Daemon {
         provider: reg.provider,
         startedAt: reg.created_at,
         stoppedAt: stoppedAtIso,
+        activeMs: this.activeMsForSettlement(tenantId, sessionId, reg.created_at, stoppedAtIso),
         source,
         card: this.rateCard,
       });
@@ -1353,6 +1371,7 @@ export class Daemon {
           provider: args.provider,
           startedAt: args.startedAt,
           stoppedAt: args.stoppedAt,
+          activeMs: this.activeMsForSettlement(args.tenantId, args.attribution.verifySessionId, args.startedAt, args.stoppedAt),
           source: args.source,
           attribution: args.attribution,
           card: this.rateCard,
@@ -1383,10 +1402,11 @@ export class Daemon {
       setupSessions: number;
       verifyRuns: number;
       lifetimeMs: number;
-      minutes: number;
+      activeMs: number;
+      activeMinutes: number;
       costMicros: number;
     };
-    byProvider: { provider: string; sessions: number; lifetimeMs: number; costMicros: number }[];
+    byProvider: { provider: string; sessions: number; lifetimeMs: number; activeMs: number; costMicros: number }[];
   } {
     return this.getUsageForTenant(principal.tenantId, opts);
   }
@@ -1402,10 +1422,11 @@ export class Daemon {
       setupSessions: number;
       verifyRuns: number;
       lifetimeMs: number;
-      minutes: number;
+      activeMs: number;
+      activeMinutes: number;
       costMicros: number;
     };
-    byProvider: { provider: string; sessions: number; lifetimeMs: number; costMicros: number }[];
+    byProvider: { provider: string; sessions: number; lifetimeMs: number; activeMs: number; costMicros: number }[];
   } {
     const defaults = defaultUsagePeriod();
     const from = opts?.from ?? defaults.from;
@@ -1427,7 +1448,7 @@ export class Daemon {
       period: { from: fromIso, to: toIso },
       rateCardVersion: this.rateCard.version,
       currency: this.rateCard.currency,
-      totals: { ...totals, minutes: totals.lifetimeMs / 60_000 },
+      totals: { ...totals, activeMinutes: totals.activeMs / 60_000 },
       byProvider,
     };
   }

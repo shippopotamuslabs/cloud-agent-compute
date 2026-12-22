@@ -315,6 +315,7 @@ export class EventStore {
         started_at  TEXT NOT NULL,
         stopped_at  TEXT NOT NULL,
         lifetime_ms INTEGER NOT NULL,
+        active_ms INTEGER,
         rate_card_version TEXT NOT NULL,
         cost_micros INTEGER NOT NULL,
         currency    TEXT NOT NULL,
@@ -361,6 +362,14 @@ export class EventStore {
     // for pull-request linkage). Existing rows stay NULL; list reads
     // refresh it from a live workspace when one is reachable.
     this.ensureSessionColumn("head_branch", `head_branch TEXT`);
+    // Migration for stores created before ENC-1140: metering records gain
+    // a nullable active_ms column (heartbeat-supported active time).
+    // Rows settled before active metering stay NULL and read back as
+    // wall-clock lifetime in usage aggregation.
+    const meteringCols = this.db.prepare(`PRAGMA table_info(metering_records)`).all() as unknown as { name: string }[];
+    if (!meteringCols.some((c) => c.name === "active_ms")) {
+      this.db.exec(`ALTER TABLE metering_records ADD COLUMN active_ms INTEGER`);
+    }
     // Seed usage counters now, at construction/boot — after the DDL
     // above guarantees the events table exists, and before the daemon
     // serves requests or appends — so the one-time grouped scan never
@@ -575,8 +584,8 @@ export class EventStore {
       .prepare(
         `INSERT INTO metering_records
            (tenant_id, session_id, kind, environment, provider, started_at, stopped_at,
-            lifetime_ms, rate_card_version, cost_micros, currency, source, attribution, settled_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            lifetime_ms, active_ms, rate_card_version, cost_micros, currency, source, attribution, settled_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT DO NOTHING`,
       )
       .run(
@@ -588,6 +597,7 @@ export class EventStore {
         rec.startedAt,
         rec.stoppedAt,
         rec.lifetimeMs,
+        rec.activeMs,
         rec.rateCardVersion,
         rec.costMicros,
         rec.currency,
@@ -613,7 +623,7 @@ export class EventStore {
     const rows = this.db
       .prepare(
         `SELECT tenant_id, session_id, kind, environment, provider, started_at, stopped_at,
-                lifetime_ms, rate_card_version, cost_micros, currency, source, attribution
+                lifetime_ms, active_ms, rate_card_version, cost_micros, currency, source, attribution
          FROM metering_records WHERE ${clauses.join(" AND ")} ORDER BY started_at, session_id, kind`,
       )
       .all(...params) as unknown as {
@@ -625,6 +635,7 @@ export class EventStore {
       started_at: string;
       stopped_at: string;
       lifetime_ms: number;
+      active_ms: number | null;
       rate_card_version: string;
       cost_micros: number;
       currency: string;
@@ -640,6 +651,7 @@ export class EventStore {
       startedAt: r.started_at,
       stoppedAt: r.stopped_at,
       lifetimeMs: Number(r.lifetime_ms),
+      activeMs: r.active_ms === null ? null : Number(r.active_ms),
       rateCardVersion: r.rate_card_version,
       costMicros: Number(r.cost_micros),
       currency: r.currency,
@@ -658,21 +670,26 @@ export class EventStore {
     fromIso: string,
     toIso: string,
   ): {
-    totals: { sessions: number; setupSessions: number; verifyRuns: number; lifetimeMs: number; costMicros: number };
-    byProvider: { provider: string; sessions: number; lifetimeMs: number; costMicros: number }[];
+    totals: { sessions: number; setupSessions: number; verifyRuns: number; lifetimeMs: number; activeMs: number; costMicros: number };
+    byProvider: { provider: string; sessions: number; lifetimeMs: number; activeMs: number; costMicros: number }[];
   } {
     const records = this.listMeteringRecords(tenantId, fromIso, toIso);
-    const totals = { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, costMicros: 0 };
-    const byProvider = new Map<string, { provider: string; sessions: number; lifetimeMs: number; costMicros: number }>();
+    const totals = { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, activeMs: 0, costMicros: 0 };
+    const byProvider = new Map<string, { provider: string; sessions: number; lifetimeMs: number; activeMs: number; costMicros: number }>();
     for (const rec of records) {
       if (rec.kind === "session") totals.sessions += 1;
       else if (rec.kind === "setup") totals.setupSessions += 1;
       else totals.verifyRuns += 1;
       totals.lifetimeMs += rec.lifetimeMs;
+      // Legacy rows settled before active metering (active_ms NULL) count
+      // their wall-clock lifetime, matching how they were priced.
+      const effectiveActiveMs = rec.activeMs ?? rec.lifetimeMs;
+      totals.activeMs += effectiveActiveMs;
       totals.costMicros += rec.costMicros;
-      const agg = byProvider.get(rec.provider) ?? { provider: rec.provider, sessions: 0, lifetimeMs: 0, costMicros: 0 };
+      const agg = byProvider.get(rec.provider) ?? { provider: rec.provider, sessions: 0, lifetimeMs: 0, activeMs: 0, costMicros: 0 };
       agg.sessions += 1;
       agg.lifetimeMs += rec.lifetimeMs;
+      agg.activeMs += effectiveActiveMs;
       agg.costMicros += rec.costMicros;
       byProvider.set(rec.provider, agg);
     }

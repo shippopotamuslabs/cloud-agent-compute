@@ -136,6 +136,7 @@ export interface UsageProviderRow {
   provider: string;
   sessions: number;
   lifetimeMs: number;
+  activeMs: number;
   costMicros: number;
 }
 
@@ -149,7 +150,8 @@ export interface UsagePayload {
     setupSessions: number;
     verifyRuns: number;
     lifetimeMs: number;
-    minutes: number;
+    activeMs: number;
+    activeMinutes: number;
     costMicros: number;
   };
   byProvider: UsageProviderRow[];

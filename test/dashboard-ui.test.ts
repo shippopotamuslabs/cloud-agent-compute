@@ -2149,10 +2149,10 @@ test("account usage: provider rows, rate card version, and period from the usage
     period: { from: "2026-11-17T00:00:00.000Z", to: "2026-12-17T00:00:00.000Z" },
     rateCardVersion: "v1-10c-per-hour",
     currency: "USD",
-    totals: { sessions: 3, setupSessions: 0, verifyRuns: 0, lifetimeMs: 5_400_000, minutes: 90, costMicros: 2_500_000 },
+    totals: { sessions: 3, setupSessions: 0, verifyRuns: 0, lifetimeMs: 5_400_000, activeMs: 5_400_000, activeMinutes: 90, costMicros: 2_500_000 },
     byProvider: [
-      { provider: "sprites", sessions: 2, lifetimeMs: 3_600_000, costMicros: 1_500_000 },
-      { provider: "local", sessions: 1, lifetimeMs: 1_800_000, costMicros: 0 },
+      { provider: "sprites", sessions: 2, lifetimeMs: 3_600_000, activeMs: 3_600_000, costMicros: 1_500_000 },
+      { provider: "local", sessions: 1, lifetimeMs: 1_800_000, activeMs: 1_800_000, costMicros: 0 },
     ],
   };
   const dom = await setupReactDomEnv({
@@ -2238,8 +2238,8 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     tenant_id: "tenant-alpha-12345",
     events: 120,
     payload_bytes: 1048576,
-    usage: { sessions: 4, minutes: 60, cost_micros: 2500000, currency: "USD" },
-    current: { sessions: 2, minutes: 30, cost_micros: 1250000, currency: "USD" },
+    usage: { sessions: 4, active_minutes: 60, cost_micros: 2500000, currency: "USD" },
+    current: { sessions: 2, active_minutes: 30, cost_micros: 1250000, currency: "USD" },
     rate_card_version: "rc-2026-01",
   };
   const dom = await setupReactDomEnv({
@@ -2257,7 +2257,7 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
             tenants: [tenantRow],
             period: { from: "2026-11-06T00:00:00.000Z", to: "2026-12-06T00:00:00.000Z" },
             currentPeriod: { from: "2026-12-01T00:00:00.000Z", to: "2027-01-01T00:00:00.000Z" },
-            totalCurrent: { events: 120, payload_bytes: 1048576, sessions: 2, minutes: 30, cost_micros: 1250000, currency: "USD" },
+            totalCurrent: { events: 120, payload_bytes: 1048576, sessions: 2, active_minutes: 30, cost_micros: 1250000, currency: "USD" },
             budget_bytes: budgetBytes,
             rate_card: rateCard,
           }),
@@ -2329,12 +2329,12 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     const mainText = view.container.querySelector("main")!.textContent || "";
     assert.ok(mainText.includes("tenant-alpha…"), "tenant id truncated in the rollups table");
     assert.ok(mainText.includes("1 MB"), "payload bytes formatted");
-    assert.ok(mainText.includes("60 min"), "30d wall-clock minutes formatted");
+    assert.ok(mainText.includes("60 min"), "30d active minutes formatted");
     assert.ok(mainText.includes("$2.50"), "30d cost formatted from micros");
     assert.ok(mainText.includes("Current period: Dec 1, 2026 - Jan 1, 2027 (UTC)"), "current period heading states UTC dates (ENC-1140)");
     assert.ok(mainText.includes("Trailing 30 days (actuals): Nov 6, 2026 - Dec 6, 2026"), "trailing block labelled with dates (ENC-1140)");
-    assert.ok(mainText.includes("Wall-clock minutes"), "minutes columns renamed to wall-clock (ENC-1140)");
-    assert.ok(mainText.includes("Started-to-stopped time including suspended time; cost prorates per second at the rate card."), "minutes helper names suspended time (ENC-1140)");
+    assert.ok(mainText.includes("Active minutes"), "minutes columns renamed to active minutes (ENC-1140)");
+    assert.ok(mainText.includes("Active minutes count heartbeat-supported execution time; suspended time is excluded. Records settled before active metering count wall-clock time."), "active minutes helper states derivation and legacy fallback (ENC-1140)");
     assert.ok(mainText.includes("Estimated at rate card rc-2026-01"), "cost helper cites rate card version (ENC-1140)");
     assert.ok(mainText.includes("CAC estimate at the rate card."), "cost helper states estimate basis (ENC-1140)");
     assert.equal(mainText.includes("not the provider invoice"), false, "cost helper states the positive case alone (ENC-1140)");
@@ -2364,6 +2364,10 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
 
     const input = view.container.querySelector("#admin-budget-input") as HTMLInputElement;
     assert.ok(input, "budget input rendered");
+    const budgetRow = input.closest(".admin-budget-row");
+    assert.ok(budgetRow, "budget controls sit in the grouped admin-budget-row (ENC-1140)");
+    assert.equal(budgetRow.classList.contains("hooks-head"), false, "budget row no longer uses hooks-head spacing (ENC-1140)");
+    assert.ok(DASHBOARD_CSS.includes(".admin-budget-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; }"), "admin-budget-row rule exists (ENC-1140)");
     assert.equal(byText("Clear budget"), undefined, "no Clear action while no budget is set");
     const unitSelect = view.container.querySelector("#admin-budget-unit") as HTMLSelectElement;
     assert.ok(unitSelect, "budget unit select rendered (ENC-1140)");
