@@ -179,6 +179,57 @@ export function formatMinutes(minutes: number): string {
   return `${minutes.toFixed(1).replace(/\.0$/, "")} min`;
 }
 
+export type BudgetUnit = "MB" | "GB";
+
+const BUDGET_UNIT_BYTES: Record<BudgetUnit, number> = {
+  MB: 1024 * 1024,
+  GB: 1024 * 1024 * 1024,
+};
+
+/**
+ * Parse a human budget value plus unit (MB/GB) into whole bytes, or null
+ * when the value is empty, non-numeric, non-positive, or the unit is
+ * not MB/GB (ENC-1140).
+ */
+export function parseBudgetHuman(value: string, unit: string): number | null {
+  const normalizedUnit = unit.trim().toUpperCase();
+  if (normalizedUnit !== "MB" && normalizedUnit !== "GB") return null;
+  const trimmed = value.trim();
+  if (trimmed === "") return null;
+  const amount = Number(trimmed);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const bytes = Math.round(amount * BUDGET_UNIT_BYTES[normalizedUnit]);
+  return Number.isSafeInteger(bytes) && bytes >= 1 ? bytes : null;
+}
+
+/**
+ * Format an ISO timestamp as a UTC short date ("Dec 1, 2026") for period
+ * headings (ENC-1140). Returns "" for missing input and the raw string
+ * for unparseable input.
+ */
+export function formatPeriodDate(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return String(iso);
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "UTC",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  }).format(new Date(ms));
+}
+
+/**
+ * Split a byte count into the largest budget unit the input offers:
+ * GB at or above 1 GiB, MB below it (ENC-1140).
+ */
+export function formatBudgetInput(bytes: number): { value: string; unit: BudgetUnit } {
+  const unit: BudgetUnit = bytes >= BUDGET_UNIT_BYTES.GB ? "GB" : "MB";
+  const amount = bytes / BUDGET_UNIT_BYTES[unit];
+  const value = String(Math.round(amount * 1000) / 1000);
+  return { value, unit };
+}
+
 /**
  * Shorten a long identifier for table display: ids longer than the
  * given length (twelve by default) keep that many characters plus an

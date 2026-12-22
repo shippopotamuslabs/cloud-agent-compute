@@ -204,19 +204,16 @@
   },
   "test/dashboard-admin.test.ts": {
     "@typescript-eslint/no-explicit-any": {
-      "count": 5
+      "count": 4
     },
     "@typescript-eslint/no-floating-promises": {
       "count": 6
     },
     "@typescript-eslint/no-unsafe-assignment": {
-      "count": 6
-    },
-    "@typescript-eslint/no-unsafe-call": {
-      "count": 1
+      "count": 4
     },
     "@typescript-eslint/no-unsafe-member-access": {
-      "count": 19
+      "count": 8
     },
     "@typescript-eslint/no-unsafe-return": {
       "count": 2

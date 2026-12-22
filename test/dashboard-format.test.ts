@@ -31,6 +31,8 @@ import {
   filterFiles,
   filterProcesses,
   formatBytes,
+  formatBudgetInput,
+  parseBudgetHuman,
   formatMinutes,
   formatCostMicros,
   environmentPublishInfo,
@@ -39,6 +41,7 @@ import {
   formatDuration,
   formatListTimestamp,
   formatLocalTime,
+  formatPeriodDate,
   formatRelativeTime,
   formatTimestamp,
   groupSessionsForTree,
@@ -209,6 +212,28 @@ test("formatBytes formats bytes through KB/MB/GB and reports unavailable for mis
   assert.equal(formatBytes(undefined), "unavailable");
   assert.equal(formatBytes(-1), "unavailable");
   assert.equal(formatBytes(Number.NaN), "unavailable");
+});
+
+void test("parseBudgetHuman and formatBudgetInput round-trip MB/GB budgets (ENC-1140)", () => {
+  assert.equal(parseBudgetHuman("1", "GB"), 1073741824);
+  assert.equal(parseBudgetHuman("1", "MB"), 1048576);
+  assert.equal(parseBudgetHuman("1.5", "GB"), 1610612736);
+  assert.equal(parseBudgetHuman(" 2 ", "mb"), 2097152);
+  assert.equal(parseBudgetHuman("", "MB"), null);
+  assert.equal(parseBudgetHuman("abc", "MB"), null);
+  assert.equal(parseBudgetHuman("0", "MB"), null);
+  assert.equal(parseBudgetHuman("-1", "GB"), null);
+  assert.equal(parseBudgetHuman("1", "KB"), null);
+  assert.equal(parseBudgetHuman("1", ""), null);
+  assert.equal(parseBudgetHuman("1e308", "GB"), null, "overflowing budget is rejected (ENC-1140)");
+  assert.equal(formatPeriodDate("2026-12-01T00:00:00.000Z"), "Dec 1, 2026");
+  assert.equal(formatPeriodDate(""), "");
+  assert.equal(formatPeriodDate(null), "");
+  assert.deepEqual(formatBudgetInput(1073741824), { value: "1", unit: "GB" });
+  assert.deepEqual(formatBudgetInput(1048576), { value: "1", unit: "MB" });
+  assert.deepEqual(formatBudgetInput(1610612736), { value: "1.5", unit: "GB" });
+  assert.equal(parseBudgetHuman(...Object.values(formatBudgetInput(1073741824)) as [string, string]), 1073741824);
+  assert.equal(parseBudgetHuman(...Object.values(formatBudgetInput(1048576)) as [string, string]), 1048576);
 });
 
 test("wakeConditionLabel maps known conditions to sentences and humanizes unknown values", () => {
