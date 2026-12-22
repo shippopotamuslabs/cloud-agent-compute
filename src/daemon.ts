@@ -1015,9 +1015,12 @@ export class Daemon {
 
   /**
    * Per-tenant admin rollups for the ENC-1005 admin surface: stored event
-   * counts and payload bytes (the store stats path) plus trailing-30-day
-   * usage totals under the same computation GET /api/usage uses. Assumes an
-   * operator caller (gated at the route layer).
+   * counts and payload bytes (the store stats path) plus usage totals.
+   * The trailing-30-day window selects by settlement date (stopped_at,
+   * ENC-1143); the current calendar-month window keeps the ENC-810
+   * started_at basis. Metered and legacy pre-metering records report
+   * in disjoint fields (see AdminUsageSummary). Assumes an operator
+   * caller (gated at the route layer).
    */
   getAdminTenantRollups(): {
     tenants: {
@@ -1026,10 +1029,14 @@ export class Daemon {
       payload_bytes: number;
       usage: AdminUsageSummary;
       current: AdminUsageSummary;
+      /** True when both windows selected the identical record set for this tenant. */
+      usage_windows_identical: boolean;
       rate_card_version: string;
     }[];
     period: { from: string; to: string };
     currentPeriod: { from: string; to: string };
+    periodBasis: "stopped_at";
+    currentPeriodBasis: "started_at";
     totalCurrent: AdminTenantTotals;
     budget_bytes: number | null;
     rate_card: {
@@ -1046,6 +1053,9 @@ export class Daemon {
     const currentPeriod = defaultUsagePeriod();
     const toUsageSummary = (usage: {
       totals: UsageSummary["totals"];
+      legacy: UsageSummary["legacy"];
+      byRateCard: UsageSummary["byRateCard"];
+      windowBasis: UsageSummary["windowBasis"];
       currency: string;
     }): AdminUsageSummary => ({
       sessions: usage.totals.sessions,
@@ -1053,15 +1063,41 @@ export class Daemon {
       active_minutes: usage.totals.activeMinutes,
       cost_micros: usage.totals.costMicros,
       currency: usage.currency,
+      legacy_sessions: usage.legacy.sessions,
+      legacy_minutes: usage.legacy.minutes,
+      legacy_cost_micros: usage.legacy.costMicros,
+      by_rate_card: usage.byRateCard.map((row) => ({
+        rate_card_version: row.rateCardVersion,
+        currency: row.currency,
+        sessions: row.sessions,
+        active_minutes: row.activeMinutes,
+        cost_micros: row.costMicros,
+      })),
+      window_basis: usage.windowBasis,
     });
+    const recordKeys = (
+      tenantId: string,
+      window: { from: string; to: string },
+      windowBasis: UsageSummary["windowBasis"],
+    ): Set<string> =>
+      new Set(
+        this.store
+          .listMeteringRecords(tenantId, window.from, window.to, { windowBasis })
+          .map((r) => `${r.sessionId}\0${r.kind}`),
+      );
     const tenants = tenantIds.map((tenantId) => {
       const storage = storageByTenant.get(tenantId);
+      const trailingKeys = recordKeys(tenantId, period, "stopped_at");
+      const currentKeys = recordKeys(tenantId, currentPeriod, "started_at");
+      const usageWindowsIdentical =
+        trailingKeys.size === currentKeys.size && [...trailingKeys].every((k) => currentKeys.has(k));
       return {
         tenant_id: tenantId,
         events: storage?.events ?? 0,
         payload_bytes: storage?.payloadBytes ?? 0,
-        usage: toUsageSummary(this.getUsageForTenant(tenantId, period)),
+        usage: toUsageSummary(this.getUsageForTenant(tenantId, { ...period, windowBasis: "stopped_at" })),
         current: toUsageSummary(this.getUsageForTenant(tenantId, currentPeriod)),
+        usage_windows_identical: usageWindowsIdentical,
         rate_card_version: this.rateCard.version,
       };
     });
@@ -1074,12 +1110,17 @@ export class Daemon {
       minutes: singleCurrency ? tenants.reduce((sum, t) => sum + t.current.minutes, 0) : null,
       active_minutes: singleCurrency ? tenants.reduce((sum, t) => sum + t.current.active_minutes, 0) : null,
       cost_micros: singleCurrency ? tenants.reduce((sum, t) => sum + t.current.cost_micros, 0) : null,
+      legacy_sessions: tenants.reduce((sum, t) => sum + t.current.legacy_sessions, 0),
+      legacy_minutes: singleCurrency ? tenants.reduce((sum, t) => sum + t.current.legacy_minutes, 0) : null,
+      legacy_cost_micros: singleCurrency ? tenants.reduce((sum, t) => sum + t.current.legacy_cost_micros, 0) : null,
       currency: singleCurrency ? (tenants[0]?.current.currency ?? null) : null,
     };
     return {
       tenants,
       period,
       currentPeriod,
+      periodBasis: "stopped_at",
+      currentPeriodBasis: "started_at",
       totalCurrent,
       budget_bytes: this.getTenantEventBudgetBytes(),
       rate_card: this.getAdminRateCard(),
@@ -1400,7 +1441,10 @@ export class Daemon {
   }
 
   /** Usage computation for one tenant (ENC-1005 admin rollups reuse this). */
-  private getUsageForTenant(tenantId: string, opts?: { from?: string; to?: string }): {
+  private getUsageForTenant(
+    tenantId: string,
+    opts?: { from?: string; to?: string; windowBasis?: UsageSummary["windowBasis"] },
+  ): {
     tenantId: string;
     period: { from: string; to: string };
     rateCardVersion: string;
@@ -1414,20 +1458,20 @@ export class Daemon {
     if (Number.isNaN(fromMs) || Number.isNaN(toMs) || fromMs >= toMs) {
       throw new Error("invalid usage period: from/to must be ISO timestamps with from < to");
     }
-    // The store filters started_at lexicographically and stored values are
-    // canonical toISOString() form, so normalize the bounds to that form:
-    // date-only, offset, and no-milliseconds inputs then select the window
-    // actually parsed here, and the echoed period states that window.
+    // The store filters the window-basis column lexicographically and
+    // stored values are canonical toISOString() form, so normalize the
+    // bounds to that form: date-only, offset, and no-milliseconds inputs
+    // then select the window actually parsed here, and the echoed period
+    // states that window.
     const fromIso = new Date(fromMs).toISOString();
     const toIso = new Date(toMs).toISOString();
-    const { totals, byProvider } = this.store.queryUsage(tenantId, fromIso, toIso);
+    const usage = this.store.queryUsage(tenantId, fromIso, toIso, { windowBasis: opts?.windowBasis });
     return {
       tenantId,
       period: { from: fromIso, to: toIso },
       rateCardVersion: this.rateCard.version,
       currency: this.rateCard.currency,
-      totals,
-      byProvider,
+      ...usage,
     };
   }
 

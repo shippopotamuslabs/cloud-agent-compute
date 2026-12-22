@@ -49,16 +49,43 @@ export const ACTIVE_GAP_CAP_MS = 75_000;
 /** Minimal persisted-event shape active-time derivation reads, derived from the canonical event type. */
 export type MeteringEvent = Pick<SessionEvent, "seq" | "type" | "ts" | "payload">;
 
-/** Shared usage aggregates: one shape for the store, daemon, and web layers. */
+/**
+ * Window basis for a usage period: which stored timestamp selects the
+ * records in [from, to). `started_at` is the ENC-810 / current-period
+ * basis; `stopped_at` (settlement date) is the ENC-1143 trailing basis.
+ */
+export type UsageWindowBasis = "started_at" | "stopped_at";
+
+/**
+ * Metered usage aggregates (ENC-1143): records that carry `activeMs`
+ * (settled after active metering landed). These totals alone feed
+ * Active Minutes and Est. Cost; legacy records never enter them.
+ */
 export interface UsageTotals {
   sessions: number;
   setupSessions: number;
   verifyRuns: number;
   lifetimeMs: number;
   activeMs: number;
-  /** Wall-clock lifetime minutes (legacy v1 basis, kept additive). */
+  /** Wall-clock lifetime minutes of the metered records. */
   minutes: number;
   activeMinutes: number;
+  costMicros: number;
+}
+
+/**
+ * Legacy pre-metering aggregates (ENC-1143): records settled before
+ * active metering carry no `activeMs` (NULL rows). They are reported
+ * apart from the metered totals, at their wall-clock lifetime and the
+ * cost cited when they settled; nothing is recomputed for them.
+ */
+export interface LegacyUsageTotals {
+  sessions: number;
+  setupSessions: number;
+  verifyRuns: number;
+  lifetimeMs: number;
+  /** Wall-clock minutes (lifetimeMs / 60000). */
+  minutes: number;
   costMicros: number;
 }
 
@@ -70,9 +97,34 @@ export interface UsageProviderRow {
   costMicros: number;
 }
 
+/**
+ * One rate card's metered portion (ENC-1143), grouped by the version
+ * cited on each record. Per-card values sum exactly to the metered
+ * totals, including $0 cards (minutes at cost 0). Cost is the settled
+ * sum as stored; it is never repriced from minutes and a card rate.
+ */
+export interface UsageRateCardRow {
+  rateCardVersion: string;
+  currency: string;
+  sessions: number;
+  setupSessions: number;
+  verifyRuns: number;
+  activeMs: number;
+  activeMinutes: number;
+  costMicros: number;
+}
+
 export interface UsageSummary {
+  /** Metered totals only (records carrying activeMs). */
   totals: UsageTotals;
+  /** Legacy pre-metering totals only (records with no activeMs). */
+  legacy: LegacyUsageTotals;
+  /** Metered rows by provider (feeds the same Active/Cost display as totals). */
   byProvider: UsageProviderRow[];
+  /** Metered rows by cited rate-card version; sums to `totals`. */
+  byRateCard: UsageRateCardRow[];
+  /** The timestamp column that selected this period's records. */
+  windowBasis: UsageWindowBasis;
 }
 
 /** Wall-clock lifetime between two ISO timestamps, floored at 0. */

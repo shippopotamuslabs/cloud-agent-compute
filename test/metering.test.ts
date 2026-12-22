@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
 import { formatRedactedConfig, loadConfig } from "../src/config.js";
 import { ACTIVE_GAP_CAP_MS, buildMeteringRecord, computeActiveMs, computeCostMicros, effectiveActiveMs, settlementActiveMs, type MeteringEvent, type RateCard } from "../src/metering.js";
-import { sha256Hex } from "../src/store.js";
+import { EventStore, sha256Hex } from "../src/store.js";
 import { ownerBreakglassPrincipal, tenantPrincipal, type Principal } from "../src/principal.js";
 import type { SessionEvent } from "../src/types.js";
 import {
@@ -191,6 +191,139 @@ void test("metering1140 buildMeteringRecord clamps activeMs above lifetime and g
   assert.equal(rec.lifetimeMs, 3_600_000);
   assert.equal(rec.activeMs, 3_600_000, "activeMs clamped to the lifetime window");
   assert.equal(rec.costMicros, computeCostMicros(3_600_000, "local", CARD_V1));
+});
+
+void test("metering1143 queryUsage splits metered from legacy: zombie legacy counts wall-clock only in legacy, metered counts once at active time", () => {
+  const store = new EventStore(":memory:");
+  try {
+    const insert = (rec: Parameters<EventStore["insertMeteringRecord"]>[0]): void => {
+      assert.equal(store.insertMeteringRecord(rec), true);
+    };
+    const base = { tenantId: "split-tenant", environment: "default", provider: "local", currency: "USD", source: "stop" as const, attribution: null };
+    // Zombie-shaped legacy record: a year of wall-clock, no activeMs.
+    const zombieLifetimeMs = 365 * 86_400_000;
+    insert({ ...base, sessionId: "zombie", kind: "session", startedAt: "2025-01-01T00:00:00.000Z", stoppedAt: "2026-01-01T00:00:00.000Z", lifetimeMs: zombieLifetimeMs, activeMs: null, rateCardVersion: "test-v1", costMicros: 777 });
+    // Metered record: 10 days wall-clock, 30 active minutes, counted once at active time.
+    insert({ ...base, sessionId: "metered", kind: "session", startedAt: "2026-01-01T00:00:00.000Z", stoppedAt: "2026-01-11T00:00:00.000Z", lifetimeMs: 10 * 86_400_000, activeMs: 30 * 60_000, rateCardVersion: "test-v1", costMicros: computeCostMicros(30 * 60_000, "local", CARD_V1) });
+    insert({ ...base, sessionId: "legacy-setup", kind: "setup", startedAt: "2026-01-02T00:00:00.000Z", stoppedAt: "2026-01-02T01:00:00.000Z", lifetimeMs: 3_600_000, activeMs: null, rateCardVersion: "test-v1", costMicros: 55 });
+
+    const usage = store.queryUsage("split-tenant", "2020-01-01T00:00:00.000Z", "2030-01-01T00:00:00.000Z");
+    assert.equal(usage.windowBasis, "started_at");
+    assert.equal(usage.totals.sessions, 1, "only the metered record is a metered session");
+    assert.equal(usage.totals.setupSessions, 0);
+    assert.equal(usage.totals.verifyRuns, 0);
+    assert.equal(usage.totals.activeMs, 30 * 60_000, "metered active time only, no wall-clock, no double count");
+    assert.equal(usage.totals.activeMinutes, 30);
+    assert.equal(usage.totals.lifetimeMs, 10 * 86_400_000);
+    assert.equal(usage.totals.minutes, (10 * 86_400_000) / 60_000);
+    assert.equal(usage.totals.costMicros, computeCostMicros(30 * 60_000, "local", CARD_V1), "legacy cost stays out of metered cost");
+    assert.deepEqual(usage.legacy, {
+      sessions: 1,
+      setupSessions: 1,
+      verifyRuns: 0,
+      lifetimeMs: zombieLifetimeMs + 3_600_000,
+      minutes: (zombieLifetimeMs + 3_600_000) / 60_000,
+      costMicros: 777 + 55,
+    });
+    assert.deepEqual(usage.byProvider, [
+      { provider: "local", sessions: 1, lifetimeMs: 10 * 86_400_000, activeMs: 30 * 60_000, costMicros: computeCostMicros(30 * 60_000, "local", CARD_V1) },
+    ], "byProvider is metered-only, matching totals");
+    // Disjointness: metered + legacy sessions account for every record exactly once.
+    assert.equal(usage.totals.sessions + usage.legacy.sessions, 2);
+    assert.equal(usage.totals.setupSessions + usage.legacy.setupSessions, 1);
+
+    // Only-legacy tenant: metered side is sane zero, no NaN/undefined.
+    insert({ ...base, tenantId: "legacy-only", sessionId: "old", kind: "session", startedAt: "2026-01-01T00:00:00.000Z", stoppedAt: "2026-01-01T02:00:00.000Z", lifetimeMs: 7_200_000, activeMs: null, rateCardVersion: "v0-unmetered", costMicros: 0 });
+    const legacyOnly = store.queryUsage("legacy-only", "2020-01-01T00:00:00.000Z", "2030-01-01T00:00:00.000Z");
+    assert.deepEqual(legacyOnly.totals, { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, activeMs: 0, minutes: 0, activeMinutes: 0, costMicros: 0 });
+    assert.deepEqual(legacyOnly.byProvider, []);
+    assert.deepEqual(legacyOnly.byRateCard, []);
+    assert.equal(legacyOnly.legacy.sessions, 1);
+    assert.equal(legacyOnly.legacy.minutes, 120);
+
+    // Empty tenant: zeros everywhere.
+    const empty = store.queryUsage("no-such-tenant", "2020-01-01T00:00:00.000Z", "2030-01-01T00:00:00.000Z");
+    assert.deepEqual(empty.totals, { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, activeMs: 0, minutes: 0, activeMinutes: 0, costMicros: 0 });
+    assert.deepEqual(empty.legacy, { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, minutes: 0, costMicros: 0 });
+    assert.deepEqual(empty.byProvider, []);
+    assert.deepEqual(empty.byRateCard, []);
+    for (const v of [empty.totals.minutes, empty.totals.activeMinutes, empty.legacy.minutes]) {
+      assert.ok(Number.isFinite(v), "no NaN leaks on empty usage");
+    }
+  } finally {
+    store.close();
+  }
+});
+
+void test("metering1143 queryUsage stopped_at basis selects by settlement date, not start", () => {
+  const store = new EventStore(":memory:");
+  try {
+    const base = { tenantId: "basis-tenant", environment: "default", provider: "local", currency: "USD", source: "stop" as const, attribution: null };
+    // Started before the December window, settled inside it.
+    assert.equal(store.insertMeteringRecord({ ...base, sessionId: "settled-inside", kind: "session", startedAt: "2026-11-01T00:00:00.000Z", stoppedAt: "2026-12-10T00:00:00.000Z", lifetimeMs: 39 * 86_400_000, activeMs: 60 * 60_000, rateCardVersion: "test-v1", costMicros: computeCostMicros(60 * 60_000, "local", CARD_V1) }), true);
+    // Started inside the window, settled before it (synthetic stopped<started row).
+    assert.equal(store.insertMeteringRecord({ ...base, sessionId: "settled-before", kind: "session", startedAt: "2026-12-10T00:00:00.000Z", stoppedAt: "2026-11-05T00:00:00.000Z", lifetimeMs: 3_600_000, activeMs: 30 * 60_000, rateCardVersion: "test-v1", costMicros: computeCostMicros(30 * 60_000, "local", CARD_V1) }), true);
+
+    const from = "2026-12-01T00:00:00.000Z";
+    const to = "2027-01-01T00:00:00.000Z";
+    const byStopped = store.queryUsage("basis-tenant", from, to, { windowBasis: "stopped_at" });
+    assert.equal(byStopped.windowBasis, "stopped_at");
+    assert.equal(byStopped.totals.sessions, 1, "only the record settled inside the window counts");
+    assert.equal(byStopped.totals.activeMinutes, 60);
+    const byStarted = store.queryUsage("basis-tenant", from, to);
+    assert.equal(byStarted.windowBasis, "started_at", "default basis stays started_at");
+    assert.equal(byStarted.totals.sessions, 1);
+    assert.equal(byStarted.totals.activeMinutes, 30, "started_at basis picks the other record entirely");
+    // Boundary: stopped_at exactly at `to` is excluded, exactly at `from` included.
+    assert.equal(store.insertMeteringRecord({ ...base, sessionId: "at-from", kind: "session", startedAt: "2026-11-15T00:00:00.000Z", stoppedAt: from, lifetimeMs: 16 * 86_400_000, activeMs: 60_000, rateCardVersion: "test-v1", costMicros: 1000 }), true);
+    assert.equal(store.insertMeteringRecord({ ...base, sessionId: "at-to", kind: "session", startedAt: "2026-11-15T00:00:00.000Z", stoppedAt: to, lifetimeMs: 47 * 86_400_000, activeMs: 60_000, rateCardVersion: "test-v1", costMicros: 1000 }), true);
+    const bounded = store.queryUsage("basis-tenant", from, to, { windowBasis: "stopped_at" });
+    assert.equal(bounded.totals.sessions, 2, "[from, to) on stopped_at: at-from in, at-to out");
+  } finally {
+    store.close();
+  }
+});
+
+void test("metering1143 queryUsage byRateCard sums to metered totals per card, $0 card keeps minutes at zero cost", () => {
+  const store = new EventStore(":memory:");
+  try {
+    const base = { tenantId: "cards-tenant", environment: "default", provider: "local", currency: "USD", source: "stop" as const, attribution: null };
+    const span = { startedAt: "2026-01-01T00:00:00.000Z", stoppedAt: "2026-01-02T00:00:00.000Z", lifetimeMs: 86_400_000 };
+    const rows: Array<Parameters<EventStore["insertMeteringRecord"]>[0]> = [
+      { ...base, ...span, sessionId: "v1-a", kind: "session", activeMs: 120_000, rateCardVersion: "test-v1", costMicros: computeCostMicros(120_000, "local", CARD_V1) },
+      { ...base, ...span, sessionId: "v1-b", kind: "setup", activeMs: 60_000, rateCardVersion: "test-v1", costMicros: computeCostMicros(60_000, "local", CARD_V1) },
+      { ...base, ...span, sessionId: "v2-a", kind: "session", activeMs: 180_000, rateCardVersion: "test-v2", costMicros: computeCostMicros(180_000, "local", CARD_V2) },
+      // $0 card: real active minutes, zero cost, still its own row.
+      { ...base, ...span, sessionId: "v0-a", kind: "session", activeMs: 90_000, rateCardVersion: "v0-unmetered", costMicros: 0 },
+      // Legacy record on a priced card: excluded from every per-card row.
+      { ...base, ...span, sessionId: "legacy-v1", kind: "session", activeMs: null, rateCardVersion: "test-v1", costMicros: 424242 },
+    ];
+    for (const row of rows) assert.equal(store.insertMeteringRecord(row), true);
+
+    const usage = store.queryUsage("cards-tenant", "2020-01-01T00:00:00.000Z", "2030-01-01T00:00:00.000Z");
+    assert.deepEqual(usage.byRateCard.map((r) => r.rateCardVersion), ["test-v1", "test-v2", "v0-unmetered"], "rows sorted by cited version");
+    const byVersion = new Map(usage.byRateCard.map((r) => [r.rateCardVersion, r]));
+    assert.equal(byVersion.get("test-v1")?.sessions, 1);
+    assert.equal(byVersion.get("test-v1")?.setupSessions, 1);
+    assert.equal(byVersion.get("test-v1")?.verifyRuns, 0);
+    assert.equal(byVersion.get("test-v1")?.activeMinutes, 3);
+    assert.equal(byVersion.get("test-v1")?.costMicros, computeCostMicros(120_000, "local", CARD_V1) + computeCostMicros(60_000, "local", CARD_V1));
+    assert.equal(byVersion.get("test-v2")?.activeMinutes, 3);
+    assert.equal(byVersion.get("test-v2")?.costMicros, computeCostMicros(180_000, "local", CARD_V2));
+    assert.equal(byVersion.get("v0-unmetered")?.activeMinutes, 1.5, "$0 card contributes its minutes");
+    assert.equal(byVersion.get("v0-unmetered")?.costMicros, 0);
+    // Exact reconciliation against the metered totals on every summed field.
+    assert.equal(usage.byRateCard.reduce((s, r) => s + r.sessions, 0), usage.totals.sessions);
+    assert.equal(usage.byRateCard.reduce((s, r) => s + r.setupSessions, 0), usage.totals.setupSessions);
+    assert.equal(usage.byRateCard.reduce((s, r) => s + r.verifyRuns, 0), usage.totals.verifyRuns);
+    assert.equal(usage.byRateCard.reduce((s, r) => s + r.activeMs, 0), usage.totals.activeMs);
+    assert.equal(usage.byRateCard.reduce((s, r) => s + r.activeMinutes, 0), usage.totals.activeMinutes);
+    assert.equal(usage.byRateCard.reduce((s, r) => s + r.costMicros, 0), usage.totals.costMicros);
+    assert.equal(usage.legacy.sessions, 1, "legacy record on test-v1 reports only in legacy");
+    assert.equal(usage.legacy.costMicros, 424242);
+  } finally {
+    store.close();
+  }
 });
 
 test("metering810 session stop settles exactly one record with exact cost; settle is idempotent", { timeout: 60_000 }, async () => {
@@ -420,7 +553,11 @@ test("metering810 rows keep cited card versions across a card swap; usage sums c
     assert.equal(usage.totals.lifetimeMs, records.reduce((sum, r) => sum + r.lifetimeMs, 0));
     assert.equal(usage.totals.activeMs, records.reduce((sum, r) => sum + (r.activeMs ?? r.lifetimeMs), 0));
     assert.equal(usage.totals.activeMinutes, usage.totals.activeMs / 60_000);
-    assert.equal(usage.totals.minutes, usage.totals.lifetimeMs / 60_000, "legacy v1 minutes restored alongside activeMinutes");
+    assert.equal(usage.totals.minutes, usage.totals.lifetimeMs / 60_000, "minutes is the metered records' wall-clock lifetime");
+    assert.deepEqual(usage.legacy, { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, minutes: 0, costMicros: 0 }, "both settled records are metered, so legacy stays zero");
+    assert.equal(usage.windowBasis, "started_at", "getUsage keeps the started_at basis");
+    assert.equal(usage.byRateCard.reduce((sum, r) => sum + r.sessions, 0), usage.totals.sessions, "per-card sessions sum to metered totals");
+    assert.equal(usage.byRateCard.reduce((sum, r) => sum + r.costMicros, 0), usage.totals.costMicros, "per-card cost sums to metered totals");
     assert.deepEqual(usage.byProvider, [
       {
         provider: "local",

@@ -140,6 +140,20 @@ prices every provider at zero: usage then shows real minutes at
 `costMicros: 0`. Zero means unconfigured, not free compute. See
 `GET /api/usage` in the endpoint reference.
 
+Records settled before active metering landed carry no `activeMs`
+(ENC-1143). `totals`, `byProvider`, and `byRateCard` cover metered
+records only (records carrying `activeMs`); those records alone feed
+active minutes and cost. Legacy records report apart in `legacy`:
+their session counts, wall-clock `minutes` from `lifetimeMs`, and
+settled `costMicros` exactly as cited when they settled. No record
+appears in both groups, and nothing is recomputed for legacy rows.
+`windowBasis` names the timestamp that selected the period:
+`started_at` here; the admin trailing-30-day window uses
+`stopped_at` (settlement date) instead. `byRateCard` groups metered
+records by the rate-card version cited on each record; per-card
+sessions, minutes, and cost sum exactly to the metered totals,
+including zero-priced cards (minutes at cost 0).
+
 ## Endpoint reference
 
 All endpoints require the Firebase ID token Bearer credential and
@@ -177,21 +191,28 @@ tenants (`entitled`, `not-entitled`, or `unavailable`) and
   "rateCardVersion": "v1",
   "currency": "USD",
   "totals": { "sessions": 2, "setupSessions": 1, "verifyRuns": 1, "lifetimeMs": 3661000, "activeMs": 3661000, "minutes": 61.01666666666667, "activeMinutes": 61.01666666666667, "costMicros": 61000000 },
-  "byProvider": [{ "provider": "local", "sessions": 4, "lifetimeMs": 3661000, "activeMs": 3661000, "costMicros": 61000000 }]
+  "legacy": { "sessions": 0, "setupSessions": 0, "verifyRuns": 0, "lifetimeMs": 0, "minutes": 0, "costMicros": 0 },
+  "byProvider": [{ "provider": "local", "sessions": 4, "lifetimeMs": 3661000, "activeMs": 3661000, "costMicros": 61000000 }],
+  "byRateCard": [{ "rateCardVersion": "v1", "currency": "USD", "sessions": 2, "setupSessions": 1, "verifyRuns": 1, "activeMs": 3661000, "activeMinutes": 61.01666666666667, "costMicros": 61000000 }],
+  "windowBasis": "started_at"
 }
 ```
 
 Query: `from` and `to` are optional ISO timestamps selecting records
-whose `started_at` falls in `[from, to)`; both default to the
-current UTC calendar month. `totals.sessions` counts run sessions,
-`setupSessions` setup sessions, and `verifyRuns` publish
-verifications; `byProvider[].sessions` counts records of every kind
+whose `started_at` falls in `[from, to)` (`windowBasis` answers
+`"started_at"` on this endpoint); both default to the
+current UTC calendar month. `totals.sessions` counts metered run sessions,
+`setupSessions` metered setup sessions, and `verifyRuns` metered publish
+verifications; `byProvider[].sessions` counts metered records of every kind
 for that provider. `activeMs` is heartbeat-supported active execution
 time derived from the persisted event log; `activeMinutes` is
-`activeMs / 60000`. `minutes` is the legacy v1 wall-clock field,
-`lifetimeMs / 60000`, kept alongside the active fields so the change
-stays additive within version 1. Records settled before active metering carry no
-`activeMs` and count their wall-clock `lifetimeMs` instead. Errors: 401;
+`activeMs / 60000`. `minutes` is the metered records' wall-clock field,
+`lifetimeMs / 60000`. Records settled before active metering carry no
+`activeMs`: they are excluded from `totals`, `byProvider`, and
+`byRateCard`, and report only in `legacy` (session counts, wall-clock
+`minutes`, settled `costMicros`). `byRateCard[]` groups metered records
+by the rate-card version cited on each record and sums exactly to
+`totals`. Errors: 401;
 400 for a malformed period (`from`/`to` unparseable or `from >= to`).
 Tenant parameters are not accepted: a `tenantId` query parameter is
 ignored and the caller's own usage answers.

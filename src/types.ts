@@ -417,19 +417,49 @@ export interface EnvironmentState {
   updated_at: string | null;
 }
 
-/** One period's usage summary on the admin tenants wire (ENC-1140). */
-export interface AdminUsageSummary {
+/** One rate card's metered portion on the admin tenants wire (ENC-1143). */
+export interface AdminRateCardUsageRow {
+  rate_card_version: string;
+  currency: string;
   sessions: number;
-  /** Wall-clock lifetime minutes (legacy v1 basis, kept additive alongside active_minutes). */
-  minutes: number;
   active_minutes: number;
   cost_micros: number;
+}
+
+/**
+ * One period's usage summary on the admin tenants wire (ENC-1140,
+ * split ENC-1143). The base fields (sessions, minutes, active_minutes,
+ * cost_micros) are the metered group alone: records carrying activeMs.
+ * Legacy pre-metering records (no activeMs) report only in the
+ * legacy_* fields, at wall-clock minutes and settled cost.
+ */
+export interface AdminUsageSummary {
+  /** Metered session-kind records. */
+  sessions: number;
+  /** Wall-clock lifetime minutes of the metered records. */
+  minutes: number;
+  /** Active minutes of the metered records; legacy records contribute 0. */
+  active_minutes: number;
+  /** Settled cost of the metered records; legacy records contribute 0. */
+  cost_micros: number;
   currency: string;
+  /** Legacy pre-metering session-kind records (no activeMs). */
+  legacy_sessions: number;
+  /** Wall-clock minutes of the legacy records. */
+  legacy_minutes: number;
+  /** Settled cost of the legacy records, as cited when they settled. */
+  legacy_cost_micros: number;
+  /** Metered records by cited rate-card version; sums to the base fields. */
+  by_rate_card: AdminRateCardUsageRow[];
+  /** Which timestamp selected this period: started_at (current) or stopped_at (trailing). */
+  window_basis: "started_at" | "stopped_at";
 }
 
 /**
  * Cross-tenant totals for the current period on the admin tenants wire
- * (ENC-1140). Minutes and cost are null when tenants disagree on currency.
+ * (ENC-1140; legacy split ENC-1143). Base session/minute/cost fields
+ * are the metered group summed across tenants. Minutes and cost are
+ * null when tenants disagree on currency.
  */
 export interface AdminTenantTotals {
   events: number;
@@ -438,5 +468,8 @@ export interface AdminTenantTotals {
   minutes: number | null;
   active_minutes: number | null;
   cost_micros: number | null;
+  legacy_sessions: number;
+  legacy_minutes: number | null;
+  legacy_cost_micros: number | null;
   currency: string | null;
 }
