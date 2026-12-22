@@ -1264,12 +1264,25 @@ test("environments list partitions curated defaults, hides script bodies, shows 
     assert.ok(groupCards[0].querySelector(".env-card"), "curated env renders inside the top group card");
     assert.ok(groupCards[1].querySelector(".env-card"), "created env renders inside the bottom group card");
 
-    // ENC-1119: a bound repo shows with the GitHub icon leading; unbound shows nothing.
+    // ENC-1119/ENC-1136: a bound repo shows with the GitHub icon leading
+    // inside the labelled Repository field; unbound envs render the same
+    // labelled field muted instead of omitting it.
     const repoMarks = Array.from(view.container.querySelectorAll(".env-card .env-repo"));
     assert.equal(repoMarks.length, 1, "exactly the repo-bound env carries a repo mark");
     assert.equal((repoMarks[0].textContent || "").trim(), "shippopotamuslabs/enclave", "repo slug rendered");
     assert.ok(repoMarks[0].querySelector("svg.env-repo-icon"), "GitHub icon leads the repo slug");
     assert.equal((repoMarks[0] as HTMLAnchorElement).getAttribute("href"), "https://github.com/shippopotamuslabs/enclave", "repo mark links to GitHub");
+    const metaItems = Array.from(view.container.querySelectorAll(".env-card .env-meta-item")).map(
+      (el) => (el.textContent || "").trim(),
+    );
+    assert.ok(metaItems.some((t) => t.startsWith("Provider: sprites")), "provider renders as a labelled field");
+    assert.ok(metaItems.some((t) => t.startsWith("Published: v2 published")), "published env meta reads v2 published");
+    assert.ok(metaItems.some((t) => t === "Published: unpublished"), "draft env meta reads unpublished");
+    assert.ok(metaItems.some((t) => t.startsWith("Repository: shippopotamuslabs/enclave")), "bound repo sits in the Repository field");
+    assert.ok(metaItems.filter((t) => t === "Repository: not bound").length >= 3, "unbound envs render Repository: not bound, never omitted");
+    const createSubmit = view.container.querySelector('.env-create-form button[type="submit"]');
+    assert.ok(createSubmit?.classList.contains("btn-primary"), "create form submit is the one primary button");
+    assert.equal((createSubmit?.textContent || "").trim(), "Create environment", "create submit stays verb-led");
 
     // No script bodies or copy controls on the list.
     assert.equal(listText.includes("CURATED_BODY_MARKER"), false, "curated script body absent from list");

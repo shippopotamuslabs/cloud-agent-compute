@@ -1094,10 +1094,13 @@ export const DASHBOARD_CSS = `
     line-height: 1.5;
   }
   .env-card {
-    padding: 20px 0;
-    border-bottom: 1px solid var(--border-subtle);
+    padding: 16px 18px;
+    margin-bottom: 12px;
+    border: 1px solid var(--border-default);
+    border-radius: 8px;
+    background: var(--surface-2);
   }
-  .env-card:last-child { border-bottom: none; }
+  .env-card:last-child { margin-bottom: 0; }
   .env-card-head {
     display: flex;
     flex-wrap: wrap;
@@ -1147,18 +1150,17 @@ export const DASHBOARD_CSS = `
   }
   .env-group-card {
     margin-top: 28px;
-    padding: 18px 20px 8px;
+    padding: 18px 20px 16px;
     border: 1px solid var(--border-subtle);
     border-radius: 8px;
     background: var(--surface-1);
   }
   .env-group-card:first-child { margin-top: 0; }
-  .env-group-card .env-section-heading { margin: 0 0 4px; }
+  .env-group-card .env-section-heading { margin: 0 0 12px; }
   .env-repo {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    margin-top: 4px;
     color: var(--text-secondary);
     font-family: var(--font-mono);
     font-size: 12.5px;
@@ -1192,12 +1194,14 @@ export const DASHBOARD_CSS = `
   .env-step-mark { min-width: 10px; text-align: center; font-size: 11px; }
   .env-step.is-done { color: var(--text-secondary); }
   .env-step.is-done .env-step-mark { color: var(--success); font-weight: 700; }
+  .env-step.is-todo { color: var(--text-tertiary); }
   .env-step.is-current {
     border-color: var(--accent-border-subtle);
     background: var(--accent-muted-bg);
     color: var(--accent-tinted-text);
     font-weight: 600;
   }
+  .env-step.is-done.is-current .env-step-mark { color: var(--accent-tinted-text); }
   .env-stepper-progress { display: none; }
   .env-stepper-actor {
     margin: 12px 0 0;
@@ -1206,8 +1210,8 @@ export const DASHBOARD_CSS = `
     color: var(--text-secondary);
   }
   @media (max-width: 640px) {
-    .env-card { padding: 16px 0; }
-    .env-group-card { padding: 14px 14px 6px; margin-top: 20px; }
+    .env-card { padding: 14px 14px; }
+    .env-group-card { padding: 14px 14px 14px; margin-top: 20px; }
     .env-section-heading {
       font-size: 18px;
     }
@@ -1248,11 +1252,25 @@ export const DASHBOARD_CSS = `
   }
   .env-page .env-card-name:hover { color: var(--text-primary); text-decoration: underline; }
   .env-page .env-card-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 18px;
     font-family: var(--font-sans);
     font-size: 13px;
     line-height: 1.6;
     color: var(--text-tertiary);
   }
+  .env-meta-item {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .env-meta-item .env-repo { overflow-wrap: anywhere; white-space: normal; }
+  .env-meta-label { color: var(--text-faint); font-size: 12px; font-weight: 600; flex: none; }
+  .env-meta-value { color: var(--text-secondary); min-width: 0; }
+  .env-meta-item.is-muted .env-meta-value { color: var(--text-tertiary); }
   .env-page .env-meta-link { color: inherit; text-decoration: none; }
   .env-page .env-meta-link:hover { color: var(--accent-base); text-decoration: underline; }
   .env-page .env-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-left: auto; }
@@ -1276,21 +1294,33 @@ export const DASHBOARD_CSS = `
     text-decoration: none;
   }
   .env-page .env-card .env-stepper { margin-top: 12px; }
-  .env-page .env-card .env-stepper-track { gap: 16px; }
-  .env-page .env-card .env-step {
-    padding: 5px 2px;
-    border-color: transparent;
-    background: transparent;
+  .env-create-form {
+    display: grid;
+    gap: 14px;
+    margin-bottom: 20px;
+    padding: 16px 18px;
+    border: 1px solid var(--border-default);
+    border-radius: 8px;
+    background: var(--surface-2);
   }
-  .env-page .env-card .env-step.is-done { color: var(--text-secondary); }
-  .env-page .env-card .env-step.is-todo { color: var(--text-tertiary); }
-  .env-page .env-card .env-step.is-current {
-    padding: 5px 12px;
-    border-color: var(--accent-border-subtle);
-    background: var(--accent-muted-bg);
-    color: var(--accent-tinted-text);
+  .env-create-field { display: grid; gap: 6px; min-width: 0; }
+  .env-create-field label {
+    font-size: 12px;
     font-weight: 600;
+    line-height: 1.4;
+    color: var(--text-secondary);
   }
+  .env-create-form input[type="text"] {
+    min-height: 36px;
+    border-radius: 12px;
+  }
+  .env-create-helper {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text-tertiary);
+  }
+  .env-create-form .btn-primary { min-height: 36px; justify-self: start; }
   .env-page .env-actions a.small,
   .env-detail-section .env-actions a.small { font-size: 14px; line-height: 1.4; padding: 6px 8px; border-radius: 6px; }
   .env-detail-section .mgmt-row a.small { font-size: 14px; }
