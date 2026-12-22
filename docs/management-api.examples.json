@@ -172,6 +172,10 @@
     "session_total": 3,
     "running_total": 3,
     "archivable_total": 0,
+    "duplicate_title_counts": {
+      "alpha": 1,
+      "p": 2
+    },
     "facets": {
       "status": {
         "active": 3,

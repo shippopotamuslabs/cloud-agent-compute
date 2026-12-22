@@ -943,12 +943,60 @@ export function fallbackFileGroups(
 export interface DisplayableSession {
   session_id: string;
   title?: string | null;
+  project?: string | null;
 }
 
 /** Display name for a session: the agent-supplied title when present, else the short id with an ellipsis. */
 export function sessionDisplayName(sess: DisplayableSession): string {
   if (sess.title && sess.title.trim()) return sess.title;
   return `${sess.session_id.slice(0, 8)}…`;
+}
+
+/**
+ * The one row-title derivation shared by session rows and duplicate
+ * detection: trimmed title, else project, else the display name.
+ */
+export function sessionRowTitle(sess: DisplayableSession): string {
+  if (sess.title && sess.title.trim()) return sess.title.trim();
+  return sess.project || sessionDisplayName(sess);
+}
+
+/** Count row titles over a session set (server: the full filtered set). */
+export function countSessionRowTitles(
+  sessions: readonly DisplayableSession[],
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const sess of sessions) {
+    const titleText = sessionRowTitle(sess);
+    counts.set(titleText, (counts.get(titleText) || 0) + 1);
+  }
+  return counts;
+}
+
+/**
+ * Absolute date-time with seconds in the viewer's local timezone, for
+ * labels that must differ whenever the instants differ (duplicate-title
+ * disambiguators). Returns "" for empty input and the raw string for
+ * unparseable input.
+ */
+export function formatAbsoluteDateTime(
+  iso: string | null | undefined,
+  opts?: { locale?: string; timeZone?: string },
+): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return String(iso);
+  const dtfOpts: Intl.DateTimeFormatOptions = {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+  };
+  if (opts && opts.timeZone) dtfOpts.timeZone = opts.timeZone;
+  const locale = opts && opts.locale ? opts.locale : undefined;
+  return new Intl.DateTimeFormat(locale, dtfOpts).format(new Date(ms)).replace(/\u202f/g, " ");
 }
 
 export interface FilterableEvent {

@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   SESSION_STATUS_CATEGORIES,
+  countSessionRowTitles,
   deriveSessionFacets,
   environmentRefLabel,
   filterSessions,
+  formatAbsoluteDateTime,
   groupSessionsForTree,
   isArchivableSession,
   isFinishedStatus,
   isZombieSession,
-  sessionDisplayName,
+  sessionRowTitle,
   sortSessions,
   sortSessionsByActivity,
   type SessionTreeGroupBy,
@@ -22,6 +24,7 @@ import {
   ToolbarFilter,
   useToolbarMenus,
 } from "../components/controls.js";
+import { CopyButton } from "../components/CopyButton.js";
 import { EmptyState } from "../components/EmptyState.js";
 import { ListTimestamp } from "../components/TimeDisplay.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
@@ -178,7 +181,18 @@ interface SessionsPageData {
   runningTotal: number;
   archivableTotal: number;
   facets: SessionFacets;
+  /** Row-title counts over the full filtered set; null when an older daemon omitted them. */
+  duplicateTitleCounts: Map<string, number> | null;
   legacy: boolean;
+}
+
+function parseDuplicateTitleCounts(raw: unknown): Map<string, number> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const counts = new Map<string, number>();
+  for (const [title, count] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof count === "number") counts.set(title, count);
+  }
+  return counts;
 }
 
 /**
@@ -216,6 +230,8 @@ function normalizeSessionsResponse(data: unknown): SessionsPageData {
       runningTotal: sessions.filter((s) => s.status === "running").length,
       archivableTotal: sessions.filter(isArchivableSession).length,
       facets: deriveSessionFacets(sessions),
+      // Legacy bare array is the full set, so its counts are full-set counts.
+      duplicateTitleCounts: countSessionRowTitles(sessions),
       legacy: true,
     };
   }
@@ -239,6 +255,7 @@ function normalizeSessionsResponse(data: unknown): SessionsPageData {
     archivableTotal:
       typeof body.archivable_total === "number" ? body.archivable_total : sessions.filter(isArchivableSession).length,
     facets: hasFacets ? facets : deriveSessionFacets(sessions),
+    duplicateTitleCounts: parseDuplicateTitleCounts(body.duplicate_title_counts),
     legacy: false,
   };
 }
@@ -308,6 +325,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
   const [runningTotal, setRunningTotal] = useState(0);
   const [archivableTotal, setArchivableTotal] = useState(0);
   const [facets, setFacets] = useState<SessionFacets | null>(null);
+  const [duplicateTitleCounts, setDuplicateTitleCounts] = useState<Map<string, number> | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [filter, setFilter] = useState<SessionsFilterState>(() => parseSessionsFilterFromSearch(urlSearch));
@@ -445,6 +463,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
         setRunningTotal(data.runningTotal);
         setArchivableTotal(data.archivableTotal);
         setFacets(data.facets);
+        setDuplicateTitleCounts(data.duplicateTitleCounts);
         setLoadError(null);
         onWaitingCountChange(
           typeof data.facets.status.waiting === "number"
@@ -504,6 +523,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
       setRunningTotal(data.runningTotal);
       setArchivableTotal(data.archivableTotal);
       setFacets(data.facets);
+      if (data.duplicateTitleCounts) setDuplicateTitleCounts(data.duplicateTitleCounts);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       showToast(`Load more failed (${msg}). Try again.`, "err");
@@ -558,6 +578,13 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
     [loadedSessions, groupBy, filter.sortBy, filter.sortDir],
   );
   const collapsedGroupSet = useMemo(() => new Set(collapsedGroupKeys), [collapsedGroupKeys]);
+  // Duplicate titles get a start-time disambiguator in the row. The
+  // server envelope counts over the full filtered set; the loaded-page
+  // count is only the fallback for an older daemon that omitted it.
+  const titleCounts = useMemo(
+    () => duplicateTitleCounts ?? countSessionRowTitles(loadedSessions),
+    [duplicateTitleCounts, loadedSessions],
+  );
 
   // Funnel menu counts come from the envelope facets over the full
   // unfiltered set (derived from the loaded rows only when a legacy
@@ -663,11 +690,15 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
   const runningSessions = runningTotal;
 
   const renderSessionRow = (sess: SessionSummary, groupLabel: string) => {
+    const errorFirstLine = sess.last_error
+      ? (sess.last_error.split(/\r?\n/).find((line) => line.trim())?.trim() ?? sess.last_error.trim())
+      : "";
     const subText = sess.waiting_question
       ? `Waiting: ${sess.waiting_question}`
       : sess.last_error
-        ? `Error: ${sess.last_error}`
+        ? `Error: ${errorFirstLine}`
         : "";
+    const subTextTitle = sess.waiting_question ? subText : sess.last_error || subText;
     const showTodos =
       !subText && Boolean(sess.todo_progress) && (sess.todo_progress?.total ?? 0) > 0;
     const isBusy = busySessionId === sess.session_id;
@@ -676,8 +707,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
     const shortId = sess.session_id.slice(0, 8);
     const kindLabel =
       sess.kind === "setup" ? "Setup" : sess.kind === "run" ? "Run" : sess.kind || "Run";
-    const titleText =
-      sess.title && sess.title.trim() ? sess.title.trim() : sess.project || sessionDisplayName(sess);
+    const titleText = sessionRowTitle(sess);
     const rowClass = [
       "session-row",
       isExpanded ? "is-expanded" : "",
@@ -734,6 +764,14 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
               >
                 {titleText}
               </a>
+              {(titleCounts.get(titleText) || 0) > 1 && sess.created_at && (
+                <span className="session-row-duplicate-time muted">
+                  {"· "}
+                  <time dateTime={sess.created_at} title={sess.created_at}>
+                    {formatAbsoluteDateTime(sess.created_at)}
+                  </time>
+                </span>
+              )}
               {(sess.live ||
                 (!sess.live && isZombieSession(sess, nowMs, zombieStaleMs)) ||
                 sess.kind === "setup" ||
@@ -753,7 +791,7 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
               )}
             </div>
             {subText && (
-              <div className="subline session-row-subline" title={subText}>
+              <div className="subline session-row-subline" title={subTextTitle}>
                 {subText}
               </div>
             )}
@@ -908,7 +946,16 @@ export function SessionsPage({ urlSearch, refreshTick, onWaitingCountChange, zom
                 {sess.last_error && (
                   <div className="session-detail-item session-detail-wide">
                     <dt>Error</dt>
-                    <dd className="err">{sess.last_error}</dd>
+                    <dd className="err">
+                      {sess.last_error}
+                      <span className="session-error-copy">
+                        <CopyButton
+                          text={sess.last_error}
+                          label="Copy error"
+                          ariaLabel={`Copy error for session ${shortId}`}
+                        />
+                      </span>
+                    </dd>
                   </div>
                 )}
               </dl>

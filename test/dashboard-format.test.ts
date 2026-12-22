@@ -59,6 +59,9 @@ import {
   shortId,
   resolveDashboardRoute,
   sessionDisplayName,
+  sessionRowTitle,
+  countSessionRowTitles,
+  formatAbsoluteDateTime,
   sessionFilterCategory,
   sessionStatusCategory,
   sortSessions,
@@ -957,6 +960,28 @@ test("sessionDisplayName prefers the title and falls back to the short id", () =
   assert.equal(sessionDisplayName({ session_id: "abcd1234efgh" }), "abcd1234…");
   assert.equal(sessionDisplayName({ session_id: "abcd1234efgh", title: "" }), "abcd1234…");
   assert.equal(sessionDisplayName({ session_id: "abcd1234efgh", title: "   " }), "abcd1234…");
+});
+
+void test("sessionRowTitle trims title, falls back to project then display name; counts share it (ENC-1141)", () => {
+  assert.equal(sessionRowTitle({ session_id: "abcd1234efgh", title: "  Fix  ", project: "alpha" }), "Fix");
+  assert.equal(sessionRowTitle({ session_id: "abcd1234efgh", title: "   ", project: "alpha" }), "alpha");
+  assert.equal(sessionRowTitle({ session_id: "abcd1234efgh", title: null, project: null }), "abcd1234…");
+  const counts = countSessionRowTitles([
+    { session_id: "aaaa1111", title: " Same ", project: "alpha" },
+    { session_id: "bbbb2222", title: "Same", project: "beta" },
+    { session_id: "cccc3333", title: null, project: "alpha" },
+  ]);
+  assert.equal(counts.get("Same"), 2);
+  assert.equal(counts.get("alpha"), 1);
+});
+
+void test("formatAbsoluteDateTime distinguishes instants within the same minute (ENC-1141)", () => {
+  const a = formatAbsoluteDateTime("2026-12-06T11:00:00Z", { timeZone: "UTC" });
+  const b = formatAbsoluteDateTime("2026-12-06T11:00:30Z", { timeZone: "UTC" });
+  assert.notEqual(a, b);
+  assert.match(a, /2026/);
+  assert.equal(formatAbsoluteDateTime(""), "");
+  assert.equal(formatAbsoluteDateTime("not-a-date"), "not-a-date");
 });
 
 test("environmentDisplayName prefers the curated display name and falls back to the slug", () => {
