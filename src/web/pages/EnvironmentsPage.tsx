@@ -15,6 +15,7 @@ import {
   EnvStatusBanners,
 } from "../components/EnvCardParts.js";
 import { FilterMenuItem, ToolbarFilter, useToolbarMenus } from "../components/controls.js";
+import { EmptyState } from "../components/EmptyState.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import { CuratedBadge, StatusBadge } from "../components/StatusBadge.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
@@ -395,18 +396,23 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
 
         <div className="env-list">
           {!envs.length ? (
-            <p className="muted">No environments yet. Tensor starts them with env.setup_start.</p>
+            <EmptyState
+              title="No environments yet."
+              hint="Tensor starts them with env.setup_start."
+            />
           ) : !filtered.length ? (
-            <div className="env-actions">
-              <span className="muted">No environments match these filters.</span>
-              <button
-                type="button"
-                className="btn-ghost btn-sm"
-                onClick={() => setFilter(DEFAULT_ENV_FILTER)}
-              >
-                Reset filters
-              </button>
-            </div>
+            <EmptyState
+              title="No environments match these filters."
+              action={
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={() => setFilter(DEFAULT_ENV_FILTER)}
+                >
+                  Reset filters
+                </button>
+              }
+            />
           ) : (
             <>
               {[

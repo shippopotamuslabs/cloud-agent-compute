@@ -65,12 +65,14 @@ export function formatRelativeTime(iso: string | null | undefined, nowMs?: numbe
 /**
  * Compact list timestamp: clock time ("5:53 PM") on the same calendar day
  * as now, otherwise the relative hint, otherwise a short absolute date.
- * Returns "" for empty input and the raw string for unparseable input.
+ * With withSeconds, dense event surfaces get seconds in the clock time
+ * and in the older absolute date. Returns "" for empty input and the raw
+ * string for unparseable input.
  */
 export function formatListTimestamp(
   iso: string | null | undefined,
   nowMs?: number,
-  opts?: { locale?: string; timeZone?: string },
+  opts?: { locale?: string; timeZone?: string; withSeconds?: boolean },
 ): string {
   if (!iso) return "";
   const ms = Date.parse(iso);
@@ -89,16 +91,34 @@ export function formatListTimestamp(
     }
     return da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate();
   };
+  const withSeconds = Boolean(opts && opts.withSeconds);
   if (sameDay(ms, now)) {
     const clockOpts: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" };
+    if (withSeconds) clockOpts.second = "2-digit";
     if (timeZone) clockOpts.timeZone = timeZone;
     return new Intl.DateTimeFormat(locale, clockOpts).format(new Date(ms)).replace(/\u202f/g, " ");
   }
   const relative = formatRelativeTime(iso, now);
   if (relative) return relative;
   const dateOpts: Intl.DateTimeFormatOptions = { month: "short", day: "numeric", year: "numeric" };
+  if (withSeconds) {
+    dateOpts.hour = "numeric";
+    dateOpts.minute = "2-digit";
+    dateOpts.second = "2-digit";
+  }
   if (timeZone) dateOpts.timeZone = timeZone;
   return new Intl.DateTimeFormat(locale, dateOpts).format(new Date(ms)).replace(/\u202f/g, " ");
+}
+
+/**
+ * Disambiguating label for an environment reference: the built-in
+ * environment is named "default" (always published, reserved), so its
+ * label says so; every other name renders as itself. Use in title
+ * attributes where the bare name displays; visible slugs stay "default".
+ */
+export function environmentRefLabel(name: string | null | undefined): string {
+  if (name === "default") return "default (built-in)";
+  return typeof name === "string" ? name : "";
 }
 
 /**
@@ -160,12 +180,12 @@ export function formatMinutes(minutes: number): string {
 }
 
 /**
- * Shorten a long identifier for table display: ids longer than twelve
- * characters keep their first twelve plus an ellipsis; shorter ids
- * render whole.
+ * Shorten a long identifier for table display: ids longer than the
+ * given length (twelve by default) keep that many characters plus an
+ * ellipsis; shorter ids render whole.
  */
-export function shortId(id: string): string {
-  return id.length > 12 ? `${id.slice(0, 12)}…` : id;
+export function shortId(id: string, length = 12): string {
+  return id.length > length ? `${id.slice(0, length)}…` : id;
 }
 
 /**

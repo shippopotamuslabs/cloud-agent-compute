@@ -742,6 +742,14 @@ export const DASHBOARD_CSS = `
     color: var(--text-tertiary); font-size: 11px; font-weight: 600;
   }
   .filter-menu-count { margin-left: auto; color: var(--text-tertiary); font-size: 12px; }
+  .id-with-copy { display: inline-flex; align-items: center; gap: 4px; }
+  .empty-state {
+    display: flex; flex-direction: column; align-items: center; text-align: center;
+    gap: 4px; padding: 32px 16px; color: var(--text-tertiary);
+  }
+  .empty-state-title { margin: 0; color: var(--text-secondary); font-size: 14px; font-weight: 600; }
+  .empty-state-hint { margin: 0; font-size: 13px; }
+  .empty-state-action { margin-top: 10px; display: flex; justify-content: center; }
   .sessions-group-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
   .sessions-group-list > * { min-width: 0; }
   .session-group-card {

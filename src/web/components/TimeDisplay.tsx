@@ -25,11 +25,19 @@ export function TimeDisplay({ iso, includeRelative = false, className }: TimeDis
   );
 }
 
-export function ListTimestamp({ iso }: { iso: string }) {
+export function ListTimestamp({
+  iso,
+  className,
+  withSeconds = false,
+}: {
+  iso: string;
+  className?: string;
+  withSeconds?: boolean;
+}) {
   const now = useNow();
   return (
-    <time dateTime={iso} title={iso}>
-      {formatListTimestamp(iso, now || undefined)}
+    <time dateTime={iso} title={iso} className={className}>
+      {formatListTimestamp(iso, now || undefined, withSeconds ? { withSeconds: true } : undefined)}
     </time>
   );
 }
