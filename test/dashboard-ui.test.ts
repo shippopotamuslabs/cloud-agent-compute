@@ -2349,7 +2349,7 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     assert.ok(rateCardText.includes("sprites $0.10/hr"), "sprites dollar rate per hour in the rate card section (ENC-1144)");
     assert.ok(rateCardText.includes("local $0.00/hr"), "local dollar rate per hour in the rate card section (ENC-1144)");
     assert.equal(rateCardText.split("rc-2026-01").length - 1, 1, "rate card version appears once in its section (ENC-1144)");
-    assert.ok(rateCardSection.querySelector(".tenants-rate-card-version.muted"), "rate card version sits in the muted version span (ENC-1144)");
+    assert.ok(rateCardSection.querySelector(".tenants-rate-card-version.tenants-note"), "rate card version sits in the tenants-note version span (ENC-1144)");
     assert.equal(mainText.includes("Micros per hour"), false, "raw micros-per-hour column dropped (ENC-1140)");
     assert.ok(mainText.includes("Caps stored event payload per tenant."), "budget helper states what the cap covers (ENC-1144)");
     assert.ok(view.container.querySelector("#admin-budget-tenant"), "tenant selector rendered for the usage line (ENC-1143)");
@@ -2382,8 +2382,8 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     assert.ok(input.classList.contains("admin-budget-input"), "budget input carries the standard field class (ENC-1144)");
     assert.ok(DASHBOARD_CSS.includes(".admin-budget-input"), "standard field rule exists for the budget input (ENC-1144)");
     assert.ok(!DASHBOARD_CSS.includes(".rate-card-line { display: block; margin-top: 2px; font-size: 12px;"), "per-card cost sub-lines leave the 12px one-off size (ENC-1144)");
-    assert.ok(DASHBOARD_CSS.includes(".tenants-panel .muted.small { font-size: 13px; }"), "card prose secondary size scoped to the tenants panel (ENC-1144)");
-    assert.ok(DASHBOARD_CSS.includes(".tenants-panel .muted { color: var(--text-secondary); }"), "card muted prose uses the secondary text token (ENC-1144)");
+    assert.ok(DASHBOARD_CSS.includes(".tenants-note { color: var(--text-secondary); font-size: 13px; }"), "card prose uses the tenants-note class (ENC-1144)");
+    assert.equal(DASHBOARD_CSS.includes(".tenants-panel .muted"), false, "no ancestor muted override on the tenants card (ENC-1144)");
     assert.ok(DASHBOARD_CSS.includes(".tenants-footer-note { max-width: 70ch;"), "footer note carries the 70ch measure (ENC-1144)");
     assert.ok(budgetRow.querySelector("#admin-budget-unit"), "unit select shares the budget form row (ENC-1144)");
     const usageRow = view.container.querySelector(".admin-usage-row");
@@ -2724,10 +2724,10 @@ void test("admin tenants (ENC-1144): card sections, inline rate card, standard b
     const labels = Array.from(panel.querySelectorAll(".tenants-section-label")).map((el) => el.textContent || "");
     assert.deepEqual(labels, ["Usage", "Rate card", "Event log storage budget"], "three section labels in order (ENC-1144)");
     assert.equal(panel.querySelectorAll(".tenants-divider").length, 2, "hairline dividers separate the three sections (ENC-1144)");
-    const scrollWrappers = panel.querySelectorAll(".tenants-table-scroll");
+    const scrollWrappers = panel.querySelectorAll(".table-wrap");
     assert.ok(scrollWrappers.length >= 1, "tenants tables sit in a horizontal scroll wrapper (ENC-1144)");
     assert.ok(
-      Array.from(panel.querySelectorAll(".system-table")).every((table) => table.parentElement?.classList.contains("tenants-table-scroll")),
+      Array.from(panel.querySelectorAll(".system-table")).every((table) => table.parentElement?.classList.contains("table-wrap")),
       "every tenants table is wrapped for narrow scrolling (ENC-1144)",
     );
     const h2s = Array.from(view.container.querySelectorAll("section > h2")).map((el) => el.textContent || "");
@@ -2774,7 +2774,8 @@ void test("admin tenants (ENC-1144): card sections, inline rate card, standard b
     assert.ok(DASHBOARD_CSS.includes("border-radius: 12px;"), "standard field radius token present (ENC-1144)");
     assert.ok(DASHBOARD_CSS.includes(".legacy-row td { color: var(--text-secondary); font-size: 13px; }"), "legacy rows align to the secondary size and token (ENC-1144)");
     assert.ok(DASHBOARD_CSS.includes(".rate-card-line { display: block; margin-top: 2px; font-size: 13px; font-weight: 400; color: var(--text-secondary);"), "per-card sub-lines align to the secondary size and token (ENC-1144)");
-    assert.ok(DASHBOARD_CSS.includes(".tenants-table-scroll { overflow-x: auto; }"), "tenants tables scroll horizontally inside the card (ENC-1144)");
+    assert.ok(DASHBOARD_CSS.includes(".table-wrap { width: 100%; overflow-x: auto; }"), "tenants tables scroll horizontally inside the card (ENC-1144)");
+    assert.equal(DASHBOARD_CSS.includes(".tenants-table-scroll"), false, "tenants tables reuse the shared table-wrap class (ENC-1144)");
     assert.ok(DASHBOARD_CSS.includes(".tenants-panel .system-table { min-width: 560px; }"), "narrow tenants table keeps a real table layout at a 560px floor (ENC-1144)");
     assert.equal(DASHBOARD_CSS.includes(".tenants-panel .system-table { display: block;"), false, "narrow tenants table no longer blockified (ENC-1144)");
     assert.ok(DASHBOARD_CSS.includes(".tenants-panel .system-table th:first-child, .tenants-panel .system-table td:first-child { min-width: 180px;"), "first tenants column keeps a floor width at narrow widths (ENC-1144)");

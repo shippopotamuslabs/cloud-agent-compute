@@ -74,7 +74,7 @@ function TenantUsageTable({
   costLabel: string;
 }) {
   return (
-    <div className="tenants-table-scroll">
+    <div className="table-wrap">
       <table className="system-table">
         <thead>
           <tr>
@@ -153,13 +153,72 @@ function TenantUsageTable({
   );
 }
 
-function TenantsPanel({
+function UsageSection({ payload }: { payload: AdminTenantsPayload }) {
+  return (
+    <div className="tenants-section tenants-section-usage">
+      <h3 className="sys-subhead tenants-section-label">Usage</h3>
+      {payload.currentPeriod ? (
+        <p className="tenants-note">
+          {`Current period: ${formatPeriodDate(payload.currentPeriod.from)} - ${formatPeriodDate(payload.currentPeriod.to)} (UTC)`}
+        </p>
+      ) : null}
+      <TenantUsageTable
+        tenants={payload.tenants}
+        getUsage={(row) => row.current ?? row.usage}
+        showStorage
+        totals={payload.totalCurrent ?? null}
+        sessionsLabel="Sessions"
+        minutesLabel="Active minutes"
+        costLabel="Est. cost"
+      />
+      {payload.tenants.some((row) => row.usage_windows_identical === false) ? (
+        <>
+          <h3 className="sys-subhead">
+            {payload.period
+              ? `Trailing 30 days (by settlement): ${formatPeriodDate(payload.period.from)} - ${formatPeriodDate(payload.period.to)}`
+              : "Trailing 30 days (by settlement)"}
+          </h3>
+          <TenantUsageTable
+            tenants={payload.tenants.filter((row) => row.usage_windows_identical === false)}
+            getUsage={(row) => row.usage}
+            sessionsLabel="Sessions (30d)"
+            minutesLabel="Active minutes (30d)"
+            costLabel="Est. cost (30d)"
+          />
+        </>
+      ) : null}
+      <p className="tenants-note tenants-footer-note">
+        Active minutes = heartbeat-supported execution time. Suspended time is not counted.
+      </p>
+    </div>
+  );
+}
+
+function RateCardSection({ rateCard }: { rateCard: AdminTenantsPayload["rate_card"] }) {
+  return (
+    <div className="tenants-section tenants-section-rate-card">
+      <h3 className="sys-subhead tenants-section-label">Rate card</h3>
+      {rateCard ? (
+        <p className="tenants-rate-card-line">
+          {rateCard.providers.map((row, index) => (
+            <Fragment key={row.provider}>
+              {index > 0 ? " · " : ""}
+              <span>{`${row.provider} ${formatCostMicros(row.micros_per_hour, rateCard.currency)}/hr`}</span>
+            </Fragment>
+          ))}
+          {rateCard.providers.length > 0 ? " · " : ""}
+          <span className="tenants-note tenants-rate-card-version">{rateCard.version}</span>
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function BudgetSection({
   payload,
-  loadError,
   onBudgetChanged,
 }: {
-  payload: AdminTenantsPayload | null;
-  loadError: string | null;
+  payload: AdminTenantsPayload;
   onBudgetChanged: () => Promise<void>;
 }) {
   const { showToast } = useDashboardActions();
@@ -173,14 +232,14 @@ function TenantsPanel({
 
   // Seed the budget input from the existing budget once per budget value.
   useEffect(() => {
-    const existing = payload?.budget_bytes;
+    const existing = payload.budget_bytes;
     if (existing !== null && existing !== undefined && seededBudgetRef.current !== existing && budgetInput === "") {
       const seeded = formatBudgetInput(existing);
       setBudgetInput(seeded.value);
       setBudgetUnit(seeded.unit);
       seededBudgetRef.current = existing;
     }
-  }, [payload?.budget_bytes, budgetInput]);
+  }, [payload.budget_bytes, budgetInput]);
 
   const parsedBudget = parseBudgetHuman(budgetInput, budgetUnit);
   const budgetValid = parsedBudget !== null;
@@ -207,6 +266,132 @@ function TenantsPanel({
     }
   };
 
+  const budget = payload.budget_bytes;
+  const selectedTenant =
+    payload.tenants.find((row) => row.tenant_id === selectedTenantId) ?? payload.tenants[0] ?? null;
+  const budgetUsageLine = selectedTenant
+    ? budget !== null
+      ? `${formatBytes(selectedTenant.payload_bytes)} stored of ${formatBytes(budget)} budget for ${selectedTenant.tenant_id}`
+      : `No budget set for ${selectedTenant.tenant_id}`
+    : budget !== null
+      ? `${formatBytes(budget)} stored event payload bytes per tenant`
+      : "No budget set";
+
+  return (
+    <div className="tenants-section tenants-section-budget">
+      <h3 className="sys-subhead tenants-section-label">Event log storage budget</h3>
+      {budget !== null ? (
+        <div className="system-row">
+          <span className="system-row-label">Budget</span>
+          <span className="system-row-value mono" title={`${budget} bytes`}>
+            {formatBytes(budget)}
+          </span>
+        </div>
+      ) : (
+        <p className="tenants-note">No budget set</p>
+      )}
+      <p className="tenants-note">Caps stored event payload per tenant.</p>
+      <div className="admin-usage-row">
+        {payload.tenants.length > 0 ? (
+          <label>
+            <span className="system-row-label">Show usage for </span>
+            <select
+              id="admin-budget-tenant"
+              value={selectedTenant?.tenant_id ?? ""}
+              disabled={posting}
+              onChange={(e) => setSelectedTenantId(e.target.value)}
+            >
+              {payload.tenants.map((row) => (
+                <option key={row.tenant_id} value={row.tenant_id}>
+                  {row.tenant_id}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+        <span className="tenants-note">{budgetUsageLine}</span>
+      </div>
+      <div className="admin-budget-row">
+        <label>
+          <span className="system-row-label">Budget </span>
+          <input
+            ref={inputRef}
+            id="admin-budget-input"
+            className="admin-budget-input"
+            type="number"
+            min={0}
+            step="any"
+            value={budgetInput}
+            disabled={posting || confirming !== null}
+            onChange={(e) => setBudgetInput(e.target.value)}
+          />
+        </label>
+        <label>
+          <span className="system-row-label">Unit </span>
+          <select
+            id="admin-budget-unit"
+            value={budgetUnit}
+            disabled={posting || confirming !== null}
+            onChange={(e) => setBudgetUnit(e.target.value as BudgetUnit)}
+          >
+            <option value="MB">MB</option>
+            <option value="GB">GB</option>
+          </select>
+        </label>
+        {confirming !== "set" ? (
+          <button
+            type="button"
+            className="btn-primary btn-sm"
+            disabled={!budgetValid || posting || confirming !== null}
+            onClick={() => setConfirming("set")}
+          >
+            Set budget
+          </button>
+        ) : null}
+        {budget !== null && confirming !== "clear" ? (
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            disabled={posting || confirming !== null}
+            onClick={() => setConfirming("clear")}
+          >
+            Clear budget
+          </button>
+        ) : null}
+      </div>
+      <div className="tenants-confirm-slot">
+        {confirming === "set" ? (
+          <InlineConfirm
+            promptText={`Set the budget to ${parsedBudget !== null ? formatBytes(parsedBudget) : ""} (${parsedBudget} bytes)? Each tenant's stored event payload bytes stay within this cap.`}
+            confirmLabel="Set budget"
+            confirmClassName="btn-primary"
+            onConfirm={() => (parsedBudget !== null ? postBudget(parsedBudget) : Promise.resolve())}
+            onCancel={() => setConfirming(null)}
+          />
+        ) : null}
+        {confirming === "clear" ? (
+          <InlineConfirm
+            promptText="Clear the budget? Each tenant's stored event payload bytes carry no cap."
+            confirmLabel="Clear budget"
+            confirmClassName="btn-primary"
+            onConfirm={() => postBudget(null)}
+            onCancel={() => setConfirming(null)}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function TenantsPanel({
+  payload,
+  loadError,
+  onBudgetChanged,
+}: {
+  payload: AdminTenantsPayload | null;
+  loadError: string | null;
+  onBudgetChanged: () => Promise<void>;
+}) {
   if (loadError && payload === null) {
     return (
       <section className="system-panel tenants-panel">
@@ -222,22 +407,11 @@ function TenantsPanel({
       <section className="system-panel tenants-panel">
         <h2>Tenants & budgets</h2>
         <div className="body">
-          <p className="muted small">Loading...</p>
+          <p className="tenants-note">Loading...</p>
         </div>
       </section>
     );
   }
-
-  const budget = payload.budget_bytes;
-  const selectedTenant =
-    payload.tenants.find((row) => row.tenant_id === selectedTenantId) ?? payload.tenants[0] ?? null;
-  const budgetUsageLine = selectedTenant
-    ? budget !== null
-      ? `${formatBytes(selectedTenant.payload_bytes)} stored of ${formatBytes(budget)} budget for ${selectedTenant.tenant_id}`
-      : `No budget set for ${selectedTenant.tenant_id}`
-    : budget !== null
-      ? `${formatBytes(budget)} stored event payload bytes per tenant`
-      : "No budget set";
 
   return (
     <section className="system-panel tenants-panel">
@@ -246,164 +420,14 @@ function TenantsPanel({
         {payload.tenants.length === 0 ? (
           <EmptyState title="No tenants yet." />
         ) : (
-          <div className="tenants-section tenants-section-usage">
-            <h3 className="sys-subhead tenants-section-label">Usage</h3>
-            {payload.currentPeriod ? (
-              <p className="muted small">
-                {`Current period: ${formatPeriodDate(payload.currentPeriod.from)} - ${formatPeriodDate(payload.currentPeriod.to)} (UTC)`}
-              </p>
-            ) : null}
-            <TenantUsageTable
-              tenants={payload.tenants}
-              getUsage={(row) => row.current ?? row.usage}
-              showStorage
-              totals={payload.totalCurrent ?? null}
-              sessionsLabel="Sessions"
-              minutesLabel="Active minutes"
-              costLabel="Est. cost"
-            />
-            {payload.tenants.some((row) => row.usage_windows_identical === false) ? (
-              <>
-                <h3 className="sys-subhead">
-                  {payload.period
-                    ? `Trailing 30 days (by settlement): ${formatPeriodDate(payload.period.from)} - ${formatPeriodDate(payload.period.to)}`
-                    : "Trailing 30 days (by settlement)"}
-                </h3>
-                <TenantUsageTable
-                  tenants={payload.tenants.filter((row) => row.usage_windows_identical === false)}
-                  getUsage={(row) => row.usage}
-                  sessionsLabel="Sessions (30d)"
-                  minutesLabel="Active minutes (30d)"
-                  costLabel="Est. cost (30d)"
-                />
-              </>
-            ) : null}
-            <p className="muted small tenants-footer-note">
-              Active minutes = heartbeat-supported execution time. Suspended time is not counted.
-            </p>
-          </div>
+          <UsageSection payload={payload} />
         )}
 
         <div className="tenants-divider" aria-hidden="true" />
-        <div className="tenants-section tenants-section-rate-card">
-          <h3 className="sys-subhead tenants-section-label">Rate card</h3>
-          {payload.rate_card ? (
-            <p className="tenants-rate-card-line">
-              {payload.rate_card.providers.map((row, index) => (
-                <Fragment key={row.provider}>
-                  {index > 0 ? " · " : ""}
-                  <span>{`${row.provider} ${formatCostMicros(row.micros_per_hour, payload.rate_card.currency)}/hr`}</span>
-                </Fragment>
-              ))}
-              {payload.rate_card.providers.length > 0 ? " · " : ""}
-              <span className="muted small tenants-rate-card-version">{payload.rate_card.version}</span>
-            </p>
-          ) : null}
-        </div>
+        <RateCardSection rateCard={payload.rate_card} />
 
         <div className="tenants-divider" aria-hidden="true" />
-        <div className="tenants-section tenants-section-budget">
-        <h3 className="sys-subhead tenants-section-label">Event log storage budget</h3>
-        {budget !== null ? (
-          <div className="system-row">
-            <span className="system-row-label">Budget</span>
-            <span className="system-row-value mono" title={`${budget} bytes`}>
-              {formatBytes(budget)}
-            </span>
-          </div>
-        ) : (
-          <p className="muted">No budget set</p>
-        )}
-        <p className="muted small">Caps stored event payload per tenant.</p>
-        <div className="admin-usage-row">
-          {payload.tenants.length > 0 ? (
-            <label>
-              <span className="system-row-label">Show usage for </span>
-              <select
-                id="admin-budget-tenant"
-                value={selectedTenant?.tenant_id ?? ""}
-                disabled={posting}
-                onChange={(e) => setSelectedTenantId(e.target.value)}
-              >
-                {payload.tenants.map((row) => (
-                  <option key={row.tenant_id} value={row.tenant_id}>
-                    {row.tenant_id}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : null}
-          <span className="muted small">{budgetUsageLine}</span>
-        </div>
-        <div className="admin-budget-row">
-          <label>
-            <span className="system-row-label">Budget </span>
-            <input
-              ref={inputRef}
-              id="admin-budget-input"
-              className="admin-budget-input"
-              type="number"
-              min={0}
-              step="any"
-              value={budgetInput}
-              disabled={posting || confirming !== null}
-              onChange={(e) => setBudgetInput(e.target.value)}
-            />
-          </label>
-          <label>
-            <span className="system-row-label">Unit </span>
-            <select
-              id="admin-budget-unit"
-              value={budgetUnit}
-              disabled={posting || confirming !== null}
-              onChange={(e) => setBudgetUnit(e.target.value as BudgetUnit)}
-            >
-              <option value="MB">MB</option>
-              <option value="GB">GB</option>
-            </select>
-          </label>
-          {confirming === "set" ? null : (
-            <button
-              type="button"
-              className="btn-primary btn-sm"
-              disabled={!budgetValid || posting || confirming !== null}
-              onClick={() => setConfirming("set")}
-            >
-              Set budget
-            </button>
-          )}
-          {budget !== null && confirming === "clear" ? null : budget !== null ? (
-            <button
-              type="button"
-              className="btn-ghost btn-sm"
-              disabled={posting || confirming !== null}
-              onClick={() => setConfirming("clear")}
-            >
-              Clear budget
-            </button>
-          ) : null}
-        </div>
-        <div className="tenants-confirm-slot">
-          {confirming === "set" ? (
-            <InlineConfirm
-              promptText={`Set the budget to ${parsedBudget !== null ? formatBytes(parsedBudget) : ""} (${parsedBudget} bytes)? Each tenant's stored event payload bytes stay within this cap.`}
-              confirmLabel="Set budget"
-              confirmClassName="btn-primary"
-              onConfirm={() => (parsedBudget !== null ? postBudget(parsedBudget) : Promise.resolve())}
-              onCancel={() => setConfirming(null)}
-            />
-          ) : null}
-          {confirming === "clear" ? (
-            <InlineConfirm
-              promptText="Clear the budget? Each tenant's stored event payload bytes carry no cap."
-              confirmLabel="Clear budget"
-              confirmClassName="btn-primary"
-              onConfirm={() => postBudget(null)}
-              onCancel={() => setConfirming(null)}
-            />
-          ) : null}
-        </div>
-        </div>
+        <BudgetSection payload={payload} onBudgetChanged={onBudgetChanged} />
       </div>
     </section>
   );

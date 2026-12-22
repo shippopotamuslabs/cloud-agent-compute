@@ -220,7 +220,7 @@ export const THEME_CSS = `
     .btn-google:active { transform: none; }
     .row-expand-btn .row-chevron { transition: none; }
   }
-  input[type="password"], input[type="text"], input[type="search"], select, textarea {
+  input[type="password"], input[type="text"], input[type="search"], input[type="number"], select, textarea {
     width: 100%;
     background: var(--code-bg);
     color: var(--text-primary);
@@ -231,7 +231,7 @@ export const THEME_CSS = `
     font-size: 14px;
     line-height: 1.45;
   }
-  input[type="password"], input[type="text"], input[type="search"], select { min-height: 40px; }
+  input[type="password"], input[type="text"], input[type="search"], input[type="number"], select { min-height: 40px; }
   input[type="password"] { min-height: 44px; }
   textarea { font-family: var(--font-mono); min-height: 76px; resize: vertical; }
   input:focus, select:focus, textarea:focus { border-color: var(--accent-base); }
@@ -1448,12 +1448,10 @@ export const DASHBOARD_CSS = `
   .system-table tbody tr:last-child td { border-bottom: none; }
   .system-table .system-num { text-align: right; white-space: nowrap; }
   .system-table th.system-num { text-align: right; }
-  .tenants-table-scroll { overflow-x: auto; }
   .hooks-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding-bottom: 4px; }
   .legacy-row td { color: var(--text-secondary); font-size: 13px; }
   .rate-card-line { display: block; margin-top: 2px; font-size: 13px; font-weight: 400; color: var(--text-secondary); white-space: normal; }
-  .tenants-panel .muted { color: var(--text-secondary); }
-  .tenants-panel .muted.small { font-size: 13px; }
+  .tenants-note { color: var(--text-secondary); font-size: 13px; }
   .tenants-divider { border-top: 1px solid var(--border-subtle); margin: 20px 0; }
   .tenants-footer-note { max-width: 70ch; margin: 10px 0 0; }
   .tenants-rate-card-line { margin: 0; font-size: 14px; line-height: 1.5; }
@@ -1461,19 +1459,7 @@ export const DASHBOARD_CSS = `
   .admin-budget-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; }
   .admin-budget-row label { display: flex; flex-direction: column; gap: 4px; }
   .admin-budget-row select { width: auto; }
-  .admin-budget-input {
-    width: 10ch;
-    min-height: 40px;
-    background: var(--code-bg);
-    color: var(--text-primary);
-    border: 1px solid var(--border-default);
-    border-radius: 12px;
-    padding: 8px 12px;
-    font-family: var(--font-sans);
-    font-size: 14px;
-    line-height: 1.45;
-  }
-  .admin-budget-input:focus { border-color: var(--accent-base); }
+  input.admin-budget-input { width: 10ch; }
   .tenants-confirm-slot .confirm-bar { margin: 10px 0 0; }
   .admin-usage-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; margin-bottom: 10px; }
   .admin-usage-row label { display: flex; flex-direction: column; gap: 4px; }
