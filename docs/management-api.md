@@ -176,7 +176,7 @@ tenants (`entitled`, `not-entitled`, or `unavailable`) and
   "period": { "from": "2026-01-01T00:00:00.000Z", "to": "2026-02-01T00:00:00.000Z" },
   "rateCardVersion": "v1",
   "currency": "USD",
-  "totals": { "sessions": 2, "setupSessions": 1, "verifyRuns": 1, "lifetimeMs": 3661000, "activeMs": 3661000, "activeMinutes": 61.01666666666667, "costMicros": 61000000 },
+  "totals": { "sessions": 2, "setupSessions": 1, "verifyRuns": 1, "lifetimeMs": 3661000, "activeMs": 3661000, "minutes": 61.01666666666667, "activeMinutes": 61.01666666666667, "costMicros": 61000000 },
   "byProvider": [{ "provider": "local", "sessions": 4, "lifetimeMs": 3661000, "activeMs": 3661000, "costMicros": 61000000 }]
 }
 ```
@@ -188,7 +188,9 @@ current UTC calendar month. `totals.sessions` counts run sessions,
 verifications; `byProvider[].sessions` counts records of every kind
 for that provider. `activeMs` is heartbeat-supported active execution
 time derived from the persisted event log; `activeMinutes` is
-`activeMs / 60000`. Records settled before active metering carry no
+`activeMs / 60000`. `minutes` is the legacy v1 wall-clock field,
+`lifetimeMs / 60000`, kept alongside the active fields so the change
+stays additive within version 1. Records settled before active metering carry no
 `activeMs` and count their wall-clock `lifetimeMs` instead. Errors: 401;
 400 for a malformed period (`from`/`to` unparseable or `from >= to`).
 Tenant parameters are not accepted: a `tenantId` query parameter is

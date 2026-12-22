@@ -106,6 +106,7 @@
       "verifyRuns": 1,
       "lifetimeMs": 3661000,
       "activeMs": 3661000,
+      "minutes": 61.01666666666667,
       "activeMinutes": 61.01666666666667,
       "costMicros": 61000000
     },

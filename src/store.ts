@@ -27,7 +27,7 @@ import {
   type WakeCondition,
   type WakeRecord,
 } from "./types.js";
-import type { MeteringRecord } from "./metering.js";
+import { effectiveActiveMs, type MeteringRecord, type UsageProviderRow, type UsageSummary } from "./metering.js";
 import { FoldCache, applySessionEvent, materializeSession, type SessionFoldAcc } from "./fold-cache.js";
 import { sanitizeStageTimings } from "./bootstrap-stages.js";
 import { normalizeSessionTitle } from "./session-title.js";
@@ -206,11 +206,11 @@ export class EventStore {
     return () => this.appendListeners.delete(fn);
   }
 
-  /** Add a sessions column when missing, re-reading PRAGMA table_info per column. */
-  private ensureSessionColumn(name: string, ddl: string): void {
-    const cols = this.db.prepare(`PRAGMA table_info(sessions)`).all() as unknown as { name: string }[];
+  /** Add a column when missing, re-reading PRAGMA table_info per column. `table` is always an internal literal. */
+  private ensureColumn(table: string, name: string, ddl: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as unknown as { name: string }[];
     if (!cols.some((c) => c.name === name)) {
-      this.db.exec(`ALTER TABLE sessions ADD COLUMN ${ddl}`);
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
     }
   }
 
@@ -340,36 +340,30 @@ export class EventStore {
     this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_tokens_digest ON mcp_tokens (digest);`);
     // Migration for stores created before Phase 3: sessions gain a kind
     // column ('run' | 'setup'). Fresh databases already have it above.
-    this.ensureSessionColumn("kind", `kind TEXT NOT NULL DEFAULT 'run'`);
+    this.ensureColumn("sessions", "kind", `kind TEXT NOT NULL DEFAULT 'run'`);
     // Migration for stores created before ENC-1011: sessions gain a
     // nullable title column (the agent-supplied plain-language name).
     // Existing rows stay NULL (unnamed); there is no backfill. Fresh
     // databases already have the column above.
-    this.ensureSessionColumn("title", `title TEXT`);
+    this.ensureColumn("sessions", "title", `title TEXT`);
     // Migration for stores created before ENC-1013: environments gain a
     // nullable repo column (the bound GitHub slug; null = unbound and
     // behavior unchanged), and sessions gain a nullable diff_base
     // column (the baseline HEAD captured at session start for
     // settle-time diff capture). Existing rows stay NULL; fresh
     // databases already have both columns above.
-    const envCols = this.db.prepare(`PRAGMA table_info(environments)`).all() as unknown as { name: string }[];
-    if (!envCols.some((c) => c.name === "repo")) {
-      this.db.exec(`ALTER TABLE environments ADD COLUMN repo TEXT`);
-    }
-    this.ensureSessionColumn("diff_base", `diff_base TEXT`);
+    this.ensureColumn("environments", "repo", `repo TEXT`);
+    this.ensureColumn("sessions", "diff_base", `diff_base TEXT`);
     // Migration for stores created before ENC-1069: sessions gain a
     // nullable head_branch column (the workspace branch last observed
     // for pull-request linkage). Existing rows stay NULL; list reads
     // refresh it from a live workspace when one is reachable.
-    this.ensureSessionColumn("head_branch", `head_branch TEXT`);
+    this.ensureColumn("sessions", "head_branch", `head_branch TEXT`);
     // Migration for stores created before ENC-1140: metering records gain
     // a nullable active_ms column (heartbeat-supported active time).
     // Rows settled before active metering stay NULL and read back as
     // wall-clock lifetime in usage aggregation.
-    const meteringCols = this.db.prepare(`PRAGMA table_info(metering_records)`).all() as unknown as { name: string }[];
-    if (!meteringCols.some((c) => c.name === "active_ms")) {
-      this.db.exec(`ALTER TABLE metering_records ADD COLUMN active_ms INTEGER`);
-    }
+    this.ensureColumn("metering_records", "active_ms", `active_ms INTEGER`);
     // Seed usage counters now, at construction/boot — after the DDL
     // above guarantees the events table exists, and before the daemon
     // serves requests or appends — so the one-time grouped scan never
@@ -669,13 +663,10 @@ export class EventStore {
     tenantId: string,
     fromIso: string,
     toIso: string,
-  ): {
-    totals: { sessions: number; setupSessions: number; verifyRuns: number; lifetimeMs: number; activeMs: number; costMicros: number };
-    byProvider: { provider: string; sessions: number; lifetimeMs: number; activeMs: number; costMicros: number }[];
-  } {
+  ): UsageSummary {
     const records = this.listMeteringRecords(tenantId, fromIso, toIso);
-    const totals = { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, activeMs: 0, costMicros: 0 };
-    const byProvider = new Map<string, { provider: string; sessions: number; lifetimeMs: number; activeMs: number; costMicros: number }>();
+    const totals = { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, activeMs: 0, minutes: 0, activeMinutes: 0, costMicros: 0 };
+    const byProvider = new Map<string, UsageProviderRow>();
     for (const rec of records) {
       if (rec.kind === "session") totals.sessions += 1;
       else if (rec.kind === "setup") totals.setupSessions += 1;
@@ -683,16 +674,18 @@ export class EventStore {
       totals.lifetimeMs += rec.lifetimeMs;
       // Legacy rows settled before active metering (active_ms NULL) count
       // their wall-clock lifetime, matching how they were priced.
-      const effectiveActiveMs = rec.activeMs ?? rec.lifetimeMs;
-      totals.activeMs += effectiveActiveMs;
+      const effActiveMs = effectiveActiveMs(rec);
+      totals.activeMs += effActiveMs;
       totals.costMicros += rec.costMicros;
       const agg = byProvider.get(rec.provider) ?? { provider: rec.provider, sessions: 0, lifetimeMs: 0, activeMs: 0, costMicros: 0 };
       agg.sessions += 1;
       agg.lifetimeMs += rec.lifetimeMs;
-      agg.activeMs += effectiveActiveMs;
+      agg.activeMs += effActiveMs;
       agg.costMicros += rec.costMicros;
       byProvider.set(rec.provider, agg);
     }
+    totals.minutes = totals.lifetimeMs / 60_000;
+    totals.activeMinutes = totals.activeMs / 60_000;
     return { totals, byProvider: [...byProvider.values()].sort((a, b) => a.provider.localeCompare(b.provider)) };
   }
 

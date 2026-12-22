@@ -2149,7 +2149,7 @@ test("account usage: provider rows, rate card version, and period from the usage
     period: { from: "2026-11-17T00:00:00.000Z", to: "2026-12-17T00:00:00.000Z" },
     rateCardVersion: "v1-10c-per-hour",
     currency: "USD",
-    totals: { sessions: 3, setupSessions: 0, verifyRuns: 0, lifetimeMs: 5_400_000, activeMs: 5_400_000, activeMinutes: 90, costMicros: 2_500_000 },
+    totals: { sessions: 3, setupSessions: 0, verifyRuns: 0, lifetimeMs: 5_400_000, activeMs: 5_400_000, minutes: 90, activeMinutes: 90, costMicros: 2_500_000 },
     byProvider: [
       { provider: "sprites", sessions: 2, lifetimeMs: 3_600_000, activeMs: 3_600_000, costMicros: 1_500_000 },
       { provider: "local", sessions: 1, lifetimeMs: 1_800_000, activeMs: 1_800_000, costMicros: 0 },
@@ -2238,8 +2238,8 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     tenant_id: "tenant-alpha-12345",
     events: 120,
     payload_bytes: 1048576,
-    usage: { sessions: 4, active_minutes: 60, cost_micros: 2500000, currency: "USD" },
-    current: { sessions: 2, active_minutes: 30, cost_micros: 1250000, currency: "USD" },
+    usage: { sessions: 4, minutes: 60, active_minutes: 60, cost_micros: 2500000, currency: "USD" },
+    current: { sessions: 2, minutes: 30, active_minutes: 30, cost_micros: 1250000, currency: "USD" },
     rate_card_version: "rc-2026-01",
   };
   const dom = await setupReactDomEnv({
@@ -2257,7 +2257,7 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
             tenants: [tenantRow],
             period: { from: "2026-11-06T00:00:00.000Z", to: "2026-12-06T00:00:00.000Z" },
             currentPeriod: { from: "2026-12-01T00:00:00.000Z", to: "2027-01-01T00:00:00.000Z" },
-            totalCurrent: { events: 120, payload_bytes: 1048576, sessions: 2, active_minutes: 30, cost_micros: 1250000, currency: "USD" },
+            totalCurrent: { events: 120, payload_bytes: 1048576, sessions: 2, minutes: 30, active_minutes: 30, cost_micros: 1250000, currency: "USD" },
             budget_bytes: budgetBytes,
             rate_card: rateCard,
           }),

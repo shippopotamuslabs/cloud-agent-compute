@@ -101,6 +101,7 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
     assert.ok(tenantA.payload_bytes > 0);
     assert.equal(tenantA.usage.sessions, 1);
     assert.equal(tenantA.usage.active_minutes, 60, "legacy row with null active_ms falls back to wall-clock lifetime");
+    assert.equal(tenantA.usage.minutes, 60, "legacy v1 minutes restored alongside active_minutes");
     assert.equal(tenantA.usage.cost_micros, computeCostMicros(3_600_000, "local", CARD));
     assert.equal(tenantA.usage.currency, "USD");
     assert.equal(tenantA.rate_card_version, "test-v1");
@@ -226,6 +227,7 @@ void test("admin1140 rollup active minutes sum active_ms with legacy null fallba
     assert.ok(tenantA, "tenant-a rollup present");
     assert.equal(tenantA.usage.sessions, 2);
     assert.equal(tenantA.usage.active_minutes, 90, "30 active minutes plus 60 legacy fallback minutes");
+    assert.equal(tenantA.usage.minutes, (Math.round(12.7 * 86_400_000) + 3_600_000) / 60_000, "minutes stays wall-clock lifetime alongside active minutes");
   } finally {
     await cleanupTestHarness(h);
   }
