@@ -5377,6 +5377,8 @@ test("session detail workbench CSS (ENC-1015 pass 2 + pass 3): one scroller per 
   // element (asserted in the DOM below) fades the horizontal thumb.
   assert.match(DASHBOARD_CSS, /\.wb-tabbar\s*\{[^}]*overflow-x:\s*auto[^}]*overflow-y:\s*hidden/, "tabbar cannot scroll vertically");
   assert.match(DASHBOARD_CSS, /\.ev-payload\s*\{[^}]*overflow-x:\s*auto/, "event payload scrolls horizontally");
+  assert.match(DASHBOARD_CSS, /\.ev-drawer \.tc-drawer-fields dt\s*\{[^}]*flex:\s*0 0 188px[^}]*white-space:\s*nowrap/, "event drawer labels keep one line in the widened 188px column (ENC-1139)");
+  assert.match(DASHBOARD_CSS, /\.tc-drawer-fields dt\s*\{[^}]*flex:\s*0 0 64px/, "tool-call drawer labels keep the short 64px column (ENC-1139)");
   assert.match(DASHBOARD_CSS, /\.diff-block\s*\{[^}]*overflow-x:\s*auto/, "diff block scrolls horizontally");
 
   // Height chain at desktop width: the detail main column is locked to the
