@@ -497,7 +497,7 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     assert.deepEqual(sectionTitles(), ["Sessions"]);
     assert.equal(navSessions.classList.contains("active"), true);
 
-    // 5. Session detail route /sessions/<id> renders detail and keeps Sessions nav active
+    // 5. Session detail route /sessions/<id> renders detail; Dashboard is NOT active there (ENC-1138 followup)
     fetchedPaths.length = 0;
     const sessLink = view.container.querySelector('a[href="/sessions/sess-11112222"]')!;
     assert.ok(sessLink);
@@ -507,8 +507,13 @@ test("dashboard React client routes isolate pages, support back navigation, dedu
     assert.deepEqual(fetchedPaths, ["/api/sessions/sess-11112222", "/api/sessions/sess-11112222/events"]);
     assert.equal(
       view.container.querySelector("#nav-sessions")!.classList.contains("active"),
-      true,
-      "Dashboard row is active on session detail as on the sessions list (ENC-1138)",
+      false,
+      "Dashboard row is not active on session detail; active only on the sessions list (ENC-1138 followup)",
+    );
+    assert.equal(
+      view.container.querySelector("#nav-sessions")!.getAttribute("aria-current"),
+      null,
+      "Dashboard carries no aria-current on session detail (ENC-1138 followup)",
     );
     assert.equal(
       view.container.querySelector(".sidebar-section-caption")!.classList.contains("active"),
@@ -2878,7 +2883,7 @@ test("sidebar sessions caption is one whole-row button, Dashboard links home, ma
     assert.equal(caption().getAttribute("aria-expanded"), "false", "label click collapses the caption button");
     assert.equal(caption().getAttribute("aria-label"), "Expand Sessions section");
     assert.equal(view.container.querySelector(".sidebar-tree"), null, "collapsed Sessions hides the tree");
-    assert.ok(view.container.querySelector("#nav-sessions"), "Dashboard stays as a top-level row when Sessions section is collapsed (ENC-1138)");
+    assert.equal(view.container.querySelector("#nav-sessions"), null, "Dashboard row is absent when Sessions section is collapsed (ENC-1138 followup)");
     assert.ok(
       (dom.win.localStorage.getItem("cac_sidebar_sections_collapsed") || "").includes("sessions"),
       "collapsed sessions section persisted",
@@ -2909,9 +2914,11 @@ test("sidebar sessions caption is one whole-row button, Dashboard links home, ma
     await dom.flush(15);
     assert.equal(caption().getAttribute("aria-expanded"), "false", "manual collapse persists on the sessions route");
     assert.equal(view.container.querySelector(".sidebar-tree"), null, "tree stays hidden until toggled");
+    assert.equal(view.container.querySelector("#nav-sessions"), null, "Dashboard row stays hidden while manually collapsed on the sessions route (ENC-1138 followup)");
     dom.fireEvent.click(caption().querySelector(".sidebar-label-text")!);
     await dom.flush(15);
     assert.equal(caption().getAttribute("aria-expanded"), "true", "caption click expands on the sessions route");
+    assert.ok(view.container.querySelector("#nav-sessions"), "Dashboard row returns on toggle expand (ENC-1138 followup)");
     assert.ok(view.container.querySelector(".sidebar-tree"), "tree returns on toggle");
   } finally {
     await dom.cleanup();
