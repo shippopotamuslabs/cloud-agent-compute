@@ -831,6 +831,17 @@ void test("environmentPublishInfo is the shared published/version core (ENC-1136
   assert.deepEqual(environmentPublishInfo(null), { published: false, version: null });
 });
 
+void test("environmentPublishLabel capitalized for standalone value cells (ENC-1137)", () => {
+  // The detail summary cell has no "Published:" field prefix, so the
+  // value itself carries the casing; the list meta line keeps lowercase.
+  const display = (env: Parameters<typeof environmentPublishLabel>[0]) => {
+    const label = environmentPublishLabel(env);
+    return label.charAt(0).toUpperCase() + label.slice(1);
+  };
+  assert.equal(display({ status: "published", version: 0 }), "Published");
+  assert.equal(display({ status: "published", version: 2 }), "V2 published");
+});
+
 test("envPublishStep derives all five statuses plus draft script/no-script branches (ENC-1003)", () => {
   const labels = ["Setup", "Script set", "Approve", "Publish (verify)", "Published"];
   const states = (env: Parameters<typeof envPublishStep>[0]) => envPublishStep(env).steps.map((s) => s.state);
