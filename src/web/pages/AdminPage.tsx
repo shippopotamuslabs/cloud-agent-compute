@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import {
   formatBudgetInput,
   formatBytes,
@@ -38,6 +38,25 @@ function PanelError({ message }: { message: string }) {
   return <p className="muted small">{`Unavailable right now (${message}).`}</p>;
 }
 
+const LEGACY_LABEL = "Legacy (pre-metering, wall-clock, not billed)";
+
+function RateCardLines({ usage }: { usage: AdminUsageSummary }) {
+  const rows = usage.by_rate_card ?? [];
+  const show =
+    rows.length > 1 || rows.some((r) => r.cost_micros === 0 && r.active_minutes > 0);
+  if (!show) return null;
+  return (
+    <>
+      {rows.map((r) => (
+        <span
+          key={`${r.rate_card_version}\0${r.currency}`}
+          className="rate-card-line"
+        >{`${r.rate_card_version} · ${formatMinutes(r.active_minutes)} · ${formatCostMicros(r.cost_micros, r.currency)}`}</span>
+      ))}
+    </>
+  );
+}
+
 function TenantUsageTable({
   tenants,
   getUsage,
@@ -71,18 +90,33 @@ function TenantUsageTable({
         {tenants.map((row) => {
           const usage = getUsage(row);
           return (
-            <tr key={row.tenant_id}>
-              <td className="mono">
-                <IdWithCopy id={row.tenant_id} />
-              </td>
-              {showStorage ? <td className="system-num mono">{row.events}</td> : null}
-              {showStorage ? (
-                <td className="system-num mono">{formatBytes(row.payload_bytes)}</td>
+            <Fragment key={row.tenant_id}>
+              <tr>
+                <td className="mono">
+                  <IdWithCopy id={row.tenant_id} />
+                </td>
+                {showStorage ? <td className="system-num mono">{row.events}</td> : null}
+                {showStorage ? (
+                  <td className="system-num mono">{formatBytes(row.payload_bytes)}</td>
+                ) : null}
+                <td className="system-num mono">{usage.sessions}</td>
+                <td className="system-num mono">{formatMinutes(usage.active_minutes)}</td>
+                <td className="system-num mono">
+                  {formatCostMicros(usage.cost_micros, usage.currency)}
+                  <RateCardLines usage={usage} />
+                </td>
+              </tr>
+              {(usage.legacy_sessions ?? 0) > 0 ? (
+                <tr className="legacy-row">
+                  <td colSpan={showStorage ? 3 : 1}>{LEGACY_LABEL}</td>
+                  <td className="system-num mono">{usage.legacy_sessions}</td>
+                  <td className="system-num mono">{formatMinutes(usage.legacy_minutes ?? 0)}</td>
+                  <td className="system-num mono">
+                    {formatCostMicros(usage.legacy_cost_micros, usage.currency)}
+                  </td>
+                </tr>
               ) : null}
-              <td className="system-num mono">{usage.sessions}</td>
-              <td className="system-num mono">{formatMinutes(usage.active_minutes)}</td>
-              <td className="system-num mono">{formatCostMicros(usage.cost_micros, usage.currency)}</td>
-            </tr>
+            </Fragment>
           );
         })}
         {totals ? (
@@ -97,6 +131,20 @@ function TenantUsageTable({
               {totals.active_minutes !== null ? formatMinutes(totals.active_minutes) : "unavailable"}
             </td>
             <td className="system-num mono">{formatCostMicros(totals.cost_micros, totals.currency)}</td>
+          </tr>
+        ) : null}
+        {totals && (totals.legacy_sessions ?? 0) > 0 ? (
+          <tr className="legacy-row">
+            <td colSpan={showStorage ? 3 : 1}>{LEGACY_LABEL}</td>
+            <td className="system-num mono">{totals.legacy_sessions}</td>
+            <td className="system-num mono">
+              {totals.legacy_minutes !== null && totals.legacy_minutes !== undefined
+                ? formatMinutes(totals.legacy_minutes)
+                : "unavailable"}
+            </td>
+            <td className="system-num mono">
+              {formatCostMicros(totals.legacy_cost_micros, totals.currency)}
+            </td>
           </tr>
         ) : null}
       </tbody>
@@ -116,6 +164,7 @@ function TenantsPanel({
   const { showToast } = useDashboardActions();
   const [budgetInput, setBudgetInput] = useState("");
   const [budgetUnit, setBudgetUnit] = useState<BudgetUnit>("MB");
+  const [selectedTenantId, setSelectedTenantId] = useState("");
   const [confirming, setConfirming] = useState<"set" | "clear" | null>(null);
   const [posting, setPosting] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -179,6 +228,15 @@ function TenantsPanel({
   }
 
   const budget = payload.budget_bytes;
+  const selectedTenant =
+    payload.tenants.find((row) => row.tenant_id === selectedTenantId) ?? payload.tenants[0] ?? null;
+  const budgetUsageLine = selectedTenant
+    ? budget !== null
+      ? `${formatBytes(selectedTenant.payload_bytes)} stored of ${formatBytes(budget)} budget for ${selectedTenant.tenant_id}`
+      : `No budget set for ${selectedTenant.tenant_id}`
+    : budget !== null
+      ? `${formatBytes(budget)} stored event payload bytes per tenant`
+      : "No budget set";
 
   return (
     <section className="system-panel">
@@ -202,50 +260,61 @@ function TenantsPanel({
               minutesLabel="Active minutes"
               costLabel="Est. cost"
             />
-            <h3 className="sys-subhead">
-              {payload.period
-                ? `Trailing 30 days (actuals): ${formatPeriodDate(payload.period.from)} - ${formatPeriodDate(payload.period.to)}`
-                : "Trailing 30 days (actuals):"}
-            </h3>
-            <TenantUsageTable
-              tenants={payload.tenants}
-              getUsage={(row) => row.usage}
-              sessionsLabel="Sessions (30d)"
-              minutesLabel="Active minutes (30d)"
-              costLabel="Est. cost (30d)"
-            />
+            {payload.tenants.some((row) => row.usage_windows_identical === false) ? (
+              <>
+                <h3 className="sys-subhead">
+                  {payload.period
+                    ? `Trailing 30 days (by settlement): ${formatPeriodDate(payload.period.from)} - ${formatPeriodDate(payload.period.to)}`
+                    : "Trailing 30 days (by settlement)"}
+                </h3>
+                <TenantUsageTable
+                  tenants={payload.tenants.filter((row) => row.usage_windows_identical === false)}
+                  getUsage={(row) => row.usage}
+                  sessionsLabel="Sessions (30d)"
+                  minutesLabel="Active minutes (30d)"
+                  costLabel="Est. cost (30d)"
+                />
+              </>
+            ) : null}
             <p className="muted small">
-              Active minutes count heartbeat-supported execution time; suspended time is
-              excluded. Records settled before active metering count wall-clock time.
-            </p>
-            <p className="muted small">
-              {payload.rate_card.version === "v0-unmetered"
-                ? "Unmetered (cost 0): rate card v0-unmetered prices every provider at 0; CAC estimate at the rate card."
-                : `Estimated at rate card ${payload.rate_card.version} (${payload.rate_card.providers
-                    .map(
-                      (p) =>
-                        `${p.provider} ${formatCostMicros(p.micros_per_hour, payload.rate_card.currency)}/hour`,
-                    )
-                    .join(", ")}); CAC estimate at the rate card.`}
+              Active minutes count heartbeat-supported execution time, and legacy records show on
+              their own line.
             </p>
           </>
         )}
 
-        <h3 className="sys-subhead">Event budget</h3>
+        <h3 className="sys-subhead">Event log storage budget</h3>
         {budget !== null ? (
           <div className="system-row">
-            <span className="system-row-label">Per-tenant event budget</span>
+            <span className="system-row-label">Budget</span>
             <span className="system-row-value mono" title={`${budget} bytes`}>
               {formatBytes(budget)}
             </span>
           </div>
         ) : (
-          <p className="muted">No budget set (unlimited).</p>
+          <p className="muted">No budget set</p>
         )}
-        <p className="muted small">
-          Per-tenant event budget in MB/GB. Applies immediately in memory; on restart the daemon
-          reads cac.json or CAC_TENANT_EVENT_BUDGET_BYTES.
-        </p>
+        <p className="muted small">Caps stored event payload bytes for each tenant.</p>
+        <div className="admin-usage-row">
+          {payload.tenants.length > 0 ? (
+            <label>
+              <span className="system-row-label">Show usage for </span>
+              <select
+                id="admin-budget-tenant"
+                value={selectedTenant?.tenant_id ?? ""}
+                disabled={posting}
+                onChange={(e) => setSelectedTenantId(e.target.value)}
+              >
+                {payload.tenants.map((row) => (
+                  <option key={row.tenant_id} value={row.tenant_id}>
+                    {row.tenant_id}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+          <span className="muted small">{budgetUsageLine}</span>
+        </div>
         <div className="admin-budget-row">
           <label>
             <span className="system-row-label">Budget </span>
@@ -274,7 +343,7 @@ function TenantsPanel({
           </label>
           {confirming === "set" ? (
             <InlineConfirm
-              promptText={`Set the per-tenant event budget to ${parsedBudget !== null ? formatBytes(parsedBudget) : ""} (${parsedBudget} bytes)? The new budget applies in memory right away and lasts until the daemon restarts. At the next boot the daemon reads the budget from cac.json or CAC_TENANT_EVENT_BUDGET_BYTES. Sessions over budget will have new events rejected until the daemon restarts or this changes.`}
+              promptText={`Set the budget to ${parsedBudget !== null ? formatBytes(parsedBudget) : ""} (${parsedBudget} bytes)? Each tenant's stored event payload bytes stay within this cap.`}
               confirmLabel="Set budget"
               confirmClassName="btn-primary"
               onConfirm={() => (parsedBudget !== null ? postBudget(parsedBudget) : Promise.resolve())}
@@ -293,7 +362,7 @@ function TenantsPanel({
           {budget !== null &&
             (confirming === "clear" ? (
               <InlineConfirm
-                promptText="Clear the per-tenant event budget? Tenants will have no event budget cap until a new budget is set. At the next boot the daemon reads the budget from cac.json or CAC_TENANT_EVENT_BUDGET_BYTES."
+                promptText="Clear the budget? Each tenant's stored event payload bytes carry no cap."
                 confirmLabel="Clear budget"
                 confirmClassName="btn-primary"
                 onConfirm={() => postBudget(null)}

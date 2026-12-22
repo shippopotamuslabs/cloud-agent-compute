@@ -1449,8 +1449,12 @@ export const DASHBOARD_CSS = `
   .system-table .system-num { text-align: right; white-space: nowrap; }
   .system-table th.system-num { text-align: right; }
   .hooks-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding-bottom: 4px; }
+  .legacy-row td { color: var(--text-tertiary); font-size: 13px; }
+  .rate-card-line { display: block; margin-top: 2px; font-size: 12px; font-weight: 400; color: var(--text-tertiary); white-space: normal; }
   .admin-budget-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; }
   .admin-budget-row label { display: flex; flex-direction: column; gap: 4px; }
+  .admin-usage-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; margin-bottom: 10px; }
+  .admin-usage-row label { display: flex; flex-direction: column; gap: 4px; }
   @media (max-width: 640px) {
     .system-panel { padding: 16px; }
   }
