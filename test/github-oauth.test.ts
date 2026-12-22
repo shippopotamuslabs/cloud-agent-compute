@@ -7,8 +7,9 @@ import assert from "node:assert/strict";
 import { createHmac, randomBytes } from "node:crypto";
 import { McpServer } from "../src/mcp.js";
 import { dashboardOperatorPrincipal, ownerBreakglassPrincipal, tenantPrincipal } from "../src/principal.js";
-import { decryptGitHubOAuthTokens, encryptGitHubOAuthTokens, GITHUB_OAUTH_TOKENS_SECRET } from "../src/github-oauth.js";
-import { GITHUB_APP_KEY_SECRET } from "../src/vault.js";
+import { createGitHubConnectUrl, decryptGitHubOAuthTokens, encryptGitHubOAuthTokens, GitHubOAuthCallbackError, handleGitHubOAuthCallback, GITHUB_OAUTH_TOKENS_SECRET, type GitHubOAuthOptions } from "../src/github-oauth.js";
+import { handleGitHubOAuthCallbackRoute } from "../src/dashboard-github.js";
+import { GITHUB_APP_KEY_SECRET, VaultValidationError } from "../src/vault.js";
 import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
 import { TEST_OWNER_TENANT, makeToken, makeTokenWithClaims } from "./helpers/firebase-auth.js";
 import { fakeGitHubApi } from "./helpers/github-fake.js";
@@ -182,5 +183,252 @@ void test("dashboard operator principal: connect URL minted, callback completes,
     assert.equal(d.store.getGitHubInstallation(adminUid)?.installationId, "555");
     assert.equal(d.store.getGitHubOAuthConnection(adminUid)?.status, "connected");
   } finally { await cleanupTestHarness(h); }
+});
+
+// ENC-1145: diagnostics only. Every callback failure branch names its
+// reason on the failure page and in one structured stderr line, with
+// the thrown message and every gate unchanged.
+function captureStderr(lines: string[]): () => void {
+  const origWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk: string | Uint8Array) => { lines.push(String(chunk)); return true; };
+  return () => { process.stderr.write = origWrite; };
+}
+
+void test("callback diagnostics: each HTTP-reachable branch shows its reference and logs one line", { timeout: 120_000 }, async () => {
+  const { h, sm } = await makeHarness();
+  const d = h.daemon;
+  const stderrLines: string[] = [];
+  const restoreStderr = captureStderr(stderrLines);
+  const failureLines = () => stderrLines.filter((l) => l.includes("github oauth callback failed"));
+  try {
+    const expectFailure = async (qs: string, reason: string) => {
+      const before = failureLines().length;
+      const res = await callback(h, qs);
+      const text = await res.text();
+      assert.equal(res.status, 400, reason);
+      assert.ok(text.includes("GitHub connection could not be completed. Start the connection again from your account page."), reason);
+      assert.ok(text.includes(`<p>Reference: ${reason}</p>`), text);
+      const lines = failureLines();
+      assert.equal(lines.length, before + 1, `one log line for ${reason}`);
+      assert.ok(lines[lines.length - 1].includes(`reason=${reason}`), lines[lines.length - 1]);
+      return lines[lines.length - 1];
+    };
+
+    // state_signature: tampered signature; nothing trusted, no ids logged.
+    const good = await connectState(h, h.asA);
+    const tampered = good.slice(0, -2) + (good.at(-2) === "A" ? "B" : "A") + good.slice(-1);
+    let line = await expectFailure(`code=code-555&state=${encodeURIComponent(tampered)}`, "state_signature");
+    assert.ok(line.includes("tenant=null") && line.includes("installation=null"), line);
+    assert.ok(!line.includes(tampered) && !line.includes("code-555"), "log line carries no state or code");
+
+    // state_malformed: no dot at all.
+    line = await expectFailure("code=code-555&state=garbage", "state_malformed");
+    assert.ok(line.includes("tenant=null"), line);
+
+    // state_expired: signed payload already past its expiry.
+    const expiredNonce = randomBytes(24).toString("base64url");
+    d.store.putGitHubOAuthState(expiredNonce, "tenant-a", new Date(Date.now() - 1000).toISOString(), new Date().toISOString());
+    line = await expectFailure(`code=code-555&state=${encodeURIComponent(signedState({ t: "tenant-a", n: expiredNonce, e: Date.now() - 1000 }))}`, "state_expired");
+    assert.ok(line.includes('tenant="tenant-a"'), line);
+
+    // state_consumed_or_unknown: signed, fresh, but nonce never stored.
+    const unknownNonce = randomBytes(24).toString("base64url");
+    await expectFailure(`code=code-555&state=${encodeURIComponent(signedState({ t: "tenant-a", n: unknownNonce, e: Date.now() + 60_000 }))}`, "state_consumed_or_unknown");
+
+    // state_tenant_mismatch: nonce stored for tenant-a, payload binds tenant-b.
+    const mismatchNonce = randomBytes(24).toString("base64url");
+    d.store.putGitHubOAuthState(mismatchNonce, "tenant-a", new Date(Date.now() + 60_000).toISOString(), new Date().toISOString());
+    line = await expectFailure(`code=code-555&state=${encodeURIComponent(signedState({ t: "tenant-b", n: mismatchNonce, e: Date.now() + 60_000 }))}`, "state_tenant_mismatch");
+    assert.ok(line.includes('tenant="tenant-b"'), line);
+
+    // code_missing: valid state, no code.
+    await expectFailure(`state=${encodeURIComponent(await connectState(h, h.asA))}`, "code_missing");
+
+    // installation_id_mismatch: claimed 666, token response says 555.
+    line = await expectFailure(`code=code-555&installation_id=666&state=${encodeURIComponent(await connectState(h, h.asA))}`, "installation_id_mismatch");
+    assert.ok(line.includes('tenant="tenant-a"') && line.includes('installation="666"'), line);
+
+    // installation_id_missing: token response carries no installation_id (code-0).
+    await expectFailure(`code=code-0&state=${encodeURIComponent(await connectState(h, h.asA))}`, "installation_id_missing");
+
+    // user_installations_missing: 444 is not in the user's installation list.
+    line = await expectFailure(`code=code-444&state=${encodeURIComponent(await connectState(h, h.asA))}`, "user_installations_missing");
+    assert.ok(line.includes('installation="444"'), line);
+
+    // config_installation_gate: tenant-b may not connect the config id 987.
+    await expectFailure(`code=code-987&state=${encodeURIComponent(await connectState(h, h.asB))}`, "config_installation_gate");
+
+    // Happy path: success page unchanged and no failure line logged.
+    const before = failureLines().length;
+    const res = await callback(h, `code=code-555&state=${encodeURIComponent(await connectState(h, h.asA))}`);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), "<!doctype html><title>GitHub connected</title><p>GitHub is connected. You can close this tab.</p>");
+    assert.equal(failureLines().length, before, "no failure log line on success");
+
+    // installation_taken: tenant-b reaching for tenant-a's 555.
+    await expectFailure(`code=code-555&state=${encodeURIComponent(await connectState(h, h.asB))}`, "installation_taken");
+
+    // existing_installation_mismatch: tenant-a already bound to 555, tries 666.
+    await expectFailure(`code=code-666&state=${encodeURIComponent(await connectState(h, h.asA))}`, "existing_installation_mismatch");
+
+    // store_tokens: vault write fails; the new registration rolls back.
+    const origPut = sm.putCiphertext.bind(sm);
+    sm.putCiphertext = () => Promise.reject(new Error("vault unavailable"));
+    await expectFailure(`code=code-666&state=${encodeURIComponent(await connectState(h, h.asB))}`, "store_tokens");
+    sm.putCiphertext = origPut;
+    assert.equal(d.store.getGitHubInstallation("tenant-b"), null, "vault failure still rolls back");
+  } finally {
+    restoreStderr();
+    await cleanupTestHarness(h);
+  }
+});
+
+void test("callback diagnostics: route fallback names unexpected throws and logs once (ENC-1145)", async () => {
+  const stderrLines: string[] = [];
+  const restoreStderr = captureStderr(stderrLines);
+  try {
+    let body = "";
+    const res = { writeHead: () => undefined, end: (chunk: string) => { body = chunk; } };
+    const daemon = { handleGitHubOAuthCallback: () => Promise.reject(new Error("store exploded")) } as unknown as Parameters<typeof handleGitHubOAuthCallbackRoute>[0];
+    await handleGitHubOAuthCallbackRoute(daemon, res as unknown as Parameters<typeof handleGitHubOAuthCallbackRoute>[1], new URL("https://cac.enclave-app.com/auth/github/callback?code=x&state=y"));
+    assert.ok(body.includes("<p>Reference: unexpected</p>"), body);
+    assert.ok(body.includes("GitHub connection could not be completed."), body);
+    const lines = stderrLines.filter((l) => l.includes("github oauth callback failed"));
+    assert.equal(lines.length, 1);
+    assert.ok(lines[0].includes("reason=unexpected") && lines[0].includes("tenant=null") && lines[0].includes("installation=null"), lines[0]);
+    assert.ok(!lines[0].includes("store exploded"), "raw error text stays out of the diagnostics line");
+  } finally { restoreStderr(); }
+});
+
+// Direct-branch coverage for the failures the HTTP harness fakes
+// cannot reach (ENC-1145): each rejects with its distinct reason on a
+// VaultValidationError carrying the unchanged uniform message.
+class FakeOAuthStore {
+  states = new Map<string, { tenantId: string; consumed: boolean }>();
+  installations = new Map<string, { installationId: string; accountLogin: string | null; accountId: string; createdAt: string }>();
+  registerResult: boolean | null = null;
+  putGitHubOAuthState(nonce: string, tenantId: string): void { this.states.set(nonce, { tenantId, consumed: false }); }
+  consumeGitHubOAuthState(nonce: string): string | null {
+    const row = this.states.get(nonce);
+    if (!row || row.consumed) return null;
+    row.consumed = true;
+    return row.tenantId;
+  }
+  getGitHubInstallation(tenantId: string) { return this.installations.get(tenantId) ?? null; }
+  isGitHubInstallationTaken(installationId: string): boolean { return [...this.installations.values()].some((r) => r.installationId === installationId); }
+  registerGitHubInstallation(tenantId: string, record: { installationId: string; accountLogin: string | null; accountId: string; createdAt: string }): boolean {
+    if (this.registerResult !== null) return this.registerResult;
+    if (this.installations.has(tenantId) || this.isGitHubInstallationTaken(record.installationId)) return false;
+    this.installations.set(tenantId, record);
+    return true;
+  }
+  unregisterGitHubInstallation(tenantId: string): boolean { return this.installations.delete(tenantId); }
+  putGitHubOAuthConnection(): void { /* shape-only fake */ }
+  getGitHubOAuthConnection(): null { return null; }
+  setGitHubOAuthConnectionStatus(): void { /* shape-only fake */ }
+}
+
+void test("callback diagnostics: direct branches carry distinct reasons (ENC-1145)", async () => {
+  const { privatePem } = makeKeypair();
+  const knobs = { tokenStatus: 200, tokenBody: null as Record<string, unknown> | null, userStatus: 200, verifyStatus: 200, verifyId: null as number | null, userThrows: false };
+  const fetchFn = ((url: unknown) => {
+    const u = String(url);
+    if (u.includes("/login/oauth/access_token")) {
+      return Promise.resolve(new Response(JSON.stringify(knobs.tokenBody ?? { access_token: "[REDACTED]", refresh_token: "[REDACTED]", expires_in: 3600, installation_id: 555 }), { status: knobs.tokenStatus }));
+    }
+    if (u.includes("/user/installations")) {
+      if (knobs.userThrows) return Promise.reject(new Error("network down"));
+      return Promise.resolve(new Response(JSON.stringify({ installations: [{ id: 555 }] }), { status: knobs.userStatus }));
+    }
+    const match = u.match(/\/app\/installations\/([^/]+)$/);
+    if (match) {
+      return Promise.resolve(new Response(JSON.stringify({ id: knobs.verifyId ?? Number(match[1]), account: { login: "tenant-a-org", id: 777 }, suspended_at: null }), { status: knobs.verifyStatus }));
+    }
+    return Promise.resolve(new Response("{}", { status: 404 }));
+  }) as unknown as typeof fetch;
+  const baseOpts = (): GitHubOAuthOptions => ({
+    oauthClientId: "Iv-test-client", oauthClientSecret: "test-client-secret", oauthStateSecret: STATE_SECRET,
+    oauthCallbackOrigin: "https://cac.enclave-app.com", appId: "6089607", privateKeyPem: privatePem,
+    operatorTenantId: "owner-tenant", configInstallationId: "987", apiUrl: "https://github.fake", fetchFn,
+  });
+  const freshState = (store: FakeOAuthStore, opts: GitHubOAuthOptions) =>
+    new URL(createGitHubConnectUrl(store, opts, tenantPrincipal("tenant-a"))).searchParams.get("state")!;
+  const expectReason = async (run: () => Promise<unknown>, reason: string, message: string = FAIL) => {
+    const err = await run().then(() => null, (e: unknown) => e);
+    assert.ok(err instanceof GitHubOAuthCallbackError, `${reason}: coded error, got ${String(err)}`);
+    assert.ok(err instanceof VaultValidationError, `${reason}: stays a VaultValidationError`);
+    assert.equal(err.reason, reason);
+    assert.equal(err.message, message, `${reason}: message unchanged`);
+    return err;
+  };
+
+  // not_configured: missing client secret, original message preserved.
+  {
+    const store = new FakeOAuthStore();
+    const opts = { ...baseOpts(), oauthClientSecret: undefined };
+    const err = await expectReason(() => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: "x.y" }), "not_configured", "github oauth is not configured on the daemon");
+    assert.equal(err.tenantId, null);
+  }
+  // secret_manager_missing: configured, but no vault handle.
+  {
+    const store = new FakeOAuthStore();
+    const err = await expectReason(() => handleGitHubOAuthCallback(store, undefined, baseOpts(), { code: "code-555", state: "x.y" }), "secret_manager_missing");
+    assert.equal(err.tenantId, null);
+  }
+  // exchange_failed: token endpoint answers non-200.
+  {
+    const store = new FakeOAuthStore(); knobs.tokenStatus = 400;
+    const opts = baseOpts();
+    const err = await expectReason(() => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) }), "exchange_failed");
+    assert.equal(err.tenantId, "tenant-a");
+    knobs.tokenStatus = 200;
+  }
+  // exchange_shape: token endpoint answers 200 without a refresh token.
+  {
+    const store = new FakeOAuthStore();
+    knobs.tokenBody = { access_token: "[REDACTED]", expires_in: 3600, installation_id: 555 };
+    const opts = baseOpts();
+    await expectReason(() => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) }), "exchange_shape");
+    knobs.tokenBody = null;
+  }
+  // user_installations: listing endpoint fails (status, then transport).
+  {
+    const store = new FakeOAuthStore(); knobs.userStatus = 500;
+    const opts = baseOpts();
+    const err = await expectReason(() => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) }), "user_installations");
+    assert.equal(err.installationId, "555");
+    knobs.userStatus = 200; knobs.userThrows = true;
+    await expectReason(() => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) }), "user_installations");
+    knobs.userThrows = false;
+  }
+  // verify_installation: installation lookup fails.
+  {
+    const store = new FakeOAuthStore(); knobs.verifyStatus = 404;
+    const opts = baseOpts();
+    await expectReason(() => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) }), "verify_installation");
+    knobs.verifyStatus = 200;
+  }
+  // verify_installation_mismatch: lookup answers a different id.
+  {
+    const store = new FakeOAuthStore(); knobs.verifyId = 666;
+    const opts = baseOpts();
+    const err = await expectReason(() => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) }), "verify_installation_mismatch");
+    assert.equal(err.installationId, "555");
+    knobs.verifyId = null;
+  }
+  // register_installation: store refuses the new registration.
+  {
+    const store = new FakeOAuthStore(); store.registerResult = false;
+    const opts = baseOpts();
+    await expectReason(() => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) }), "register_installation");
+  }
+  // Happy direct path: succeeds, binds, and stores tokens as before.
+  {
+    const store = new FakeOAuthStore();
+    const opts = baseOpts();
+    const out = await handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) });
+    assert.deepEqual(out, { tenantId: "tenant-a", login: "tenant-a-org" });
+    assert.equal(store.installations.get("tenant-a")?.installationId, "555");
+  }
 });
 

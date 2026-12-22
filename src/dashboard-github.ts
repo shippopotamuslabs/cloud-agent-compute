@@ -12,6 +12,7 @@
 // returns false.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { GitHubOAuthCallbackError } from "./github-oauth.js";
 import { VaultValidationError } from "./vault.js";
 import { readRawRequestBody, type DashboardHandlerRequest } from "./dashboard-handler-types.js";
 
@@ -93,12 +94,22 @@ export async function handleGitHubWebhookRoute(daemon: DashboardGitHubRequest["d
 
 /** Unauthenticated OAuth callback (ENC-1023): uniform static pages, no tokens/ids. */
 export async function handleGitHubOAuthCallbackRoute(daemon: DashboardGitHubRequest["daemon"], res: ServerResponse, url: URL): Promise<void> {
-  const done = (ok: boolean) => {
+  const done = (ok: boolean, reason?: string) => {
     res.writeHead(ok ? 200 : 400, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-    res.end(ok ? "<!doctype html><title>GitHub connected</title><p>GitHub is connected. You can close this tab.</p>" : "<!doctype html><title>GitHub connection</title><p>GitHub connection could not be completed. Start the connection again from your account page.</p>");
+    res.end(ok ? "<!doctype html><title>GitHub connected</title><p>GitHub is connected. You can close this tab.</p>" : `<!doctype html><title>GitHub connection</title><p>GitHub connection could not be completed. Start the connection again from your account page.</p><p>Reference: ${reason}</p>`);
   };
   try {
     await daemon.handleGitHubOAuthCallback({ code: url.searchParams.get("code"), state: url.searchParams.get("state"), installationId: url.searchParams.get("installation_id") });
     done(true);
-  } catch { done(false); }
+  } catch (err) {
+    // ENC-1145 diagnostics: one structured line per failure naming the
+    // branch reason (fallback `unexpected` for throws outside the coded
+    // branches, so a screenshot still identifies the failure). Only the
+    // reason code, the already-verified tenant id, the installation id,
+    // and the timestamp are logged: never the code, state, or tokens.
+    const coded = err instanceof GitHubOAuthCallbackError ? err : null;
+    const reason = coded?.reason ?? "unexpected";
+    process.stderr.write(`[cac] github oauth callback failed reason=${reason} tenant=${JSON.stringify(coded?.tenantId ?? null)} installation=${JSON.stringify(coded?.installationId ?? null)} ts=${new Date().toISOString()}\n`);
+    done(false, reason);
+  }
 }
