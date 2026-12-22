@@ -1979,7 +1979,10 @@ export const DASHBOARD_CSS = `
   .ev-raw { margin-top: 8px; }
   .ev-raw > summary { cursor: pointer; font-size: 12px; color: var(--text-secondary); }
   .ev-drawer .ev-payload { margin: 8px 0 0; }
-  .ev-drawer .tc-drawer-fields dt { flex: 0 0 188px; white-space: nowrap; }
+  .ev-drawer .tc-drawer-fields dt { flex: 0 1 188px; min-width: 0; white-space: nowrap; overflow-wrap: anywhere; }
+  @media (max-width: 640px) {
+    .ev-drawer .tc-drawer-fields dt { flex: 0 1 112px; white-space: normal; }
+  }
   .ev-payload {
     margin: 2px 8px 10px 40px;
     padding: 10px 12px;
