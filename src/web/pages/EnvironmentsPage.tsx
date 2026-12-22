@@ -14,6 +14,7 @@ import {
   EnvPublishStepper,
   EnvStatusBanners,
 } from "../components/EnvCardParts.js";
+import { FilterMenuItem, ToolbarFilter, useToolbarMenus } from "../components/controls.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import { CuratedBadge, StatusBadge } from "../components/StatusBadge.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
@@ -77,6 +78,7 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
   const [newEnvRepo, setNewEnvRepo] = useState("");
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const menus = useToolbarMenus<"status" | "provider">();
   const reqSeqRef = useRef(0);
 
   useEffect(() => {
@@ -111,12 +113,41 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
     [filtered],
   );
   const provOptions = useMemo(() => {
-    const provs = new Set<string>();
-    for (const x of envs || []) {
-      if (x.provider) provs.add(x.provider);
+    // Count over the same base set the status counts use: archived rows
+    // are excluded unless archivedMode is "only" (then archived only).
+    const base = (envs || []).filter((x) =>
+      filter.archivedMode === "only" ? x.archived : filter.archivedMode === "include" ? true : !x.archived,
+    );
+    const countsByProvider = new Map<string, number>();
+    for (const x of base) {
+      if (x.provider) countsByProvider.set(x.provider, (countsByProvider.get(x.provider) || 0) + 1);
     }
-    return [["all", "All providers"], ...[...provs].map((p) => [p, p])] as Array<[string, string]>;
-  }, [envs]);
+    return [
+      {
+        value: "all",
+        label: "All providers",
+        count: filter.archivedMode === "only" ? counts.archived : filter.archivedMode === "include" ? base.length : counts.total,
+      },
+      ...[...countsByProvider.entries()]
+        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+        .map(([p, count]) => ({ value: p, label: p, count })),
+    ];
+  }, [envs, filter.archivedMode, counts]);
+
+  const statusOptions = useMemo(
+    () =>
+      [
+        { id: "all", label: "All", count: counts.total },
+        { id: "pending_approval", label: "Pending approval", count: counts.pending_approval },
+        { id: "approved", label: "Approved", count: counts.approved },
+        { id: "publishing", label: "Publishing", count: counts.publishing },
+        { id: "published", label: "Published", count: counts.published },
+        { id: "draft", label: "Draft", count: counts.draft },
+        { id: "archived", label: "Archived", count: counts.archived },
+      ] as const,
+    [counts],
+  );
+  const statusFilterActive = !(filter.archivedMode === "exclude" && filter.status === "all");
 
   // ENC-1003: list rows carry no script body; the script lives on the
   // detail page (Details link, Show script toggle, Copy script there).
@@ -210,59 +241,6 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
     <section className="env-page">
       <h2>Environments</h2>
       <div className="body">
-        <div className="kpi-strip">
-          <button
-            type="button"
-            className={`kpi-pill${
-              filter.archivedMode === "exclude" && filter.status === "all" ? " active" : ""
-            }`}
-            onClick={() =>
-              setFilter((prev) => ({ ...prev, archivedMode: "exclude", status: "all" }))
-            }
-          >
-            {`All (${counts.total})`}
-          </button>
-          {(
-            [
-              ["pending_approval", "Pending approval", counts.pending_approval, counts.pending_approval > 0],
-              ["approved", "Approved", counts.approved, false],
-              ["publishing", "Publishing", counts.publishing, false],
-              ["published", "Published", counts.published, false],
-              ["draft", "Draft", counts.draft, false],
-            ] as const
-          ).map(([key, label, count, warn]) => (
-            <button
-              key={key}
-              type="button"
-              className={`kpi-pill${
-                filter.archivedMode === "exclude" && filter.status === key ? " active" : ""
-              }${warn ? " warn" : ""}`}
-              onClick={() =>
-                setFilter((prev) => ({
-                  ...prev,
-                  archivedMode: "exclude",
-                  status: prev.status === key ? "all" : key,
-                }))
-              }
-            >
-              {`${label} (${count})`}
-            </button>
-          ))}
-          <button
-            type="button"
-            className={`kpi-pill${filter.archivedMode === "only" ? " active" : ""}`}
-            onClick={() =>
-              setFilter((prev) => ({
-                ...prev,
-                archivedMode: prev.archivedMode === "only" ? "exclude" : "only",
-                status: "all",
-              }))
-            }
-          >
-            {`Archived (${counts.archived})`}
-          </button>
-        </div>
-
         <div className="toolbar">
           <input
             id="env-search"
@@ -272,18 +250,57 @@ export function EnvironmentsPage({ refreshTick, onPendingCountChange }: Environm
             value={filter.query}
             onChange={(e) => setFilter((prev) => ({ ...prev, query: e.target.value }))}
           />
-          <select
-            className="filter-select"
-            aria-label="Provider"
-            value={filter.provider}
-            onChange={(e) => setFilter((prev) => ({ ...prev, provider: e.target.value }))}
+          <ToolbarFilter
+            label="Status"
+            active={statusFilterActive}
+            open={menus.isOpen("status")}
+            onToggle={() => menus.toggle("status")}
           >
-            {provOptions.map(([val, txt]) => (
-              <option key={val} value={val}>
-                {txt}
-              </option>
+            {statusOptions.map((o) => {
+              const checked =
+                o.id === "archived"
+                  ? filter.archivedMode === "only"
+                  : filter.archivedMode === "exclude" && filter.status === o.id;
+              return (
+                <FilterMenuItem
+                  key={o.id}
+                  type="radio"
+                  name="env-status-filter"
+                  checked={checked}
+                  count={o.count}
+                  hideWhenZero
+                  onChange={() =>
+                    setFilter((prev) =>
+                      o.id === "archived"
+                        ? { ...prev, archivedMode: "only", status: "all" }
+                        : { ...prev, archivedMode: "exclude", status: o.id },
+                    )
+                  }
+                >
+                  {o.label}
+                </FilterMenuItem>
+              );
+            })}
+          </ToolbarFilter>
+          <ToolbarFilter
+            label="Provider"
+            active={filter.provider !== "all"}
+            open={menus.isOpen("provider")}
+            onToggle={() => menus.toggle("provider")}
+          >
+            {provOptions.map((o) => (
+              <FilterMenuItem
+                key={o.value}
+                type="radio"
+                name="env-provider-filter"
+                checked={filter.provider === o.value}
+                count={o.count}
+                onChange={() => setFilter((prev) => ({ ...prev, provider: o.value }))}
+              >
+                {o.label}
+              </FilterMenuItem>
             ))}
-          </select>
+          </ToolbarFilter>
           <button
             type="button"
             className="btn-ghost btn-sm"
