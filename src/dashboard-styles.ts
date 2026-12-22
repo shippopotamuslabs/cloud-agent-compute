@@ -1206,7 +1206,7 @@ export const DASHBOARD_CSS = `
     color: var(--text-secondary);
   }
   @media (max-width: 640px) {
-    .env-card { padding: 14px 14px; }
+    .env-card { padding: 16px 18px; }
     .env-group-card { padding: 14px 14px 14px; margin-top: 20px; }
     .env-section-heading {
       font-size: 18px;
