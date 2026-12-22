@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { createHmac, randomBytes } from "node:crypto";
 import { McpServer } from "../src/mcp.js";
 import { dashboardOperatorPrincipal, ownerBreakglassPrincipal, tenantPrincipal } from "../src/principal.js";
-import { createGitHubConnectUrl, decryptGitHubOAuthTokens, encryptGitHubOAuthTokens, GitHubOAuthCallbackError, handleGitHubOAuthCallback, GITHUB_OAUTH_TOKENS_SECRET, type GitHubOAuthOptions } from "../src/github-oauth.js";
+import { assertGitHubOAuthSecretManager, createGitHubConnectUrl, decryptGitHubOAuthTokens, encryptGitHubOAuthTokens, GitHubOAuthCallbackError, handleGitHubOAuthCallback, GITHUB_OAUTH_TOKENS_SECRET, type GitHubOAuthOptions } from "../src/github-oauth.js";
 import { handleGitHubOAuthCallbackRoute } from "../src/dashboard-github.js";
 import { GITHUB_APP_KEY_SECRET, VaultValidationError } from "../src/vault.js";
 import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
@@ -519,3 +519,30 @@ void test("callback installation resolution: supplied ids verified, unsupplied i
   await expectReason(new FakeOAuthStore(), { installationId: "555" }, "user_installations");
 });
 
+
+// ENC-1147: startup refuses the shape that failed silently in
+// production: GitHub OAuth fully configured (the daemon can mint
+// connect URLs), no secret manager constructed.
+void test("startup gate: oauth configured without a secret manager fails fast (ENC-1147)", () => {
+  const configured = {
+    oauthClientId: "Iv-test-client", oauthClientSecret: "test-client-secret", oauthStateSecret: STATE_SECRET,
+    appId: "6089607", privateKeyPem: "test-app-private-key",
+  };
+  assert.throws(
+    () => assertGitHubOAuthSecretManager(configured, undefined),
+    /github oauth is fully configured \(client id and secret, state secret, app id, and app private key present\) but no secret manager is configured/,
+  );
+  // A constructed secret manager satisfies the gate.
+  assert.doesNotThrow(() => assertGitHubOAuthSecretManager(configured, new InMemorySecretManager()));
+  // OAuth unconfigured (or only half configured) boots as before.
+  assert.doesNotThrow(() => assertGitHubOAuthSecretManager({}, undefined));
+  assert.doesNotThrow(() => assertGitHubOAuthSecretManager({ oauthClientId: "Iv-test-client" }, undefined));
+  assert.doesNotThrow(() => assertGitHubOAuthSecretManager({ oauthClientSecret: "test-client-secret" }, undefined));
+  // Client credentials alone cannot mint a connect URL (no state
+  // secret, app id, or app key), so the gate stays open.
+  assert.doesNotThrow(() => assertGitHubOAuthSecretManager({ oauthClientId: "Iv-test-client", oauthClientSecret: "test-client-secret" }, undefined));
+  // The full shape minus any one field cannot mint either.
+  assert.doesNotThrow(() => assertGitHubOAuthSecretManager({ ...configured, oauthStateSecret: undefined }, undefined));
+  assert.doesNotThrow(() => assertGitHubOAuthSecretManager({ ...configured, appId: undefined }, undefined));
+  assert.doesNotThrow(() => assertGitHubOAuthSecretManager({ ...configured, privateKeyPem: undefined }, undefined));
+});
