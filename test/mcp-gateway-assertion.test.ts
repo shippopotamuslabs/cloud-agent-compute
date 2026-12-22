@@ -50,6 +50,7 @@ import {
   craftAssertion,
 } from "./helpers/tenant-assertion.js";
 import { alwaysOpenLedgerGate } from "./helpers/usage-ledger.js";
+import { captureStderr } from "./helpers/capture-stderr.js";
 
 const DASH = "test-dashboard-password";
 const MCP = "test-mcp-credential";
@@ -451,11 +452,7 @@ test(
       // refused with a security event instead of silently running as
       // the token owner's tenant.
       const captured: string[] = [];
-      const originalWrite = process.stderr.write.bind(process.stderr);
-      process.stderr.write = ((chunk: unknown, ...rest: unknown[]) => {
-        captured.push(String(chunk));
-        return (originalWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
-      });
+      const restoreStderr = captureStderr(captured, { forward: true });
       let withAssertion: Response;
       try {
         withAssertion = await rpc(rig, list, {
@@ -463,7 +460,7 @@ test(
           assertion: craftAssertion({ sub: "tenant-b" }),
         });
       } finally {
-        process.stderr.write = originalWrite;
+        restoreStderr();
       }
       assert.equal(withAssertion.status, 401);
       assert.equal(

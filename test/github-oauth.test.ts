@@ -12,7 +12,8 @@ import { handleGitHubOAuthCallbackRoute } from "../src/dashboard-github.js";
 import { GITHUB_APP_KEY_SECRET, VaultValidationError } from "../src/vault.js";
 import { cleanupTestHarness, makeTestHarness } from "./helpers/dashboard-harness.js";
 import { TEST_OWNER_TENANT, makeToken, makeTokenWithClaims } from "./helpers/firebase-auth.js";
-import { fakeGitHubApi } from "./helpers/github-fake.js";
+import { FakeOAuthStore, fakeGitHubApi } from "./helpers/github-fake.js";
+import { captureStderr } from "./helpers/capture-stderr.js";
 import { InMemorySecretManager, makeKeypair } from "./helpers/tenant-vault.js";
 
 const STATE_SECRET = "test-state-secret", FAIL = "github connection could not be completed";
@@ -188,12 +189,6 @@ void test("dashboard operator principal: connect URL minted, callback completes,
 // ENC-1145: diagnostics only. Every callback failure branch names its
 // reason on the failure page and in one structured stderr line, with
 // the thrown message and every gate unchanged.
-function captureStderr(lines: string[]): () => void {
-  const origWrite = process.stderr.write.bind(process.stderr);
-  process.stderr.write = (chunk: string | Uint8Array) => { lines.push(String(chunk)); return true; };
-  return () => { process.stderr.write = origWrite; };
-}
-
 void test("callback diagnostics: each HTTP-reachable branch shows its reference and logs one line", { timeout: 120_000 }, async () => {
   const { h, sm } = await makeHarness();
   const d = h.daemon;
@@ -303,30 +298,6 @@ void test("callback diagnostics: route fallback names unexpected throws and logs
 // Direct-branch coverage for the failures the HTTP harness fakes
 // cannot reach (ENC-1145): each rejects with its distinct reason on a
 // VaultValidationError carrying the unchanged uniform message.
-class FakeOAuthStore {
-  states = new Map<string, { tenantId: string; consumed: boolean }>();
-  installations = new Map<string, { installationId: string; accountLogin: string | null; accountId: string; createdAt: string }>();
-  registerResult: boolean | null = null;
-  putGitHubOAuthState(nonce: string, tenantId: string): void { this.states.set(nonce, { tenantId, consumed: false }); }
-  consumeGitHubOAuthState(nonce: string): string | null {
-    const row = this.states.get(nonce);
-    if (!row || row.consumed) return null;
-    row.consumed = true;
-    return row.tenantId;
-  }
-  getGitHubInstallation(tenantId: string) { return this.installations.get(tenantId) ?? null; }
-  isGitHubInstallationTaken(installationId: string): boolean { return [...this.installations.values()].some((r) => r.installationId === installationId); }
-  registerGitHubInstallation(tenantId: string, record: { installationId: string; accountLogin: string | null; accountId: string; createdAt: string }): boolean {
-    if (this.registerResult !== null) return this.registerResult;
-    if (this.installations.has(tenantId) || this.isGitHubInstallationTaken(record.installationId)) return false;
-    this.installations.set(tenantId, record);
-    return true;
-  }
-  unregisterGitHubInstallation(tenantId: string): boolean { return this.installations.delete(tenantId); }
-  putGitHubOAuthConnection(): void { /* shape-only fake */ }
-  getGitHubOAuthConnection(): null { return null; }
-  setGitHubOAuthConnectionStatus(): void { /* shape-only fake */ }
-}
 
 void test("callback diagnostics: direct branches carry distinct reasons (ENC-1145)", async () => {
   const { privatePem } = makeKeypair();

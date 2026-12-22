@@ -49,6 +49,9 @@ export type GitHubOAuthCallbackReason =
   | "register_installation"
   | "store_tokens";
 
+/** A callback failure reason, including the route-level fallback for throws outside the coded branches. */
+export type GitHubOAuthCallbackFailureReason = GitHubOAuthCallbackReason | "unexpected";
+
 export class GitHubOAuthCallbackError extends VaultValidationError {
   readonly reason: GitHubOAuthCallbackReason;
   readonly tenantId: string | null;
@@ -78,10 +81,14 @@ export type ConfiguredGitHubOAuthOptions = GitHubOAuthOptions & { oauthClientId:
 export interface GitHubTokenBundle { accessToken: string; refreshToken: string; accessExpiresAt: string; refreshExpiresAt: string | null; }
 type Store = Pick<EventStore, "putGitHubOAuthState" | "consumeGitHubOAuthState" | "getGitHubInstallation" | "isGitHubInstallationTaken" | "registerGitHubInstallation" | "unregisterGitHubInstallation" | "putGitHubOAuthConnection" | "getGitHubOAuthConnection" | "setGitHubOAuthConnectionStatus">;
 
+/** Extract the diagnostics fields from an unknown callback failure; non-coded throws fall back to `unexpected`. */
+export function describeGitHubOAuthCallbackError(err: unknown): { reason: GitHubOAuthCallbackFailureReason; tenantId: string | null; installationId: string | null } {
+  if (err instanceof GitHubOAuthCallbackError) return { reason: err.reason, tenantId: err.tenantId, installationId: err.installationId };
+  return { reason: "unexpected", tenantId: null, installationId: null };
+}
+
 function assertConfigured(opts: GitHubOAuthOptions): asserts opts is ConfiguredGitHubOAuthOptions {
-  // Same message as before (ENC-1145): the coded subclass keeps every
-  // existing VaultValidationError handler and message assertion intact.
-  if (!opts.oauthClientId || !opts.oauthClientSecret || !opts.oauthStateSecret || !opts.appId || !opts.privateKeyPem) throw new GitHubOAuthCallbackError("not_configured", { message: "github oauth is not configured on the daemon" });
+  if (!opts.oauthClientId || !opts.oauthClientSecret || !opts.oauthStateSecret || !opts.appId || !opts.privateKeyPem) throw new VaultValidationError("github oauth is not configured on the daemon");
 }
 const signState = (secret: string, body: string) => createHmac("sha256", secret).update(body, "utf8").digest("base64url");
 
@@ -159,26 +166,38 @@ export async function handleGitHubOAuthCallback(
   // order, and outcome; fail() only swaps the uniform throw for the
   // same message carrying a branch reason the route can log and show.
   function fail(reason: GitHubOAuthCallbackReason, fields: { tenantId?: string | null; installationId?: string | null } = {}): never { throw new GitHubOAuthCallbackError(reason, fields); }
-  assertConfigured(opts);
+  try { assertConfigured(opts); } catch (err) {
+    if (err instanceof VaultValidationError) throw new GitHubOAuthCallbackError("not_configured", { message: err.message });
+    throw err;
+  }
   if (!secretManager) fail("secret_manager_missing"); const sm = secretManager;
   const tenantId = verifyAndConsumeState(store, opts, input.state);
   if (typeof input.code !== "string" || input.code === "") fail("code_missing", { tenantId });
   const existing = store.getGitHubInstallation(tenantId);
   const claimedForLog = normalizeGitHubInstallationIdOrNull(input.installationId);
-  const exchanged = await postTokenGrant(opts, { code: input.code }).catch((err: unknown) => {
-    fail(err instanceof TokenExchangeShapeError ? "exchange_shape" : "exchange_failed", { tenantId, installationId: claimedForLog });
-  });
+  let exchanged!: Awaited<ReturnType<typeof postTokenGrant>>, exchangeFailure: "exchange_shape" | "exchange_failed" | null = null;
+  try {
+    exchanged = await postTokenGrant(opts, { code: input.code });
+  } catch (err) {
+    exchangeFailure = err instanceof TokenExchangeShapeError ? "exchange_shape" : "exchange_failed";
+  }
+  if (exchangeFailure !== null) fail(exchangeFailure, { tenantId, installationId: claimedForLog });
   const { bundle, installationId: responseInstallationId } = exchanged, claimed = claimedForLog, fromResponse = normalizeGitHubInstallationIdOrNull(responseInstallationId);
   const installationId = claimed ?? fromResponse;
   if (claimed !== null && fromResponse !== null && claimed !== fromResponse) fail("installation_id_mismatch", { tenantId, installationId });
   if (installationId === null) fail("installation_id_missing", { tenantId });
   // The exchanged user token must itself be authorized for this installation.
+  let userCheck: "ok" | "failed" | "missing" = "ok";
   try {
     const res = await (opts.fetchFn ?? fetch)(`${(opts.apiUrl ?? "https://api.github.com").replace(/\/$/, "")}/user/installations`, { headers: { authorization: `Bearer ${bundle.accessToken}`, accept: "application/vnd.github+json" } });
-    if (res.status !== 200) fail("user_installations", { tenantId, installationId });
-    const list = ((await res.json()) as { installations?: { id?: unknown }[] }).installations ?? [];
-    if (!list.some((i) => normalizeGitHubInstallationIdOrNull(i.id) === installationId)) fail("user_installations_missing", { tenantId, installationId });
-  } catch (err) { if (err instanceof GitHubOAuthCallbackError) throw err; fail("user_installations", { tenantId, installationId }); }
+    if (res.status !== 200) userCheck = "failed";
+    else {
+      const list = ((await res.json()) as { installations?: { id?: unknown }[] }).installations ?? [];
+      if (!list.some((i) => normalizeGitHubInstallationIdOrNull(i.id) === installationId)) userCheck = "missing";
+    }
+  } catch { userCheck = "failed"; }
+  if (userCheck === "failed") fail("user_installations", { tenantId, installationId });
+  if (userCheck === "missing") fail("user_installations_missing", { tenantId, installationId });
   if (normalizeGitHubInstallationIdOrNull(opts.configInstallationId) === installationId && tenantId !== opts.operatorTenantId) fail("config_installation_gate", { tenantId, installationId });
   if (existing ? existing.installationId !== installationId : store.isGitHubInstallationTaken(installationId)) fail(existing ? "existing_installation_mismatch" : "installation_taken", { tenantId, installationId });
   let verified;
