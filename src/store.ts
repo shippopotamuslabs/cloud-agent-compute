@@ -24,10 +24,11 @@ import {
   type SessionKind,
   type SessionState,
   type ToolCallRecord,
+  type UsageWindowBasis,
   type WakeCondition,
   type WakeRecord,
 } from "./types.js";
-import { effectiveActiveMs, type MeteringRecord, type UsageProviderRow, type UsageSummary } from "./metering.js";
+import { summarizeMeteringRecords, type MeteringRecord, type UsageSummary } from "./metering.js";
 import { FoldCache, applySessionEvent, materializeSession, type SessionFoldAcc } from "./fold-cache.js";
 import { sanitizeStageTimings } from "./bootstrap-stages.js";
 import { normalizeSessionTitle } from "./session-title.js";
@@ -602,23 +603,41 @@ export class EventStore {
     return Number(result.changes) > 0;
   }
 
-  /** Every metering record for one tenant whose started_at falls in [fromIso, toIso). */
-  listMeteringRecords(tenantId: string, fromIso?: string, toIso?: string): MeteringRecord[] {
+  /**
+   * Every metering record for one tenant whose window timestamp falls in
+   * [fromIso, toIso). The window basis defaults to started_at (the
+   * ENC-810 basis); "stopped_at" selects by settlement date instead
+   * (ENC-1143 trailing-30-day basis).
+   */
+  listMeteringRecords(
+    tenantId: string,
+    fromIso?: string,
+    toIso?: string,
+    opts?: { windowBasis?: UsageWindowBasis },
+  ): MeteringRecord[] {
+    // The basis is interpolated into SQL identifiers, so whitelist it
+    // at runtime before any SQL runs (ENC-1143 review): undefined takes
+    // the started_at default; anything else must name a known column.
+    const requestedBasis: unknown = opts?.windowBasis;
+    if (requestedBasis !== undefined && requestedBasis !== "started_at" && requestedBasis !== "stopped_at") {
+      throw new Error("invalid metering window basis");
+    }
+    const basis: UsageWindowBasis = requestedBasis === "stopped_at" ? "stopped_at" : "started_at";
     const clauses = ["tenant_id = ?"];
     const params: string[] = [tenantId];
     if (fromIso !== undefined) {
-      clauses.push("started_at >= ?");
+      clauses.push(`${basis} >= ?`);
       params.push(fromIso);
     }
     if (toIso !== undefined) {
-      clauses.push("started_at < ?");
+      clauses.push(`${basis} < ?`);
       params.push(toIso);
     }
     const rows = this.db
       .prepare(
         `SELECT tenant_id, session_id, kind, environment, provider, started_at, stopped_at,
                 lifetime_ms, active_ms, rate_card_version, cost_micros, currency, source, attribution
-         FROM metering_records WHERE ${clauses.join(" AND ")} ORDER BY started_at, session_id, kind`,
+         FROM metering_records WHERE ${clauses.join(" AND ")} ORDER BY ${basis}, session_id, kind`,
       )
       .all(...params) as unknown as {
       tenant_id: string;
@@ -655,38 +674,25 @@ export class EventStore {
   }
 
   /**
-   * Usage aggregates for one tenant and period [fromIso, toIso) over
-   * started_at. Each row sums at the cost it cited when it settled:
-   * settled rows are never repriced under a newer card.
+   * Usage aggregates for one tenant and period [fromIso, toIso). The
+   * window basis defaults to started_at; "stopped_at" selects by
+   * settlement date. Records split disjointly (ENC-1143): metered rows
+   * (activeMs present) feed totals/byProvider/byRateCard, legacy rows
+   * (activeMs NULL, settled before active metering) feed legacy only.
+   * No record counts in both groups, and legacy wall-clock minutes or
+   * cost never enter the metered Active Minutes / Est. Cost totals.
+   * Each row sums at the cost it cited when it settled: settled rows
+   * are never repriced under a newer card.
    */
   queryUsage(
     tenantId: string,
     fromIso: string,
     toIso: string,
+    opts?: { windowBasis?: UsageWindowBasis },
   ): UsageSummary {
-    const records = this.listMeteringRecords(tenantId, fromIso, toIso);
-    const totals = { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, activeMs: 0, minutes: 0, activeMinutes: 0, costMicros: 0 };
-    const byProvider = new Map<string, UsageProviderRow>();
-    for (const rec of records) {
-      if (rec.kind === "session") totals.sessions += 1;
-      else if (rec.kind === "setup") totals.setupSessions += 1;
-      else totals.verifyRuns += 1;
-      totals.lifetimeMs += rec.lifetimeMs;
-      // Legacy rows settled before active metering (active_ms NULL) count
-      // their wall-clock lifetime, matching how they were priced.
-      const effActiveMs = effectiveActiveMs(rec);
-      totals.activeMs += effActiveMs;
-      totals.costMicros += rec.costMicros;
-      const agg = byProvider.get(rec.provider) ?? { provider: rec.provider, sessions: 0, lifetimeMs: 0, activeMs: 0, costMicros: 0 };
-      agg.sessions += 1;
-      agg.lifetimeMs += rec.lifetimeMs;
-      agg.activeMs += effActiveMs;
-      agg.costMicros += rec.costMicros;
-      byProvider.set(rec.provider, agg);
-    }
-    totals.minutes = totals.lifetimeMs / 60_000;
-    totals.activeMinutes = totals.activeMs / 60_000;
-    return { totals, byProvider: [...byProvider.values()].sort((a, b) => a.provider.localeCompare(b.provider)) };
+    const windowBasis = opts?.windowBasis ?? "started_at";
+    const records = this.listMeteringRecords(tenantId, fromIso, toIso, { windowBasis });
+    return summarizeMeteringRecords(records, windowBasis);
   }
 
   // ---- vault session credentials (GitHub App auth plan, 2026-12-06) ----

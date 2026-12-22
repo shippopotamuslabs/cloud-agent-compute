@@ -99,10 +99,20 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
     assert.ok(tenantA, "tenant-a rollup present");
     assert.equal(tenantA.events, 1);
     assert.ok(tenantA.payload_bytes > 0);
-    assert.equal(tenantA.usage.sessions, 1);
-    assert.equal(tenantA.usage.active_minutes, 60, "legacy row with null active_ms falls back to wall-clock lifetime");
-    assert.equal(tenantA.usage.minutes, 60, "legacy v1 minutes restored alongside active_minutes");
-    assert.equal(tenantA.usage.cost_micros, computeCostMicros(3_600_000, "local", CARD));
+    // ENC-1143: the seeded row is legacy (activeMs null), so the metered
+    // base fields stay zero and the row reports only in legacy_*.
+    assert.equal(tenantA.usage.sessions, 0, "legacy row is not a metered session");
+    assert.equal(tenantA.usage.active_minutes, 0, "legacy row contributes no active minutes");
+    assert.equal(tenantA.usage.minutes, 0, "minutes is the metered wall-clock total");
+    assert.equal(tenantA.usage.cost_micros, 0, "legacy row contributes no metered cost");
+    assert.equal(tenantA.usage.legacy_sessions, 1);
+    assert.equal(tenantA.usage.legacy_minutes, 60, "legacy minutes are wall-clock lifetime");
+    assert.equal(tenantA.usage.legacy_cost_micros, computeCostMicros(3_600_000, "local", CARD));
+    assert.deepEqual(tenantA.usage.by_rate_card, [], "no metered records means no per-card rows");
+    assert.equal(tenantA.usage.window_basis, "stopped_at", "trailing window selects by settlement date");
+    assert.equal(tenantA.current?.window_basis, "started_at", "current window keeps the started_at basis");
+    assert.equal(tenantsBody.periodBasis, "stopped_at");
+    assert.equal(tenantsBody.currentPeriodBasis, "started_at");
     assert.equal(tenantA.usage.currency, "USD");
     assert.equal(tenantA.rate_card_version, "test-v1");
     // ENC-1140: current calendar-month period rides alongside trailing 30d.
@@ -126,6 +136,9 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
     assert.equal(tenantsBody.totalCurrent?.events, tenantsBody.tenants.reduce((sum, t) => sum + t.events, 0), "totalCurrent sums events");
     assert.equal(tenantsBody.totalCurrent?.payload_bytes, tenantsBody.tenants.reduce((sum, t) => sum + t.payload_bytes, 0), "totalCurrent sums payload bytes");
     assert.equal(tenantsBody.totalCurrent?.sessions, tenantsBody.tenants.reduce((sum, t) => sum + (t.current?.sessions ?? 0), 0), "totalCurrent sums current sessions");
+    assert.equal(tenantsBody.totalCurrent?.legacy_sessions, tenantsBody.tenants.reduce((sum, t) => sum + (t.current?.legacy_sessions ?? 0), 0), "totalCurrent sums current legacy sessions");
+    assert.equal(tenantsBody.totalCurrent?.legacy_cost_micros, tenantsBody.tenants.reduce((sum, t) => sum + (t.current?.legacy_cost_micros ?? 0), 0), "totalCurrent sums current legacy cost");
+    assert.equal(tenantsBody.totalCurrent?.legacy_minutes, tenantsBody.tenants.reduce((sum, t) => sum + (t.current?.legacy_minutes ?? 0), 0), "totalCurrent sums current legacy minutes");
     assert.equal(tenantsBody.budget_bytes, null);
     assert.equal(tenantsBody.rate_card.version, "test-v1");
 
@@ -192,7 +205,7 @@ test("admin1005 operator shapes: tenants rollup, rate card, vault status, reconc
   }
 });
 
-void test("admin1140 rollup active minutes sum active_ms with legacy null fallback to lifetime", { timeout: 60_000 }, async () => {
+void test("admin1143 rollup splits metered active minutes from legacy wall-clock records", { timeout: 60_000 }, async () => {
   const h = await makeHarness(false);
   try {
     seedTenantSession(h, "tenant-a", randomUUID());
@@ -225,9 +238,75 @@ void test("admin1140 rollup active minutes sum active_ms with legacy null fallba
     const body = (await res.json()) as AdminTenantsPayload;
     const tenantA = body.tenants.find((t) => t.tenant_id === "tenant-a");
     assert.ok(tenantA, "tenant-a rollup present");
-    assert.equal(tenantA.usage.sessions, 2);
-    assert.equal(tenantA.usage.active_minutes, 90, "30 active minutes plus 60 legacy fallback minutes");
-    assert.equal(tenantA.usage.minutes, (Math.round(12.7 * 86_400_000) + 3_600_000) / 60_000, "minutes stays wall-clock lifetime alongside active minutes");
+    assert.equal(tenantA.usage.sessions, 1, "only the metered record counts as a metered session");
+    assert.equal(tenantA.usage.active_minutes, 30, "metered active minutes only; the legacy 60m row is separate");
+    assert.equal(tenantA.usage.minutes, Math.round(12.7 * 86_400_000) / 60_000, "minutes is the metered records' wall-clock lifetime");
+    assert.equal(tenantA.usage.cost_micros, computeCostMicros(30 * 60_000, "local", CARD), "metered cost only");
+    assert.equal(tenantA.usage.legacy_sessions, 1);
+    assert.equal(tenantA.usage.legacy_minutes, 60, "legacy wall-clock minutes report apart");
+    assert.equal(tenantA.usage.legacy_cost_micros, computeCostMicros(3_600_000, "local", CARD));
+    assert.deepEqual(tenantA.usage.by_rate_card, [
+      {
+        rate_card_version: CARD.version,
+        currency: "USD",
+        sessions: 1,
+        active_minutes: 30,
+        cost_micros: computeCostMicros(30 * 60_000, "local", CARD),
+      },
+    ]);
+  } finally {
+    await cleanupTestHarness(h);
+  }
+});
+
+void test("admin1143 trailing 30d window selects by stopped_at, current keeps started_at, identical-set flag reports divergence", { timeout: 60_000 }, async () => {
+  const h = await makeHarness(false);
+  try {
+    seedTenantSession(h, "tenant-a", randomUUID());
+    const now = Date.now();
+    const day = 86_400_000;
+    const insert = (sessionId: string, startedAt: string, stoppedAt: string, lifetimeMs: number, activeMs: number): void => {
+      assert.equal(h.daemon.store.insertMeteringRecord({
+        tenantId: "tenant-a",
+        sessionId,
+        kind: "session",
+        environment: "default",
+        provider: "local",
+        startedAt,
+        stoppedAt,
+        lifetimeMs,
+        activeMs,
+        rateCardVersion: CARD.version,
+        costMicros: computeCostMicros(activeMs, "local", CARD),
+        currency: "USD",
+        source: "stop",
+        attribution: null,
+      }), true);
+    };
+    // Started 40d ago (before the trailing window and before this month), settled 1d ago.
+    insert(randomUUID(), new Date(now - 40 * day).toISOString(), new Date(now - day).toISOString(), 39 * day, 60 * 60_000);
+    // Started 1h ago (inside both windows by start), settled 40d ago (outside trailing by stop).
+    insert(randomUUID(), new Date(now - 3_600_000).toISOString(), new Date(now - 40 * day).toISOString(), 3_600_000, 30 * 60_000);
+
+    const res = await fetch(h.base + "/api/admin/tenants", { headers: h.asOwner });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as AdminTenantsPayload;
+    const tenantA = body.tenants.find((t) => t.tenant_id === "tenant-a");
+    assert.ok(tenantA, "tenant-a rollup present");
+    assert.equal(tenantA.usage.window_basis, "stopped_at");
+    assert.equal(tenantA.usage.sessions, 1, "trailing counts only the record settled inside the window");
+    assert.equal(tenantA.usage.active_minutes, 60, "started-before-window record counts trailing by its settlement date");
+    assert.equal(tenantA.current?.window_basis, "started_at");
+    assert.equal(tenantA.current?.sessions, 1, "current counts only the record started this month");
+    assert.equal(tenantA.current?.active_minutes, 30);
+    assert.equal(tenantA.usage_windows_identical, false, "the two windows selected different record sets");
+    // A tenant with no records: both windows empty, hence identical, with sane zeros.
+    const owner = body.tenants.find((t) => t.tenant_id === OWNER_TENANT);
+    assert.ok(owner, "owner tenant rollup present");
+    assert.equal(owner.usage.sessions, 0);
+    assert.equal(owner.usage.legacy_sessions, 0);
+    assert.deepEqual(owner.usage.by_rate_card, []);
+    assert.equal(owner.usage_windows_identical, true, "empty trailing and current sets are identical");
   } finally {
     await cleanupTestHarness(h);
   }
