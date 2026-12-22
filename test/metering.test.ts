@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
 import { formatRedactedConfig, loadConfig } from "../src/config.js";
-import { ACTIVE_GAP_CAP_MS, buildMeteringRecord, computeActiveMs, computeCostMicros, effectiveActiveMs, settlementActiveMs, type MeteringEvent, type RateCard } from "../src/metering.js";
+import { ACTIVE_GAP_CAP_MS, buildMeteringRecord, computeActiveMs, computeCostMicros, effectiveActiveMs, settlementActiveMs, type MeteringEvent, type RateCard, type UsageWindowBasis } from "../src/metering.js";
 import { EventStore, sha256Hex } from "../src/store.js";
 import { ownerBreakglassPrincipal, tenantPrincipal, type Principal } from "../src/principal.js";
 import type { SessionEvent } from "../src/types.js";
@@ -321,6 +321,54 @@ void test("metering1143 queryUsage byRateCard sums to metered totals per card, $
     assert.equal(usage.byRateCard.reduce((s, r) => s + r.costMicros, 0), usage.totals.costMicros);
     assert.equal(usage.legacy.sessions, 1, "legacy record on test-v1 reports only in legacy");
     assert.equal(usage.legacy.costMicros, 424242);
+  } finally {
+    store.close();
+  }
+});
+
+void test("metering1143 queryUsage byRateCard splits one version across currencies with exact sums", () => {
+  const store = new EventStore(":memory:");
+  try {
+    const base = { tenantId: "cards-currency-tenant", environment: "default", provider: "local", source: "stop" as const, attribution: null };
+    const span = { startedAt: "2026-01-01T00:00:00.000Z", stoppedAt: "2026-01-02T00:00:00.000Z", lifetimeMs: 86_400_000 };
+    const rows: Array<Parameters<EventStore["insertMeteringRecord"]>[0]> = [
+      { ...base, ...span, sessionId: "usd-session", kind: "session", activeMs: 120_000, rateCardVersion: "test-v1", currency: "USD", costMicros: 1000 },
+      { ...base, ...span, sessionId: "usd-verify", kind: "verify", activeMs: 60_000, rateCardVersion: "test-v1", currency: "USD", costMicros: 2000 },
+      { ...base, ...span, sessionId: "eur-setup", kind: "setup", activeMs: 180_000, rateCardVersion: "test-v1", currency: "EUR", costMicros: 7000 },
+    ];
+    for (const row of rows) assert.equal(store.insertMeteringRecord(row), true);
+
+    const usage = store.queryUsage("cards-currency-tenant", "2020-01-01T00:00:00.000Z", "2030-01-01T00:00:00.000Z");
+    assert.deepEqual(usage.byRateCard, [
+      { rateCardVersion: "test-v1", currency: "EUR", sessions: 0, setupSessions: 1, verifyRuns: 0, activeMs: 180_000, activeMinutes: 3, costMicros: 7000 },
+      { rateCardVersion: "test-v1", currency: "USD", sessions: 1, setupSessions: 0, verifyRuns: 1, activeMs: 180_000, activeMinutes: 3, costMicros: 3000 },
+    ], "same version under two currencies yields two rows, sorted by version then currency");
+    assert.equal(usage.byRateCard.reduce((s, r) => s + r.sessions, 0), usage.totals.sessions);
+    assert.equal(usage.byRateCard.reduce((s, r) => s + r.setupSessions, 0), usage.totals.setupSessions);
+    assert.equal(usage.byRateCard.reduce((s, r) => s + r.verifyRuns, 0), usage.totals.verifyRuns);
+    assert.equal(usage.byRateCard.reduce((s, r) => s + r.activeMs, 0), usage.totals.activeMs);
+    assert.equal(usage.byRateCard.reduce((s, r) => s + r.activeMinutes, 0), usage.totals.activeMinutes);
+    assert.equal(usage.byRateCard.reduce((s, r) => s + r.costMicros, 0), usage.totals.costMicros);
+  } finally {
+    store.close();
+  }
+});
+
+void test("metering1143 listMeteringRecords rejects a non-whitelisted window basis before any SQL", () => {
+  const store = new EventStore(":memory:");
+  try {
+    const base = { tenantId: "basis-guard-tenant", environment: "default", provider: "local", currency: "USD", source: "stop" as const, attribution: null };
+    assert.equal(store.insertMeteringRecord({ ...base, sessionId: "guarded", kind: "session", startedAt: "2026-01-01T00:00:00.000Z", stoppedAt: "2026-01-01T01:00:00.000Z", lifetimeMs: 3_600_000, activeMs: 60_000, rateCardVersion: "test-v1", costMicros: 1000 }), true);
+    for (const bad of ["started_at; DROP TABLE metering_records; --", "session_id", "started_at DESC", ""]) {
+      assert.throws(
+        () => store.listMeteringRecords("basis-guard-tenant", WIDE.from, WIDE.to, { windowBasis: bad as unknown as UsageWindowBasis }),
+        /invalid metering window basis/,
+        `basis ${JSON.stringify(bad)} throws`,
+      );
+    }
+    assert.equal(store.listMeteringRecords("basis-guard-tenant", WIDE.from, WIDE.to).length, 1, "metering table untouched after rejected bases");
+    assert.equal(store.queryUsage("basis-guard-tenant", WIDE.from, WIDE.to).totals.sessions, 1, "default basis still reads the record");
+    assert.equal(store.listMeteringRecords("basis-guard-tenant", WIDE.from, WIDE.to, { windowBasis: "stopped_at" }).length, 1, "stopped_at basis accepted");
   } finally {
     store.close();
   }

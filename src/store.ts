@@ -24,10 +24,11 @@ import {
   type SessionKind,
   type SessionState,
   type ToolCallRecord,
+  type UsageWindowBasis,
   type WakeCondition,
   type WakeRecord,
 } from "./types.js";
-import { effectiveActiveMs, type MeteringRecord, type UsageProviderRow, type UsageRateCardRow, type UsageSummary, type UsageWindowBasis } from "./metering.js";
+import { summarizeMeteringRecords, type MeteringRecord, type UsageSummary } from "./metering.js";
 import { FoldCache, applySessionEvent, materializeSession, type SessionFoldAcc } from "./fold-cache.js";
 import { sanitizeStageTimings } from "./bootstrap-stages.js";
 import { normalizeSessionTitle } from "./session-title.js";
@@ -614,7 +615,14 @@ export class EventStore {
     toIso?: string,
     opts?: { windowBasis?: UsageWindowBasis },
   ): MeteringRecord[] {
-    const basis = opts?.windowBasis ?? "started_at";
+    // The basis is interpolated into SQL identifiers, so whitelist it
+    // at runtime before any SQL runs (ENC-1143 review): undefined takes
+    // the started_at default; anything else must name a known column.
+    const requestedBasis: unknown = opts?.windowBasis;
+    if (requestedBasis !== undefined && requestedBasis !== "started_at" && requestedBasis !== "stopped_at") {
+      throw new Error("invalid metering window basis");
+    }
+    const basis: UsageWindowBasis = requestedBasis === "stopped_at" ? "stopped_at" : "started_at";
     const clauses = ["tenant_id = ?"];
     const params: string[] = [tenantId];
     if (fromIso !== undefined) {
@@ -684,64 +692,7 @@ export class EventStore {
   ): UsageSummary {
     const windowBasis = opts?.windowBasis ?? "started_at";
     const records = this.listMeteringRecords(tenantId, fromIso, toIso, { windowBasis });
-    const totals = { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, activeMs: 0, minutes: 0, activeMinutes: 0, costMicros: 0 };
-    const legacy = { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, minutes: 0, costMicros: 0 };
-    const byProvider = new Map<string, UsageProviderRow>();
-    const byRateCard = new Map<string, UsageRateCardRow>();
-    for (const rec of records) {
-      if (rec.activeMs === null) {
-        if (rec.kind === "session") legacy.sessions += 1;
-        else if (rec.kind === "setup") legacy.setupSessions += 1;
-        else legacy.verifyRuns += 1;
-        legacy.lifetimeMs += rec.lifetimeMs;
-        legacy.costMicros += rec.costMicros;
-        continue;
-      }
-      if (rec.kind === "session") totals.sessions += 1;
-      else if (rec.kind === "setup") totals.setupSessions += 1;
-      else totals.verifyRuns += 1;
-      totals.lifetimeMs += rec.lifetimeMs;
-      // Metered rows bill at their stored active ms (clamped to the
-      // lifetime window); the legacy lifetime fallback no longer applies
-      // to any aggregate here (ENC-1143).
-      const effActiveMs = effectiveActiveMs(rec);
-      totals.activeMs += effActiveMs;
-      totals.costMicros += rec.costMicros;
-      const agg = byProvider.get(rec.provider) ?? { provider: rec.provider, sessions: 0, lifetimeMs: 0, activeMs: 0, costMicros: 0 };
-      agg.sessions += 1;
-      agg.lifetimeMs += rec.lifetimeMs;
-      agg.activeMs += effActiveMs;
-      agg.costMicros += rec.costMicros;
-      byProvider.set(rec.provider, agg);
-      const card = byRateCard.get(rec.rateCardVersion) ?? {
-        rateCardVersion: rec.rateCardVersion,
-        currency: rec.currency,
-        sessions: 0,
-        setupSessions: 0,
-        verifyRuns: 0,
-        activeMs: 0,
-        activeMinutes: 0,
-        costMicros: 0,
-      };
-      if (rec.kind === "session") card.sessions += 1;
-      else if (rec.kind === "setup") card.setupSessions += 1;
-      else card.verifyRuns += 1;
-      card.activeMs += effActiveMs;
-      card.costMicros += rec.costMicros;
-      byRateCard.set(rec.rateCardVersion, card);
-    }
-    totals.minutes = totals.lifetimeMs / 60_000;
-    totals.activeMinutes = totals.activeMs / 60_000;
-    legacy.minutes = legacy.lifetimeMs / 60_000;
-    const rateCardRows = [...byRateCard.values()].sort((a, b) => a.rateCardVersion.localeCompare(b.rateCardVersion));
-    for (const row of rateCardRows) row.activeMinutes = row.activeMs / 60_000;
-    return {
-      totals,
-      legacy,
-      byProvider: [...byProvider.values()].sort((a, b) => a.provider.localeCompare(b.provider)),
-      byRateCard: rateCardRows,
-      windowBasis,
-    };
+    return summarizeMeteringRecords(records, windowBasis);
   }
 
   // ---- vault session credentials (GitHub App auth plan, 2026-12-06) ----

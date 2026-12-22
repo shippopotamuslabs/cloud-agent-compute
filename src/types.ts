@@ -417,6 +417,13 @@ export interface EnvironmentState {
   updated_at: string | null;
 }
 
+/**
+ * Window basis for a usage period: which stored timestamp selects the
+ * records in [from, to). `started_at` is the ENC-810 / current-period
+ * basis; `stopped_at` (settlement date) is the ENC-1143 trailing basis.
+ */
+export type UsageWindowBasis = "started_at" | "stopped_at";
+
 /** One rate card's metered portion on the admin tenants wire (ENC-1143). */
 export interface AdminRateCardUsageRow {
   rate_card_version: string;
@@ -452,7 +459,7 @@ export interface AdminUsageSummary {
   /** Metered records by cited rate-card version; sums to the base fields. */
   by_rate_card: AdminRateCardUsageRow[];
   /** Which timestamp selected this period: started_at (current) or stopped_at (trailing). */
-  window_basis: "started_at" | "stopped_at";
+  window_basis: UsageWindowBasis;
 }
 
 /**

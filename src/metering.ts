@@ -7,7 +7,7 @@
 // default card prices everything at zero: real minutes at cost 0
 // means "unconfigured", never "free compute".
 
-import type { SessionEvent } from "./types.js";
+import type { SessionEvent, UsageWindowBasis } from "./types.js";
 
 /** A versioned price list. `perMinuteMicros` maps provider name to integer micros per minute. */
 export interface RateCard {
@@ -49,22 +49,29 @@ export const ACTIVE_GAP_CAP_MS = 75_000;
 /** Minimal persisted-event shape active-time derivation reads, derived from the canonical event type. */
 export type MeteringEvent = Pick<SessionEvent, "seq" | "type" | "ts" | "payload">;
 
-/**
- * Window basis for a usage period: which stored timestamp selects the
- * records in [from, to). `started_at` is the ENC-810 / current-period
- * basis; `stopped_at` (settlement date) is the ENC-1143 trailing basis.
- */
-export type UsageWindowBasis = "started_at" | "stopped_at";
+/** Canonical in types.ts beside AdminUsageSummary; re-exported here for existing metering consumers. */
+export type { UsageWindowBasis } from "./types.js";
+
+/** Session-kind counts shared by every usage aggregate (ENC-1143). */
+export interface KindCounts {
+  sessions: number;
+  setupSessions: number;
+  verifyRuns: number;
+}
+
+/** Increment the count for one record kind in a usage aggregate. */
+export function bumpKindCounts(counts: KindCounts, kind: MeteringKind): void {
+  if (kind === "session") counts.sessions += 1;
+  else if (kind === "setup") counts.setupSessions += 1;
+  else counts.verifyRuns += 1;
+}
 
 /**
  * Metered usage aggregates (ENC-1143): records that carry `activeMs`
  * (settled after active metering landed). These totals alone feed
  * Active Minutes and Est. Cost; legacy records never enter them.
  */
-export interface UsageTotals {
-  sessions: number;
-  setupSessions: number;
-  verifyRuns: number;
+export interface UsageTotals extends KindCounts {
   lifetimeMs: number;
   activeMs: number;
   /** Wall-clock lifetime minutes of the metered records. */
@@ -79,10 +86,7 @@ export interface UsageTotals {
  * apart from the metered totals, at their wall-clock lifetime and the
  * cost cited when they settled; nothing is recomputed for them.
  */
-export interface LegacyUsageTotals {
-  sessions: number;
-  setupSessions: number;
-  verifyRuns: number;
+export interface LegacyUsageTotals extends KindCounts {
   lifetimeMs: number;
   /** Wall-clock minutes (lifetimeMs / 60000). */
   minutes: number;
@@ -99,16 +103,13 @@ export interface UsageProviderRow {
 
 /**
  * One rate card's metered portion (ENC-1143), grouped by the version
- * cited on each record. Per-card values sum exactly to the metered
+ * and currency cited on each record. Per-card values sum exactly to the metered
  * totals, including $0 cards (minutes at cost 0). Cost is the settled
  * sum as stored; it is never repriced from minutes and a card rate.
  */
-export interface UsageRateCardRow {
+export interface UsageRateCardRow extends KindCounts {
   rateCardVersion: string;
   currency: string;
-  sessions: number;
-  setupSessions: number;
-  verifyRuns: number;
   activeMs: number;
   activeMinutes: number;
   costMicros: number;
@@ -121,11 +122,19 @@ export interface UsageSummary {
   legacy: LegacyUsageTotals;
   /** Metered rows by provider (feeds the same Active/Cost display as totals). */
   byProvider: UsageProviderRow[];
-  /** Metered rows by cited rate-card version; sums to `totals`. */
+  /** Metered rows by cited rate-card version and currency; sums to `totals`. */
   byRateCard: UsageRateCardRow[];
   /** The timestamp column that selected this period's records. */
   windowBasis: UsageWindowBasis;
 }
+
+/** One tenant's usage payload (ENC-1143): tenant, period, and the current card, plus the aggregates. */
+export type TenantUsage = {
+  tenantId: string;
+  period: { from: string; to: string };
+  rateCardVersion: string;
+  currency: string;
+} & UsageSummary;
 
 /** Wall-clock lifetime between two ISO timestamps, floored at 0. */
 export function lifetimeMsBetween(startedAt: string, stoppedAt: string): number {
@@ -258,6 +267,74 @@ export interface MeteringRecord {
   currency: string;
   source: MeteringSource;
   attribution: PublishAttribution | null;
+}
+
+/**
+ * Aggregate already-fetched metering records into a usage summary
+ * (ENC-1143): metered rows (activeMs present) feed totals, byProvider,
+ * and byRateCard; legacy rows (activeMs null) feed legacy only. Each
+ * row sums at the cost it cited when it settled. Callers fetch a
+ * window once and reuse the same array for any record-set comparison.
+ */
+export function summarizeMeteringRecords(
+  records: readonly MeteringRecord[],
+  windowBasis: UsageWindowBasis = "started_at",
+): UsageSummary {
+  const totals: UsageTotals = { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, activeMs: 0, minutes: 0, activeMinutes: 0, costMicros: 0 };
+  const legacy: LegacyUsageTotals = { sessions: 0, setupSessions: 0, verifyRuns: 0, lifetimeMs: 0, minutes: 0, costMicros: 0 };
+  const byProvider = new Map<string, UsageProviderRow>();
+  const byRateCard = new Map<string, UsageRateCardRow>();
+  for (const rec of records) {
+    if (rec.activeMs === null) {
+      bumpKindCounts(legacy, rec.kind);
+      legacy.lifetimeMs += rec.lifetimeMs;
+      legacy.costMicros += rec.costMicros;
+      continue;
+    }
+    bumpKindCounts(totals, rec.kind);
+    totals.lifetimeMs += rec.lifetimeMs;
+    // Metered rows bill at their stored active ms (clamped to the
+    // lifetime window); the legacy lifetime fallback no longer applies
+    // to any aggregate here (ENC-1143).
+    const effActiveMs = effectiveActiveMs(rec);
+    totals.activeMs += effActiveMs;
+    totals.costMicros += rec.costMicros;
+    const agg = byProvider.get(rec.provider) ?? { provider: rec.provider, sessions: 0, lifetimeMs: 0, activeMs: 0, costMicros: 0 };
+    agg.sessions += 1;
+    agg.lifetimeMs += rec.lifetimeMs;
+    agg.activeMs += effActiveMs;
+    agg.costMicros += rec.costMicros;
+    byProvider.set(rec.provider, agg);
+    const cardKey = `${rec.rateCardVersion}\0${rec.currency}`;
+    const card = byRateCard.get(cardKey) ?? {
+      rateCardVersion: rec.rateCardVersion,
+      currency: rec.currency,
+      sessions: 0,
+      setupSessions: 0,
+      verifyRuns: 0,
+      activeMs: 0,
+      activeMinutes: 0,
+      costMicros: 0,
+    };
+    bumpKindCounts(card, rec.kind);
+    card.activeMs += effActiveMs;
+    card.costMicros += rec.costMicros;
+    byRateCard.set(cardKey, card);
+  }
+  totals.minutes = totals.lifetimeMs / 60_000;
+  totals.activeMinutes = totals.activeMs / 60_000;
+  legacy.minutes = legacy.lifetimeMs / 60_000;
+  const rateCardRows = [...byRateCard.values()].sort(
+    (a, b) => a.rateCardVersion.localeCompare(b.rateCardVersion) || a.currency.localeCompare(b.currency),
+  );
+  for (const row of rateCardRows) row.activeMinutes = row.activeMs / 60_000;
+  return {
+    totals,
+    legacy,
+    byProvider: [...byProvider.values()].sort((a, b) => a.provider.localeCompare(b.provider)),
+    byRateCard: rateCardRows,
+    windowBasis,
+  };
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {

@@ -1,5 +1,5 @@
 import type { MANAGEMENT_API_VERSION } from "../daemon.js";
-import type { LegacyUsageTotals, UsageProviderRow, UsageRateCardRow, UsageTotals, UsageWindowBasis } from "../metering.js";
+import type { TenantUsage } from "../metering.js";
 import type { MintedMcpToken } from "../mcp-tokens.js";
 import type { McpTokenSummary } from "../store.js";
 import type {
@@ -9,9 +9,10 @@ import type {
   EnvironmentState,
   SessionDiffInfo,
   SessionState,
+  UsageWindowBasis,
 } from "../types.js";
 
-export type { AdminRateCardUsageRow, AdminTenantTotals, AdminUsageSummary };
+export type { AdminRateCardUsageRow, AdminTenantTotals, AdminUsageSummary, UsageWindowBasis };
 
 export interface SessionSummary {
   session_id: string;
@@ -134,22 +135,9 @@ export interface SystemPayload {
   };
 }
 
-export type { LegacyUsageTotals, UsageProviderRow, UsageRateCardRow, UsageTotals, UsageWindowBasis } from "../metering.js";
+export type { LegacyUsageTotals, UsageProviderRow, UsageRateCardRow, UsageTotals } from "../metering.js";
 
-export interface UsagePayload {
-  tenantId: string;
-  period: { from: string; to: string };
-  rateCardVersion: string;
-  currency: string;
-  /** Metered totals only (records carrying activeMs, ENC-1143). */
-  totals: UsageTotals;
-  /** Legacy pre-metering totals only (records with no activeMs). */
-  legacy: LegacyUsageTotals;
-  byProvider: UsageProviderRow[];
-  /** Metered records by cited rate-card version; sums to totals. */
-  byRateCard: UsageRateCardRow[];
-  windowBasis: UsageWindowBasis;
-}
+export type UsagePayload = TenantUsage;
 
 export interface AccountInfo {
   tenantId: string;
@@ -231,8 +219,8 @@ export interface AdminTenantsPayload {
   period?: { from: string; to: string };
   currentPeriod?: { from: string; to: string };
   /** Optional: window basis ids (ENC-1143); trailing is stopped_at, current is started_at. */
-  periodBasis?: "stopped_at";
-  currentPeriodBasis?: "started_at";
+  periodBasis?: UsageWindowBasis;
+  currentPeriodBasis?: UsageWindowBasis;
   totalCurrent?: AdminTenantTotals;
   budget_bytes: number | null;
   rate_card: AdminRateCard;

@@ -34,6 +34,7 @@ import {
   type SessionKind,
   type SessionState,
   type SessionStatus,
+  type UsageWindowBasis,
   type WakeRecord,
 } from "./types.js";
 import {
@@ -122,12 +123,13 @@ import { EntitlementGate, type EntitlementStatus } from "./entitlement.js";
 import {
   buildMeteringRecord,
   settlementActiveMs,
+  summarizeMeteringRecords,
   DEFAULT_RATE_CARD,
   defaultUsagePeriod,
   type MeteringSource,
   type PublishAttribution,
   type RateCard,
-  type UsageSummary,
+  type TenantUsage,
 } from "./metering.js";
 import { SpendLedger, UsageLedgerError, UsageLedgerGate } from "./usage-ledger.js";
 import {
@@ -1035,8 +1037,8 @@ export class Daemon {
     }[];
     period: { from: string; to: string };
     currentPeriod: { from: string; to: string };
-    periodBasis: "stopped_at";
-    currentPeriodBasis: "started_at";
+    periodBasis: UsageWindowBasis;
+    currentPeriodBasis: UsageWindowBasis;
     totalCurrent: AdminTenantTotals;
     budget_bytes: number | null;
     rate_card: {
@@ -1051,13 +1053,7 @@ export class Daemon {
     const from = new Date(to.getTime() - 30 * 24 * 60 * 60 * 1000);
     const period = { from: from.toISOString(), to: to.toISOString() };
     const currentPeriod = defaultUsagePeriod();
-    const toUsageSummary = (usage: {
-      totals: UsageSummary["totals"];
-      legacy: UsageSummary["legacy"];
-      byRateCard: UsageSummary["byRateCard"];
-      windowBasis: UsageSummary["windowBasis"];
-      currency: string;
-    }): AdminUsageSummary => ({
+    const toUsageSummary = (usage: TenantUsage): AdminUsageSummary => ({
       sessions: usage.totals.sessions,
       minutes: usage.totals.minutes,
       active_minutes: usage.totals.activeMinutes,
@@ -1075,28 +1071,33 @@ export class Daemon {
       })),
       window_basis: usage.windowBasis,
     });
-    const recordKeys = (
-      tenantId: string,
-      window: { from: string; to: string },
-      windowBasis: UsageSummary["windowBasis"],
-    ): Set<string> =>
-      new Set(
-        this.store
-          .listMeteringRecords(tenantId, window.from, window.to, { windowBasis })
-          .map((r) => `${r.sessionId}\0${r.kind}`),
-      );
     const tenants = tenantIds.map((tenantId) => {
       const storage = storageByTenant.get(tenantId);
-      const trailingKeys = recordKeys(tenantId, period, "stopped_at");
-      const currentKeys = recordKeys(tenantId, currentPeriod, "started_at");
+      // Fetch each window once: the summary and the record-key set for
+      // the identical-windows check both derive from the same array.
+      const trailingRecords = this.store.listMeteringRecords(tenantId, period.from, period.to, { windowBasis: "stopped_at" });
+      const currentRecords = this.store.listMeteringRecords(tenantId, currentPeriod.from, currentPeriod.to, { windowBasis: "started_at" });
+      const trailingKeys = new Set(trailingRecords.map((r) => `${r.sessionId}\0${r.kind}`));
+      const currentKeys = new Set(currentRecords.map((r) => `${r.sessionId}\0${r.kind}`));
       const usageWindowsIdentical =
         trailingKeys.size === currentKeys.size && [...trailingKeys].every((k) => currentKeys.has(k));
+      const toTenantUsage = (
+        windowPeriod: { from: string; to: string },
+        records: typeof trailingRecords,
+        windowBasis: UsageWindowBasis,
+      ): TenantUsage => ({
+        tenantId,
+        period: windowPeriod,
+        rateCardVersion: this.rateCard.version,
+        currency: this.rateCard.currency,
+        ...summarizeMeteringRecords(records, windowBasis),
+      });
       return {
         tenant_id: tenantId,
         events: storage?.events ?? 0,
         payload_bytes: storage?.payloadBytes ?? 0,
-        usage: toUsageSummary(this.getUsageForTenant(tenantId, { ...period, windowBasis: "stopped_at" })),
-        current: toUsageSummary(this.getUsageForTenant(tenantId, currentPeriod)),
+        usage: toUsageSummary(toTenantUsage(period, trailingRecords, "stopped_at")),
+        current: toUsageSummary(toTenantUsage(currentPeriod, currentRecords, "started_at")),
         usage_windows_identical: usageWindowsIdentical,
         rate_card_version: this.rateCard.version,
       };
@@ -1431,25 +1432,15 @@ export class Daemon {
    * [from, to), defaulting to the current UTC month. Throws on an
    * invalid period (the dashboard maps that to 400).
    */
-  getUsage(principal: Principal, opts?: { from?: string; to?: string }): {
-    tenantId: string;
-    period: { from: string; to: string };
-    rateCardVersion: string;
-    currency: string;
-  } & UsageSummary {
+  getUsage(principal: Principal, opts?: { from?: string; to?: string }): TenantUsage {
     return this.getUsageForTenant(principal.tenantId, opts);
   }
 
-  /** Usage computation for one tenant (ENC-1005 admin rollups reuse this). */
+  /** Usage computation for one tenant. */
   private getUsageForTenant(
     tenantId: string,
-    opts?: { from?: string; to?: string; windowBasis?: UsageSummary["windowBasis"] },
-  ): {
-    tenantId: string;
-    period: { from: string; to: string };
-    rateCardVersion: string;
-    currency: string;
-  } & UsageSummary {
+    opts?: { from?: string; to?: string; windowBasis?: UsageWindowBasis },
+  ): TenantUsage {
     const defaults = defaultUsagePeriod();
     const from = opts?.from ?? defaults.from;
     const to = opts?.to ?? defaults.to;

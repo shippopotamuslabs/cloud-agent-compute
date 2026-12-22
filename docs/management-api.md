@@ -150,7 +150,7 @@ appears in both groups, and nothing is recomputed for legacy rows.
 `windowBasis` names the timestamp that selected the period:
 `started_at` here; the admin trailing-30-day window uses
 `stopped_at` (settlement date) instead. `byRateCard` groups metered
-records by the rate-card version cited on each record; per-card
+records by the rate-card version and currency cited on each record; per-card
 sessions, minutes, and cost sum exactly to the metered totals,
 including zero-priced cards (minutes at cost 0).
 
@@ -211,7 +211,7 @@ time derived from the persisted event log; `activeMinutes` is
 `activeMs`: they are excluded from `totals`, `byProvider`, and
 `byRateCard`, and report only in `legacy` (session counts, wall-clock
 `minutes`, settled `costMicros`). `byRateCard[]` groups metered records
-by the rate-card version cited on each record and sums exactly to
+by the rate-card version and currency cited on each record and sums exactly to
 `totals`. Errors: 401;
 400 for a malformed period (`from`/`to` unparseable or `from >= to`).
 Tenant parameters are not accepted: a `tenantId` query parameter is
