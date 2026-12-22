@@ -158,6 +158,61 @@ async function postTokenGrant(opts: ConfiguredGitHubOAuthOptions, grant: Record<
   return { bundle: { accessToken: body.access_token, refreshToken: body.refresh_token, accessExpiresAt: new Date(now + (body.expires_in) * 1000).toISOString(), refreshExpiresAt: expiry(body.refresh_token_expires_in) }, installationId: body.installation_id };
 }
 
+const USER_INSTALLATIONS_PAGE_SIZE = 100;
+
+/**
+ * Every installation id the exchanged user token can see, across all
+ * pages of /user/installations (ENC-1149): pages of 100 are followed
+ * until the collected entries account for the reported total_count.
+ * Returns null when any page fails or the collected set cannot be
+ * reconciled with total_count, so the caller fails closed instead of
+ * verifying or resolving against a partial list.
+ */
+async function fetchUserInstallationIds(opts: ConfiguredGitHubOAuthOptions, accessToken: string): Promise<string[] | null> {
+  const base = (opts.apiUrl ?? "https://api.github.com").replace(/\/$/, "");
+  const ids = new Set<string>();
+  let collected = 0, total: number | null = null;
+  for (let page = 1; ; page += 1) {
+    let res: Response;
+    try {
+      res = await (opts.fetchFn ?? fetch)(`${base}/user/installations?per_page=${USER_INSTALLATIONS_PAGE_SIZE}&page=${page}`, { headers: { authorization: `Bearer ${accessToken}`, accept: "application/vnd.github+json" } });
+    } catch { return null; }
+    if (res.status !== 200) return null;
+    let body: { total_count?: unknown; installations?: unknown };
+    try { body = (await res.json()) as { total_count?: unknown; installations?: unknown }; } catch { return null; }
+    const pageTotal = typeof body.total_count === "number" && Number.isSafeInteger(body.total_count) && body.total_count >= 0 ? body.total_count : null;
+    if (pageTotal === null || !Array.isArray(body.installations)) return null;
+    if (total === null) total = pageTotal; else if (pageTotal !== total) return null;
+    collected += body.installations.length;
+    if (collected > total) return null;
+    for (const entry of body.installations) {
+      const id = normalizeGitHubInstallationIdOrNull((entry as { id?: unknown } | null)?.id);
+      if (id !== null) ids.add(id);
+    }
+    if (collected === total) return [...ids];
+    if (body.installations.length < USER_INSTALLATIONS_PAGE_SIZE) return null;
+  }
+}
+
+type InstallationIdResolution =
+  | { outcome: "resolved"; installationId: string }
+  | { outcome: "missing" | "ambiguous" | "not_in_list" };
+
+/**
+ * Pure installation-id resolution (ENC-1149): a supplied id (callback
+ * parameter first, token response second) stands when the user's
+ * list contains it; with no supplied id, exactly one listed
+ * installation resolves the connection, several are ambiguous, and
+ * none leaves the id missing.
+ */
+function resolveInstallationId(claimed: string | null, fromResponse: string | null, userIds: string[]): InstallationIdResolution {
+  const supplied = claimed ?? fromResponse;
+  if (supplied !== null) return userIds.includes(supplied) ? { outcome: "resolved", installationId: supplied } : { outcome: "not_in_list" };
+  if (userIds.length === 0) return { outcome: "missing" };
+  if (userIds.length > 1) return { outcome: "ambiguous" };
+  return { outcome: "resolved", installationId: userIds[0] };
+}
+
 /** Callback: state verified and consumed before any exchange; every failure throws the one uniform message. */
 export async function handleGitHubOAuthCallback(
   store: Store, secretManager: SecretManagerLike | undefined, opts: GitHubOAuthOptions,
@@ -185,25 +240,16 @@ export async function handleGitHubOAuthCallback(
   if (exchangeFailure !== null) fail(exchangeFailure, { tenantId, installationId: claimedForLog });
   const { bundle, installationId: responseInstallationId } = exchanged, claimed = claimedForLog, fromResponse = normalizeGitHubInstallationIdOrNull(responseInstallationId);
   if (claimed !== null && fromResponse !== null && claimed !== fromResponse) fail("installation_id_mismatch", { tenantId, installationId: claimed });
-  // The user's installation list for this app verifies a supplied id
-  // and resolves the id when neither source supplied one (ENC-1149):
-  // exactly one listed installation is the connection's installation;
-  // several leave the choice ambiguous, none leaves it missing.
-  let userIds: string[] | null = null;
-  try {
-    const res = await (opts.fetchFn ?? fetch)(`${(opts.apiUrl ?? "https://api.github.com").replace(/\/$/, "")}/user/installations`, { headers: { authorization: `Bearer ${bundle.accessToken}`, accept: "application/vnd.github+json" } });
-    if (res.status === 200) {
-      const list = ((await res.json()) as { installations?: { id?: unknown }[] }).installations ?? [];
-      userIds = [...new Set(list.map((i) => normalizeGitHubInstallationIdOrNull(i.id)).filter((id): id is string => id !== null))];
-    }
-  } catch { userIds = null; }
+  // The user's full installation list verifies a supplied id and
+  // resolves the id when neither source supplied one (ENC-1149).
+  const userIds = await fetchUserInstallationIds(opts, bundle.accessToken);
   if (userIds === null) fail("user_installations", { tenantId, installationId: claimed ?? fromResponse });
-  let installationId = claimed ?? fromResponse;
-  if (installationId === null) {
-    if (userIds.length === 0) fail("installation_id_missing", { tenantId });
-    if (userIds.length > 1) fail("installation_id_ambiguous", { tenantId });
-    installationId = userIds[0];
-  } else if (!userIds.includes(installationId)) fail("user_installations_missing", { tenantId, installationId });
+  const resolution = resolveInstallationId(claimed, fromResponse, userIds);
+  if (resolution.outcome === "missing") fail("installation_id_missing", { tenantId });
+  if (resolution.outcome === "ambiguous") fail("installation_id_ambiguous", { tenantId });
+  if (resolution.outcome === "not_in_list") fail("user_installations_missing", { tenantId, installationId: claimed ?? fromResponse });
+  if (resolution.outcome !== "resolved") fail("user_installations", { tenantId, installationId: claimed ?? fromResponse });
+  const installationId = resolution.installationId;
   if (normalizeGitHubInstallationIdOrNull(opts.configInstallationId) === installationId && tenantId !== opts.operatorTenantId) fail("config_installation_gate", { tenantId, installationId });
   if (existing ? existing.installationId !== installationId : store.isGitHubInstallationTaken(installationId)) fail(existing ? "existing_installation_mismatch" : "installation_taken", { tenantId, installationId });
   let verified;

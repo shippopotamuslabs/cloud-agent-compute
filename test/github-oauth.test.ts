@@ -25,7 +25,7 @@ async function makeHarness() {
   const api = fakeGitHubApi([]);
   const fetchFn = (async (url: unknown, init?: RequestInit) => {
     const u = String(url);
-    if (u.includes("/user/installations")) return new Response(JSON.stringify({ installations: [{ id: 555 }, { id: 666 }, { id: 987 }] }), { status: 200 });
+    if (u.includes("/user/installations")) return new Response(JSON.stringify({ total_count: 3, installations: [{ id: 555 }, { id: 666 }, { id: 987 }] }), { status: 200 });
     if (!u.includes("/login/oauth/access_token")) return api(u, init);
     const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
     exchanges += 1;
@@ -297,21 +297,38 @@ void test("callback diagnostics: route fallback names unexpected throws and logs
   } finally { restoreStderr(); }
 });
 
-// Direct-branch coverage for the failures the HTTP harness fakes
-// cannot reach (ENC-1145): each rejects with its distinct reason on a
-// VaultValidationError carrying the unchanged uniform message.
-
-void test("callback diagnostics: direct branches carry distinct reasons (ENC-1145)", async () => {
+// Shared direct-callback harness for the ENC-1145 and ENC-1149
+// suites: one fake GitHub API (token exchange, paged user
+// installations, installation lookup) plus the opts, state, and
+// reason plumbing both suites drive handleGitHubOAuthCallback with.
+function makeDirectCallbackHarness() {
   const { privatePem } = makeKeypair();
-  const knobs = { tokenStatus: 200, tokenBody: null as Record<string, unknown> | null, userStatus: 200, verifyStatus: 200, verifyId: null as number | null, userThrows: false };
+  const knobs = {
+    tokenStatus: 200,
+    tokenBody: null as Record<string, unknown> | null,
+    responseId: 555 as number | null,
+    userStatus: 200,
+    userThrows: false,
+    userIds: [555] as (number | null)[],
+    userPages: null as (number | null)[][] | null,
+    userTotalCount: null as number | null,
+    userPagesRequested: [] as number[],
+    verifyStatus: 200,
+    verifyId: null as number | null,
+  };
   const fetchFn = ((url: unknown) => {
     const u = String(url);
     if (u.includes("/login/oauth/access_token")) {
-      return Promise.resolve(new Response(JSON.stringify(knobs.tokenBody ?? { access_token: "[REDACTED]", refresh_token: "[REDACTED]", expires_in: 3600, installation_id: 555 }), { status: knobs.tokenStatus }));
+      const body = knobs.tokenBody ?? { access_token: "gho_access_1", refresh_token: "gho_refresh_1", expires_in: 3600, ...(knobs.responseId !== null ? { installation_id: knobs.responseId } : {}) };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: knobs.tokenStatus }));
     }
     if (u.includes("/user/installations")) {
       if (knobs.userThrows) return Promise.reject(new Error("network down"));
-      return Promise.resolve(new Response(JSON.stringify({ installations: [{ id: 555 }] }), { status: knobs.userStatus }));
+      const page = Number(new URL(u).searchParams.get("page") ?? "1");
+      knobs.userPagesRequested.push(page);
+      const entries = knobs.userPages ? (knobs.userPages[page - 1] ?? []) : (page === 1 ? knobs.userIds : []);
+      const total = knobs.userTotalCount ?? (knobs.userPages ? knobs.userPages.reduce((n, pg) => n + pg.length, 0) : knobs.userIds.length);
+      return Promise.resolve(new Response(JSON.stringify({ total_count: total, installations: entries.map((id) => ({ id })) }), { status: knobs.userStatus }));
     }
     const match = u.match(/\/app\/installations\/([^/]+)$/);
     if (match) {
@@ -326,15 +343,33 @@ void test("callback diagnostics: direct branches carry distinct reasons (ENC-114
   });
   const freshState = (store: FakeOAuthStore, opts: GitHubOAuthOptions) =>
     new URL(createGitHubConnectUrl(store, opts, tenantPrincipal("tenant-a"))).searchParams.get("state")!;
-  const expectReason = async (run: () => Promise<unknown>, reason: string, message: string = FAIL) => {
-    const err = await run().then(() => null, (e: unknown) => e);
+  const run = (store: FakeOAuthStore, input: { code?: unknown; installationId?: unknown }) => {
+    const opts = baseOpts();
+    return handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts), ...input });
+  };
+  const expectReason = async (runFn: () => Promise<unknown>, reason: string, message: string = FAIL) => {
+    const err = await runFn().then(() => null, (e: unknown) => e);
     assert.ok(err instanceof GitHubOAuthCallbackError, `${reason}: coded error, got ${String(err)}`);
     assert.ok(err instanceof VaultValidationError, `${reason}: stays a VaultValidationError`);
     assert.equal(err.reason, reason);
     assert.equal(err.message, message, `${reason}: message unchanged`);
     return err;
   };
+  const resetKnobs = () => {
+    knobs.tokenStatus = 200; knobs.tokenBody = null; knobs.responseId = 555;
+    knobs.userStatus = 200; knobs.userThrows = false; knobs.userIds = [555];
+    knobs.userPages = null; knobs.userTotalCount = null; knobs.userPagesRequested = [];
+    knobs.verifyStatus = 200; knobs.verifyId = null;
+  };
+  return { knobs, baseOpts, freshState, run, expectReason, resetKnobs };
+}
 
+// Direct-branch coverage for the failures the HTTP harness fakes
+// cannot reach (ENC-1145): each rejects with its distinct reason on a
+// VaultValidationError carrying the unchanged uniform message.
+
+void test("callback diagnostics: direct branches carry distinct reasons (ENC-1145)", async () => {
+  const { knobs, baseOpts, freshState, expectReason } = makeDirectCallbackHarness();
   // not_configured: missing client secret, original message preserved.
   {
     const store = new FakeOAuthStore();
@@ -410,40 +445,10 @@ void test("callback diagnostics: direct branches carry distinct reasons (ENC-114
 // resolves it: exactly one listed installation connects, several fail
 // ambiguous, none fails missing. Supplied ids keep the ENC-1145 gates.
 void test("callback installation resolution: supplied ids verified, unsupplied id resolved from the user list (ENC-1149)", async () => {
-  const { privatePem } = makeKeypair();
-  const knobs = { responseId: 555 as number | null, userIds: [555] as number[] };
-  const fetchFn = ((url: unknown) => {
-    const u = String(url);
-    if (u.includes("/login/oauth/access_token")) {
-      return Promise.resolve(new Response(JSON.stringify({ access_token: "[REDACTED]", refresh_token: "[REDACTED]", expires_in: 3600, ...(knobs.responseId ? { installation_id: knobs.responseId } : {}) }), { status: 200 }));
-    }
-    if (u.includes("/user/installations")) {
-      return Promise.resolve(new Response(JSON.stringify({ installations: knobs.userIds.map((id) => ({ id })) }), { status: 200 }));
-    }
-    const match = u.match(/\/app\/installations\/([^/]+)$/);
-    if (match) {
-      return Promise.resolve(new Response(JSON.stringify({ id: Number(match[1]), account: { login: "tenant-a-org", id: 777 }, suspended_at: null }), { status: 200 }));
-    }
-    return Promise.resolve(new Response("{}", { status: 404 }));
-  }) as unknown as typeof fetch;
-  const baseOpts = (): GitHubOAuthOptions => ({
-    oauthClientId: "Iv-test-client", oauthClientSecret: "test-client-secret", oauthStateSecret: STATE_SECRET,
-    oauthCallbackOrigin: "https://cac.enclave-app.com", appId: "6089607", privateKeyPem: privatePem,
-    operatorTenantId: "owner-tenant", configInstallationId: "987", apiUrl: "https://github.fake", fetchFn,
-  });
-  const run = (store: FakeOAuthStore, input: { code?: unknown; installationId?: unknown }) => {
-    const opts = baseOpts();
-    const state = new URL(createGitHubConnectUrl(store, opts, tenantPrincipal("tenant-a"))).searchParams.get("state")!;
-    return handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state, ...input });
-  };
-  const expectReason = async (store: FakeOAuthStore, input: { code?: unknown; installationId?: unknown }, reason: string) => {
-    const err = await run(store, input).then(() => null, (e: unknown) => e);
-    assert.ok(err instanceof GitHubOAuthCallbackError, `${reason}: coded error, got ${String(err)}`);
-    assert.equal(err.reason, reason);
-    assert.equal(err.message, FAIL, `${reason}: message unchanged`);
-  };
-  const reset = (responseId: number | null, userIds: number[]) => { knobs.responseId = responseId; knobs.userIds = userIds; };
-
+  const { knobs, run, expectReason: expectCallbackReason, resetKnobs } = makeDirectCallbackHarness();
+  const expectReason = (store: FakeOAuthStore, input: { code?: unknown; installationId?: unknown }, reason: string) =>
+    expectCallbackReason(() => run(store, input), reason);
+  const reset = (responseId: number | null, userIds: number[]) => { resetKnobs(); knobs.responseId = responseId; knobs.userIds = userIds; };
   // both-match: callback param and token response agree on 555.
   reset(555, [555]);
   {
@@ -484,5 +489,33 @@ void test("callback installation resolution: supplied ids verified, unsupplied i
   // neither+none: an empty list leaves the id missing.
   reset(null, []);
   await expectReason(new FakeOAuthStore(), {}, "installation_id_missing");
+  // supplied-on-page-2: the claimed id sits past page 1 of the user's
+  // list; the full paged list still verifies it end to end.
+  reset(null, [555]);
+  knobs.userPages = [Array.from({ length: 100 }, (_, i) => 1000 + i), [555]];
+  {
+    const store = new FakeOAuthStore();
+    const out = await run(store, { installationId: "555" });
+    assert.deepEqual(out, { tenantId: "tenant-a", login: "tenant-a-org" });
+    assert.equal(store.installations.get("tenant-a")?.installationId, "555");
+    assert.deepEqual(knobs.userPagesRequested, [1, 2]);
+  }
+  // neither+page-2: page 1 carries only entries whose ids do not
+  // normalize; the single usable installation sits on page 2 and
+  // resolves the connection.
+  reset(null, [555]);
+  knobs.userPages = [Array.from({ length: 100 }, () => null), [555]];
+  {
+    const store = new FakeOAuthStore();
+    const out = await run(store, {});
+    assert.deepEqual(out, { tenantId: "tenant-a", login: "tenant-a-org" });
+    assert.equal(store.installations.get("tenant-a")?.installationId, "555");
+    assert.deepEqual(knobs.userPagesRequested, [1, 2]);
+  }
+  // unreconciled list: total_count promises more entries than the
+  // pages deliver, so the callback fails closed as user_installations.
+  reset(555, [555]);
+  knobs.userTotalCount = 3;
+  await expectReason(new FakeOAuthStore(), { installationId: "555" }, "user_installations");
 });
 
