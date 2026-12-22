@@ -1290,6 +1290,7 @@ export const DASHBOARD_CSS = `
     text-decoration: none;
   }
   .env-page .env-card .env-stepper { margin-top: 12px; }
+  .env-page .env-card { padding: 16px 18px; }
   .env-create-form {
     display: grid;
     gap: 14px;
