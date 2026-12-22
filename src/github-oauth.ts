@@ -39,6 +39,7 @@ export type GitHubOAuthCallbackReason =
   | "exchange_shape"
   | "installation_id_mismatch"
   | "installation_id_missing"
+  | "installation_id_ambiguous"
   | "user_installations"
   | "user_installations_missing"
   | "config_installation_gate"
@@ -183,21 +184,26 @@ export async function handleGitHubOAuthCallback(
   }
   if (exchangeFailure !== null) fail(exchangeFailure, { tenantId, installationId: claimedForLog });
   const { bundle, installationId: responseInstallationId } = exchanged, claimed = claimedForLog, fromResponse = normalizeGitHubInstallationIdOrNull(responseInstallationId);
-  const installationId = claimed ?? fromResponse;
-  if (claimed !== null && fromResponse !== null && claimed !== fromResponse) fail("installation_id_mismatch", { tenantId, installationId });
-  if (installationId === null) fail("installation_id_missing", { tenantId });
-  // The exchanged user token must itself be authorized for this installation.
-  let userCheck: "ok" | "failed" | "missing" = "ok";
+  if (claimed !== null && fromResponse !== null && claimed !== fromResponse) fail("installation_id_mismatch", { tenantId, installationId: claimed });
+  // The user's installation list for this app verifies a supplied id
+  // and resolves the id when neither source supplied one (ENC-1149):
+  // exactly one listed installation is the connection's installation;
+  // several leave the choice ambiguous, none leaves it missing.
+  let userIds: string[] | null = null;
   try {
     const res = await (opts.fetchFn ?? fetch)(`${(opts.apiUrl ?? "https://api.github.com").replace(/\/$/, "")}/user/installations`, { headers: { authorization: `Bearer ${bundle.accessToken}`, accept: "application/vnd.github+json" } });
-    if (res.status !== 200) userCheck = "failed";
-    else {
+    if (res.status === 200) {
       const list = ((await res.json()) as { installations?: { id?: unknown }[] }).installations ?? [];
-      if (!list.some((i) => normalizeGitHubInstallationIdOrNull(i.id) === installationId)) userCheck = "missing";
+      userIds = [...new Set(list.map((i) => normalizeGitHubInstallationIdOrNull(i.id)).filter((id): id is string => id !== null))];
     }
-  } catch { userCheck = "failed"; }
-  if (userCheck === "failed") fail("user_installations", { tenantId, installationId });
-  if (userCheck === "missing") fail("user_installations_missing", { tenantId, installationId });
+  } catch { userIds = null; }
+  if (userIds === null) fail("user_installations", { tenantId, installationId: claimed ?? fromResponse });
+  let installationId = claimed ?? fromResponse;
+  if (installationId === null) {
+    if (userIds.length === 0) fail("installation_id_missing", { tenantId });
+    if (userIds.length > 1) fail("installation_id_ambiguous", { tenantId });
+    installationId = userIds[0];
+  } else if (!userIds.includes(installationId)) fail("user_installations_missing", { tenantId, installationId });
   if (normalizeGitHubInstallationIdOrNull(opts.configInstallationId) === installationId && tenantId !== opts.operatorTenantId) fail("config_installation_gate", { tenantId, installationId });
   if (existing ? existing.installationId !== installationId : store.isGitHubInstallationTaken(installationId)) fail(existing ? "existing_installation_mismatch" : "installation_taken", { tenantId, installationId });
   let verified;

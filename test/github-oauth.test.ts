@@ -243,8 +243,10 @@ void test("callback diagnostics: each HTTP-reachable branch shows its reference 
     line = await expectFailure(`code=code-555&installation_id=666&state=${encodeURIComponent(await connectState(h, h.asA))}`, "installation_id_mismatch");
     assert.ok(line.includes('tenant="tenant-a"') && line.includes('installation="666"'), line);
 
-    // installation_id_missing: token response carries no installation_id (code-0).
-    await expectFailure(`code=code-0&state=${encodeURIComponent(await connectState(h, h.asA))}`, "installation_id_missing");
+    // installation_id_ambiguous (ENC-1149): token response carries no
+    // installation_id (code-0) and the harness user lists three
+    // installations, so the list cannot resolve the id on its own.
+    await expectFailure(`code=code-0&state=${encodeURIComponent(await connectState(h, h.asA))}`, "installation_id_ambiguous");
 
     // user_installations_missing: 444 is not in the user's installation list.
     line = await expectFailure(`code=code-444&state=${encodeURIComponent(await connectState(h, h.asA))}`, "user_installations_missing");
@@ -401,5 +403,86 @@ void test("callback diagnostics: direct branches carry distinct reasons (ENC-114
     assert.deepEqual(out, { tenantId: "tenant-a", login: "tenant-a-org" });
     assert.equal(store.installations.get("tenant-a")?.installationId, "555");
   }
+});
+
+// ENC-1149: when neither the callback parameters nor the token
+// exchange supplies an installation id, the user's installation list
+// resolves it: exactly one listed installation connects, several fail
+// ambiguous, none fails missing. Supplied ids keep the ENC-1145 gates.
+void test("callback installation resolution: supplied ids verified, unsupplied id resolved from the user list (ENC-1149)", async () => {
+  const { privatePem } = makeKeypair();
+  const knobs = { responseId: 555 as number | null, userIds: [555] as number[] };
+  const fetchFn = ((url: unknown) => {
+    const u = String(url);
+    if (u.includes("/login/oauth/access_token")) {
+      return Promise.resolve(new Response(JSON.stringify({ access_token: "[REDACTED]", refresh_token: "[REDACTED]", expires_in: 3600, ...(knobs.responseId ? { installation_id: knobs.responseId } : {}) }), { status: 200 }));
+    }
+    if (u.includes("/user/installations")) {
+      return Promise.resolve(new Response(JSON.stringify({ installations: knobs.userIds.map((id) => ({ id })) }), { status: 200 }));
+    }
+    const match = u.match(/\/app\/installations\/([^/]+)$/);
+    if (match) {
+      return Promise.resolve(new Response(JSON.stringify({ id: Number(match[1]), account: { login: "tenant-a-org", id: 777 }, suspended_at: null }), { status: 200 }));
+    }
+    return Promise.resolve(new Response("{}", { status: 404 }));
+  }) as unknown as typeof fetch;
+  const baseOpts = (): GitHubOAuthOptions => ({
+    oauthClientId: "Iv-test-client", oauthClientSecret: "test-client-secret", oauthStateSecret: STATE_SECRET,
+    oauthCallbackOrigin: "https://cac.enclave-app.com", appId: "6089607", privateKeyPem: privatePem,
+    operatorTenantId: "owner-tenant", configInstallationId: "987", apiUrl: "https://github.fake", fetchFn,
+  });
+  const run = (store: FakeOAuthStore, input: { code?: unknown; installationId?: unknown }) => {
+    const opts = baseOpts();
+    const state = new URL(createGitHubConnectUrl(store, opts, tenantPrincipal("tenant-a"))).searchParams.get("state")!;
+    return handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state, ...input });
+  };
+  const expectReason = async (store: FakeOAuthStore, input: { code?: unknown; installationId?: unknown }, reason: string) => {
+    const err = await run(store, input).then(() => null, (e: unknown) => e);
+    assert.ok(err instanceof GitHubOAuthCallbackError, `${reason}: coded error, got ${String(err)}`);
+    assert.equal(err.reason, reason);
+    assert.equal(err.message, FAIL, `${reason}: message unchanged`);
+  };
+  const reset = (responseId: number | null, userIds: number[]) => { knobs.responseId = responseId; knobs.userIds = userIds; };
+
+  // both-match: callback param and token response agree on 555.
+  reset(555, [555]);
+  {
+    const store = new FakeOAuthStore();
+    const out = await run(store, { installationId: "555" });
+    assert.deepEqual(out, { tenantId: "tenant-a", login: "tenant-a-org" });
+    assert.equal(store.installations.get("tenant-a")?.installationId, "555");
+  }
+  // both-mismatch: param says 666, token response says 555.
+  reset(555, [555, 666]);
+  await expectReason(new FakeOAuthStore(), { installationId: "666" }, "installation_id_mismatch");
+  // single-verified: only the callback param supplies 555, and the
+  // user list confirms it.
+  reset(null, [555]);
+  {
+    const store = new FakeOAuthStore();
+    const out = await run(store, { installationId: "555" });
+    assert.deepEqual(out, { tenantId: "tenant-a", login: "tenant-a-org" });
+    assert.equal(store.installations.get("tenant-a")?.installationId, "555");
+  }
+  // single-not-in-list: only the param supplies 444, absent from the
+  // user list.
+  reset(null, [555]);
+  await expectReason(new FakeOAuthStore(), { installationId: "444" }, "user_installations_missing");
+  // neither+one: no id from either source; the user's single listed
+  // installation resolves the connection end to end.
+  reset(null, [555]);
+  {
+    const store = new FakeOAuthStore();
+    const out = await run(store, {});
+    assert.deepEqual(out, { tenantId: "tenant-a", login: "tenant-a-org" });
+    assert.equal(store.installations.get("tenant-a")?.installationId, "555");
+    assert.equal(store.connections.get("tenant-a")?.status, "connected");
+  }
+  // neither+multiple: two listed installations cannot resolve the id.
+  reset(null, [555, 666]);
+  await expectReason(new FakeOAuthStore(), {}, "installation_id_ambiguous");
+  // neither+none: an empty list leaves the id missing.
+  reset(null, []);
+  await expectReason(new FakeOAuthStore(), {}, "installation_id_missing");
 });
 
