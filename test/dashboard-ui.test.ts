@@ -1347,6 +1347,35 @@ test("environments list partitions curated defaults, hides script bodies, shows 
     assert.ok(view.getByRole("button", { name: "Show script" }), "detail keeps Show script toggle");
     assert.ok(detailText.includes("Copy script"), "detail keeps Copy script");
     assert.ok(detailText.includes("CURATED_BODY_MARKER"), "detail shows the script body");
+
+    // ENC-1137: header Provider is a labelled field, the summary
+    // Published version uses the shared display label, and every
+    // truncated SHA carries an adjacent Copy for the full value.
+    const headField = view.container.querySelector(".env-detail-head .env-detail-field");
+    assert.ok(headField, "detail header renders a labelled Provider field");
+    assert.equal((headField?.textContent || "").trim(), "Providersprites", "header Provider field reads Provider + value");
+    const pubCard = Array.from(view.container.querySelectorAll(".kv-card")).find((c) =>
+      (c.textContent || "").startsWith("Published version"),
+    );
+    assert.ok((pubCard?.textContent || "").includes("V2 published"), "summary Published version uses the display label");
+    const copyShaButtons = Array.from(view.container.querySelectorAll("button")).filter(
+      (b) => (b.textContent || "").trim() === "Copy SHA",
+    );
+    assert.ok(copyShaButtons.length >= 2, "script block and revision row each carry Copy SHA for the full SHA");
+    assert.ok(
+      view.container.querySelector('button[aria-label="Copy full SHA-256 for revision 1"]'),
+      "revision row Copy SHA targets the full revision SHA",
+    );
+    // ScriptBlock names its Copy SHA from its label, so two ScriptBlocks
+    // on one page (published and current) never share an accessible name.
+    const scriptBlockCopy = Array.from(
+      view.container.querySelectorAll(".env-script-block button"),
+    ).filter((b) => (b.getAttribute("aria-label") || "").startsWith("Copy full SHA-256 for "));
+    assert.ok(scriptBlockCopy.length >= 1, "script block Copy SHA carries its label in the accessible name");
+    assert.ok(
+      scriptBlockCopy.every((b) => (b.getAttribute("aria-label") || "").length > "Copy full SHA-256 for ".length),
+      "script block Copy SHA accessible name names its script",
+    );
   } finally {
     await dom.cleanup();
   }

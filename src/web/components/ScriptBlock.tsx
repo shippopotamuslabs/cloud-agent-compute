@@ -1,4 +1,5 @@
 import { CopyButton } from "./CopyButton.js";
+import { ShaWithCopy } from "./ShaWithCopy.js";
 
 export interface ScriptBlockProps {
   labelText: string;
@@ -15,7 +16,17 @@ export function ScriptBlock({ labelText, fullSha, scriptText }: ScriptBlockProps
           <div className="env-script-label" title={fullSha || undefined}>
             {labelText || "Script"}
           </div>
-          {scriptText != null && <CopyButton text={scriptText} label="Copy script" />}
+          <div className="row-actions">
+            {fullSha && (
+              <ShaWithCopy
+                sha={fullSha}
+                copyLabel="Copy SHA"
+                ariaLabel={`Copy full SHA-256 for ${labelText || "script"}`}
+                showValue={false}
+              />
+            )}
+            {scriptText != null && <CopyButton text={scriptText} label="Copy script" />}
+          </div>
         </div>
       )}
       <pre className="script">{scriptText != null ? scriptText : "No setup script recorded yet."}</pre>
