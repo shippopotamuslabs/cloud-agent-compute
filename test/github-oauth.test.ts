@@ -521,12 +521,16 @@ void test("callback installation resolution: supplied ids verified, unsupplied i
 
 
 // ENC-1147: startup refuses the shape that failed silently in
-// production: GitHub OAuth configured, no secret manager constructed.
+// production: GitHub OAuth fully configured (the daemon can mint
+// connect URLs), no secret manager constructed.
 void test("startup gate: oauth configured without a secret manager fails fast (ENC-1147)", () => {
-  const configured = { oauthClientId: "Iv-test-client", oauthClientSecret: "test-client-secret" };
+  const configured = {
+    oauthClientId: "Iv-test-client", oauthClientSecret: "test-client-secret", oauthStateSecret: STATE_SECRET,
+    appId: "6089607", privateKeyPem: "test-app-private-key",
+  };
   assert.throws(
     () => assertGitHubOAuthSecretManager(configured, undefined),
-    /github oauth is configured \(oauth client id and secret present\) but no secret manager is configured/,
+    /github oauth is fully configured \(client id and secret, state secret, app id, and app private key present\) but no secret manager is configured/,
   );
   // A constructed secret manager satisfies the gate.
   assert.doesNotThrow(() => assertGitHubOAuthSecretManager(configured, new InMemorySecretManager()));
@@ -534,4 +538,11 @@ void test("startup gate: oauth configured without a secret manager fails fast (E
   assert.doesNotThrow(() => assertGitHubOAuthSecretManager({}, undefined));
   assert.doesNotThrow(() => assertGitHubOAuthSecretManager({ oauthClientId: "Iv-test-client" }, undefined));
   assert.doesNotThrow(() => assertGitHubOAuthSecretManager({ oauthClientSecret: "test-client-secret" }, undefined));
+  // Client credentials alone cannot mint a connect URL (no state
+  // secret, app id, or app key), so the gate stays open.
+  assert.doesNotThrow(() => assertGitHubOAuthSecretManager({ oauthClientId: "Iv-test-client", oauthClientSecret: "test-client-secret" }, undefined));
+  // The full shape minus any one field cannot mint either.
+  assert.doesNotThrow(() => assertGitHubOAuthSecretManager({ ...configured, oauthStateSecret: undefined }, undefined));
+  assert.doesNotThrow(() => assertGitHubOAuthSecretManager({ ...configured, appId: undefined }, undefined));
+  assert.doesNotThrow(() => assertGitHubOAuthSecretManager({ ...configured, privateKeyPem: undefined }, undefined));
 });
