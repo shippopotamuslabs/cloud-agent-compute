@@ -74,80 +74,82 @@ function TenantUsageTable({
   costLabel: string;
 }) {
   return (
-    <table className="system-table">
-      <thead>
-        <tr>
-          <th>Tenant</th>
-          {showStorage ? <th className="system-num">Events</th> : null}
-          {showStorage ? <th className="system-num">Payload bytes</th> : null}
-          <th className="system-num">{sessionsLabel}</th>
-          <th className="system-num">{minutesLabel}</th>
-          <th className="system-num">{costLabel}</th>
-        </tr>
-      </thead>
-      <tbody>
-        {tenants.map((row) => {
-          const usage = getUsage(row);
-          return (
-            <Fragment key={row.tenant_id}>
-              <tr>
-                <td className="mono">
-                  <IdWithCopy id={row.tenant_id} />
-                </td>
-                {showStorage ? <td className="system-num mono">{row.events}</td> : null}
-                {showStorage ? (
-                  <td className="system-num mono">{formatBytes(row.payload_bytes)}</td>
-                ) : null}
-                <td className="system-num mono">{usage.sessions}</td>
-                <td className="system-num mono">{formatMinutes(usage.active_minutes)}</td>
-                <td className="system-num mono">
-                  {formatCostMicros(usage.cost_micros, usage.currency)}
-                  <RateCardLines usage={usage} />
-                </td>
-              </tr>
-              {(usage.legacy_sessions ?? 0) > 0 ? (
-                <tr className="legacy-row">
-                  <td colSpan={showStorage ? 3 : 1}>{LEGACY_LABEL}</td>
-                  <td className="system-num mono">{usage.legacy_sessions}</td>
-                  <td className="system-num mono">{formatMinutes(usage.legacy_minutes ?? 0)}</td>
+    <div className="tenants-table-scroll">
+      <table className="system-table">
+        <thead>
+          <tr>
+            <th>Tenant</th>
+            {showStorage ? <th className="system-num">Events</th> : null}
+            {showStorage ? <th className="system-num">Payload bytes</th> : null}
+            <th className="system-num">{sessionsLabel}</th>
+            <th className="system-num">{minutesLabel}</th>
+            <th className="system-num">{costLabel}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {tenants.map((row) => {
+            const usage = getUsage(row);
+            return (
+              <Fragment key={row.tenant_id}>
+                <tr>
+                  <td className="mono">
+                    <IdWithCopy id={row.tenant_id} />
+                  </td>
+                  {showStorage ? <td className="system-num mono">{row.events}</td> : null}
+                  {showStorage ? (
+                    <td className="system-num mono">{formatBytes(row.payload_bytes)}</td>
+                  ) : null}
+                  <td className="system-num mono">{usage.sessions}</td>
+                  <td className="system-num mono">{formatMinutes(usage.active_minutes)}</td>
                   <td className="system-num mono">
-                    {formatCostMicros(usage.legacy_cost_micros, usage.currency)}
+                    {formatCostMicros(usage.cost_micros, usage.currency)}
+                    <RateCardLines usage={usage} />
                   </td>
                 </tr>
+                {(usage.legacy_sessions ?? 0) > 0 ? (
+                  <tr className="legacy-row">
+                    <td colSpan={showStorage ? 3 : 1}>{LEGACY_LABEL}</td>
+                    <td className="system-num mono">{usage.legacy_sessions}</td>
+                    <td className="system-num mono">{formatMinutes(usage.legacy_minutes ?? 0)}</td>
+                    <td className="system-num mono">
+                      {formatCostMicros(usage.legacy_cost_micros, usage.currency)}
+                    </td>
+                  </tr>
+                ) : null}
+              </Fragment>
+            );
+          })}
+          {totals ? (
+            <tr>
+              <td>Total</td>
+              {showStorage ? <td className="system-num mono">{totals.events}</td> : null}
+              {showStorage ? (
+                <td className="system-num mono">{formatBytes(totals.payload_bytes)}</td>
               ) : null}
-            </Fragment>
-          );
-        })}
-        {totals ? (
-          <tr>
-            <td>Total</td>
-            {showStorage ? <td className="system-num mono">{totals.events}</td> : null}
-            {showStorage ? (
-              <td className="system-num mono">{formatBytes(totals.payload_bytes)}</td>
-            ) : null}
-            <td className="system-num mono">{totals.sessions}</td>
-            <td className="system-num mono">
-              {totals.active_minutes !== null ? formatMinutes(totals.active_minutes) : "unavailable"}
-            </td>
-            <td className="system-num mono">{formatCostMicros(totals.cost_micros, totals.currency)}</td>
-          </tr>
-        ) : null}
-        {totals && (totals.legacy_sessions ?? 0) > 0 ? (
-          <tr className="legacy-row">
-            <td colSpan={showStorage ? 3 : 1}>{LEGACY_LABEL}</td>
-            <td className="system-num mono">{totals.legacy_sessions}</td>
-            <td className="system-num mono">
-              {totals.legacy_minutes !== null && totals.legacy_minutes !== undefined
-                ? formatMinutes(totals.legacy_minutes)
-                : "unavailable"}
-            </td>
-            <td className="system-num mono">
-              {formatCostMicros(totals.legacy_cost_micros, totals.currency)}
-            </td>
-          </tr>
-        ) : null}
-      </tbody>
-    </table>
+              <td className="system-num mono">{totals.sessions}</td>
+              <td className="system-num mono">
+                {totals.active_minutes !== null ? formatMinutes(totals.active_minutes) : "unavailable"}
+              </td>
+              <td className="system-num mono">{formatCostMicros(totals.cost_micros, totals.currency)}</td>
+            </tr>
+          ) : null}
+          {totals && (totals.legacy_sessions ?? 0) > 0 ? (
+            <tr className="legacy-row">
+              <td colSpan={showStorage ? 3 : 1}>{LEGACY_LABEL}</td>
+              <td className="system-num mono">{totals.legacy_sessions}</td>
+              <td className="system-num mono">
+                {totals.legacy_minutes !== null && totals.legacy_minutes !== undefined
+                  ? formatMinutes(totals.legacy_minutes)
+                  : "unavailable"}
+              </td>
+              <td className="system-num mono">
+                {formatCostMicros(totals.legacy_cost_micros, totals.currency)}
+              </td>
+            </tr>
+          ) : null}
+        </tbody>
+      </table>
+    </div>
   );
 }
 

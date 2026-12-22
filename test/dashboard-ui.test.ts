@@ -2724,6 +2724,12 @@ void test("admin tenants (ENC-1144): card sections, inline rate card, standard b
     const labels = Array.from(panel.querySelectorAll(".tenants-section-label")).map((el) => el.textContent || "");
     assert.deepEqual(labels, ["Usage", "Rate card", "Event log storage budget"], "three section labels in order (ENC-1144)");
     assert.equal(panel.querySelectorAll(".tenants-divider").length, 2, "hairline dividers separate the three sections (ENC-1144)");
+    const scrollWrappers = panel.querySelectorAll(".tenants-table-scroll");
+    assert.ok(scrollWrappers.length >= 1, "tenants tables sit in a horizontal scroll wrapper (ENC-1144)");
+    assert.ok(
+      Array.from(panel.querySelectorAll(".system-table")).every((table) => table.parentElement?.classList.contains("tenants-table-scroll")),
+      "every tenants table is wrapped for narrow scrolling (ENC-1144)",
+    );
     const h2s = Array.from(view.container.querySelectorAll("section > h2")).map((el) => el.textContent || "");
     assert.equal(h2s.includes("Rate card"), false, "no standalone Rate card panel heading (ENC-1144)");
 
@@ -2768,6 +2774,10 @@ void test("admin tenants (ENC-1144): card sections, inline rate card, standard b
     assert.ok(DASHBOARD_CSS.includes("border-radius: 12px;"), "standard field radius token present (ENC-1144)");
     assert.ok(DASHBOARD_CSS.includes(".legacy-row td { color: var(--text-secondary); font-size: 13px; }"), "legacy rows align to the secondary size and token (ENC-1144)");
     assert.ok(DASHBOARD_CSS.includes(".rate-card-line { display: block; margin-top: 2px; font-size: 13px; font-weight: 400; color: var(--text-secondary);"), "per-card sub-lines align to the secondary size and token (ENC-1144)");
+    assert.ok(DASHBOARD_CSS.includes(".tenants-table-scroll { overflow-x: auto; }"), "tenants tables scroll horizontally inside the card (ENC-1144)");
+    assert.ok(DASHBOARD_CSS.includes(".tenants-panel .system-table { min-width: 560px; }"), "narrow tenants table keeps a real table layout at a 560px floor (ENC-1144)");
+    assert.equal(DASHBOARD_CSS.includes(".tenants-panel .system-table { display: block;"), false, "narrow tenants table no longer blockified (ENC-1144)");
+    assert.ok(DASHBOARD_CSS.includes(".tenants-panel .system-table th:first-child, .tenants-panel .system-table td:first-child { min-width: 180px;"), "first tenants column keeps a floor width at narrow widths (ENC-1144)");
 
     assert.equal(text.includes("CAC_TENANT_EVENT_BUDGET_BYTES"), false, "no env var name on the card (ENC-1144)");
     assert.equal(text.includes("cac.json"), false, "no config filename on the card (ENC-1144)");

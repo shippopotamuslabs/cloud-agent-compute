@@ -1448,6 +1448,7 @@ export const DASHBOARD_CSS = `
   .system-table tbody tr:last-child td { border-bottom: none; }
   .system-table .system-num { text-align: right; white-space: nowrap; }
   .system-table th.system-num { text-align: right; }
+  .tenants-table-scroll { overflow-x: auto; }
   .hooks-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding-bottom: 4px; }
   .legacy-row td { color: var(--text-secondary); font-size: 13px; }
   .rate-card-line { display: block; margin-top: 2px; font-size: 13px; font-weight: 400; color: var(--text-secondary); white-space: normal; }
@@ -1480,7 +1481,11 @@ export const DASHBOARD_CSS = `
     .system-panel { padding: 16px; }
     .tenants-rate-card-line { overflow-wrap: anywhere; }
     .tenants-confirm-slot .confirm-bar { flex-wrap: wrap; }
-    .tenants-panel .system-table { display: block; overflow-x: auto; min-width: 560px; }
+    .tenants-panel .system-table { min-width: 560px; }
+    .tenants-panel .system-table th:first-child, .tenants-panel .system-table td:first-child { min-width: 180px; overflow-wrap: normal; }
+    .tenants-panel .id-with-copy { max-width: 100%; }
+    .tenants-panel .id-with-copy .mono { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .tenants-panel .id-with-copy button { flex-shrink: 0; }
   }
   .detail-head {
     display: flex;
