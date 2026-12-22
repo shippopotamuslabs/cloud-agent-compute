@@ -260,7 +260,7 @@ function TenantsPanel({
               minutesLabel="Active minutes"
               costLabel="Est. cost"
             />
-            {payload.tenants.some((row) => !row.usage_windows_identical) ? (
+            {payload.tenants.some((row) => row.usage_windows_identical === false) ? (
               <>
                 <h3 className="sys-subhead">
                   {payload.period
@@ -268,7 +268,7 @@ function TenantsPanel({
                     : "Trailing 30 days (by settlement)"}
                 </h3>
                 <TenantUsageTable
-                  tenants={payload.tenants.filter((row) => !row.usage_windows_identical)}
+                  tenants={payload.tenants.filter((row) => row.usage_windows_identical === false)}
                   getUsage={(row) => row.usage}
                   sessionsLabel="Sessions (30d)"
                   minutesLabel="Active minutes (30d)"
@@ -295,14 +295,14 @@ function TenantsPanel({
           <p className="muted">No budget set</p>
         )}
         <p className="muted small">Caps stored event payload bytes for each tenant.</p>
-        <div className="admin-budget-row">
+        <div className="admin-usage-row">
           {payload.tenants.length > 0 ? (
             <label>
-              <span className="system-row-label">Tenant </span>
+              <span className="system-row-label">Show usage for </span>
               <select
                 id="admin-budget-tenant"
                 value={selectedTenant?.tenant_id ?? ""}
-                disabled={posting || confirming !== null}
+                disabled={posting}
                 onChange={(e) => setSelectedTenantId(e.target.value)}
               >
                 {payload.tenants.map((row) => (
@@ -313,6 +313,9 @@ function TenantsPanel({
               </select>
             </label>
           ) : null}
+          <span className="muted small">{budgetUsageLine}</span>
+        </div>
+        <div className="admin-budget-row">
           <label>
             <span className="system-row-label">Budget </span>
             <input
@@ -375,7 +378,6 @@ function TenantsPanel({
                 Clear budget
               </button>
             ))}
-          <span className="muted small">{budgetUsageLine}</span>
         </div>
       </div>
     </section>

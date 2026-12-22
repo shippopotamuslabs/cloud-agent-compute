@@ -1453,6 +1453,8 @@ export const DASHBOARD_CSS = `
   .rate-card-line { display: block; margin-top: 2px; font-size: 12px; font-weight: 400; color: var(--text-tertiary); white-space: normal; }
   .admin-budget-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; }
   .admin-budget-row label { display: flex; flex-direction: column; gap: 4px; }
+  .admin-usage-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; margin-bottom: 10px; }
+  .admin-usage-row label { display: flex; flex-direction: column; gap: 4px; }
   @media (max-width: 640px) {
     .system-panel { padding: 16px; }
   }
