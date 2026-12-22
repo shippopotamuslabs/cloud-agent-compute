@@ -31,10 +31,16 @@ import {
   type SessionViewTab,
 } from "../../dashboard-format.js";
 import { parseUnifiedDiff, type ParsedDiffFile } from "../../dashboard-diff.js";
+import { eventTypeLabel } from "../../dashboard-event-descriptors.js";
 import { api } from "../api.js";
 import { CopyButton } from "../components/CopyButton.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
-import { FilterMenuItem, ToolbarFilter, useToolbarMenus } from "../components/controls.js";
+import {
+  FilterMenuItem,
+  SortTextButton,
+  ToolbarFilter,
+  useToolbarMenus,
+} from "../components/controls.js";
 import { StatusBadge } from "../components/StatusBadge.js";
 import { NoteComposer } from "../components/NoteComposer.js";
 import { EventRow, ProcessRow, ToolCallRow } from "../components/SessionDetailRows.js";
@@ -215,17 +221,6 @@ function WbToolbarIcon({ children, filled }: { children: ReactNode; filled?: boo
     >
       {children}
     </svg>
-  );
-}
-
-function SortIcon() {
-  return (
-    <WbToolbarIcon>
-      <path d="M7 20V7" />
-      <path d="M4 10l3-3 3 3" />
-      <path d="M17 4v13" />
-      <path d="M14 14l3 3 3-3" />
-    </WbToolbarIcon>
   );
 }
 
@@ -1668,16 +1663,15 @@ export function SessionDetailPage({
                             {label}
                           </button>
                         ))}
-                        <button
-                          type="button"
-                          className="btn-ghost btn-sm"
+                        <SortTextButton
+                          label={tcFilter.newestFirst ? "Newest first" : "Oldest first"}
+                          active
+                          dir={tcFilter.newestFirst ? "desc" : "asc"}
+                          ariaLabel={tcFilter.newestFirst ? "Newest first" : "Oldest first"}
                           onClick={() =>
                             updateTcFilter((prev) => ({ ...prev, newestFirst: !prev.newestFirst }))
                           }
-                        >
-                          <SortIcon />
-                          {tcFilter.newestFirst ? "Newest first" : "Oldest first"}
-                        </button>
+                        />
                       <span className="wb-type-pills" role="group" aria-label="Filter by tool type">
                         {(
                           [
@@ -1775,17 +1769,16 @@ export function SessionDetailPage({
                         setEvFilter((prev) => ({ ...prev, query: e.target.value }));
                       }}
                     />
-                    <button
-                      type="button"
-                      className="btn-ghost btn-sm"
+                    <SortTextButton
+                      label={evFilter.newestFirst ? "Newest first" : "Oldest first"}
+                      active
+                      dir={evFilter.newestFirst ? "desc" : "asc"}
+                      ariaLabel={evFilter.newestFirst ? "Newest first" : "Oldest first"}
                       onClick={() => {
                         setFocusState(null);
                         setEvFilter((prev) => ({ ...prev, newestFirst: !prev.newestFirst }));
                       }}
-                    >
-                      <SortIcon />
-                      {evFilter.newestFirst ? "Newest first" : "Oldest first"}
-                    </button>
+                    />
                     <ToolbarFilter
                       label="Event types"
                       active={evFilter.selectedTypes !== null}
@@ -1807,7 +1800,7 @@ export function SessionDetailPage({
                           count={count}
                           onChange={() => toggleEventType(type)}
                         >
-                          {type}
+                          {eventTypeLabel(type)}
                         </FilterMenuItem>
                       ))}
                     </ToolbarFilter>
@@ -1846,6 +1839,7 @@ export function SessionDetailPage({
                           rowKey={rowKey}
                           expanded={expandedEvents.has(rowKey)}
                           focusHighlight={focusHighlightId === rowKey}
+                          sessionId={sessionId}
                           onToggle={toggleEvent}
                           onJumpToCall={handleJumpToCall}
                           onJumpToProcess={handleJumpToProcess}
@@ -1895,17 +1889,16 @@ export function SessionDetailPage({
                         setMsgFilter((prev) => ({ ...prev, query: e.target.value }));
                       }}
                     />
-                    <button
-                      type="button"
-                      className="btn-ghost btn-sm"
+                    <SortTextButton
+                      label={msgFilter.newestFirst ? "Newest first" : "Oldest first"}
+                      active
+                      dir={msgFilter.newestFirst ? "desc" : "asc"}
+                      ariaLabel={msgFilter.newestFirst ? "Newest first" : "Oldest first"}
                       onClick={() => {
                         setFocusState(null);
                         setMsgFilter((prev) => ({ ...prev, newestFirst: !prev.newestFirst }));
                       }}
-                    >
-                      <SortIcon />
-                      {msgFilter.newestFirst ? "Newest first" : "Oldest first"}
-                    </button>
+                    />
                   </div>
                 </div>
               )}
