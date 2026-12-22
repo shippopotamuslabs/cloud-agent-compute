@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   formatBudgetInput,
   formatBytes,
@@ -19,7 +19,6 @@ import { useDashboardActions } from "../context.js";
 import type {
   AdminReconcilerStatus,
   AdminTenantRow,
-  AdminTenantTotals,
   AdminTenantsPayload,
   AdminUsageSummary,
   AdminVaultStatus,
@@ -37,184 +36,238 @@ function PanelError({ message }: { message: string }) {
   return <p className="muted small">{`Unavailable right now (${message}).`}</p>;
 }
 
-const LEGACY_LABEL = "Legacy (pre-metering, wall-clock, not billed)";
-
-function RateCardLines({ usage }: { usage: AdminUsageSummary }) {
-  const rows = usage.by_rate_card ?? [];
-  const show =
-    rows.length > 1 || rows.some((r) => r.cost_micros === 0 && r.active_minutes > 0);
-  if (!show) return null;
-  return (
-    <>
-      {rows.map((r) => (
-        <span
-          key={`${r.rate_card_version}\0${r.currency}`}
-          className="rate-card-line"
-        >{`${r.rate_card_version} · ${formatMinutes(r.active_minutes)} · ${formatCostMicros(r.cost_micros, r.currency)}`}</span>
-      ))}
-    </>
+function visibleRowTotals(rows: Array<{ row: AdminTenantRow; usage: AdminUsageSummary }>) {
+  const currencies = new Set(rows.map(({ usage }) => usage.currency));
+  const currenciesAgree = currencies.size <= 1;
+  const totals = rows.reduce(
+    (acc, { row, usage }) => ({
+      events: acc.events + row.events,
+      payload_bytes: acc.payload_bytes + row.payload_bytes,
+      sessions: acc.sessions + usage.sessions,
+      active_minutes: acc.active_minutes + usage.active_minutes,
+      cost_micros: acc.cost_micros + usage.cost_micros,
+    }),
+    { events: 0, payload_bytes: 0, sessions: 0, active_minutes: 0, cost_micros: 0 },
   );
+  return {
+    ...totals,
+    currency: currenciesAgree ? (rows[0]?.usage.currency ?? null) : null,
+    currenciesAgree,
+  };
 }
 
-function TenantUsageTable({
-  tenants,
-  getUsage,
-  showStorage = false,
-  totals = null,
-  sessionsLabel,
-  minutesLabel,
-  costLabel,
-}: {
-  tenants: AdminTenantRow[];
-  getUsage: (row: AdminTenantRow) => AdminUsageSummary;
-  showStorage?: boolean;
-  totals?: AdminTenantTotals | null;
-  sessionsLabel: string;
-  minutesLabel: string;
-  costLabel: string;
-}) {
+function TenantsTable({ payload }: { payload: AdminTenantsPayload }) {
+  const rows = payload.tenants.map((row) => ({ row, usage: row.current ?? row.usage }));
+  const totalCurrent = payload.totalCurrent;
+  const fallbackTotals = totalCurrent ? null : visibleRowTotals(rows);
+  const footerEvents = totalCurrent ? totalCurrent.events : (fallbackTotals?.events ?? 0);
+  const footerPayloadBytes = totalCurrent ? totalCurrent.payload_bytes : (fallbackTotals?.payload_bytes ?? 0);
+  const footerSessions = totalCurrent ? totalCurrent.sessions : (fallbackTotals?.sessions ?? 0);
+  const footerActiveMinutes = totalCurrent
+    ? totalCurrent.active_minutes !== null
+      ? formatMinutes(totalCurrent.active_minutes)
+      : "unavailable"
+    : fallbackTotals && fallbackTotals.currenciesAgree
+      ? formatMinutes(fallbackTotals.active_minutes)
+      : "unavailable";
+  const footerCost = totalCurrent
+    ? formatCostMicros(totalCurrent.cost_micros, totalCurrent.currency)
+    : fallbackTotals && fallbackTotals.currenciesAgree
+      ? formatCostMicros(fallbackTotals.cost_micros, fallbackTotals.currency)
+      : formatCostMicros(null, null);
   return (
     <div className="table-wrap">
-      <table className="system-table">
+      <table className="system-table tenants-table">
         <thead>
           <tr>
             <th>Tenant</th>
-            {showStorage ? <th className="system-num">Events</th> : null}
-            {showStorage ? <th className="system-num">Payload bytes</th> : null}
-            <th className="system-num">{sessionsLabel}</th>
-            <th className="system-num">{minutesLabel}</th>
-            <th className="system-num">{costLabel}</th>
+            <th className="system-num">Events</th>
+            <th className="system-num">Payload bytes</th>
+            <th className="system-num">Sessions</th>
+            <th className="system-num">Active minutes</th>
+            <th className="system-num">Est. cost</th>
           </tr>
         </thead>
         <tbody>
-          {tenants.map((row) => {
-            const usage = getUsage(row);
-            return (
-              <Fragment key={row.tenant_id}>
-                <tr>
-                  <td className="mono">
-                    <IdWithCopy id={row.tenant_id} />
-                  </td>
-                  {showStorage ? <td className="system-num mono">{row.events}</td> : null}
-                  {showStorage ? (
-                    <td className="system-num mono">{formatBytes(row.payload_bytes)}</td>
-                  ) : null}
-                  <td className="system-num mono">{usage.sessions}</td>
-                  <td className="system-num mono">{formatMinutes(usage.active_minutes)}</td>
-                  <td className="system-num mono">
-                    {formatCostMicros(usage.cost_micros, usage.currency)}
-                    <RateCardLines usage={usage} />
-                  </td>
+          {rows.map(({ row, usage }) => (
+            <tr key={row.tenant_id}>
+              <td>
+                <IdWithCopy
+                  id={row.tenant_id}
+                  full
+                  valueClassName="tenant-name"
+                  copyLabel="Copy tenant ID"
+                  copyAriaLabel={`Copy tenant ID ${row.tenant_id}`}
+                  copyClassName="btn-ghost btn-sm tenants-copy-btn"
+                  copyIcon
+                />
+              </td>
+              <td className="system-num mono">{row.events}</td>
+              <td className="system-num mono">{formatBytes(row.payload_bytes)}</td>
+              <td className="system-num mono">{usage.sessions}</td>
+              <td className="system-num mono">{formatMinutes(usage.active_minutes)}</td>
+              <td className="system-num mono">{formatCostMicros(usage.cost_micros, usage.currency)}</td>
+            </tr>
+          ))}
+        </tbody>
+        <tfoot>
+          <tr className="tenant-total-row">
+            <td>Total</td>
+            <td className="system-num mono">{footerEvents}</td>
+            <td className="system-num mono">{formatBytes(footerPayloadBytes)}</td>
+            <td className="system-num mono">{footerSessions}</td>
+            <td className="system-num mono">{footerActiveMinutes}</td>
+            <td className="system-num mono">{footerCost}</td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  );
+}
+
+function TenantsCard({ payload }: { payload: AdminTenantsPayload }) {
+  return (
+    <section className="system-panel tenants-panel">
+      <h2>Tenants &amp; budgets</h2>
+      <div className="body">
+        {payload.tenants.length === 0 ? (
+          <EmptyState title="No tenants yet." />
+        ) : (
+          <>
+            {payload.currentPeriod ? (
+              <p className="tenants-note">
+                {`Current period: ${formatPeriodDate(payload.currentPeriod.from)} - ${formatPeriodDate(payload.currentPeriod.to)} (UTC)`}
+              </p>
+            ) : null}
+            <TenantsTable payload={payload} />
+            <p className="tenants-note tenants-footer-note">
+              Active minutes = heartbeat-supported execution time. Suspended time is not counted.
+            </p>
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function RateCardCard({ rateCard }: { rateCard: AdminTenantsPayload["rate_card"] }) {
+  if (!rateCard || rateCard.providers.length === 0) return null;
+  return (
+    <section className="system-panel rate-card-panel">
+      <h2>
+        Rate card{" "}
+        <span className="tenants-note rate-card-version-label">{rateCard.version}</span>
+      </h2>
+      <div className="body">
+        <div className="table-wrap">
+          <table className="system-table rate-card-table">
+            <thead>
+              <tr>
+                <th>Provider</th>
+                <th className="system-num">Rate</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rateCard.providers.map((row) => (
+                <tr key={row.provider}>
+                  <td className="rate-provider">{row.provider}</td>
+                  <td className="system-num mono">{`${formatCostMicros(row.micros_per_hour, rateCard.currency)}/hr`}</td>
                 </tr>
-                {(usage.legacy_sessions ?? 0) > 0 ? (
-                  <tr className="legacy-row">
-                    <td colSpan={showStorage ? 3 : 1}>{LEGACY_LABEL}</td>
-                    <td className="system-num mono">{usage.legacy_sessions}</td>
-                    <td className="system-num mono">{formatMinutes(usage.legacy_minutes ?? 0)}</td>
-                    <td className="system-num mono">
-                      {formatCostMicros(usage.legacy_cost_micros, usage.currency)}
-                    </td>
-                  </tr>
-                ) : null}
-              </Fragment>
-            );
-          })}
-          {totals ? (
-            <tr>
-              <td>Total</td>
-              {showStorage ? <td className="system-num mono">{totals.events}</td> : null}
-              {showStorage ? (
-                <td className="system-num mono">{formatBytes(totals.payload_bytes)}</td>
-              ) : null}
-              <td className="system-num mono">{totals.sessions}</td>
-              <td className="system-num mono">
-                {totals.active_minutes !== null ? formatMinutes(totals.active_minutes) : "unavailable"}
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function BudgetUsedCell({ payloadBytes, budget }: { payloadBytes: number; budget: number | null }) {
+  const usedPct = budget !== null && budget > 0 ? (payloadBytes / budget) * 100 : null;
+  if (usedPct === null) {
+    return <span className="tenants-note">-</span>;
+  }
+  return (
+    <span className="budget-used">
+      <span className="budget-bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, Math.round(usedPct))} aria-label={`Used ${Math.round(usedPct)} percent`}>
+        <span className="budget-bar-fill" style={{ width: `${Math.min(100, usedPct)}%` }} />
+      </span>
+      <span className="mono">{`${Math.round(usedPct)}%`}</span>
+    </span>
+  );
+}
+
+function StorageBudgetTable({
+  tenants,
+  budget,
+  posting,
+  confirming,
+  onFocusBudget,
+}: {
+  tenants: AdminTenantRow[];
+  budget: number | null;
+  posting: boolean;
+  confirming: "set" | "clear" | null;
+  onFocusBudget: () => void;
+}) {
+  return (
+    <div className="table-wrap">
+      <table className="system-table storage-budget-table">
+        <thead>
+          <tr>
+            <th>Tenant</th>
+            <th className="system-num">Stored payload</th>
+            <th className="system-num">Budget</th>
+            <th>Used</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          {tenants.map((row) => (
+            <tr key={row.tenant_id}>
+              <td>
+                <IdWithCopy
+                  id={row.tenant_id}
+                  full
+                  valueClassName="tenant-name"
+                  copyLabel="Copy tenant ID"
+                  copyAriaLabel={`Copy tenant ID ${row.tenant_id}`}
+                  copyClassName="btn-ghost btn-sm tenants-copy-btn"
+                  copyIcon
+                />
               </td>
-              <td className="system-num mono">{formatCostMicros(totals.cost_micros, totals.currency)}</td>
+              <td className="system-num mono">{formatBytes(row.payload_bytes)}</td>
+              <td className="system-num">
+                {budget !== null ? (
+                  <span className="mono" title={`${budget} bytes`}>
+                    {formatBytes(budget)}
+                  </span>
+                ) : (
+                  <span className="tenants-note">No budget set</span>
+                )}
+              </td>
+              <td>
+                <BudgetUsedCell payloadBytes={row.payload_bytes} budget={budget} />
+              </td>
+              <td>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  disabled={posting || confirming !== null}
+                  onClick={onFocusBudget}
+                >
+                  {budget !== null ? "Edit" : "Set budget"}
+                </button>
+              </td>
             </tr>
-          ) : null}
-          {totals && (totals.legacy_sessions ?? 0) > 0 ? (
-            <tr className="legacy-row">
-              <td colSpan={showStorage ? 3 : 1}>{LEGACY_LABEL}</td>
-              <td className="system-num mono">{totals.legacy_sessions}</td>
-              <td className="system-num mono">
-                {totals.legacy_minutes !== null && totals.legacy_minutes !== undefined
-                  ? formatMinutes(totals.legacy_minutes)
-                  : "unavailable"}
-              </td>
-              <td className="system-num mono">
-                {formatCostMicros(totals.legacy_cost_micros, totals.currency)}
-              </td>
-            </tr>
-          ) : null}
+          ))}
         </tbody>
       </table>
     </div>
   );
 }
 
-function UsageSection({ payload }: { payload: AdminTenantsPayload }) {
-  return (
-    <div className="tenants-section tenants-section-usage">
-      <h3 className="sys-subhead tenants-section-label">Usage</h3>
-      {payload.currentPeriod ? (
-        <p className="tenants-note">
-          {`Current period: ${formatPeriodDate(payload.currentPeriod.from)} - ${formatPeriodDate(payload.currentPeriod.to)} (UTC)`}
-        </p>
-      ) : null}
-      <TenantUsageTable
-        tenants={payload.tenants}
-        getUsage={(row) => row.current ?? row.usage}
-        showStorage
-        totals={payload.totalCurrent ?? null}
-        sessionsLabel="Sessions"
-        minutesLabel="Active minutes"
-        costLabel="Est. cost"
-      />
-      {payload.tenants.some((row) => row.usage_windows_identical === false) ? (
-        <>
-          <h3 className="sys-subhead">
-            {payload.period
-              ? `Trailing 30 days (by settlement): ${formatPeriodDate(payload.period.from)} - ${formatPeriodDate(payload.period.to)}`
-              : "Trailing 30 days (by settlement)"}
-          </h3>
-          <TenantUsageTable
-            tenants={payload.tenants.filter((row) => row.usage_windows_identical === false)}
-            getUsage={(row) => row.usage}
-            sessionsLabel="Sessions (30d)"
-            minutesLabel="Active minutes (30d)"
-            costLabel="Est. cost (30d)"
-          />
-        </>
-      ) : null}
-      <p className="tenants-note tenants-footer-note">
-        Active minutes = heartbeat-supported execution time. Suspended time is not counted.
-      </p>
-    </div>
-  );
-}
-
-function RateCardSection({ rateCard }: { rateCard: AdminTenantsPayload["rate_card"] }) {
-  return (
-    <div className="tenants-section tenants-section-rate-card">
-      <h3 className="sys-subhead tenants-section-label">Rate card</h3>
-      {rateCard ? (
-        <p className="tenants-rate-card-line">
-          {rateCard.providers.map((row, index) => (
-            <Fragment key={row.provider}>
-              {index > 0 ? " · " : ""}
-              <span>{`${row.provider} ${formatCostMicros(row.micros_per_hour, rateCard.currency)}/hr`}</span>
-            </Fragment>
-          ))}
-          {rateCard.providers.length > 0 ? " · " : ""}
-          <span className="tenants-note tenants-rate-card-version">{rateCard.version}</span>
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
-function BudgetSection({
+function StorageBudgetCard({
   payload,
   onBudgetChanged,
 }: {
@@ -224,7 +277,6 @@ function BudgetSection({
   const { showToast } = useDashboardActions();
   const [budgetInput, setBudgetInput] = useState("");
   const [budgetUnit, setBudgetUnit] = useState<BudgetUnit>("MB");
-  const [selectedTenantId, setSelectedTenantId] = useState("");
   const [confirming, setConfirming] = useState<"set" | "clear" | null>(null);
   const [posting, setPosting] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -267,119 +319,102 @@ function BudgetSection({
   };
 
   const budget = payload.budget_bytes;
-  const selectedTenant =
-    payload.tenants.find((row) => row.tenant_id === selectedTenantId) ?? payload.tenants[0] ?? null;
-  const budgetUsageLine = selectedTenant
-    ? budget !== null
-      ? `${formatBytes(selectedTenant.payload_bytes)} stored of ${formatBytes(budget)} budget for ${selectedTenant.tenant_id}`
-      : `No budget set for ${selectedTenant.tenant_id}`
-    : budget !== null
-      ? `${formatBytes(budget)} stored event payload bytes per tenant`
-      : "No budget set";
+
+  const focusBudgetInput = () => {
+    inputRef.current?.focus();
+  };
 
   return (
-    <div className="tenants-section tenants-section-budget">
-      <h3 className="sys-subhead tenants-section-label">Event log storage budget</h3>
-      {budget !== null ? (
-        <div className="system-row">
-          <span className="system-row-label">Budget</span>
-          <span className="system-row-value mono" title={`${budget} bytes`}>
-            {formatBytes(budget)}
-          </span>
-        </div>
-      ) : (
-        <p className="tenants-note">No budget set</p>
-      )}
-      <p className="tenants-note">Caps stored event payload per tenant.</p>
-      <div className="admin-usage-row">
+    <section className="system-panel storage-budget-panel">
+      <h2>Event Log Storage Budget</h2>
+      <div className="body">
         {payload.tenants.length > 0 ? (
+          <StorageBudgetTable
+            tenants={payload.tenants}
+            budget={budget}
+            posting={posting}
+            confirming={confirming}
+            onFocusBudget={focusBudgetInput}
+          />
+        ) : null}
+        <p className="tenants-note">Caps stored event payload per tenant.</p>
+        <p className="tenants-note">One budget applies to every tenant.</p>
+        <form
+          className="admin-budget-row storage-budget-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (budgetValid && confirming === null) setConfirming("set");
+          }}
+        >
           <label>
-            <span className="system-row-label">Show usage for </span>
+            <span className="system-row-label">Budget </span>
+            <input
+              ref={inputRef}
+              id="admin-budget-input"
+              className="admin-budget-input"
+              type="number"
+              min={0}
+              step="any"
+              value={budgetInput}
+              disabled={posting || confirming !== null}
+              onChange={(e) => setBudgetInput(e.target.value)}
+            />
+          </label>
+          <label>
+            <span className="system-row-label">Unit </span>
             <select
-              id="admin-budget-tenant"
-              value={selectedTenant?.tenant_id ?? ""}
-              disabled={posting}
-              onChange={(e) => setSelectedTenantId(e.target.value)}
+              id="admin-budget-unit"
+              value={budgetUnit}
+              disabled={posting || confirming !== null}
+              onChange={(e) => setBudgetUnit(e.target.value as BudgetUnit)}
             >
-              {payload.tenants.map((row) => (
-                <option key={row.tenant_id} value={row.tenant_id}>
-                  {row.tenant_id}
-                </option>
-              ))}
+              <option value="MB">MB</option>
+              <option value="GB">GB</option>
             </select>
           </label>
-        ) : null}
-        <span className="tenants-note">{budgetUsageLine}</span>
+          {confirming !== "set" ? (
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              disabled={!budgetValid || posting || confirming !== null}
+              onClick={() => budgetValid && setConfirming("set")}
+            >
+              Set budget
+            </button>
+          ) : null}
+          {budget !== null && confirming !== "clear" ? (
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              disabled={posting || confirming !== null}
+              onClick={() => setConfirming("clear")}
+            >
+              Clear budget
+            </button>
+          ) : null}
+        </form>
+        <div className="tenants-confirm-slot">
+          {confirming === "set" ? (
+            <InlineConfirm
+              promptText={`Set the budget to ${parsedBudget !== null ? formatBytes(parsedBudget) : ""} (${parsedBudget} bytes)? Each tenant's stored event payload bytes stay within this cap.`}
+              confirmLabel="Set budget"
+              confirmClassName="btn-primary"
+              onConfirm={() => (parsedBudget !== null ? postBudget(parsedBudget) : Promise.resolve())}
+              onCancel={() => setConfirming(null)}
+            />
+          ) : null}
+          {confirming === "clear" ? (
+            <InlineConfirm
+              promptText="Clear the budget? Each tenant's stored event payload bytes carry no cap."
+              confirmLabel="Clear budget"
+              confirmClassName="btn-primary"
+              onConfirm={() => postBudget(null)}
+              onCancel={() => setConfirming(null)}
+            />
+          ) : null}
+        </div>
       </div>
-      <div className="admin-budget-row">
-        <label>
-          <span className="system-row-label">Budget </span>
-          <input
-            ref={inputRef}
-            id="admin-budget-input"
-            className="admin-budget-input"
-            type="number"
-            min={0}
-            step="any"
-            value={budgetInput}
-            disabled={posting || confirming !== null}
-            onChange={(e) => setBudgetInput(e.target.value)}
-          />
-        </label>
-        <label>
-          <span className="system-row-label">Unit </span>
-          <select
-            id="admin-budget-unit"
-            value={budgetUnit}
-            disabled={posting || confirming !== null}
-            onChange={(e) => setBudgetUnit(e.target.value as BudgetUnit)}
-          >
-            <option value="MB">MB</option>
-            <option value="GB">GB</option>
-          </select>
-        </label>
-        {confirming !== "set" ? (
-          <button
-            type="button"
-            className="btn-primary btn-sm"
-            disabled={!budgetValid || posting || confirming !== null}
-            onClick={() => setConfirming("set")}
-          >
-            Set budget
-          </button>
-        ) : null}
-        {budget !== null && confirming !== "clear" ? (
-          <button
-            type="button"
-            className="btn-ghost btn-sm"
-            disabled={posting || confirming !== null}
-            onClick={() => setConfirming("clear")}
-          >
-            Clear budget
-          </button>
-        ) : null}
-      </div>
-      <div className="tenants-confirm-slot">
-        {confirming === "set" ? (
-          <InlineConfirm
-            promptText={`Set the budget to ${parsedBudget !== null ? formatBytes(parsedBudget) : ""} (${parsedBudget} bytes)? Each tenant's stored event payload bytes stay within this cap.`}
-            confirmLabel="Set budget"
-            confirmClassName="btn-primary"
-            onConfirm={() => (parsedBudget !== null ? postBudget(parsedBudget) : Promise.resolve())}
-            onCancel={() => setConfirming(null)}
-          />
-        ) : null}
-        {confirming === "clear" ? (
-          <InlineConfirm
-            promptText="Clear the budget? Each tenant's stored event payload bytes carry no cap."
-            confirmLabel="Clear budget"
-            confirmClassName="btn-primary"
-            onConfirm={() => postBudget(null)}
-            onCancel={() => setConfirming(null)}
-          />
-        ) : null}
-      </div>
-    </div>
+    </section>
   );
 }
 
@@ -395,7 +430,7 @@ function TenantsPanel({
   if (loadError && payload === null) {
     return (
       <section className="system-panel tenants-panel">
-        <h2>Tenants & budgets</h2>
+        <h2>Tenants &amp; budgets</h2>
         <div className="body">
           <PanelError message={loadError} />
         </div>
@@ -405,7 +440,7 @@ function TenantsPanel({
   if (payload === null) {
     return (
       <section className="system-panel tenants-panel">
-        <h2>Tenants & budgets</h2>
+        <h2>Tenants &amp; budgets</h2>
         <div className="body">
           <p className="tenants-note">Loading...</p>
         </div>
@@ -414,22 +449,11 @@ function TenantsPanel({
   }
 
   return (
-    <section className="system-panel tenants-panel">
-      <h2>Tenants & budgets</h2>
-      <div className="body">
-        {payload.tenants.length === 0 ? (
-          <EmptyState title="No tenants yet." />
-        ) : (
-          <UsageSection payload={payload} />
-        )}
-
-        <div className="tenants-divider" aria-hidden="true" />
-        <RateCardSection rateCard={payload.rate_card} />
-
-        <div className="tenants-divider" aria-hidden="true" />
-        <BudgetSection payload={payload} onBudgetChanged={onBudgetChanged} />
-      </div>
-    </section>
+    <>
+      <TenantsCard payload={payload} />
+      <StorageBudgetCard payload={payload} onBudgetChanged={onBudgetChanged} />
+      <RateCardCard rateCard={payload.rate_card} />
+    </>
   );
 }
 

@@ -2,6 +2,15 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { copyToClipboard } from "../api.js";
 import { useDashboardActions } from "../context.js";
 
+export function CopyIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="5" y="5" width="9" height="10" rx="1.5" stroke="currentColor" />
+      <path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2H4A1.5 1.5 0 0 0 2.5 3.5v6A1.5 1.5 0 0 0 4 11h1" stroke="currentColor" />
+    </svg>
+  );
+}
+
 export interface CopyButtonProps {
   text: string;
   label?: string;

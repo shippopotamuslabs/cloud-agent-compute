@@ -2325,15 +2325,16 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     assert.equal(navAdmin.classList.contains("active"), true);
     assert.ok(view.container.querySelector("#mnav-admin"), "mobile Admin nav rendered");
     assert.equal(dom.win.document.title, "CAC: Admin");
-    assert.deepEqual(sectionTitles(), ["Tenants & budgets", "Vault & Secret Manager", "Dead-letter queue", "Reconciler"], "standalone Rate card panel removed (ENC-1144)");
+    assert.deepEqual(sectionTitles(), ["Tenants & budgets", "Event Log Storage Budget", "Rate card rc-2026-01", "Vault & Secret Manager", "Dead-letter queue", "Reconciler"], "storage budget and rate card are their own cards (ENC-1153)");
 
     const mainText = view.container.querySelector("main")!.textContent || "";
-    assert.ok(mainText.includes("tenant-alpha…"), "tenant id truncated in the rollups table");
+    assert.ok(mainText.includes("tenant-alpha-12345"), "tenant name renders in full in the tenants table (ENC-1153)");
+    assert.ok(view.container.querySelector(".tenants-table .tenant-name"), "tenant name carries the primary tenant-name style (ENC-1153)");
+    assert.ok(view.container.querySelector('button[aria-label="Copy tenant ID tenant-alpha-12345"]'), "copy is an icon-only button beside the tenant name (ENC-1153)");
     assert.ok(mainText.includes("1 MB"), "payload bytes formatted");
-    assert.ok(mainText.includes("60 min"), "30d active minutes formatted");
-    assert.ok(mainText.includes("$2.50"), "30d cost formatted from micros");
+    assert.equal(mainText.includes("Trailing 30 days"), false, "single current-period tenants table, no trailing table (ENC-1153)");
     assert.ok(mainText.includes("Current period: Dec 1, 2026 - Jan 1, 2027 (UTC)"), "current period heading states UTC dates (ENC-1140)");
-    assert.ok(mainText.includes("Trailing 30 days (by settlement): Nov 6, 2026 - Dec 6, 2026"), "trailing block states settlement basis with dates (ENC-1143)");
+    assert.equal(mainText.includes("(by settlement)"), false, "no settlement-basis trailing block (ENC-1153)");
     assert.ok(mainText.includes("Active minutes"), "minutes columns renamed to active minutes (ENC-1140)");
     assert.ok(mainText.includes("Active minutes = heartbeat-supported execution time. Suspended time is not counted."), "footer states active minutes and suspended time (ENC-1144)");
     assert.equal(mainText.includes("Estimated at rate card"), false, "rate-card estimate paragraph removed (ENC-1143)");
@@ -2341,18 +2342,21 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     assert.equal(mainText.includes("not the provider invoice"), false, "cost helper states the positive case alone (ENC-1140)");
     assert.ok(mainText.includes("Total"), "current-period table carries a Total row (ENC-1140)");
     assert.ok(mainText.includes("$1.25"), "current-period cost formatted from micros (ENC-1140)");
-    assert.ok(mainText.includes("Event log storage budget"), "storage budget heading renamed (ENC-1143)");
-    assert.ok(mainText.includes("No budget set for tenant-alpha-12345"), "unlimited budget usage line names the selected tenant (ENC-1143)");
-    const rateCardSection = view.container.querySelector(".tenants-section-rate-card");
-    assert.ok(rateCardSection, "rate card renders as a section inside the Tenants & budgets card (ENC-1144)");
+    assert.ok(mainText.includes("Event Log Storage Budget"), "storage budget card heading (ENC-1153)");
+    assert.equal(mainText.split("No budget set").length - 1, 1, "No budget set appears once, in the tenant budget cell (ENC-1153)");
+    const rateCardSection = view.container.querySelector(".rate-card-panel");
+    assert.ok(rateCardSection, "rate card renders as its own card (ENC-1153)");
     const rateCardText = rateCardSection.textContent || "";
-    assert.ok(rateCardText.includes("sprites $0.10/hr"), "sprites dollar rate per hour in the rate card section (ENC-1144)");
-    assert.ok(rateCardText.includes("local $0.00/hr"), "local dollar rate per hour in the rate card section (ENC-1144)");
+    assert.ok(rateCardText.includes("Provider") && rateCardText.includes("Rate"), "rate card is a Provider/Rate table (ENC-1153)");
+    assert.ok(rateCardText.includes("sprites") && rateCardText.includes("$0.10/hr"), "sprites dollar rate per hour in its row (ENC-1153)");
+    assert.ok(rateCardText.includes("local") && rateCardText.includes("$0.00/hr"), "local dollar rate per hour in its row (ENC-1153)");
+    assert.equal(rateCardText.includes("·"), false, "no dot-separated run-on rate line (ENC-1153)");
     assert.equal(rateCardText.split("rc-2026-01").length - 1, 1, "rate card version appears once in its section (ENC-1144)");
-    assert.ok(rateCardSection.querySelector(".tenants-rate-card-version.tenants-note"), "rate card version sits in the tenants-note version span (ENC-1144)");
+    assert.ok(rateCardSection.querySelector(".rate-card-version-label.tenants-note"), "rate card version is a small muted label on the heading (ENC-1153)");
     assert.equal(mainText.includes("Micros per hour"), false, "raw micros-per-hour column dropped (ENC-1140)");
     assert.ok(mainText.includes("Caps stored event payload per tenant."), "budget helper states what the cap covers (ENC-1144)");
-    assert.ok(view.container.querySelector("#admin-budget-tenant"), "tenant selector rendered for the usage line (ENC-1143)");
+    assert.equal(view.container.querySelector("#admin-budget-tenant"), null, "global budget form carries no tenant selector");
+    assert.ok(mainText.includes("One budget applies to every tenant."), "global budget scope helper copy present");
     assert.equal(mainText.includes("CAC_TENANT_EVENT_BUDGET_BYTES"), false, "rendered admin text carries no env var name (ENC-1143)");
     assert.equal(mainText.includes("cac.json"), false, "rendered admin text carries no config filename (ENC-1143)");
     assert.equal(mainText.toLowerCase().includes("restart"), false, "rendered admin text carries no restart wording (ENC-1143)");
@@ -2386,18 +2390,22 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     assert.equal(DASHBOARD_CSS.includes(".tenants-panel .muted"), false, "no ancestor muted override on the tenants card (ENC-1144)");
     assert.ok(DASHBOARD_CSS.includes(".tenants-footer-note { max-width: 70ch;"), "footer note carries the 70ch measure (ENC-1144)");
     assert.ok(budgetRow.querySelector("#admin-budget-unit"), "unit select shares the budget form row (ENC-1144)");
-    const usageRow = view.container.querySelector(".admin-usage-row");
-    assert.ok(usageRow, "usage selector row rendered separate from the budget controls row (ENC-1143)");
-    assert.equal(budgetRow.querySelector("#admin-budget-tenant"), null, "tenant selector sits outside the budget controls row (ENC-1143)");
-    assert.ok(usageRow.querySelector("#admin-budget-tenant"), "tenant selector scopes the usage line only (ENC-1143)");
-    assert.ok((usageRow.textContent || "").includes("Show usage for"), "usage selector labelled Show usage for (ENC-1143)");
-    assert.ok((usageRow.textContent || "").includes("No budget set for tenant-alpha-12345"), "usage line sits beside the usage selector (ENC-1143)");
+    const storagePanel = view.container.querySelector(".storage-budget-panel");
+    assert.ok(storagePanel, "storage budget renders as its own card below the tenants card (ENC-1153)");
+    const tenantsPanelEl = view.container.querySelector(".tenants-panel");
+    assert.ok(tenantsPanelEl && !tenantsPanelEl.contains(storagePanel), "storage budget card sits outside the Tenants & budgets card (ENC-1153)");
+    assert.ok(storagePanel.querySelector(".storage-budget-table"), "storage budget card carries the per-tenant table (ENC-1153)");
+    assert.equal(budgetRow.querySelector("#admin-budget-tenant"), null, "set-budget form row carries no tenant selector");
+    assert.equal(budgetRow.querySelector("select#admin-budget-tenant"), null, "no tenant select inside the form row");
+    const storageRow = storagePanel.querySelector(".storage-budget-table tbody tr");
+    assert.ok(storageRow?.textContent?.includes("No budget set"), "unset budget shows in the tenant row Budget cell (ENC-1153)");
+    assert.ok(Array.from(storageRow!.querySelectorAll("button")).some((b) => b.textContent === "Set budget"), "row action offers Set budget while no budget is set (ENC-1153)");
     assert.equal(byText("Clear budget"), undefined, "no Clear action while no budget is set");
     const unitSelect = view.container.querySelector("#admin-budget-unit") as HTMLSelectElement;
     assert.ok(unitSelect, "budget unit select rendered (ENC-1140)");
     assert.equal(unitSelect.value, "MB", "budget defaults to MB (ENC-1140)");
     dom.fireEvent.change(input, { target: { value: "1" } });
-    dom.fireEvent.click(byText("Set budget")!);
+    dom.fireEvent.click(Array.from(budgetRow.querySelectorAll("button")).find((b) => b.textContent === "Set budget")!);
     await dom.flush(30);
     const afterAsk = view.container.querySelector("main")!.textContent || "";
     assert.ok(afterAsk.includes("Set the budget to 1 MB (1048576 bytes)?"), "set confirm prompt names human and byte values (ENC-1143)");
@@ -2407,13 +2415,15 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     assert.equal(budgetRow.querySelector(".confirm-bar"), null, "confirm stays out of the form row itself (ENC-1144)");
     assert.equal(budgetPosts.length, 0, "no POST before the confirm action");
     const tenantsGetsBeforeSet = tenantsGets;
-    dom.fireEvent.click(byText("Set budget")!);
+    dom.fireEvent.click(view.container.querySelector(".tenants-confirm-slot .confirm-bar button")!);
     await dom.flush(30);
     assert.deepEqual(budgetPosts, [{ bytes: 1048576 }], "set posts the plain byte number");
     assert.ok((view.container.querySelector("#toast-host")!.textContent || "").includes("Per-tenant event budget set to 1 MB (1048576 bytes)."), "set success toast");
     assert.ok(tenantsGets > tenantsGetsBeforeSet, "tenants refetched after set");
     const afterSet = view.container.querySelector("main")!.textContent || "";
     assert.ok(afterSet.includes("1 MB"), "budget display updates after set");
+    assert.ok((view.container.querySelector(".storage-budget-table tbody tr")?.textContent || "").includes("1 MB"), "tenant storage row shows the set budget (ENC-1153)");
+    assert.ok(view.container.querySelector(".storage-budget-table .budget-bar-fill"), "used progress bar renders once a budget is set (ENC-1153)");
     assert.ok(byText("Clear budget"), "Clear action appears once a budget is set");
 
     dom.fireEvent.click(byText("Clear budget")!);
@@ -2423,7 +2433,7 @@ test("admin page: operator sees Admin group and panels, budget set and clear con
     await dom.flush(30);
     assert.deepEqual(budgetPosts, [{ bytes: 1048576 }, { bytes: null }], "clear posts null bytes");
     assert.ok((view.container.querySelector("#toast-host")!.textContent || "").includes("Per-tenant event budget cleared."), "clear success toast");
-    assert.ok((view.container.querySelector("main")!.textContent || "").includes("No budget set for tenant-alpha-12345"), "budget display returns to unlimited after clear (ENC-1143)");
+    assert.ok((view.container.querySelector(".storage-budget-table tbody tr")?.textContent || "").includes("No budget set"), "tenant row returns to No budget set after clear (ENC-1153)");
     assert.ok(fetchedPaths.includes("/api/admin/tenants"), "tenants endpoint fetched");
     assert.equal(fetchedPaths.includes("/api/admin/rate-card"), false, "rate card comes from the tenants payload, never the standalone endpoint");
   } finally {
@@ -2489,7 +2499,7 @@ const LEGACY_LABEL_TEXT = "Legacy (pre-metering, wall-clock, not billed)";
 const FOOTER_SENTENCE =
   "Active minutes = heartbeat-supported execution time. Suspended time is not counted.";
 const ACCOUNT_FOOTER_SENTENCE =
-  "Active minutes count heartbeat-supported execution time, and legacy records show on their own line.";
+  "Active minutes = heartbeat-supported execution time. Suspended time is not counted.";
 
 function fullUsage(over: Record<string, unknown> = {}) {
   return {
@@ -2509,7 +2519,7 @@ function fullUsage(over: Record<string, unknown> = {}) {
   };
 }
 
-void test("admin tenants (ENC-1143 golden with legacy): legacy lines, mixed rate cards, deduped trailing table, usage-scoped selector", { timeout: 30_000 }, async () => {
+void test("admin tenants (ENC-1153 golden with legacy data): metered-only table, total equals visible rows, storage rows with used bars", { timeout: 30_000 }, async () => {
   const alphaCurrent = fullUsage({
     legacy_sessions: 1,
     legacy_minutes: 18220.5,
@@ -2582,57 +2592,66 @@ void test("admin tenants (ENC-1143 golden with legacy): legacy lines, mixed rate
   });
   try {
     const text = view.container.textContent || "";
-    const tables = Array.from(view.container.querySelectorAll(".system-panel table"));
-    assert.equal(tables.length, 2, "current and trailing tables render (no rate-card table with no providers)");
-    const [currentTable, trailingTable] = tables;
-    assert.ok(text.includes("Trailing 30 days (by settlement)"), "trailing heading states settlement basis");
-    assert.ok(trailingTable.textContent?.includes("tenant-alpha…"), "differing tenant keeps its trailing row");
-    assert.equal(trailingTable.textContent?.includes("tenant-beta-…"), false, "identical-windows tenant omitted from trailing table");
-    assert.ok(currentTable.textContent?.includes("tenant-beta-…"), "identical-windows tenant still shows in current table");
+    assert.equal(text.includes("Legacy"), false, "no Legacy label anywhere on the Admin page (ENC-1153)");
+    assert.equal(text.toLowerCase().includes("legacy"), false, "no legacy wording anywhere on the Admin page (ENC-1153)");
+    assert.equal(view.container.querySelectorAll("tr.legacy-row").length, 0, "no legacy rows rendered (ENC-1153)");
+    assert.equal(text.includes("Trailing 30 days"), false, "one tenants table, no trailing table (ENC-1153)");
 
-    const legacyRows = Array.from(view.container.querySelectorAll("tr.legacy-row"));
-    assert.equal(legacyRows.length, 3, "one legacy line per tenant group plus the total line");
-    for (const row of legacyRows) {
-      assert.ok((row.textContent || "").includes(LEGACY_LABEL_TEXT), "legacy line carries the exact label");
-      assert.ok((row.textContent || "").includes("18220.5 min"), "legacy line shows wall-clock minutes");
-      assert.ok((row.textContent || "").includes("$4.56"), "legacy line shows settled cost in dollars");
-    }
-    const totalRow = Array.from(currentTable.querySelectorAll("tr")).find((tr) =>
-      (tr.textContent || "").startsWith("Total"),
-    );
-    assert.ok(totalRow, "current table total row present");
-    assert.ok((totalRow.textContent || "").includes("$3.75"), "total row shows metered cost only");
-    assert.equal((totalRow.textContent || "").includes("$4.56"), false, "legacy cost stays out of the metered total row");
-    assert.equal((totalRow.textContent || "").includes("18220.5"), false, "legacy minutes stay out of the metered total row");
+    const tenantsPanel = view.container.querySelector(".tenants-panel");
+    assert.ok(tenantsPanel, "tenants card present");
+    const currentTable = tenantsPanel.querySelector(".tenants-table");
+    assert.ok(currentTable, "single metered tenants table inside the card");
+    assert.equal(tenantsPanel.querySelectorAll("table").length, 1, "exactly one table inside the Tenants & budgets card (ENC-1153)");
+    const headers = Array.from(currentTable.querySelectorAll("thead th")).map((el) => el.textContent || "");
+    assert.deepEqual(headers, ["Tenant", "Events", "Payload bytes", "Sessions", "Active minutes", "Est. cost"], "AWS-style tenants table headers (ENC-1153)");
+    assert.ok(currentTable.textContent?.includes("tenant-alpha-12345"), "alpha row shows the full tenant name");
+    assert.ok(currentTable.textContent?.includes("tenant-beta-67890"), "beta row shows the full tenant name");
+    assert.equal(currentTable.querySelectorAll("tbody tr").length, 2, "one row per metered tenant");
+    assert.equal(currentTable.textContent?.includes("v0-unmetered"), false, "per-card cost sub-lines leave the clean table (ENC-1153)");
 
-    assert.ok(text.includes("v0-unmetered · 45 min · $0.00"), "zero-cost card portion visible with its minutes");
-    assert.ok(text.includes("rc-2026-01 · 60 min · $2.50"), "mixed-card portion visible under the cost figure");
-    assert.equal(trailingTable.textContent?.includes("90 min · $3.00"), false, "single ordinary card stays implicit in the trailing total");
-    assert.equal(text.toLowerCase().includes("micros"), false, "no micros wording in rendered admin text");
+    const totalRow = currentTable.querySelector("tfoot tr");
+    assert.ok(totalRow, "total row present in the tenants table footer");
+    const totalText = totalRow.textContent || "";
+    assert.ok(totalText.includes("15"), "total events equal the sum of visible rows (10 + 5)");
+    assert.ok(totalText.includes("3 MB"), "total payload equals the sum of visible rows (1 MB + 2 MB)");
+    assert.ok(totalText.includes("90 min"), "total active minutes equal the sum of visible rows (60 + 30)");
+    assert.ok(totalText.includes("$3.75"), "total cost equals the sum of visible rows ($2.50 + $1.25)");
+    assert.equal(totalText.includes("$4.56"), false, "hidden pre-metering cost stays out of the total");
+    assert.equal(totalText.includes("18,220") || totalText.includes("18220.5"), false, "hidden pre-metering minutes stay out of the total");
 
-    assert.equal(text.split(FOOTER_SENTENCE).length - 1, 1, "exactly one footer sentence under the tables");
+    assert.equal(text.split(FOOTER_SENTENCE).length - 1, 1, "exactly one footer sentence under the table");
     assert.equal(text.includes("CAC_TENANT_EVENT_BUDGET_BYTES"), false, "no env var name on the admin page");
     assert.equal(text.includes("cac.json"), false, "no config filename on the admin page");
     assert.equal(text.toLowerCase().includes("restart"), false, "no restart wording on the admin page");
 
-    assert.ok(text.includes("Event log storage budget"), "storage budget heading");
-    const selector = view.container.querySelector("#admin-budget-tenant") as HTMLSelectElement;
-    assert.ok(selector, "tenant selector present for the usage line");
-    assert.equal(selector.closest(".admin-budget-row"), null, "tenant selector sits outside the budget controls row");
-    assert.ok(selector.closest(".admin-usage-row"), "tenant selector scopes the usage line in its own row");
-    assert.ok((selector.closest("label")?.textContent || "").includes("Show usage for"), "selector labelled as a usage selector");
-    assert.equal(selector.value, "tenant-alpha-12345", "selector defaults to the first tenant");
-    assert.ok(text.includes("1 MB stored of 10 MB budget for tenant-alpha-12345"), "usage line scopes to the selected tenant");
-    dom.fireEvent.change(selector, { target: { value: "tenant-beta-67890" } });
+    const storagePanel = view.container.querySelector(".storage-budget-panel");
+    assert.ok(storagePanel, "storage budget is its own card (ENC-1153)");
+    assert.ok(tenantsPanel.contains(storagePanel) === false, "storage card sits outside the Tenants & budgets card (ENC-1153)");
+    const storageHeaders = Array.from(storagePanel.querySelectorAll(".storage-budget-table thead th")).map((el) => el.textContent || "");
+    assert.deepEqual(storageHeaders, ["Tenant", "Stored payload", "Budget", "Used", "Action"], "per-tenant storage budget table headers (ENC-1153)");
+    const storageRows = Array.from(storagePanel.querySelectorAll(".storage-budget-table tbody tr"));
+    assert.equal(storageRows.length, 2, "one storage row per tenant");
+    assert.ok((storageRows[0].textContent || "").includes("10 MB"), "alpha storage row shows the budget");
+    assert.ok((storageRows[0].textContent || "").includes("10%"), "alpha used percent is stored over budget (1 MB of 10 MB)");
+    assert.ok((storageRows[1].textContent || "").includes("20%"), "beta used percent is stored over budget (2 MB of 10 MB)");
+    assert.equal(storagePanel.querySelectorAll(".budget-bar-fill").length, 2, "used progress bars render per tenant when a budget is set");
+    for (const row of storageRows) {
+      assert.ok(Array.from(row.querySelectorAll("button")).some((b) => b.textContent === "Edit"), "row action offers Edit while a budget is set");
+    }
+    assert.equal(view.container.querySelector("#admin-budget-tenant"), null, "set-budget form carries no tenant selector");
+    assert.ok((storagePanel.textContent || "").includes("One budget applies to every tenant."), "global budget scope helper copy present in the storage card");
+    const budgetInputEl = storagePanel.querySelector("#admin-budget-input") as HTMLInputElement;
+    assert.ok(budgetInputEl, "budget input rendered in the storage card");
+    const betaEdit = Array.from(storageRows[1].querySelectorAll("button")).find((b) => b.textContent === "Edit")!;
+    dom.fireEvent.click(betaEdit);
     await dom.flush(30);
-    const after = view.container.textContent || "";
-    assert.ok(after.includes("2 MB stored of 10 MB budget for tenant-beta-67890"), "usage line follows the selector");
+    assert.equal(view.container.ownerDocument?.activeElement, budgetInputEl, "row Edit focuses the budget input");
   } finally {
     await dom.cleanup();
   }
 });
 
-void test("admin tenants (ENC-1143 golden without legacy): no legacy lines, identical windows render no trailing table", { timeout: 30_000 }, async () => {
+void test("admin tenants (ENC-1153 golden without legacy data): metered-only table renders, unset budget shows once per row", { timeout: 30_000 }, async () => {
   const usage = fullUsage();
   const { dom, view } = await renderAdminWithPayload({
     tenants: [
@@ -2665,20 +2684,166 @@ void test("admin tenants (ENC-1143 golden without legacy): no legacy lines, iden
   });
   try {
     const text = view.container.textContent || "";
-    assert.equal(text.includes(LEGACY_LABEL_TEXT), false, "no legacy line without legacy records");
+    assert.equal(text.includes("Legacy"), false, "no Legacy label without legacy records either (ENC-1153)");
+    assert.equal(text.toLowerCase().includes("legacy"), false, "no legacy wording rendered (ENC-1153)");
     assert.equal(view.container.querySelectorAll("tr.legacy-row").length, 0, "no legacy rows rendered");
-    assert.equal(text.includes("Trailing 30 days (by settlement)"), false, "all-identical windows render no trailing table");
-    assert.ok(text.includes("tenant-gamma…"), "current table still renders the tenant");
-    assert.ok(text.includes("$2.50"), "metered cost unchanged without legacy records");
+    assert.equal(text.includes("Trailing 30 days (by settlement)"), false, "single tenants table (ENC-1153)");
+    assert.ok(text.includes("tenant-gamma-13579"), "tenants table renders the full tenant name");
+    assert.ok(text.includes("$2.50"), "metered cost unchanged");
     assert.equal(text.split(FOOTER_SENTENCE).length - 1, 1, "one footer sentence still renders");
-    assert.ok(text.includes("No budget set for tenant-gamma-13579"), "unset budget states No budget set for the selected tenant");
-    assert.equal(text.includes("rc-2026-01 · 60 min"), false, "single ordinary card stays implicit");
+    const storagePanel = view.container.querySelector(".storage-budget-panel");
+    assert.ok(storagePanel, "storage budget card renders with no budget set");
+    assert.equal((storagePanel.textContent || "").split("No budget set").length - 1, 1, "No budget set appears once for the one tenant row");
+    const storageRow = storagePanel.querySelector(".storage-budget-table tbody tr");
+    assert.ok(storageRow?.textContent?.includes("-"), "used cell shows a muted dash while no budget is set");
+    assert.ok(Array.from(storageRow!.querySelectorAll("button")).some((b) => b.textContent === "Set budget"), "row action offers Set budget while no budget is set");
+    assert.equal(view.container.querySelector(".rate-card-panel"), null, "no rate card card without providers");
   } finally {
     await dom.cleanup();
   }
 });
 
-void test("admin tenants (ENC-1144): card sections, inline rate card, standard budget field", { timeout: 30_000 }, async () => {
+
+void test("admin tenants: mixed-currency totalCurrent renders unavailable in the footer", { timeout: 30_000 }, async () => {
+  const alphaUsage = fullUsage({ currency: "USD", cost_micros: 2500000 });
+  const betaUsage = fullUsage({ currency: "EUR", sessions: 1, active_minutes: 30, cost_micros: 1250000 });
+  const { dom, view } = await renderAdminWithPayload({
+    tenants: [
+      {
+        tenant_id: "tenant-alpha-12345",
+        events: 10,
+        payload_bytes: 1048576,
+        usage: alphaUsage,
+        current: alphaUsage,
+        usage_windows_identical: true,
+        rate_card_version: "rc-panel-v9",
+      },
+      {
+        tenant_id: "tenant-beta-67890",
+        events: 5,
+        payload_bytes: 2097152,
+        usage: betaUsage,
+        current: betaUsage,
+        usage_windows_identical: true,
+        rate_card_version: "rc-panel-v9",
+      },
+    ],
+    period: { from: "2026-11-06T00:00:00.000Z", to: "2026-12-06T00:00:00.000Z" },
+    currentPeriod: { from: "2026-12-01T00:00:00.000Z", to: "2027-01-01T00:00:00.000Z" },
+    totalCurrent: {
+      events: 15,
+      payload_bytes: 3145728,
+      sessions: 3,
+      minutes: null,
+      active_minutes: null,
+      cost_micros: null,
+      legacy_sessions: 0,
+      legacy_minutes: null,
+      legacy_cost_micros: null,
+      currency: null,
+    },
+    budget_bytes: null,
+    rate_card: { version: "rc-panel-v9", currency: "USD", providers: [] },
+  });
+  try {
+    const tenantsPanel = view.container.querySelector(".tenants-panel");
+    assert.ok(tenantsPanel, "tenants card present");
+    const totalRow = tenantsPanel.querySelector(".tenants-table tfoot tr");
+    assert.ok(totalRow, "total row present");
+    const totalText = totalRow.textContent || "";
+    assert.ok(totalText.includes("15"), "footer events come from totalCurrent");
+    assert.ok(totalText.includes("3 MB"), "footer payload comes from totalCurrent");
+    assert.ok(totalText.includes("unavailable"), "footer active minutes render unavailable on currency disagreement");
+    assert.equal(totalText.split("unavailable").length - 1, 2, "footer active minutes and cost both render unavailable");
+    assert.equal(totalText.includes("$3.75"), false, "footer carries no summed cost labeled with a tenant currency");
+    assert.equal(totalText.includes("EUR 3.75"), false, "footer carries no summed cost labeled with a tenant currency");
+    assert.equal(totalText.includes("$"), false, "footer cost carries no currency symbol");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+void test("admin tenants: budget set from an existing budget reseeds to the new value and clear stays cleared", { timeout: 30_000 }, async () => {
+  let budgetBytes: number | null = 10485760;
+  const usage = fullUsage();
+  const payload = () => ({
+    tenants: [
+      {
+        tenant_id: "tenant-alpha-12345",
+        events: 10,
+        payload_bytes: 1048576,
+        usage,
+        current: usage,
+        usage_windows_identical: true,
+        rate_card_version: "rc-panel-v9",
+      },
+    ],
+    period: { from: "2026-11-06T00:00:00.000Z", to: "2026-12-06T00:00:00.000Z" },
+    currentPeriod: { from: "2026-12-01T00:00:00.000Z", to: "2027-01-01T00:00:00.000Z" },
+    totalCurrent: {
+      events: 10,
+      payload_bytes: 1048576,
+      sessions: 2,
+      minutes: 90,
+      active_minutes: 60,
+      cost_micros: 2500000,
+      legacy_sessions: 0,
+      legacy_minutes: 0,
+      legacy_cost_micros: 0,
+      currency: "USD",
+    },
+    budget_bytes: budgetBytes,
+    rate_card: { version: "rc-panel-v9", currency: "USD", providers: [] },
+  });
+  const dom = await setupReactDomEnv({
+    initialUrl: "http://localhost/admin",
+    fetchImpl: (url: string, init?: RequestInit) => {
+      if (url === "/api/admin/tenants") return Promise.resolve({ ok: true, json: () => Promise.resolve(payload()) });
+      if (url === "/api/admin/budget" && init?.method === "POST") {
+        const rawBody = typeof init.body === "string" ? init.body : "{}";
+        const body = JSON.parse(rawBody) as { bytes: number | null };
+        budgetBytes = body.bytes;
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, budget_bytes: budgetBytes }) });
+      }
+      if (url === "/api/admin/vault-status") {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ secret_manager_configured: false, project_id: null }) });
+      }
+      if (url === "/api/admin/reconciler") {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ last_run_at: null, last_reaped: 0, inflight: false, candidates: 0, recent_reaps: [] }) });
+      }
+      if (url === "/api/system") return Promise.resolve({ ok: true, json: () => Promise.resolve({ dlq_count: 0, dlq: [] }) });
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    },
+  });
+  try {
+    const view = dom.render(React.createElement(AdminPage));
+    await dom.flush(30);
+    const input = view.container.querySelector("#admin-budget-input") as HTMLInputElement;
+    assert.ok(input, "budget input rendered");
+    assert.equal(input.value, "10", "budget input seeds from the existing 10 MB budget");
+    const byText = (label: string) =>
+      Array.from(view.container.querySelectorAll("button")).find((b) => b.textContent === label);
+
+    dom.fireEvent.change(input, { target: { value: "20" } });
+    dom.fireEvent.click(byText("Set budget")!);
+    await dom.flush(30);
+    dom.fireEvent.click(view.container.querySelector(".tenants-confirm-slot .confirm-bar button")!);
+    await dom.flush(50);
+    assert.equal(budgetBytes, 20971520, "set posts the new byte value");
+    assert.equal(input.value, "20", "budget input shows the new budget after set and refetch");
+
+    dom.fireEvent.click(byText("Clear budget")!);
+    await dom.flush(30);
+    dom.fireEvent.click(byText("Clear budget")!);
+    await dom.flush(50);
+    assert.equal(budgetBytes, null, "clear posts null bytes");
+    assert.equal(input.value, "", "budget input stays empty after clear and refetch");
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+void test("admin tenants (ENC-1153): separate tenants, storage budget, and rate card cards", { timeout: 30_000 }, async () => {
   const usage = fullUsage();
   const { dom, view } = await renderAdminWithPayload({
     tenants: [
@@ -2720,75 +2885,71 @@ void test("admin tenants (ENC-1144): card sections, inline rate card, standard b
   try {
     const text = view.container.textContent || "";
     const panel = view.container.querySelector(".tenants-panel");
-    assert.ok(panel, "tenants panel carries the scoped card class (ENC-1144)");
-    const labels = Array.from(panel.querySelectorAll(".tenants-section-label")).map((el) => el.textContent || "");
-    assert.deepEqual(labels, ["Usage", "Rate card", "Event log storage budget"], "three section labels in order (ENC-1144)");
-    assert.equal(panel.querySelectorAll(".tenants-divider").length, 2, "hairline dividers separate the three sections (ENC-1144)");
-    const scrollWrappers = panel.querySelectorAll(".table-wrap");
-    assert.ok(scrollWrappers.length >= 1, "tenants tables sit in a horizontal scroll wrapper (ENC-1144)");
+    assert.ok(panel, "tenants panel carries the scoped card class");
+    assert.equal(panel.querySelectorAll(".tenants-divider").length, 0, "no section dividers inside the single-table card (ENC-1153)");
+    assert.equal(panel.querySelector(".storage-budget-panel"), null, "storage budget is not a section inside the tenants card (ENC-1153)");
+    assert.equal(panel.querySelector(".rate-card-panel"), null, "rate card is not a section inside the tenants card (ENC-1153)");
     assert.ok(
       Array.from(panel.querySelectorAll(".system-table")).every((table) => table.parentElement?.classList.contains("table-wrap")),
-      "every tenants table is wrapped for narrow scrolling (ENC-1144)",
+      "tenants table is wrapped for narrow scrolling",
     );
     const h2s = Array.from(view.container.querySelectorAll("section > h2")).map((el) => el.textContent || "");
-    assert.equal(h2s.includes("Rate card"), false, "no standalone Rate card panel heading (ENC-1144)");
+    assert.ok(h2s.includes("Tenants & budgets"), "tenants card heading");
+    assert.ok(h2s.includes("Event Log Storage Budget"), "storage budget card heading (ENC-1153)");
+    assert.ok(h2s.some((h) => h.startsWith("Rate card")), "rate card card heading (ENC-1153)");
 
     const footer = panel.querySelector(".tenants-footer-note");
-    assert.ok(footer, "footer note rendered under the usage tables (ENC-1144)");
-    assert.equal((footer.textContent || "").trim(), FOOTER_SENTENCE, "footer carries the ticket metering line (ENC-1144)");
+    assert.ok(footer, "footer note rendered under the tenants table");
+    assert.equal((footer.textContent || "").trim(), FOOTER_SENTENCE, "footer carries the ticket metering line verbatim");
 
-    const rateSection = panel.querySelector(".tenants-section-rate-card");
-    assert.ok(rateSection, "rate card section inside the card (ENC-1144)");
-    const rateText = rateSection.textContent || "";
-    assert.ok(rateText.includes("sprites $0.10/hr"), "sprites rate entry (ENC-1144)");
-    assert.ok(rateText.includes("local $0.00/hr"), "local rate entry (ENC-1144)");
-    assert.ok(rateText.includes("fly-machines $0.00/hr"), "fly-machines rate entry (ENC-1144)");
-    assert.equal(rateText.split("rc-2026-01").length - 1, 1, "version appears once in the rate card section (ENC-1144)");
-    assert.ok(rateSection.querySelector(".tenants-rate-card-version"), "version rendered in the muted version span (ENC-1144)");
+    const ratePanel = view.container.querySelector(".rate-card-panel");
+    assert.ok(ratePanel, "rate card renders as its own card (ENC-1153)");
+    const rateHeaders = Array.from(ratePanel.querySelectorAll(".rate-card-table thead th")).map((el) => el.textContent || "");
+    assert.deepEqual(rateHeaders, ["Provider", "Rate"], "rate card is a two-column Provider/Rate table (ENC-1153)");
+    const rateRows = Array.from(ratePanel.querySelectorAll(".rate-card-table tbody tr"));
+    assert.equal(rateRows.length, 3, "one rate row per provider");
+    assert.ok((rateRows[0].textContent || "").includes("sprites") && (rateRows[0].textContent || "").includes("$0.10/hr"), "sprites rate row (ENC-1153)");
+    assert.ok((rateRows[1].textContent || "").includes("local") && (rateRows[1].textContent || "").includes("$0.00/hr"), "local rate row (ENC-1153)");
+    assert.equal((ratePanel.querySelector(".rate-card-table")?.textContent || "").includes("rc-2026-01"), false, "rate version stays out of the rate table");
+    assert.ok(ratePanel.querySelector("h2 .rate-card-version-label"), "rate version is a small muted label on the heading (ENC-1153)");
+    assert.equal((ratePanel.textContent || "").split("rc-2026-01").length - 1, 1, "version appears once in the rate card (ENC-1153)");
 
-    const budgetSection = panel.querySelector(".tenants-section-budget");
-    assert.ok(budgetSection, "storage budget section inside the card (ENC-1144)");
-    assert.ok((budgetSection.textContent || "").includes("Budget"), "budget state row label (ENC-1144)");
-    assert.ok((budgetSection.textContent || "").includes("10 MB"), "budget state row value (ENC-1144)");
-    assert.ok(text.includes("Caps stored event payload per tenant."), "plain budget helper (ENC-1144)");
-    assert.equal(text.includes("Caps stored event payload bytes for each tenant."), false, "old helper wording replaced (ENC-1144)");
+    const storagePanel = view.container.querySelector(".storage-budget-panel");
+    assert.ok(storagePanel, "storage budget renders as its own card (ENC-1153)");
+    const storageRow = storagePanel.querySelector(".storage-budget-table tbody tr");
+    assert.ok(storageRow, "per-tenant storage row rendered");
+    assert.ok((storageRow.textContent || "").includes("10 MB"), "storage row budget value (ENC-1153)");
+    assert.ok((storageRow.textContent || "").includes("5%"), "storage row used percent (512 KB of 10 MB) (ENC-1153)");
+    assert.ok(Array.from(storageRow.querySelectorAll("button")).some((b) => b.textContent === "Edit"), "storage row action offers Edit (ENC-1153)");
+    assert.ok(text.includes("Caps stored event payload per tenant."), "plain budget helper as a footnote");
 
-    const input = panel.querySelector("#admin-budget-input") as HTMLInputElement;
-    assert.ok(input, "budget input rendered (ENC-1144)");
-    assert.ok(input.classList.contains("admin-budget-input"), "budget input uses the standard field class (ENC-1144)");
+    const input = storagePanel.querySelector("#admin-budget-input") as HTMLInputElement;
+    assert.ok(input, "budget input rendered in the storage card");
+    assert.ok(input.classList.contains("admin-budget-input"), "budget input uses the standard field class");
     const budgetRow = input.closest(".admin-budget-row");
-    assert.ok(budgetRow, "budget input sits in the form row (ENC-1144)");
-    assert.ok(budgetRow.querySelector("#admin-budget-unit"), "unit select shares the form row (ENC-1144)");
-    assert.ok(Array.from(budgetRow.querySelectorAll("button")).some((b) => b.textContent === "Set budget"), "Set budget button shares the form row (ENC-1144)");
-    const usageRow = panel.querySelector(".admin-usage-row");
-    assert.ok(usageRow, "usage row rendered (ENC-1144)");
-    assert.ok(usageRow.querySelector("#admin-budget-tenant"), "tenant selector stays in the usage row (ENC-1144)");
-    assert.equal(budgetRow.querySelector("#admin-budget-tenant"), null, "tenant selector stays outside the form row (ENC-1144)");
-    assert.ok(
-      (usageRow.compareDocumentPosition(budgetRow) & 4) !== 0,
-      "usage row precedes the form row (ENC-1144)",
-    );
-    assert.ok(panel.querySelector(".tenants-confirm-slot"), "confirm slot sits under the form row (ENC-1144)");
+    assert.ok(budgetRow, "budget input sits in the form row");
+    assert.ok(budgetRow.querySelector("#admin-budget-unit"), "unit select shares the form row");
+    assert.equal(budgetRow.querySelector("#admin-budget-tenant"), null, "form row carries no tenant selector");
+    assert.ok((storagePanel.textContent || "").includes("One budget applies to every tenant."), "global budget scope helper copy present");
+    assert.ok(Array.from(budgetRow.querySelectorAll("button")).some((b) => b.textContent === "Set budget"), "Set budget button shares the form row");
+    assert.ok(storagePanel.querySelector(".tenants-confirm-slot"), "confirm slot sits under the form row");
 
-    assert.ok(DASHBOARD_CSS.includes("width: 10ch;"), "budget input width token (ENC-1144)");
-    assert.ok(DASHBOARD_CSS.includes("border-radius: 12px;"), "standard field radius token present (ENC-1144)");
-    assert.ok(DASHBOARD_CSS.includes(".legacy-row td { color: var(--text-secondary); font-size: 13px; }"), "legacy rows align to the secondary size and token (ENC-1144)");
-    assert.ok(DASHBOARD_CSS.includes(".rate-card-line { display: block; margin-top: 2px; font-size: 13px; font-weight: 400; color: var(--text-secondary);"), "per-card sub-lines align to the secondary size and token (ENC-1144)");
-    assert.ok(DASHBOARD_CSS.includes(".table-wrap { width: 100%; overflow-x: auto; }"), "tenants tables scroll horizontally inside the card (ENC-1144)");
-    assert.equal(DASHBOARD_CSS.includes(".tenants-table-scroll"), false, "tenants tables reuse the shared table-wrap class (ENC-1144)");
-    assert.ok(DASHBOARD_CSS.includes(".tenants-panel .system-table { min-width: 560px; }"), "narrow tenants table keeps a real table layout at a 560px floor (ENC-1144)");
-    assert.equal(DASHBOARD_CSS.includes(".tenants-panel .system-table { display: block;"), false, "narrow tenants table no longer blockified (ENC-1144)");
-    assert.ok(DASHBOARD_CSS.includes(".tenants-panel .system-table th:first-child, .tenants-panel .system-table td:first-child { min-width: 180px;"), "first tenants column keeps a floor width at narrow widths (ENC-1144)");
-
-    assert.equal(text.includes("CAC_TENANT_EVENT_BUDGET_BYTES"), false, "no env var name on the card (ENC-1144)");
-    assert.equal(text.includes("cac.json"), false, "no config filename on the card (ENC-1144)");
-    assert.equal(text.toLowerCase().includes("restart"), false, "no restart wording on the card (ENC-1144)");
+    assert.ok(DASHBOARD_CSS.includes("width: 10ch;"), "budget input width token");
+    assert.ok(DASHBOARD_CSS.includes(".tenant-name { color: var(--text-primary);"), "tenant names use the primary text token (ENC-1153)");
+    assert.ok(DASHBOARD_CSS.includes(".budget-bar-fill"), "used progress bar style exists (ENC-1153)");
+    assert.equal(DASHBOARD_CSS.includes(".legacy-row"), false, "legacy row styles removed with the display (ENC-1153)");
+    assert.equal(DASHBOARD_CSS.includes(".rate-card-line"), false, "run-on rate line styles removed (ENC-1153)");
+    assert.ok(DASHBOARD_CSS.includes(".tenants-note { color: var(--text-secondary); font-size: 13px; }"), "card prose uses the tenants-note class");
+    assert.ok(DASHBOARD_CSS.includes(".tenants-footer-note { max-width: 70ch;"), "footer note carries the 70ch measure");
+    assert.equal(text.includes("CAC_TENANT_EVENT_BUDGET_BYTES"), false, "no env var name on the card");
+    assert.equal(text.includes("cac.json"), false, "no config filename on the card");
+    assert.equal(text.toLowerCase().includes("restart"), false, "no restart wording on the card");
   } finally {
     await dom.cleanup();
   }
 });
 
-void test("admin tenants (ENC-1143 absent windows flag): old payload without usage_windows_identical renders no trailing table", { timeout: 30_000 }, async () => {
+void test("admin tenants (ENC-1153 single table): old payload without usage_windows_identical renders the one tenants table", { timeout: 30_000 }, async () => {
   const usage = fullUsage();
   const { dom, view } = await renderAdminWithPayload({
     tenants: [
@@ -2820,15 +2981,15 @@ void test("admin tenants (ENC-1143 absent windows flag): old payload without usa
   });
   try {
     const text = view.container.textContent || "";
-    assert.equal(text.includes("Trailing 30 days (by settlement)"), false, "absent usage_windows_identical hides the trailing table");
-    assert.equal(view.container.querySelectorAll(".system-panel table").length, 1, "only the current-period table renders");
-    assert.ok(text.includes("tenant-delta…"), "current table still renders the tenant");
+    assert.equal(text.includes("Trailing 30 days (by settlement)"), false, "no trailing table regardless of the windows flag (ENC-1153)");
+    assert.equal(view.container.querySelectorAll(".tenants-panel table").length, 1, "exactly one tenants table renders");
+    assert.ok(text.includes("tenant-delta…") === false && text.includes("tenant-delta-24680"), "current table renders the full tenant name (ENC-1153)");
   } finally {
     await dom.cleanup();
   }
 });
 
-void test("account usage footer matches the legacy separation (ENC-1143)", { timeout: 30_000 }, async () => {
+void test("account usage footer matches the metered-only display (ENC-1153)", { timeout: 30_000 }, async () => {
   const dom = await setupReactDomEnv({
     initialUrl: "http://localhost/account",
     fetchImpl: (url: string) => {
@@ -2860,14 +3021,12 @@ void test("account usage footer matches the legacy separation (ENC-1143)", { tim
     );
     await dom.flush(30);
     const text = view.container.textContent || "";
-    assert.ok(text.includes(ACCOUNT_FOOTER_SENTENCE), "account footer states the separation in one sentence");
+    assert.ok(text.includes(ACCOUNT_FOOTER_SENTENCE), "account footer states the active-minutes line (ENC-1153)");
     assert.equal(text.includes("count wall-clock time"), false, "stale wall-clock-inside-active wording removed");
     assert.equal(text.includes("$2.50") && text.includes("Total"), true, "metered totals render without legacy cost folded in");
-    const legacyRow = view.container.querySelector("tr.legacy-row");
-    assert.ok(legacyRow, "account legacy row rendered when legacy records exist");
-    assert.ok((legacyRow.textContent || "").includes(LEGACY_LABEL_TEXT), "account legacy line carries the exact label");
-    assert.ok((legacyRow.textContent || "").includes("60 min"), "account legacy line shows wall-clock minutes");
-    assert.ok((legacyRow.textContent || "").includes("$1.00"), "account legacy line shows settled cost");
+    assert.equal(view.container.querySelector("tr.legacy-row"), null, "no legacy row on the account usage table (ENC-1153)");
+    assert.equal(text.includes(LEGACY_LABEL_TEXT), false, "no legacy label on the account page (ENC-1153)");
+    assert.equal(text.toLowerCase().includes("legacy"), false, "no legacy wording on the account page (ENC-1153)");
     assert.equal(text.includes("No usage in this period yet."), false, "metered usage present so the empty line stays hidden");
   } finally {
     await dom.cleanup();
@@ -2909,7 +3068,7 @@ function accountUsagePayload(over: Record<string, unknown> = {}) {
   };
 }
 
-void test("account usage (ENC-1143 legacy only): legacy row renders and the empty line stays hidden", { timeout: 30_000 }, async () => {
+void test("account usage (ENC-1153 legacy only): metered-only display shows the empty line", { timeout: 30_000 }, async () => {
   const { dom, view } = await renderAccountUsage(
     accountUsagePayload({
       legacy: { sessions: 2, setupSessions: 0, verifyRuns: 0, lifetimeMs: 5400000, minutes: 90, costMicros: 1500000 },
@@ -2917,24 +3076,23 @@ void test("account usage (ENC-1143 legacy only): legacy row renders and the empt
   );
   try {
     const text = view.container.textContent || "";
-    const legacyRow = view.container.querySelector("tr.legacy-row");
-    assert.ok(legacyRow, "legacy-only tenant sees the legacy row");
-    assert.ok((legacyRow.textContent || "").includes(LEGACY_LABEL_TEXT), "legacy-only row carries the exact label");
-    assert.ok((legacyRow.textContent || "").includes("90 min"), "legacy-only row shows wall-clock minutes");
-    assert.ok((legacyRow.textContent || "").includes("$1.50"), "legacy-only row shows settled cost");
-    assert.equal(text.includes("No usage in this period yet."), false, "legacy-only tenant does not read as empty");
+    assert.equal(view.container.querySelector("tr.legacy-row"), null, "no legacy row for a legacy-only tenant (ENC-1153)");
+    assert.equal(text.includes(LEGACY_LABEL_TEXT), false, "no legacy label rendered (ENC-1153)");
+    assert.equal(text.toLowerCase().includes("legacy"), false, "no legacy wording rendered (ENC-1153)");
+    assert.ok(text.includes("No usage in this period yet."), "metered-only display reads empty with no metered usage (ENC-1153)");
     assert.ok(text.includes(ACCOUNT_FOOTER_SENTENCE), "footer sentence still renders");
   } finally {
     await dom.cleanup();
   }
 });
 
-void test("account usage (ENC-1143 both empty): metered and legacy empty shows the empty line and no legacy row", { timeout: 30_000 }, async () => {
+void test("account usage (ENC-1153 both empty): empty metered usage shows the empty line and no legacy row", { timeout: 30_000 }, async () => {
   const { dom, view } = await renderAccountUsage(accountUsagePayload());
   try {
     const text = view.container.textContent || "";
     assert.ok(text.includes("No usage in this period yet."), "both-empty tenant sees the empty line");
-    assert.equal(view.container.querySelector("tr.legacy-row"), null, "no legacy row without legacy records");
+    assert.equal(view.container.querySelector("tr.legacy-row"), null, "no legacy row (ENC-1153)");
+    assert.equal(text.includes(LEGACY_LABEL_TEXT), false, "no legacy label (ENC-1153)");
     assert.ok(text.includes(ACCOUNT_FOOTER_SENTENCE), "footer sentence still renders");
   } finally {
     await dom.cleanup();

@@ -1449,29 +1449,28 @@ export const DASHBOARD_CSS = `
   .system-table .system-num { text-align: right; white-space: nowrap; }
   .system-table th.system-num { text-align: right; }
   .hooks-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding-bottom: 4px; }
-  .legacy-row td { color: var(--text-secondary); font-size: 13px; }
-  .rate-card-line { display: block; margin-top: 2px; font-size: 13px; font-weight: 400; color: var(--text-secondary); white-space: normal; }
+  .tenant-name { color: var(--text-primary); font-weight: 600; overflow-wrap: anywhere; }
+  .tenants-copy-btn { flex-shrink: 0; display: inline-flex; align-items: center; padding: 4px; }
+  .tenant-total-row td { color: var(--text-primary); font-weight: 600; border-top: 1px solid var(--border-default); }
+  .rate-provider { color: var(--text-primary); font-weight: 500; }
+  .rate-card-version-label { font-size: 13px; font-weight: 400; margin-left: 8px; white-space: nowrap; }
+  .budget-used { display: flex; align-items: center; gap: 8px; min-width: 150px; }
+  .budget-bar { flex: 1 1 auto; height: 6px; border-radius: 9999px; background: var(--surface-2); overflow: hidden; }
+  .budget-bar-fill { display: block; height: 100%; background: var(--success); border-radius: 9999px; }
   .tenants-note { color: var(--text-secondary); font-size: 13px; }
-  .tenants-divider { border-top: 1px solid var(--border-subtle); margin: 20px 0; }
   .tenants-footer-note { max-width: 70ch; margin: 10px 0 0; }
-  .tenants-rate-card-line { margin: 0; font-size: 14px; line-height: 1.5; }
-  .tenants-rate-card-version { white-space: nowrap; }
   .admin-budget-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; }
   .admin-budget-row label { display: flex; flex-direction: column; gap: 4px; }
   .admin-budget-row select { width: auto; }
   input.admin-budget-input { width: 10ch; }
   .tenants-confirm-slot .confirm-bar { margin: 10px 0 0; }
-  .admin-usage-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; margin-bottom: 10px; }
-  .admin-usage-row label { display: flex; flex-direction: column; gap: 4px; }
   @media (max-width: 640px) {
     .system-panel { padding: 16px; }
-    .tenants-rate-card-line { overflow-wrap: anywhere; }
     .tenants-confirm-slot .confirm-bar { flex-wrap: wrap; }
     .tenants-panel .system-table { min-width: 560px; }
     .tenants-panel .system-table th:first-child, .tenants-panel .system-table td:first-child { min-width: 180px; overflow-wrap: normal; }
-    .tenants-panel .id-with-copy { max-width: 100%; }
-    .tenants-panel .id-with-copy .mono { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .tenants-panel .id-with-copy button { flex-shrink: 0; }
+    .tenants-panel .id-with-copy, .storage-budget-panel .id-with-copy { max-width: 100%; min-width: 0; }
+    .tenants-panel .tenant-name, .storage-budget-panel .tenant-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   }
   .detail-head {
     display: flex;

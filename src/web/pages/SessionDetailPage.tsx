@@ -33,7 +33,7 @@ import {
 import { parseUnifiedDiff, type ParsedDiffFile } from "../../dashboard-diff.js";
 import { eventTypeLabel } from "../../dashboard-event-descriptors.js";
 import { api } from "../api.js";
-import { CopyButton } from "../components/CopyButton.js";
+import { CopyButton, CopyIcon } from "../components/CopyButton.js";
 import { InlineConfirm } from "../components/InlineConfirm.js";
 import {
   FilterMenuItem,
@@ -1324,20 +1324,7 @@ export function SessionDetailPage({
             <CopyButton
               text={row.path}
               label=""
-              icon={
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  aria-hidden="true"
-                >
-                  <rect x="5" y="5" width="9" height="9" rx="1.5" />
-                  <path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5" />
-                </svg>
-              }
+              icon={<CopyIcon />}
               ariaLabel="Copy path"
               className="wb-file-copy-btn btn-ghost btn-sm"
               title="Copy path"

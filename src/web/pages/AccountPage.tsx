@@ -72,7 +72,7 @@ function UsagePanel() {
             <p className="muted small">
               {`Rate card ${usage.rateCardVersion} · ${formatLocalTime(usage.period.from)} to ${formatLocalTime(usage.period.to)}`}
             </p>
-            {!usage.byProvider.length && (usage.legacy?.sessions ?? 0) === 0 ? (
+            {!usage.byProvider.length ? (
               <p className="muted small">No usage in this period yet.</p>
             ) : (
               <table className="system-table">
@@ -93,14 +93,6 @@ function UsagePanel() {
                       <td className="system-num mono">{formatCostMicros(row.costMicros, usage.currency)}</td>
                     </tr>
                   ))}
-                  {(usage.legacy?.sessions ?? 0) > 0 ? (
-                    <tr className="legacy-row">
-                      <td>Legacy (pre-metering, wall-clock, not billed)</td>
-                      <td className="system-num mono">{usage.legacy.sessions}</td>
-                      <td className="system-num mono">{formatMinutes(usage.legacy.minutes)}</td>
-                      <td className="system-num mono">{formatCostMicros(usage.legacy.costMicros, usage.currency)}</td>
-                    </tr>
-                  ) : null}
                 </tbody>
                 <tfoot>
                   <tr>
@@ -113,8 +105,7 @@ function UsagePanel() {
               </table>
             )}
             <p className="muted small">
-              Active minutes count heartbeat-supported execution time, and legacy records show on
-              their own line.
+              Active minutes = heartbeat-supported execution time. Suspended time is not counted.
             </p>
           </>
         )}
