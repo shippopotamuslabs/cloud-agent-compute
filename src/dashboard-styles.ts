@@ -1449,14 +1449,38 @@ export const DASHBOARD_CSS = `
   .system-table .system-num { text-align: right; white-space: nowrap; }
   .system-table th.system-num { text-align: right; }
   .hooks-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding-bottom: 4px; }
-  .legacy-row td { color: var(--text-tertiary); font-size: 13px; }
-  .rate-card-line { display: block; margin-top: 2px; font-size: 12px; font-weight: 400; color: var(--text-tertiary); white-space: normal; }
+  .legacy-row td { color: var(--text-secondary); font-size: 13px; }
+  .rate-card-line { display: block; margin-top: 2px; font-size: 13px; font-weight: 400; color: var(--text-secondary); white-space: normal; }
+  .tenants-panel .muted { color: var(--text-secondary); }
+  .tenants-panel .muted.small { font-size: 13px; }
+  .tenants-divider { border-top: 1px solid var(--border-subtle); margin: 20px 0; }
+  .tenants-footer-note { max-width: 70ch; margin: 10px 0 0; }
+  .tenants-rate-card-line { margin: 0; font-size: 14px; line-height: 1.5; }
+  .tenants-rate-card-version { white-space: nowrap; }
   .admin-budget-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; }
   .admin-budget-row label { display: flex; flex-direction: column; gap: 4px; }
+  .admin-budget-row select { width: auto; }
+  .admin-budget-input {
+    width: 10ch;
+    min-height: 40px;
+    background: var(--code-bg);
+    color: var(--text-primary);
+    border: 1px solid var(--border-default);
+    border-radius: 12px;
+    padding: 8px 12px;
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  .admin-budget-input:focus { border-color: var(--accent-base); }
+  .tenants-confirm-slot .confirm-bar { margin: 10px 0 0; }
   .admin-usage-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; margin-bottom: 10px; }
   .admin-usage-row label { display: flex; flex-direction: column; gap: 4px; }
   @media (max-width: 640px) {
     .system-panel { padding: 16px; }
+    .tenants-rate-card-line { overflow-wrap: anywhere; }
+    .tenants-confirm-slot .confirm-bar { flex-wrap: wrap; }
+    .tenants-panel .system-table { display: block; overflow-x: auto; min-width: 560px; }
   }
   .detail-head {
     display: flex;

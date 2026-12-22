@@ -17,7 +17,6 @@ import { InlineConfirm } from "../components/InlineConfirm.js";
 import { TimeDisplay } from "../components/TimeDisplay.js";
 import { useDashboardActions } from "../context.js";
 import type {
-  AdminRateCard,
   AdminReconcilerStatus,
   AdminTenantRow,
   AdminTenantTotals,
@@ -208,7 +207,7 @@ function TenantsPanel({
 
   if (loadError && payload === null) {
     return (
-      <section className="system-panel">
+      <section className="system-panel tenants-panel">
         <h2>Tenants & budgets</h2>
         <div className="body">
           <PanelError message={loadError} />
@@ -218,7 +217,7 @@ function TenantsPanel({
   }
   if (payload === null) {
     return (
-      <section className="system-panel">
+      <section className="system-panel tenants-panel">
         <h2>Tenants & budgets</h2>
         <div className="body">
           <p className="muted small">Loading...</p>
@@ -239,13 +238,14 @@ function TenantsPanel({
       : "No budget set";
 
   return (
-    <section className="system-panel">
+    <section className="system-panel tenants-panel">
       <h2>Tenants & budgets</h2>
       <div className="body">
         {payload.tenants.length === 0 ? (
           <EmptyState title="No tenants yet." />
         ) : (
-          <>
+          <div className="tenants-section tenants-section-usage">
+            <h3 className="sys-subhead tenants-section-label">Usage</h3>
             {payload.currentPeriod ? (
               <p className="muted small">
                 {`Current period: ${formatPeriodDate(payload.currentPeriod.from)} - ${formatPeriodDate(payload.currentPeriod.to)} (UTC)`}
@@ -276,14 +276,32 @@ function TenantsPanel({
                 />
               </>
             ) : null}
-            <p className="muted small">
-              Active minutes count heartbeat-supported execution time, and legacy records show on
-              their own line.
+            <p className="muted small tenants-footer-note">
+              Active minutes = heartbeat-supported execution time. Suspended time is not counted.
             </p>
-          </>
+          </div>
         )}
 
-        <h3 className="sys-subhead">Event log storage budget</h3>
+        <div className="tenants-divider" aria-hidden="true" />
+        <div className="tenants-section tenants-section-rate-card">
+          <h3 className="sys-subhead tenants-section-label">Rate card</h3>
+          {payload.rate_card ? (
+            <p className="tenants-rate-card-line">
+              {payload.rate_card.providers.map((row, index) => (
+                <Fragment key={row.provider}>
+                  {index > 0 ? " · " : ""}
+                  <span>{`${row.provider} ${formatCostMicros(row.micros_per_hour, payload.rate_card.currency)}/hr`}</span>
+                </Fragment>
+              ))}
+              {payload.rate_card.providers.length > 0 ? " · " : ""}
+              <span className="muted small tenants-rate-card-version">{payload.rate_card.version}</span>
+            </p>
+          ) : null}
+        </div>
+
+        <div className="tenants-divider" aria-hidden="true" />
+        <div className="tenants-section tenants-section-budget">
+        <h3 className="sys-subhead tenants-section-label">Event log storage budget</h3>
         {budget !== null ? (
           <div className="system-row">
             <span className="system-row-label">Budget</span>
@@ -294,7 +312,7 @@ function TenantsPanel({
         ) : (
           <p className="muted">No budget set</p>
         )}
-        <p className="muted small">Caps stored event payload bytes for each tenant.</p>
+        <p className="muted small">Caps stored event payload per tenant.</p>
         <div className="admin-usage-row">
           {payload.tenants.length > 0 ? (
             <label>
@@ -321,6 +339,7 @@ function TenantsPanel({
             <input
               ref={inputRef}
               id="admin-budget-input"
+              className="admin-budget-input"
               type="number"
               min={0}
               step="any"
@@ -341,15 +360,7 @@ function TenantsPanel({
               <option value="GB">GB</option>
             </select>
           </label>
-          {confirming === "set" ? (
-            <InlineConfirm
-              promptText={`Set the budget to ${parsedBudget !== null ? formatBytes(parsedBudget) : ""} (${parsedBudget} bytes)? Each tenant's stored event payload bytes stay within this cap.`}
-              confirmLabel="Set budget"
-              confirmClassName="btn-primary"
-              onConfirm={() => (parsedBudget !== null ? postBudget(parsedBudget) : Promise.resolve())}
-              onCancel={() => setConfirming(null)}
-            />
-          ) : (
+          {confirming === "set" ? null : (
             <button
               type="button"
               className="btn-primary btn-sm"
@@ -359,73 +370,38 @@ function TenantsPanel({
               Set budget
             </button>
           )}
-          {budget !== null &&
-            (confirming === "clear" ? (
-              <InlineConfirm
-                promptText="Clear the budget? Each tenant's stored event payload bytes carry no cap."
-                confirmLabel="Clear budget"
-                confirmClassName="btn-primary"
-                onConfirm={() => postBudget(null)}
-                onCancel={() => setConfirming(null)}
-              />
-            ) : (
-              <button
-                type="button"
-                className="btn-ghost btn-sm"
-                disabled={posting || confirming !== null}
-                onClick={() => setConfirming("clear")}
-              >
-                Clear budget
-              </button>
-            ))}
+          {budget !== null && confirming === "clear" ? null : budget !== null ? (
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              disabled={posting || confirming !== null}
+              onClick={() => setConfirming("clear")}
+            >
+              Clear budget
+            </button>
+          ) : null}
         </div>
-      </div>
-    </section>
-  );
-}
-
-function RateCardPanel({
-  rateCard,
-  loadError,
-}: {
-  rateCard: AdminRateCard | null | undefined;
-  loadError: string | null;
-}) {
-  return (
-    <section className="system-panel">
-      <h2>Rate card</h2>
-      <div className="body">
-        {!rateCard ? (
-          loadError ? (
-            <PanelError message={loadError} />
-          ) : (
-            <p className="muted small">Loading...</p>
-          )
-        ) : (
-          <>
-            <p className="muted small">{`Rate card version ${rateCard.version}`}</p>
-            {rateCard.providers.length === 0 ? (
-              <p className="muted small">No providers in this rate card.</p>
-            ) : (
-              <table className="system-table">
-                <thead>
-                  <tr>
-                    <th>Provider</th>
-                    <th className="system-num">Per hour</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {rateCard.providers.map((row) => (
-                    <tr key={row.provider}>
-                      <td>{row.provider}</td>
-                      <td className="system-num mono">{`${formatCostMicros(row.micros_per_hour, rateCard.currency)}/hour`}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </>
-        )}
+        <div className="tenants-confirm-slot">
+          {confirming === "set" ? (
+            <InlineConfirm
+              promptText={`Set the budget to ${parsedBudget !== null ? formatBytes(parsedBudget) : ""} (${parsedBudget} bytes)? Each tenant's stored event payload bytes stay within this cap.`}
+              confirmLabel="Set budget"
+              confirmClassName="btn-primary"
+              onConfirm={() => (parsedBudget !== null ? postBudget(parsedBudget) : Promise.resolve())}
+              onCancel={() => setConfirming(null)}
+            />
+          ) : null}
+          {confirming === "clear" ? (
+            <InlineConfirm
+              promptText="Clear the budget? Each tenant's stored event payload bytes carry no cap."
+              confirmLabel="Clear budget"
+              confirmClassName="btn-primary"
+              onConfirm={() => postBudget(null)}
+              onCancel={() => setConfirming(null)}
+            />
+          ) : null}
+        </div>
+        </div>
       </div>
     </section>
   );
@@ -615,7 +591,6 @@ function ReconcilerPanel({
 export function AdminPage() {
   const [tenants, setTenants] = useState<AdminTenantsPayload | null>(null);
   const [tenantsError, setTenantsError] = useState<string | null>(null);
-  const [rateCard, setRateCard] = useState<AdminRateCard | null>(null);
   const [vault, setVault] = useState<AdminVaultStatus | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [dlq, setDlq] = useState<SystemDlqItem[] | null>(null);
@@ -635,9 +610,6 @@ export function AdminPage() {
       if (seq !== reqSeqRef.current) return;
       setTenants(res);
       setTenantsError(null);
-      if (res.rate_card) {
-        setRateCard(res.rate_card);
-      }
     } catch (e) {
       if (seq !== reqSeqRef.current) return;
       setTenantsError(e instanceof Error ? e.message : String(e));
@@ -669,7 +641,6 @@ export function AdminPage() {
   return (
     <>
       <TenantsPanel payload={tenants} loadError={tenantsError} onBudgetChanged={loadTenants} />
-      <RateCardPanel rateCard={rateCard} loadError={tenantsError} />
       <VaultPanel vault={vault} loadError={vaultError} />
       <DlqPanel dlq={dlq} loadError={dlqError} />
       <ReconcilerPanel status={reconciler} loadError={reconcilerError} />
