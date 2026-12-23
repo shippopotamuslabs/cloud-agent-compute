@@ -1,7 +1,7 @@
 name: Chomp Review
 
 # Chomp consolidated code review caller. Wires the chomp-reviewer
-# reusable workflow pinned at v2.8.4; bump both pins (the `uses:`
+# reusable workflow pinned at v2.8.5; bump both pins (the `uses:`
 # tag and `chomp_ref`) together to upgrade. Only the declared
 # secrets are passed by name, never `secrets: inherit`.
 #
@@ -32,9 +32,9 @@ permissions:
 
 jobs:
   chomp-review:
-    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.8.4
+    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.8.5
     with:
-      chomp_ref: v2.8.4
+      chomp_ref: v2.8.5
       chomp_agent: "on"
       model: ${{ vars.CHOMP_MODEL }}
       reasoning_effort: ${{ vars.CHOMP_REASONING_EFFORT }}
