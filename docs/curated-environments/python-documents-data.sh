@@ -11,6 +11,9 @@
 # Put every file the user should keep in outbox/ inside the session workspace.
 # At session end, everything in outbox/ transfers to the user unconditionally.
 # Files left outside outbox/ stay temporary and are removed when the session ends.
+# Living HTML documents follow the contract in the environment description:
+# use window.CACBridge for state, keep one self-contained HTML file,
+# and declare the data-cac-state-schema block inside the file.
 # This script also installs cac-render-preview. The helper renders a PDF
 # preview beside each Office document inside an outbox/ directory.
 set -euo pipefail

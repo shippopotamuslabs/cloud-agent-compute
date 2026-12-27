@@ -373,6 +373,38 @@ export function applyOutboxStateMigrations(
 }
 
 /**
+ * Build the living-document contract (CAC-101). One canonical text
+ * serves every curated environment description. Authors compose it
+ * from the shared outbox constants. No surface paraphrases it.
+ */
+export function buildLivingDocumentGuidance(): string {
+  return (
+    "Living HTML documents follow one contract. " +
+    "The host injects window.CACBridge. Enclave ENC-1088 provides the bridge on device. " +
+    "Call window.CACBridge.getState() on load. Read the item state as one JSON object per item. " +
+    "Call window.CACBridge.setState(state) on every change. Pass the whole JSON object each time. " +
+    "Use this pattern: `const state = await window.CACBridge.getState();` then `await window.CACBridge.setState(state);` " +
+    "Store state through the bridge only. " +
+    "Never use localStorage, sessionStorage, IndexedDB, or invented storage APIs. " +
+    "Write each living document as a single self-contained HTML file. Put CSS and JS inline in the file. " +
+    "Use assets only as data URIs or as generated inline content. Use no relative sibling asset paths. Use no external references. " +
+    "Declare the state schema inside the HTML. " +
+    "Add a script element with type application/json and the attribute data-cac-state-schema. " +
+    "Give the element version 1 plus a keys map. Give each key a type and a default value. " +
+    "Accept types string, number, boolean, array, and object. Match each default value to its type. " +
+    'Example: `<script type="application/json" data-cac-state-schema>{"version":1,"keys":{"title":{"type":"string","default":""}}}</script>` ' +
+    "Preserve existing state keys when you edit a document. " +
+    `When a key must change, declare the change in the reserved outbox manifest ${OUTBOX_MANIFEST_FILENAME} in ${SESSION_OUTBOX_DIR}/. ` +
+    "Put renames, drops, and defaults under the migrations object on the same manifest entry as filename and replaces_item_id. " +
+    "Declare renames from the old key to the new key. Declare drops for removed keys. Declare defaults from each new key to its default value. " +
+    "Keys placed directly on the entry are invalid. " +
+    "Keep replaces_item_id stable for updates to an existing item. " +
+    "Run cac-validate-html on the file before you leave a living HTML file in the outbox. " +
+    "Place the update manifest with the update when you update a document."
+  );
+}
+
+/**
  * Build session guidance describing the workspace outbox contract.
  * Optionally prepends an environment description without duplicating the
  * outbox guidance when it is already present.

@@ -9,7 +9,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  OUTBOX_MANIFEST_FILENAME,
   SESSION_OUTBOX_DIR,
+  buildLivingDocumentGuidance,
   buildSessionOutboxGuidance,
   sessionOutboxPath,
 } from "../src/artifact-outbox.js";
@@ -126,6 +128,46 @@ void test("buildSessionOutboxGuidance states unconditional transfer and avoids d
   assert.equal(idempotent, composed);
 });
 
+void test("buildLivingDocumentGuidance states the CAC-101 contract once and plainly", () => {
+  const guidance = buildLivingDocumentGuidance();
+  assert.ok(guidance.includes("window.CACBridge"), "guidance names the host bridge");
+  assert.ok(guidance.includes("CACBridge.getState"), "guidance names getState");
+  assert.ok(guidance.includes("CACBridge.setState"), "guidance names setState");
+  assert.ok(guidance.includes("await window.CACBridge.getState()"), "guidance shows the getState snippet");
+  assert.ok(guidance.includes("await window.CACBridge.setState(state)"), "guidance shows the setState snippet");
+  assert.ok(guidance.includes("ENC-1088"), "guidance names the on-device bridge provider");
+  for (const forbidden of ["localStorage", "sessionStorage", "IndexedDB"]) {
+    assert.ok(guidance.includes(forbidden), `guidance forbids ${forbidden}`);
+  }
+  assert.match(guidance, /never use/i);
+  assert.ok(guidance.includes("self-contained"), "guidance requires one self-contained file");
+  assert.ok(guidance.includes("inline"), "guidance requires inline CSS and JS");
+  assert.ok(guidance.includes("data URIs"), "guidance allows assets as data URIs");
+  assert.ok(guidance.includes("data-cac-state-schema"), "guidance names the schema block marker");
+  assert.ok(guidance.includes("application/json"), "guidance names the schema script type");
+  assert.ok(guidance.includes('"version":1'), "guidance example carries version 1");
+  assert.ok(guidance.includes('"keys"'), "guidance example carries a keys map");
+  assert.ok(guidance.includes('"type":"string"'), "guidance example carries a typed key");
+  assert.ok(guidance.includes('"default"'), "guidance example carries a default value");
+  for (const typeName of ["string", "number", "boolean", "array", "object"]) {
+    assert.ok(guidance.includes(typeName), `guidance lists the ${typeName} type`);
+  }
+  assert.ok(guidance.includes("renames"), "guidance covers renames");
+  assert.ok(guidance.includes("drops"), "guidance covers drops");
+  assert.ok(guidance.includes("defaults"), "guidance covers defaults");
+  assert.ok(guidance.includes("migrations"), "guidance names the migrations object");
+  assert.ok(
+    guidance.includes("under the migrations object on the same manifest entry as filename and replaces_item_id"),
+    "guidance places migrations on the manifest entry",
+  );
+  assert.ok(guidance.includes("replaces_item_id"), "guidance keeps replaces_item_id stable");
+  assert.ok(guidance.includes(OUTBOX_MANIFEST_FILENAME), "guidance interpolates the manifest filename");
+  assert.ok(guidance.includes(`${SESSION_OUTBOX_DIR}/`), "guidance interpolates the outbox dir");
+  assert.ok(guidance.includes("cac-validate-html"), "guidance names the in-session validator");
+  assert.equal(guidance.includes(".preview.pdf"), false, "guidance omits the preview sidecar");
+  assert.equal([...guidance].some((ch) => ch.codePointAt(0) === 0x2014), false, "guidance uses no em dash");
+});
+
 void test("curated environment descriptions carry the canonical outbox guidance", () => {
   assert.ok(CURATED_ENVIRONMENTS.length >= 2);
   const base = buildSessionOutboxGuidance();
@@ -135,6 +177,9 @@ void test("curated environment descriptions carry the canonical outbox guidance"
     assert.ok(desc?.includes(`${SESSION_OUTBOX_DIR}/`), `${env.slug} description references ${SESSION_OUTBOX_DIR}/`);
     assert.ok(desc?.includes(base), `${env.slug} description includes canonical guidance`);
     assert.equal(desc?.split(base).length - 1, 1, `${env.slug} description states the guidance once`);
+    const living = buildLivingDocumentGuidance();
+    assert.ok(desc?.includes(living), `${env.slug} description includes the living contract`);
+    assert.equal(desc?.split(living).length - 1, 1, `${env.slug} description states the living contract once`);
   }
   assert.equal(curatedDescription("custom-unknown-env"), undefined);
 });
@@ -146,10 +191,13 @@ void test("python-documents-data description carries the cac-render-preview conv
   assert.ok(desc?.includes(`${SESSION_OUTBOX_DIR}/`), "description ties previews to the outbox");
   assert.ok(desc?.includes("PDF preview"), "description calls it a PDF preview");
   assert.equal(desc?.includes("—"), false, "description uses no em dash");
+  assert.equal(desc?.split("cac-render-preview").length - 1, 1, "preview helper appears exactly once");
   const base = buildSessionOutboxGuidance();
   assert.equal(desc?.split(base).length - 1, 1, "outbox guidance appears exactly once");
   const nodeDesc = curatedDescription("node-typescript");
   assert.equal(nodeDesc?.includes("cac-render-preview"), false, "preview guidance stays with python-documents-data");
+  assert.equal(nodeDesc?.includes(".preview.pdf"), false, "node-typescript description omits the preview sidecar");
+  assert.equal(desc?.includes(".preview.pdf"), true, "python description names the preview sidecar");
 });
 
 void test("consumers reference artifact-outbox.ts instead of duplicating the path literal", () => {
@@ -227,6 +275,10 @@ void test("MCP env.list/env.get show curated description for tenant and operator
         assert.equal(listed?.description, curatedDescription(env.slug), `env.list description for ${env.slug}`);
         const detail = parseTool(await mcp.callTool("env.get", { environment: env.slug }, viewer));
         assert.equal(detail.description, curatedDescription(env.slug), `env.get description for ${env.slug}`);
+        assert.ok(String(listed?.description).includes("CACBridge.getState"), `env.list shows the contract for ${env.slug}`);
+        assert.ok(String(detail.description).includes("CACBridge.setState"), `env.get shows the contract for ${env.slug}`);
+        assert.ok(String(detail.description).includes("data-cac-state-schema"), `env.get shows the schema marker for ${env.slug}`);
+        assert.ok(String(detail.description).includes("cac-validate-html"), `env.get shows the validator for ${env.slug}`);
       }
     }
 
