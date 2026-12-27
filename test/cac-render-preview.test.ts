@@ -22,71 +22,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SESSION_OUTBOX_DIR } from "../src/artifact-outbox.js";
 
-const SETUP_SCRIPT = "docs/curated-environments/python-documents-data.sh";
-const BEGIN_MARKER = "# BEGIN cac-render-preview";
-const END_MARKER = "# END cac-render-preview";
-const HEREDOC_DELIM = "CAC_RENDER_PREVIEW_EOF";
-
-function repoFileText(relPath: string): string {
-  return readFileSync(fileURLToPath(new URL(`../../${relPath}`, import.meta.url)), "utf8");
-}
-
-/** Extract the helper body from the setup script heredoc between markers. */
-function extractHelper(): string {
-  const lines = repoFileText(SETUP_SCRIPT).split("\n");
-  const beginIndexes = lines.flatMap((line, i) => (line === BEGIN_MARKER ? [i] : []));
-  const endIndexes = lines.flatMap((line, i) => (line === END_MARKER ? [i] : []));
-  assert.equal(beginIndexes.length, 1, "setup script has one BEGIN marker");
-  assert.equal(endIndexes.length, 1, "setup script has one END marker");
-  const block = lines.slice(beginIndexes[0] + 1, endIndexes[0]);
-  const heredocStart = block.findIndex((line) => line.includes(`<<'${HEREDOC_DELIM}'`));
-  assert.notEqual(heredocStart, -1, "setup script has the quoted heredoc start");
-  const heredocEnd = block.findIndex((line, i) => i > heredocStart && line === HEREDOC_DELIM);
-  assert.notEqual(heredocEnd, -1, "setup script has the heredoc end line");
-  return `${block.slice(heredocStart + 1, heredocEnd).join("\n")}\n`;
-}
-
-const FAKE_SOFFICE = `#!/bin/bash
-set -euo pipefail
-if [ "\${FAKE_SOFFICE_FAIL:-}" = "1" ]; then
-  echo "fake soffice failure" >&2
-  exit 3
-fi
-outdir=""
-input=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --outdir) outdir="$2"; shift 2 ;;
-    --outdir=*) outdir="\${1#--outdir=}"; shift ;;
-    --headless) shift ;;
-    -env:*) shift ;;
-    --convert-to) shift 2 ;;
-    *) input="$1"; shift ;;
-  esac
-done
-base="$(basename -- "$input")"
-case "$base" in
-  *.*) stem="\${base%.*}" ;;
-  *) stem="$base" ;;
-esac
-if [ -z "$stem" ]; then
-  stem="$base"
-fi
-printf 'fake soffice stdout noise\\n'
-if [ "\${FAKE_SOFFICE_MODE:-}" = "renamed" ]; then
-  printf 'fake-pdf:%s\\n' "$base" > "$outdir/converted-output.pdf"
-  exit 0
-fi
-if [ "\${FAKE_SOFFICE_MODE:-}" = "ambiguous" ]; then
-  printf 'fake-pdf:%s\\n' "$base" > "$outdir/a.pdf"
-  printf 'fake-pdf:%s\\n' "$base" > "$outdir/b.pdf"
-  exit 0
-fi
-if [ "\${FAKE_SOFFICE_MODE:-}" = "nopdf" ]; then
-  exit 0
-fi
-printf 'fake-pdf:%s\\n' "$base" > "$outdir/$stem.pdf"
-`;
+import { SETUP_SCRIPT, extractHelper, repoFileText, writeFakeSoffice } from "./helpers/render-preview.js";
 
 interface Fixture {
   root: string;
@@ -106,9 +42,7 @@ function makeFixture(): Fixture {
   const helper = join(root, "cac-render-preview");
   writeFileSync(helper, extractHelper());
   chmodSync(helper, 0o755);
-  const soffice = join(binDir, "soffice");
-  writeFileSync(soffice, FAKE_SOFFICE);
-  chmodSync(soffice, 0o755);
+  writeFakeSoffice(binDir);
   return { root, helper, binDir, workspace, outbox };
 }
 

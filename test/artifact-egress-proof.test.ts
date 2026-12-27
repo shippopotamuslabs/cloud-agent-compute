@@ -8,151 +8,39 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { Daemon } from "../src/daemon.js";
-import { SessionAgent } from "../src/agent.js";
-import { McpServer } from "../src/mcp.js";
-import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
-import { EntitlementGate, type EntitlementClient } from "../src/entitlement.js";
+import type { SessionAgent } from "../src/agent.js";
 import { tenantPrincipal } from "../src/principal.js";
-import { CAC_ASSERTION_HEADER_NAME, type AssertionKeyring } from "../src/tenant-assertion.js";
-import { ARTIFACT_NOT_FOUND_BODY } from "../src/dashboard-artifacts.js";
 import { SESSION_OUTBOX_DIR } from "../src/artifact-outbox.js";
-import { TEST_ASSERTION_SECRET, craftAssertion } from "./helpers/tenant-assertion.js";
-import { alwaysOpenLedgerGate } from "./helpers/usage-ledger.js";
 import { isFinishedStatus } from "../src/dashboard-format.js";
+import {
+  TENANT_A,
+  TENANT_B,
+  ackArtifact,
+  callArtifact,
+  downloadArtifact,
+  eventsOfType,
+  gateway,
+  listArtifacts,
+  sha256Hex,
+  startRig,
+  startRigAt,
+  writeBytes,
+  type ArtifactCallResult,
+  type ArtifactRig,
+} from "./helpers/artifact-harness.js";
+import { extractHelper, writeFakeSoffice } from "./helpers/render-preview.js";
 
-const DASH = "test-dashboard-password";
-const MCP = "test-mcp-credential";
-const TENANT_A = "tenant-a";
-const TENANT_B = "tenant-b";
-const KEYRING: AssertionKeyring = {
-  current: { kid: "k1", secret: TEST_ASSERTION_SECRET },
-};
-const NOT_FOUND_TEXT = JSON.stringify(ARTIFACT_NOT_FOUND_BODY);
-
-function sha256Hex(bytes: Buffer): string {
-  return createHash("sha256").update(bytes).digest("hex");
-}
-
-interface Rig {
-  dataDir: string;
-  daemon: Daemon;
-  dash: RunningDashboard;
-  base: string;
-  close: () => Promise<void>;
-}
-
-async function startRigAt(dataDir: string, opts?: { disableReaper?: boolean }): Promise<Rig> {
-  const daemon = new Daemon({
-    dataDir,
-    tenantId: "owner-tenant",
-    entitlementGate: new EntitlementGate({
-      client: { check: () => Promise.resolve("entitled") } satisfies EntitlementClient,
-    }),
-    usageLedgerGate: alwaysOpenLedgerGate(),
-    ...(opts?.disableReaper ? { spriteReaper: { enabled: false } } : {}),
-  });
-  daemon.start();
-  const dash = await startDashboard(daemon, {
-    token: DASH,
-    port: 0,
-    mcp: {
-      server: new McpServer(daemon),
-      token: MCP,
-      assertionKeyring: KEYRING,
-    },
-  });
-  return {
-    dataDir,
-    daemon,
-    dash,
-    base: `http://127.0.0.1:${dash.port}`,
-    close: async () => {
-      await dash.close();
-      await daemon.shutdown();
-    },
-  };
-}
-
-async function startRig(): Promise<Rig> {
-  return startRigAt(mkdtempSync(join(tmpdir(), "cac-artifact-egress-")));
-}
-
-/** Service credential plus a fresh assertion for the tenant. */
-function gateway(tenant: string): Record<string, string> {
-  return {
-    authorization: `Bearer ${MCP}`,
-    [CAC_ASSERTION_HEADER_NAME]: craftAssertion({ sub: tenant }),
-  };
-}
-
-interface ArtifactMeta {
-  artifact_id: string;
-  filename: string;
-  mime: string;
-  size: number;
-  sha256: string;
-}
-
-interface ArtifactListBody {
-  session_id: string;
-  artifacts: ArtifactMeta[];
-}
-
-interface CallResult {
-  status: number;
-  text: string;
-  bytes: Buffer;
-  body: unknown;
-  headers: Headers;
-}
-
-async function callArtifact(
-  rig: Rig,
-  method: string,
-  path: string,
-  headers: Record<string, string>,
-): Promise<CallResult> {
-  const res = await fetch(rig.base + path, { method, headers });
-  const bytes = Buffer.from(await res.arrayBuffer());
-  const text = bytes.toString("utf8");
-  let body: unknown;
-  try {
-    body = JSON.parse(text) as unknown;
-  } catch {
-    body = null;
-  }
-  return { status: res.status, text, bytes, body, headers: res.headers };
-}
-
-async function listArtifacts(rig: Rig, sid: string, tenant: string): Promise<ArtifactMeta[]> {
-  const res = await callArtifact(rig, "GET", `/api/sessions/${sid}/artifacts`, gateway(tenant));
-  assert.equal(res.status, 200, res.text);
-  assert.equal((res.body as ArtifactListBody).session_id, sid);
-  return (res.body as ArtifactListBody).artifacts;
-}
-
-async function downloadArtifact(
-  rig: Rig,
-  sid: string,
-  artifactId: string,
-  tenant: string,
-): Promise<CallResult> {
-  return callArtifact(rig, "GET", `/api/sessions/${sid}/artifacts/${artifactId}`, gateway(tenant));
-}
-
-async function ackArtifact(rig: Rig, sid: string, artifactId: string, tenant: string): Promise<CallResult> {
-  return callArtifact(rig, "POST", `/api/sessions/${sid}/artifacts/${artifactId}/ack`, gateway(tenant));
-}
+// Pins the artifact 404 wire format directly, independent of the
+// production constant. The parity asserts compare responses to
+// each other and to this literal.
+const NOT_FOUND_TEXT = '{"error":"not found"}';
 
 /** Create a session, populate its workspace, then complete it into the hold. */
 async function createHeldSession(
-  rig: Rig,
+  rig: ArtifactRig,
   tenant: string,
   populate: (agent: SessionAgent) => Promise<void>,
 ): Promise<string> {
@@ -163,19 +51,6 @@ async function createHeldSession(
   await rig.daemon.flushEvents();
   await rig.daemon.completeSession(sid, principal, "work done");
   return sid;
-}
-
-/** Write exact bytes through the guest shell, base64 as the transport. */
-async function writeBytes(agent: SessionAgent, relPath: string, bytes: Buffer): Promise<void> {
-  assert.equal(relPath.includes("'"), false, "test paths carry no shell quotes");
-  await agent.exec(`printf '%s' '${bytes.toString("base64")}' | base64 -d > '${relPath}'`);
-}
-
-function eventsOfType(rig: Rig, tenant: string, sid: string, type: string): { payload: Record<string, unknown> }[] {
-  return rig.daemon.store
-    .getEvents(tenant, sid)
-    .filter((e) => e.type === type)
-    .map((e) => ({ payload: e.payload }));
 }
 
 void test("artifact egress proof: lifecycle holds completing, hash-true list and download, ack purges to done", { timeout: 120_000 }, async () => {
@@ -246,7 +121,7 @@ void test("artifact egress proof: cross-tenant list, download, and ack match the
     const crossDownload = await downloadArtifact(rig, sid, realId, TENANT_B);
     const crossAck = await ackArtifact(rig, sid, realId, TENANT_B);
 
-    const pairs: [string, CallResult, CallResult][] = [
+    const pairs: [string, ArtifactCallResult, ArtifactCallResult][] = [
       ["list", crossList, unknownList],
       ["download", crossDownload, unknownDownload],
       ["ack", crossAck, unknownAck],
@@ -295,6 +170,10 @@ void test("artifact egress proof: outside-outbox file never lists or downloads w
     assert.equal(download.status, 200);
     assert.deepEqual(download.bytes, keptBytes, "the outbox sibling downloads byte-identical");
 
+    const outsideDownload = await downloadArtifact(rig, sid, "scratch.txt", TENANT_A);
+    assert.equal(outsideDownload.status, 404, "the outside filename is not a downloadable artifact id");
+    assert.equal(outsideDownload.text, NOT_FOUND_TEXT);
+
     // No artifact id exists for the outside file: neither the fold
     // nor the custody log ever names it or carries its bytes.
     const state = rig.daemon.getState(sid, tenantPrincipal(TENANT_A))!;
@@ -322,8 +201,9 @@ void test("artifact egress proof: interrupted transfer resumes after restart wit
   let sid!: string;
   let artifactId!: string;
 
-  const rig1 = await startRigAt(dataDir);
+  let rig1: ArtifactRig | undefined;
   try {
+    rig1 = await startRigAt(dataDir);
     sid = await createHeldSession(rig1, TENANT_A, async (agent) => {
       await agent.write("outbox/report.txt", bytes.toString("utf8"));
     });
@@ -344,13 +224,14 @@ void test("artifact egress proof: interrupted transfer resumes after restart wit
     assert.equal(eventsOfType(rig1, TENANT_A, sid, "session.artifact_captured").length, 1);
     assert.equal(eventsOfType(rig1, TENANT_A, sid, "session.artifact_acked").length, 0);
   } finally {
-    await rig1.close();
+    if (rig1) await rig1.close();
   }
 
   // Restart a fresh daemon and dashboard on the same data dir,
   // following the CAC-97 restart pattern.
-  const rig2 = await startRigAt(dataDir, { disableReaper: true });
+  let rig2: ArtifactRig | undefined;
   try {
+    rig2 = await startRigAt(dataDir, { disableReaper: true });
     const held = rig2.daemon.getState(sid, tenantPrincipal(TENANT_A))!;
     assert.equal(held.status, "completing", "a fresh fold after restart reproduces the hold from the log alone");
     assert.deepEqual(held.artifacts.map((a) => a.artifact_id), [artifactId], "custody survives the restart");
@@ -374,63 +255,12 @@ void test("artifact egress proof: interrupted transfer resumes after restart wit
     );
     assert.deepEqual(await listArtifacts(rig2, sid, TENANT_A), []);
   } finally {
-    await rig2.close();
+    if (rig2) await rig2.close();
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
 
 // --- Preview pair (CAC-98 helper inside a real session) ---
-
-const SETUP_SCRIPT = "docs/curated-environments/python-documents-data.sh";
-const BEGIN_MARKER = "# BEGIN cac-render-preview";
-const END_MARKER = "# END cac-render-preview";
-const HEREDOC_DELIM = "CAC_RENDER_PREVIEW_EOF";
-
-function repoFileText(relPath: string): string {
-  return readFileSync(fileURLToPath(new URL(`../../${relPath}`, import.meta.url)), "utf8");
-}
-
-/** Extract the helper body from the setup script heredoc between markers. */
-function extractHelper(): string {
-  const lines = repoFileText(SETUP_SCRIPT).split("\n");
-  const beginIndexes = lines.flatMap((line, i) => (line === BEGIN_MARKER ? [i] : []));
-  const endIndexes = lines.flatMap((line, i) => (line === END_MARKER ? [i] : []));
-  assert.equal(beginIndexes.length, 1, "setup script has one BEGIN marker");
-  assert.equal(endIndexes.length, 1, "setup script has one END marker");
-  const block = lines.slice(beginIndexes[0] + 1, endIndexes[0]);
-  const heredocStart = block.findIndex((line) => line.includes(`<<'${HEREDOC_DELIM}'`));
-  assert.notEqual(heredocStart, -1, "setup script has the quoted heredoc start");
-  const heredocEnd = block.findIndex((line, i) => i > heredocStart && line === HEREDOC_DELIM);
-  assert.notEqual(heredocEnd, -1, "setup script has the heredoc end line");
-  return `${block.slice(heredocStart + 1, heredocEnd).join("\n")}\n`;
-}
-
-// Simplified fake soffice: the default-conversion path of the
-// stub in test/cac-render-preview.test.ts.
-const FAKE_SOFFICE = `#!/bin/bash
-set -euo pipefail
-outdir=""
-input=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --outdir) outdir="$2"; shift 2 ;;
-    --outdir=*) outdir="\${1#--outdir=}"; shift ;;
-    --headless) shift ;;
-    -env:*) shift ;;
-    --convert-to) shift 2 ;;
-    *) input="$1"; shift ;;
-  esac
-done
-base="$(basename -- "$input")"
-case "$base" in
-  *.*) stem="\${base%.*}" ;;
-  *) stem="$base" ;;
-esac
-if [ -z "$stem" ]; then
-  stem="$base"
-fi
-printf 'fake-pdf:%s\\n' "$base" > "$outdir/$stem.pdf"
-`;
 
 void test("artifact egress proof: preview beside document downloads as a pair and acks to done", { timeout: 120_000 }, async () => {
   const rig = await startRig();
@@ -454,13 +284,10 @@ void test("artifact egress proof: preview beside document downloads as a pair an
     // Install the extracted helper and a fake soffice, then run
     // the helper inside the session workspace.
     const binDir = join(previewRoot, "bin");
-    mkdirSync(binDir, { recursive: true });
     const helper = join(previewRoot, "cac-render-preview");
     writeFileSync(helper, extractHelper());
     chmodSync(helper, 0o755);
-    const soffice = join(binDir, "soffice");
-    writeFileSync(soffice, FAKE_SOFFICE);
-    chmodSync(soffice, 0o755);
+    writeFakeSoffice(binDir);
 
     const run = spawnSync(helper, [docPath], {
       cwd: workdir,

@@ -8,141 +8,36 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LocalBroker, type Broker } from "../src/broker.js";
-import { Daemon } from "../src/daemon.js";
-import { McpServer } from "../src/mcp.js";
-import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
-import { EntitlementGate, type EntitlementClient } from "../src/entitlement.js";
+import { LocalBroker } from "../src/broker.js";
 import { tenantPrincipal } from "../src/principal.js";
-import {
-  CAC_ASSERTION_HEADER_NAME,
-  CAC_ASSERTION_TTL_MS,
-  type AssertionKeyring,
-} from "../src/tenant-assertion.js";
+import { CAC_ASSERTION_HEADER_NAME, CAC_ASSERTION_TTL_MS } from "../src/tenant-assertion.js";
 import { ackedArtifactIdFromPayload, ackedArtifactIds } from "../src/artifact-capture.js";
-import {
-  ARTIFACT_NOT_FOUND_BODY,
-  contentDispositionForFilename,
-  sanitizeDownloadMime,
-} from "../src/dashboard-artifacts.js";
-import { TEST_ASSERTION_SECRET, craftAssertion } from "./helpers/tenant-assertion.js";
-import { alwaysOpenLedgerGate } from "./helpers/usage-ledger.js";
+import { contentDispositionForFilename, sanitizeDownloadMime } from "../src/dashboard-artifacts.js";
+import { craftAssertion } from "./helpers/tenant-assertion.js";
 import { isFinishedStatus } from "../src/dashboard-format.js";
-
-const DASH = "test-dashboard-password";
-const MCP = "test-mcp-credential";
-const TENANT_A = "tenant-a";
-const TENANT_B = "tenant-b";
-const KEYRING: AssertionKeyring = {
-  current: { kid: "k1", secret: TEST_ASSERTION_SECRET },
-};
-const NOT_FOUND_TEXT = JSON.stringify(ARTIFACT_NOT_FOUND_BODY);
-
-function sha256Hex(bytes: Buffer): string {
-  return createHash("sha256").update(bytes).digest("hex");
-}
-
-interface Rig {
-  base: string;
-  daemon: Daemon;
-  dash: RunningDashboard;
-  cleanup: () => Promise<void>;
-}
-
-async function startRig(
-  withKeyring = true,
-  makeBroker?: (dataDir: string) => Broker,
-): Promise<Rig> {
-  const dataDir = mkdtempSync(join(tmpdir(), "cac-artifact-fetch-"));
-  const daemon = new Daemon({
-    dataDir,
-    tenantId: "owner-tenant",
-    entitlementGate: new EntitlementGate({
-      client: { check: () => Promise.resolve("entitled") } satisfies EntitlementClient,
-    }),
-    usageLedgerGate: alwaysOpenLedgerGate(),
-    ...(makeBroker ? { broker: makeBroker(dataDir) } : {}),
-  });
-  daemon.start();
-  const dash = await startDashboard(daemon, {
-    token: DASH,
-    port: 0,
-    mcp: {
-      server: new McpServer(daemon),
-      token: MCP,
-      assertionKeyring: withKeyring ? KEYRING : null,
-    },
-  });
-  return {
-    base: `http://127.0.0.1:${dash.port}`,
-    daemon,
-    dash,
-    cleanup: async () => {
-      await dash.close();
-      await daemon.shutdown();
-      rmSync(dataDir, { recursive: true, force: true });
-    },
-  };
-}
-
-/** Service credential plus a fresh assertion for the tenant. */
-function gateway(tenant: string): Record<string, string> {
-  return {
-    authorization: `Bearer ${MCP}`,
-    [CAC_ASSERTION_HEADER_NAME]: craftAssertion({ sub: tenant }),
-  };
-}
-
-interface ArtifactMeta {
-  artifact_id: string;
-  filename: string;
-  mime: string;
-  size: number;
-  sha256: string;
-}
-
-interface ArtifactListBody {
-  session_id: string;
-  artifacts: ArtifactMeta[];
-}
-
-interface ArtifactAckBody {
-  ok: boolean;
-  session_id: string;
-  artifact_id: string;
-  seq: number;
-  type: string;
-}
-
-function parseJsonOrNull(text: string): unknown {
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    return null;
-  }
-}
-
-async function callArtifact(
-  rig: Rig,
-  method: string,
-  path: string,
-  headers: Record<string, string>,
-): Promise<{ status: number; text: string; body: unknown; headers: Headers }> {
-  const res = await fetch(rig.base + path, { method, headers });
-  const text = await res.text();
-  return { status: res.status, text, body: parseJsonOrNull(text), headers: res.headers };
-}
+import {
+  NOT_FOUND_TEXT,
+  TENANT_A,
+  TENANT_B,
+  TEST_DASH_PASSWORD,
+  TEST_MCP_CREDENTIAL,
+  callArtifact,
+  gateway,
+  sha256Hex,
+  startRig,
+  writeBytes,
+  type ArtifactAckBody,
+  type ArtifactListBody,
+  type ArtifactRig,
+} from "./helpers/artifact-harness.js";
 
 /**
  * Real sweep custody: a local-provider session writes two outbox
  * files (one nested text, one binary), then stops. Returns the
  * session id and the expected bytes per filename.
  */
-async function makeCustody(rig: Rig): Promise<{
+async function makeCustody(rig: ArtifactRig): Promise<{
   sessionId: string;
   files: { filename: string; bytes: Buffer }[];
 }> {
@@ -153,9 +48,7 @@ async function makeCustody(rig: Rig): Promise<{
   const binaryBytes = Buffer.from([0x00, 0x01, 0xfe, 0xff, 0x10, 0x42]);
   const agent = rig.daemon.agentFor(sid, principal);
   await agent.write("outbox/sub dir/report final.txt", reportBytes.toString("utf8"));
-  await agent.exec(
-    `printf '%s' '${binaryBytes.toString("base64")}' | base64 -d > 'outbox/raw bytes.bin'`,
-  );
+  await writeBytes(agent, "outbox/raw bytes.bin", binaryBytes);
   await rig.daemon.flushEvents();
   await rig.daemon.stopSession(sid, principal);
   return {
@@ -169,7 +62,7 @@ async function makeCustody(rig: Rig): Promise<{
 
 /** Custody rig for the split behaviour tests: rig plus a swept session and one real artifact id. */
 async function makeCustodyRig(): Promise<{
-  rig: Rig;
+  rig: ArtifactRig;
   sessionId: string;
   listPath: string;
   realId: string;
@@ -434,7 +327,7 @@ void test("artifact fetch: missing assertion fails closed with zero artifact dat
   const { rig, listPath } = await makeCustodyRig();
   try {
     const res = await callArtifact(rig, "GET", listPath, {
-      authorization: `Bearer ${MCP}`,
+      authorization: `Bearer ${TEST_MCP_CREDENTIAL}`,
     });
     assert.equal(res.status, 401);
     assert.deepEqual(res.body, { error: "assertion_required" });
@@ -451,7 +344,7 @@ void test("artifact fetch: assertion without the service credential refuses", { 
     // the dashboard password is not the service credential, and
     // the operator path gets nothing special on this surface.
     const dashBearer = await callArtifact(rig, "GET", listPath, {
-      authorization: `Bearer ${DASH}`,
+      authorization: `Bearer ${TEST_DASH_PASSWORD}`,
       [CAC_ASSERTION_HEADER_NAME]: craftAssertion({ sub: TENANT_A }),
     });
     assert.equal(dashBearer.status, 401);
@@ -472,7 +365,7 @@ void test("artifact fetch: forged and expired assertions refuse with typed codes
   const { rig, listPath } = await makeCustodyRig();
   try {
     const forged = await callArtifact(rig, "GET", listPath, {
-      authorization: `Bearer ${MCP}`,
+      authorization: `Bearer ${TEST_MCP_CREDENTIAL}`,
       [CAC_ASSERTION_HEADER_NAME]: craftAssertion({ sub: TENANT_A, secret: "wrong-secret" }),
     });
     assert.equal(forged.status, 401);
@@ -480,7 +373,7 @@ void test("artifact fetch: forged and expired assertions refuse with typed codes
 
     const past = Date.now() - CAC_ASSERTION_TTL_MS - 1000;
     const expired = await callArtifact(rig, "GET", listPath, {
-      authorization: `Bearer ${MCP}`,
+      authorization: `Bearer ${TEST_MCP_CREDENTIAL}`,
       [CAC_ASSERTION_HEADER_NAME]: craftAssertion({
         sub: TENANT_A,
         iat: past,
@@ -499,12 +392,12 @@ void test("artifact fetch: a replayed assertion refuses on second use", { timeou
   try {
     const oneShot = craftAssertion({ sub: TENANT_A });
     const firstUse = await callArtifact(rig, "GET", listPath, {
-      authorization: `Bearer ${MCP}`,
+      authorization: `Bearer ${TEST_MCP_CREDENTIAL}`,
       [CAC_ASSERTION_HEADER_NAME]: oneShot,
     });
     assert.equal(firstUse.status, 200);
     const replay = await callArtifact(rig, "GET", listPath, {
-      authorization: `Bearer ${MCP}`,
+      authorization: `Bearer ${TEST_MCP_CREDENTIAL}`,
       [CAC_ASSERTION_HEADER_NAME]: oneShot,
     });
     assert.equal(replay.status, 401);
@@ -521,7 +414,7 @@ void test("artifact fetch: auth resolves before the method gate", { timeout: 120
     // unauthenticated 405 side path, and the probe consumes the
     // same throttle budget as a real call.
     const unauthenticated = await callArtifact(rig, "DELETE", "/api/sessions/sess/artifacts", {
-      authorization: `Bearer ${MCP}`,
+      authorization: `Bearer ${TEST_MCP_CREDENTIAL}`,
     });
     assert.equal(unauthenticated.status, 401);
     assert.deepEqual(unauthenticated.body, { error: "assertion_required" });
@@ -592,7 +485,9 @@ void test("artifact fetch: concurrent double-ack lands exactly one 201", { timeo
   // Delayed broker publish widens the race window: without the
   // serialized guard, both acks pass eligibility before either
   // lands. The guard re-checks inside the per-session chain.
-  const rig = await startRig(true, (dataDir) => {
+  const rig = await startRig({
+    dataDirPrefix: "cac-artifact-fetch-",
+    makeBroker: (dataDir) => {
     const inner = new LocalBroker(join(dataDir, "broker.db"));
     return {
       publish: async (ev) => {
@@ -606,6 +501,7 @@ void test("artifact fetch: concurrent double-ack lands exactly one 201", { timeo
       listDlq: (tenantId) => inner.listDlq(tenantId),
       close: () => inner.close(),
     };
+    },
   });
   try {
     const store = rig.daemon.store;
@@ -656,7 +552,7 @@ void test("artifact fetch: concurrent double-ack lands exactly one 201", { timeo
 });
 
 void test("artifact fetch: unconfigured keyring fails closed", { timeout: 120_000 }, async () => {
-  const rig = await startRig(false);
+  const rig = await startRig({ withKeyring: false, dataDirPrefix: "cac-artifact-fetch-" });
   try {
     const res = await callArtifact(rig, "GET", "/api/sessions/any/artifacts", gateway(TENANT_A));
     assert.equal(res.status, 401);
