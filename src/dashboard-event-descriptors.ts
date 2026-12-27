@@ -397,6 +397,11 @@ export const EVENT_DESCRIPTORS: Record<EventType, EventDescriptor> = {
       ]);
       const size = evNum(p, "size");
       if (size !== null) out.push({ label: "Size", value: `${size} bytes` });
+      const partIndex = evNum(p, "part_index");
+      const partCount = evNum(p, "part_count");
+      if (partIndex !== null && partCount !== null) {
+        out.push({ label: "Part", value: `${partIndex + 1} of ${partCount}` });
+      }
       return out;
     },
   },

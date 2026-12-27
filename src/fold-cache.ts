@@ -6,9 +6,11 @@
 // holds one FoldCache instance; the store still owns persistence and
 // decides when a fold is needed.
 
+import { createHash } from "node:crypto";
 import type {
   EnvironmentState,
   ProcessRecord,
+  SessionArtifactInfo,
   SessionEvent,
   SessionState,
   SessionStatus,
@@ -21,11 +23,32 @@ import { sanitizeStageTimings } from "./bootstrap-stages.js";
 const SESSION_CACHE_CAP = 512;
 const ENV_CACHE_CAP = 128;
 
+/**
+ * In-progress custody assembly for one artifact_id (CAC-95
+ * chunked custody). Parts land first-wins per part_index. The
+ * entry verifies once every part is present; verified bytes are
+ * then dropped and only the verdict remains for materialization.
+ */
+export interface ArtifactPartsAcc {
+  artifact_id: string;
+  filename: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  part_count: number;
+  parts: Map<number, Buffer>;
+  /** True only after all parts arrived and length plus SHA-256 verified. */
+  complete: boolean;
+  /** True once the verification verdict is final (pass or fail). */
+  settled: boolean;
+}
+
 /** Mutable accumulator behind foldSessionState; shared by full folds and incremental appends. */
 export interface SessionFoldAcc {
   state: SessionState;
   toolCalls: Map<string, ToolCallRecord>;
   processes: Map<string, ProcessRecord>;
+  artifactParts: Map<string, ArtifactPartsAcc>;
 }
 
 export interface SessionCacheEntry {
@@ -107,6 +130,92 @@ function applyBootstrapTimings(state: SessionState, p: Record<string, unknown>):
 }
 
 /**
+ * CAC-95 chunked custody: fold one session.artifact_captured part
+ * into its per-artifact assembly. A malformed payload folds no
+ * part. The first part for an artifact_id sets the file metadata;
+ * later parts with differing metadata are ignored, and a repeated
+ * part_index keeps the first bytes. When the last missing part
+ * lands, the entry verifies against the total size and SHA-256;
+ * the verdict then stands for materialization.
+ */
+function applyArtifactPart(acc: SessionFoldAcc, p: Record<string, unknown>): void {
+  const artifactId = p.artifact_id;
+  const filename = p.filename;
+  const mime = p.mime;
+  const size = p.size;
+  const sha256 = p.sha256;
+  const partIndex = p.part_index;
+  const partCount = p.part_count;
+  const contentBase64 = p.content_base64;
+  if (
+    typeof artifactId !== "string" ||
+    artifactId.length === 0 ||
+    typeof filename !== "string" ||
+    filename.length === 0 ||
+    typeof mime !== "string" ||
+    mime.length === 0 ||
+    typeof size !== "number" ||
+    !Number.isInteger(size) ||
+    size < 0 ||
+    typeof sha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(sha256) ||
+    typeof partIndex !== "number" ||
+    !Number.isInteger(partIndex) ||
+    partIndex < 0 ||
+    typeof partCount !== "number" ||
+    !Number.isInteger(partCount) ||
+    partCount < 1 ||
+    partIndex >= partCount ||
+    typeof contentBase64 !== "string"
+  ) {
+    return;
+  }
+  const bytes = Buffer.from(contentBase64, "base64");
+  if (bytes.toString("base64") !== contentBase64) return;
+
+  let entry = acc.artifactParts.get(artifactId);
+  if (!entry) {
+    entry = {
+      artifact_id: artifactId,
+      filename,
+      mime,
+      size,
+      sha256,
+      part_count: partCount,
+      parts: new Map(),
+      complete: false,
+      settled: false,
+    };
+    acc.artifactParts.set(artifactId, entry);
+  } else if (
+    entry.filename !== filename ||
+    entry.mime !== mime ||
+    entry.size !== size ||
+    entry.sha256 !== sha256 ||
+    entry.part_count !== partCount
+  ) {
+    return;
+  }
+  if (entry.settled || entry.parts.has(partIndex)) return;
+  entry.parts.set(partIndex, bytes);
+  if (entry.parts.size < entry.part_count) return;
+
+  const ordered: Buffer[] = [];
+  let total = 0;
+  for (let i = 0; i < entry.part_count; i++) {
+    const part = entry.parts.get(i)!;
+    ordered.push(part);
+    total += part.length;
+  }
+  entry.complete =
+    total === entry.size &&
+    createHash("sha256").update(Buffer.concat(ordered)).digest("hex") === entry.sha256;
+  entry.settled = true;
+  // The verdict is all materialization needs; drop the bytes.
+  entry.parts.clear();
+}
+
+/**
  * Apply one event to a session accumulator. This single function drives
  * both the full fold replay and the incremental cache update on append,
  * so the two paths cannot drift (ENC-812 fold-cache identity).
@@ -184,32 +293,9 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
       }
       break;
     case "session.artifact_captured":
-      // CAC-95 settle sweep: custody metadata folds onto the
-      // session; the bytes stay in the event payload. A malformed
-      // payload folds no artifact rather than a partial one, and a
-      // repeated artifact_id never folds twice.
-      if (
-        typeof p.artifact_id === "string" &&
-        p.artifact_id.length > 0 &&
-        typeof p.filename === "string" &&
-        p.filename.length > 0 &&
-        typeof p.mime === "string" &&
-        p.mime.length > 0 &&
-        typeof p.size === "number" &&
-        Number.isFinite(p.size) &&
-        p.size >= 0 &&
-        typeof p.sha256 === "string" &&
-        /^[a-f0-9]{64}$/.test(p.sha256) &&
-        !state.artifacts.some((a) => a.artifact_id === p.artifact_id)
-      ) {
-        state.artifacts.push({
-          artifact_id: p.artifact_id,
-          filename: p.filename,
-          mime: p.mime,
-          size: p.size,
-          sha256: p.sha256,
-        });
-      }
+      // CAC-95 chunked custody: fold this part into its assembly.
+      // Only a complete, verified artifact materializes (below).
+      applyArtifactPart(acc, p);
       break;
     case "todos.updated":
       if (Array.isArray(p.todos)) state.todos = p.todos.map(normalizeTodo);
@@ -283,6 +369,27 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
 export function materializeSession(acc: SessionFoldAcc): SessionState {
   acc.state.tool_calls = [...acc.toolCalls.values()];
   acc.state.processes = [...acc.processes.values()];
+  // CAC-95: only complete, verified artifacts appear, in first-part
+  // arrival order. A second complete copy of the same file (same
+  // filename and SHA-256 under a new artifact_id) folds once.
+  const seenIds = new Set<string>();
+  const seenFiles = new Set<string>();
+  const artifacts: SessionArtifactInfo[] = [];
+  for (const entry of acc.artifactParts.values()) {
+    if (!entry.complete) continue;
+    const fileKey = `${entry.filename}\0${entry.sha256}`;
+    if (seenIds.has(entry.artifact_id) || seenFiles.has(fileKey)) continue;
+    seenIds.add(entry.artifact_id);
+    seenFiles.add(fileKey);
+    artifacts.push({
+      artifact_id: entry.artifact_id,
+      filename: entry.filename,
+      mime: entry.mime,
+      size: entry.size,
+      sha256: entry.sha256,
+    });
+  }
+  acc.state.artifacts = artifacts;
   return acc.state;
 }
 

@@ -13,26 +13,32 @@ import { CHANNEL_MAX_OUTPUT_CHARS, shq, type ExecChannel } from "./channel.js";
 import { redactSecrets } from "./script-safety.js";
 
 /**
- * Raw bytes read per exec call. 256 KiB base64-expands to about
- * 350k chars, safely under the channel output cap, so a chunk can
- * never arrive cut by the cap.
+ * Raw bytes per read and per custody event part. 48 KiB
+ * base64-expands to 64 KiB, so one part event stays well under
+ * the Cloudflare Queues 128 KB message cap with every other
+ * field present (CAC-95 chunked custody).
  */
-export const ARTIFACT_READ_CHUNK_BYTES = 256 * 1024;
+export const ARTIFACT_EVENT_CHUNK_BYTES = 48 * 1024;
 
 /** Per-exec budget for listing, hashing, and chunk reads. */
 export const ARTIFACT_EXEC_TIMEOUT_MS = 30_000;
 
-/** One captured outbox file, ready to ride a session.artifact_captured payload. */
+/** One chunk part of a captured outbox file, ready to ride one session.artifact_captured event. */
 export interface CapturedArtifact {
-  /** Server-generated id, unique per capture. */
+  /** Server-generated id, shared by every part of one capture. */
   artifact_id: string;
   /** Path relative to the session outbox directory. */
   filename: string;
   mime: string;
-  /** Byte length of the reassembled content. */
+  /** Total byte length of the whole file. */
   size: number;
-  /** SHA-256 of the reassembled content (hex). */
+  /** SHA-256 of the whole file (hex). */
   sha256: string;
+  /** Zero-based index of this part within the file. */
+  part_index: number;
+  /** Total number of parts for the file (1 for an empty file). */
+  part_count: number;
+  /** Base64 bytes of this part only. */
   content_base64: string;
 }
 
@@ -142,8 +148,9 @@ async function guestSha256(channel: ExecChannel, relPath: string): Promise<strin
 
 /**
  * Read one outbox file in fixed-size chunks until a short chunk
- * signals EOF. Returns null (and diagnoses) on any failure: the
- * caller skips the file and keeps sweeping the rest.
+ * signals EOF, and return one part record per chunk. Returns null
+ * (and diagnoses) on any failure: the caller skips the file and
+ * keeps sweeping the rest.
  */
 async function readOutboxFile(
   channel: ExecChannel,
@@ -151,7 +158,7 @@ async function readOutboxFile(
   chunkBytes: number,
   blockBytes: number,
   sessionId: string | undefined,
-): Promise<CapturedArtifact | null> {
+): Promise<CapturedArtifact[] | null> {
   const path = `${SESSION_OUTBOX_DIR}/${relPath}`;
   const skip = (message: string): null => {
     diagnose(sessionId, `skipped ${path}: ${message}`);
@@ -167,6 +174,8 @@ async function readOutboxFile(
 
   const blocksPerChunk = chunkBytes / blockBytes;
   const chunks: Buffer[] = [];
+  const hash = createHash("sha256");
+  let totalBytes = 0;
   for (let offset = 0; ; offset += chunkBytes) {
     let res: Awaited<ReturnType<ExecChannel["run"]>>;
     try {
@@ -188,32 +197,42 @@ async function readOutboxFile(
     if (bytes.toString("base64") !== encoded) return skip("invalid chunk encoding");
     if (bytes.length > chunkBytes) return skip("chunk larger than requested");
     chunks.push(bytes);
+    hash.update(bytes);
+    totalBytes += bytes.length;
     if (bytes.length < chunkBytes) break;
   }
 
-  const content = Buffer.concat(chunks);
-  const sha256 = createHash("sha256").update(content).digest("hex");
+  const sha256 = hash.digest("hex");
   if (sha256 !== expectedHash) return skip("hash mismatch");
-  return {
-    artifact_id: randomUUID(),
+  // The loop always ends on a short chunk. A trailing empty chunk
+  // is only the EOF probe on an exact-multiple file; an empty file
+  // keeps its single empty part.
+  if (chunks.length > 1 && chunks[chunks.length - 1].length === 0) chunks.pop();
+  const artifact_id = randomUUID();
+  const mime = mimeTypeForFilename(relPath);
+  return chunks.map((bytes, part_index) => ({
+    artifact_id,
     filename: relPath,
-    mime: mimeTypeForFilename(relPath),
-    size: content.length,
+    mime,
+    size: totalBytes,
     sha256,
-    content_base64: content.toString("base64"),
-  };
+    part_index,
+    part_count: chunks.length,
+    content_base64: bytes.toString("base64"),
+  }));
 }
 
 /**
- * Capture every file in the session outbox through `channel`.
- * Missing or empty outbox returns []. Individual file failures are
- * diagnosed and skipped; this function never throws.
+ * Capture every file in the session outbox through `channel`, as
+ * one part record per chunk (files in sorted order, parts in file
+ * order). Missing or empty outbox returns []. Individual file
+ * failures are diagnosed and skipped; this function never throws.
  */
 export async function captureSessionArtifacts(
   channel: ExecChannel,
   opts?: { sessionId?: string; chunkBytes?: number },
 ): Promise<CapturedArtifact[]> {
-  const chunkBytes = opts?.chunkBytes ?? ARTIFACT_READ_CHUNK_BYTES;
+  const chunkBytes = opts?.chunkBytes ?? ARTIFACT_EVENT_CHUNK_BYTES;
   const blockBytes = chunkBytes <= 64 * 1024 ? chunkBytes : 64 * 1024;
   if (!Number.isInteger(chunkBytes) || chunkBytes <= 0 || chunkBytes % blockBytes !== 0) {
     diagnose(opts?.sessionId, `invalid chunk size ${String(chunkBytes)}`);
@@ -222,11 +241,11 @@ export async function captureSessionArtifacts(
   const files = await listOutboxFiles(channel, opts?.sessionId);
   const artifacts: CapturedArtifact[] = [];
   for (const relPath of files) {
-    const artifact = await readOutboxFile(channel, relPath, chunkBytes, blockBytes, opts?.sessionId).catch((err: unknown) => {
+    const parts = await readOutboxFile(channel, relPath, chunkBytes, blockBytes, opts?.sessionId).catch((err: unknown) => {
       diagnose(opts?.sessionId, `skipped ${SESSION_OUTBOX_DIR}/${relPath}: ${errorDetail(err)}`);
       return null;
     });
-    if (artifact) artifacts.push(artifact);
+    if (parts) artifacts.push(...parts);
   }
   return artifacts;
 }

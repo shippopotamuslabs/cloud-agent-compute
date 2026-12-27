@@ -14,7 +14,9 @@ import { LocalExecChannel, type ExecChannel } from "../src/channel.js";
 import {
   captureSessionArtifacts,
   mimeTypeForFilename,
+  type CapturedArtifact,
 } from "../src/artifact-capture.js";
+import { MAX_MESSAGE_BYTES } from "../src/cf-broker.js";
 import { SESSION_OUTBOX_DIR } from "../src/artifact-outbox.js";
 import { applySessionEvent, materializeSession, type SessionFoldAcc } from "../src/fold-cache.js";
 import { Daemon } from "../src/daemon.js";
@@ -37,6 +39,24 @@ function makeGuest(): { dir: string; channel: LocalExecChannel; cleanup: () => v
     channel: new LocalExecChannel(dir),
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
+}
+
+/** Reassemble one artifact's part records into the file bytes. */
+function reassembleParts(parts: CapturedArtifact[]): Buffer {
+  return Buffer.concat(
+    [...parts].sort((a, b) => a.part_index - b.part_index).map((p) => Buffer.from(p.content_base64, "base64")),
+  );
+}
+
+/** Group part records by filename, preserving capture order. */
+function partsByFilename(parts: CapturedArtifact[]): Map<string, CapturedArtifact[]> {
+  const byName = new Map<string, CapturedArtifact[]>();
+  for (const part of parts) {
+    const list = byName.get(part.filename) ?? [];
+    list.push(part);
+    byName.set(part.filename, list);
+  }
+  return byName;
 }
 
 /** Wrap a real channel, letting a handler short-circuit chosen commands. */
@@ -70,6 +90,8 @@ void test("captureSessionArtifacts: recursive listing keeps spaces, relative nam
     );
     const byName = new Map(artifacts.map((a) => [a.filename, a]));
     const report = byName.get("sub dir/report final.txt")!;
+    assert.equal(report.part_index, 0);
+    assert.equal(report.part_count, 1, "a small file rides one custody part");
     assert.deepEqual(Buffer.from(report.content_base64, "base64"), text);
     assert.equal(report.sha256, sha256Hex(text));
     assert.equal(report.size, text.length);
@@ -95,17 +117,25 @@ void test("captureSessionArtifacts: chunked reads reassemble across chunks, incl
     writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "empty.txt"), Buffer.alloc(0));
 
     const artifacts = await captureSessionArtifacts(guest.channel, { chunkBytes: 8 });
-    const byName = new Map(artifacts.map((a) => [a.filename, a]));
-    assert.deepEqual(Buffer.from(byName.get("twenty.txt")!.content_base64, "base64"), twenty);
-    assert.deepEqual(
-      Buffer.from(byName.get("sixteen.txt")!.content_base64, "base64"),
-      sixteen,
-      "exact chunk multiple ends on the empty chunk",
-    );
-    const empty = byName.get("empty.txt")!;
-    assert.equal(empty.size, 0);
-    assert.equal(empty.content_base64, "");
-    assert.equal(empty.sha256, sha256Hex(Buffer.alloc(0)));
+    const byName = partsByFilename(artifacts);
+
+    const twentyParts = byName.get("twenty.txt")!;
+    assert.deepEqual(twentyParts.map((p) => p.part_index), [0, 1, 2]);
+    assert.ok(twentyParts.every((p) => p.part_count === 3), "every part carries the total part count");
+    assert.ok(twentyParts.every((p) => p.artifact_id === twentyParts[0].artifact_id), "parts share one artifact_id");
+    assert.ok(twentyParts.every((p) => p.size === twenty.length && p.sha256 === sha256Hex(twenty)), "parts carry total size and hash");
+    assert.deepEqual(reassembleParts(twentyParts), twenty);
+
+    const sixteenParts = byName.get("sixteen.txt")!;
+    assert.deepEqual(sixteenParts.map((p) => p.part_index), [0, 1], "exact chunk multiple drops the empty EOF probe");
+    assert.deepEqual(reassembleParts(sixteenParts), sixteen);
+
+    const emptyParts = byName.get("empty.txt")!;
+    assert.equal(emptyParts.length, 1, "an empty file still rides one part");
+    assert.equal(emptyParts[0].part_count, 1);
+    assert.equal(emptyParts[0].content_base64, "");
+    assert.equal(emptyParts[0].size, 0);
+    assert.equal(emptyParts[0].sha256, sha256Hex(Buffer.alloc(0)));
   } finally {
     guest.cleanup();
   }
@@ -216,7 +246,7 @@ void test("captureSessionArtifacts: a mid-read failure skips only that file", as
   }
 });
 
-void test("fold: artifact_captured folds custody metadata once and ignores malformed payloads", () => {
+function makeFoldAcc(): SessionFoldAcc {
   const state: SessionState = {
     tenant_id: TENANT,
     session_id: "sess-fold",
@@ -246,9 +276,30 @@ void test("fold: artifact_captured folds custody metadata once and ignores malfo
     last_seq: 0,
     event_count: 0,
   };
-  const acc: SessionFoldAcc = { state, toolCalls: new Map(), processes: new Map() };
-  const sha = "a".repeat(64);
-  const ev = (seq: number, payload: Record<string, unknown>) => ({
+  return { state, toolCalls: new Map(), processes: new Map(), artifactParts: new Map() };
+}
+
+function partPayload(
+  artifactId: string,
+  partIndex: number,
+  partCount: number,
+  bytes: Buffer,
+  meta: { filename?: string; mime?: string; size?: number; sha256?: string },
+): Record<string, unknown> {
+  return {
+    artifact_id: artifactId,
+    filename: meta.filename ?? "report.txt",
+    mime: meta.mime ?? "text/plain",
+    size: meta.size ?? 10,
+    sha256: meta.sha256 ?? sha256Hex(Buffer.from("abcdefghij", "utf8")),
+    part_index: partIndex,
+    part_count: partCount,
+    content_base64: bytes.toString("base64"),
+  };
+}
+
+function applyPart(acc: SessionFoldAcc, seq: number, payload: Record<string, unknown>): void {
+  applySessionEvent(acc, {
     tenant_id: TENANT,
     session_id: "sess-fold",
     seq,
@@ -256,39 +307,135 @@ void test("fold: artifact_captured folds custody metadata once and ignores malfo
     ts: "2026-01-01T00:01:00.000Z",
     payload,
   });
-  applySessionEvent(acc, ev(1, {
-    artifact_id: "art-1",
-    filename: "report.txt",
-    mime: "text/plain",
-    size: 5,
-    sha256: sha,
-    content_base64: "aGVsbG8=",
-  }));
-  applySessionEvent(acc, ev(2, {
-    artifact_id: "art-1",
-    filename: "report.txt",
-    mime: "text/plain",
-    size: 5,
-    sha256: sha,
-    content_base64: "aGVsbG8=",
-  }));
-  applySessionEvent(acc, ev(3, {
-    artifact_id: "art-2",
-    filename: "bad.txt",
-    mime: "text/plain",
-    size: 5,
-    sha256: "not-a-sha256",
-    content_base64: "aGVsbG8=",
-  }));
+}
+
+void test("fold: parts assemble out of order and appear only when every part lands", () => {
+  const acc = makeFoldAcc();
+  const sha = sha256Hex(Buffer.from("abcdefghij", "utf8"));
+  applyPart(acc, 1, partPayload("art-1", 1, 3, Buffer.from("defg", "utf8"), {}));
+  applyPart(acc, 2, partPayload("art-1", 2, 3, Buffer.from("hij", "utf8"), {}));
+  assert.deepEqual(materializeSession(acc).artifacts, [], "missing part 0 keeps the artifact off the list");
+  applyPart(acc, 3, partPayload("art-1", 0, 3, Buffer.from("abc", "utf8"), {}));
   const folded = materializeSession(acc);
   assert.deepEqual(folded.artifacts, [
-    { artifact_id: "art-1", filename: "report.txt", mime: "text/plain", size: 5, sha256: sha },
+    { artifact_id: "art-1", filename: "report.txt", mime: "text/plain", size: 10, sha256: sha },
   ]);
   assert.equal("content_base64" in folded.artifacts[0], false, "fold carries metadata, never custody bytes");
+  assert.deepEqual(materializeSession(acc).artifacts, folded.artifacts, "rematerializing never duplicates");
 });
 
-function makeDaemon(): { daemon: Daemon; dataDir: string } {
-  const dataDir = mkdtempSync(join(tmpdir(), "cac-artifact-daemon-"));
+void test("fold: a duplicate part is idempotent and the first bytes win", () => {
+  const acc = makeFoldAcc();
+  applyPart(acc, 1, partPayload("art-1", 0, 3, Buffer.from("abc", "utf8"), {}));
+  applyPart(acc, 2, partPayload("art-1", 0, 3, Buffer.from("XYZ", "utf8"), {}));
+  applyPart(acc, 3, partPayload("art-1", 1, 3, Buffer.from("defg", "utf8"), {}));
+  applyPart(acc, 4, partPayload("art-1", 2, 3, Buffer.from("hij", "utf8"), {}));
+  applyPart(acc, 5, partPayload("art-1", 2, 3, Buffer.from("hij", "utf8"), {}));
+  const folded = materializeSession(acc);
+  assert.equal(folded.artifacts.length, 1, "duplicate deliveries fold one artifact");
+  assert.equal(folded.artifacts[0].artifact_id, "art-1");
+});
+
+void test("fold: hash mismatch, size mismatch, and malformed parts never appear", () => {
+  const wrongShaAcc = makeFoldAcc();
+  const wrongSha = sha256Hex(Buffer.from("other content", "utf8"));
+  applyPart(wrongShaAcc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), { sha256: wrongSha }));
+  assert.deepEqual(materializeSession(wrongShaAcc).artifacts, [], "hash mismatch excludes the artifact");
+
+  const wrongSizeAcc = makeFoldAcc();
+  applyPart(wrongSizeAcc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), { size: 999 }));
+  assert.deepEqual(materializeSession(wrongSizeAcc).artifacts, [], "size mismatch excludes the artifact");
+
+  const malformedAcc = makeFoldAcc();
+  applyPart(malformedAcc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), { sha256: "not-a-sha256" }));
+  const noPartIndex = partPayload("art-2", 0, 1, Buffer.from("abcdefghij", "utf8"), {});
+  delete noPartIndex.part_index;
+  applyPart(malformedAcc, 2, noPartIndex);
+  assert.deepEqual(materializeSession(malformedAcc).artifacts, [], "malformed payloads fold no part");
+});
+
+void test("fold: an empty file appears and a second complete copy folds once", () => {
+  const acc = makeFoldAcc();
+  const emptySha = sha256Hex(Buffer.alloc(0));
+  applyPart(acc, 1, partPayload("art-empty", 0, 1, Buffer.alloc(0), {
+    filename: "empty.txt",
+    size: 0,
+    sha256: emptySha,
+  }));
+  const helloSha = sha256Hex(Buffer.from("hello", "utf8"));
+  applyPart(acc, 2, partPayload("art-1", 0, 1, Buffer.from("hello", "utf8"), { size: 5, sha256: helloSha }));
+  applyPart(acc, 3, partPayload("art-2", 0, 1, Buffer.from("hello", "utf8"), { size: 5, sha256: helloSha }));
+  const folded = materializeSession(acc);
+  assert.deepEqual(folded.artifacts, [
+    { artifact_id: "art-empty", filename: "empty.txt", mime: "text/plain", size: 0, sha256: emptySha },
+    { artifact_id: "art-1", filename: "report.txt", mime: "text/plain", size: 5, sha256: helloSha },
+  ]);
+});
+
+void test("size proof: a 320 KiB file rides parts under the broker cap and reassembles to the recorded hash", async () => {
+  const guest = makeGuest();
+  try {
+    const content = Buffer.alloc(320 * 1024);
+    for (let i = 0; i < content.length; i++) content[i] = (i * 31 + 7) % 256;
+    mkdirSync(join(guest.dir, SESSION_OUTBOX_DIR), { recursive: true });
+    const filename = "big deliverable 320k.bin";
+    writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, filename), content);
+
+    const parts = await captureSessionArtifacts(guest.channel);
+    assert.equal(parts.length, 7, "320 KiB at 48 KiB parts is seven parts");
+    assert.deepEqual(parts.map((p) => p.part_index), [0, 1, 2, 3, 4, 5, 6]);
+    assert.ok(parts.every((p) => p.part_count === 7 && p.filename === filename));
+    assert.ok(parts.every((p) => p.size === content.length && p.sha256 === sha256Hex(content)));
+
+    for (const [i, part] of parts.entries()) {
+      const event = {
+        tenant_id: TENANT,
+        session_id: "sess-big",
+        seq: i + 1,
+        type: "session.artifact_captured",
+        ts: "2026-01-01T00:01:00.000Z",
+        payload: {
+          artifact_id: part.artifact_id,
+          filename: part.filename,
+          mime: part.mime,
+          size: part.size,
+          sha256: part.sha256,
+          part_index: part.part_index,
+          part_count: part.part_count,
+          content_base64: part.content_base64,
+        },
+      };
+      const bytes = Buffer.byteLength(JSON.stringify(event), "utf8");
+      assert.ok(bytes < MAX_MESSAGE_BYTES, `part ${i} event is ${bytes} bytes, under the ${MAX_MESSAGE_BYTES} cap`);
+    }
+
+    const reassembled = reassembleParts(parts);
+    assert.deepEqual(reassembled, content, "parts reassemble byte-identical");
+    assert.equal(sha256Hex(reassembled), parts[0].sha256, "reassembled content hashes to the recorded sha256");
+
+    const acc = makeFoldAcc();
+    for (const [i, part] of parts.entries()) {
+      applyPart(acc, i + 1, {
+        artifact_id: part.artifact_id,
+        filename: part.filename,
+        mime: part.mime,
+        size: part.size,
+        sha256: part.sha256,
+        part_index: part.part_index,
+        part_count: part.part_count,
+        content_base64: part.content_base64,
+      });
+    }
+    const folded = materializeSession(acc);
+    assert.equal(folded.artifacts.length, 1, "the folded artifact verifies end to end");
+    assert.equal(folded.artifacts[0].sha256, sha256Hex(content));
+  } finally {
+    guest.cleanup();
+  }
+});
+
+function makeDaemon(opts?: { dataDir?: string; disableReaper?: boolean }): { daemon: Daemon; dataDir: string } {
+  const dataDir = opts?.dataDir ?? mkdtempSync(join(tmpdir(), "cac-artifact-daemon-"));
   const daemon = new Daemon({
     dataDir,
     tenantId: "owner-tenant",
@@ -296,6 +443,7 @@ function makeDaemon(): { daemon: Daemon; dataDir: string } {
       client: { check: () => Promise.resolve("entitled") } satisfies EntitlementClient,
     }),
     usageLedgerGate: alwaysOpenLedgerGate(),
+    ...(opts?.disableReaper ? { spriteReaper: { enabled: false } } : {}),
   });
   daemon.start();
   return { daemon, dataDir };
@@ -325,7 +473,11 @@ void test("daemon stop sweeps the outbox into custody events and the fold; outsi
     await daemon.stopSession(sid, principal);
     const events = daemon.store.getEvents(TENANT, sid);
     const captured = events.filter((e) => e.type === "session.artifact_captured");
-    assert.equal(captured.length, 2, "one custody event per outbox artifact");
+    assert.equal(captured.length, 2, "one custody part event per small artifact");
+    assert.ok(
+      captured.every((e) => e.payload.part_index === 0 && e.payload.part_count === 1),
+      "small files ride a single part",
+    );
     assert.ok(captured.every((e) => e.tenant_id === TENANT), "tenant_id from the session record");
     const byName = new Map(captured.map((e) => [String(e.payload.filename), e.payload]));
     const report = byName.get("sub dir/report final.txt")!;
@@ -369,6 +521,90 @@ void test("daemon stop with an empty outbox is a clean no-op", { timeout: 120_00
     assert.deepEqual(daemon.getState(created.session_id, principal)!.artifacts, []);
   } finally {
     await daemon.shutdown().catch(() => undefined);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+void test("daemon restart sweep: partial custody re-captures whole, complete custody skips", { timeout: 120_000 }, async () => {
+  const { daemon: daemon1, dataDir } = makeDaemon();
+  const principal = tenantPrincipal(TENANT);
+  const contentA = Buffer.alloc(60 * 1024);
+  for (let i = 0; i < contentA.length; i++) contentA[i] = (i * 13 + 1) % 256;
+  const contentB = Buffer.alloc(60 * 1024);
+  for (let i = 0; i < contentB.length; i++) contentB[i] = (i * 7 + 3) % 256;
+  let sidA!: string;
+  let sidB!: string;
+  try {
+    const createdA = await daemon1.createSession({ environment: "default", principal });
+    sidA = createdA.session_id;
+    await daemon1
+      .agentFor(sidA, principal)
+      .exec(`printf '%s' '${contentA.toString("base64")}' | base64 -d > 'outbox/big-a.bin'`);
+    const createdB = await daemon1.createSession({ environment: "default", principal });
+    sidB = createdB.session_id;
+    await daemon1
+      .agentFor(sidB, principal)
+      .exec(`printf '%s' '${contentB.toString("base64")}' | base64 -d > 'outbox/big-b.bin'`);
+    await daemon1.flushEvents();
+  } finally {
+    await daemon1.shutdown().catch(() => undefined);
+  }
+
+  const { daemon: daemon2 } = makeDaemon({ dataDir, disableReaper: true });
+  try {
+    const seed = (sessionId: string, payload: Record<string, unknown>): void => {
+      daemon2.store.appendEvent({
+        tenant_id: TENANT,
+        session_id: sessionId,
+        seq: daemon2.store.lastSeq(TENANT, sessionId) + 1,
+        type: "session.artifact_captured",
+        ts: new Date().toISOString(),
+        payload,
+      });
+    };
+    const partOf = (content: Buffer, id: string, filename: string, index: number, count: number) => ({
+      artifact_id: id,
+      filename,
+      mime: "application/octet-stream",
+      size: content.length,
+      sha256: sha256Hex(content),
+      part_index: index,
+      part_count: count,
+      content_base64: content.subarray(index * 48 * 1024, (index + 1) * 48 * 1024).toString("base64"),
+    });
+    // Session A: only part 0 of 2 is already in custody.
+    seed(sidA, partOf(contentA, "partial-a", "big-a.bin", 0, 2));
+    // Session B: both parts are already in custody.
+    seed(sidB, partOf(contentB, "complete-b", "big-b.bin", 0, 2));
+    seed(sidB, partOf(contentB, "complete-b", "big-b.bin", 1, 2));
+
+    await daemon2.stopSessionFromDashboard(sidA, principal);
+    await daemon2.stopSessionFromDashboard(sidB, principal);
+
+    const eventsA = daemon2.store.getEvents(TENANT, sidA).filter((e) => e.type === "session.artifact_captured");
+    const idsA = new Set(eventsA.map((e) => String(e.payload.artifact_id)));
+    assert.ok(idsA.has("partial-a"), "the seeded partial stays on the log");
+    const recaptured = eventsA.filter((e) => e.payload.artifact_id !== "partial-a");
+    assert.equal(recaptured.length, 2, "partial custody re-captures the whole file");
+    assert.equal(new Set(recaptured.map((e) => String(e.payload.artifact_id))).size, 1, "under one new artifact_id");
+    const reassembledA = Buffer.concat(
+      [...recaptured]
+        .sort((x, y) => Number(x.payload.part_index) - Number(y.payload.part_index))
+        .map((e) => Buffer.from(String(e.payload.content_base64), "base64")),
+    );
+    assert.deepEqual(reassembledA, contentA);
+    const stateA = daemon2.getState(sidA, principal)!;
+    assert.equal(stateA.artifacts.length, 1, "fold keeps the complete copy only");
+    assert.equal(stateA.artifacts[0].filename, "big-a.bin");
+    assert.equal(stateA.artifacts[0].sha256, sha256Hex(contentA));
+
+    const eventsB = daemon2.store.getEvents(TENANT, sidB).filter((e) => e.type === "session.artifact_captured");
+    assert.equal(eventsB.length, 2, "complete custody skips the sweep emit entirely");
+    assert.ok(eventsB.every((e) => e.payload.artifact_id === "complete-b"));
+    const stateB = daemon2.getState(sidB, principal)!;
+    assert.deepEqual(stateB.artifacts.map((a) => a.artifact_id), ["complete-b"]);
+  } finally {
+    await daemon2.shutdown().catch(() => undefined);
     rmSync(dataDir, { recursive: true, force: true });
   }
 });

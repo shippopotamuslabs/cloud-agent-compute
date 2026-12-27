@@ -526,6 +526,60 @@ function hasRunnablePublishedSnapshot(envState: EnvironmentState | null): envSta
   return hasPublishedSnapshot(envState) && !envState.archived;
 }
 
+/**
+ * CAC-95 sweep dedupe input: `filename\0sha256` keys for artifacts
+ * whose every part (0..part_count-1) is already on the log, grouped
+ * by artifact_id. Partial custody yields no key, so a retried sweep
+ * re-captures the whole file under a new artifact_id; the fold then
+ * keeps the complete copy and ignores the partial one.
+ */
+function completeArtifactKeys(events: SessionEvent[]): Set<string> {
+  const byId = new Map<string, { filename: string; sha256: string; partCount: number; parts: Set<number> }>();
+  for (const ev of events) {
+    if (ev.type !== "session.artifact_captured") continue;
+    const p = ev.payload;
+    const id = p.artifact_id;
+    const partIndex = p.part_index;
+    const partCount = p.part_count;
+    if (
+      typeof id !== "string" ||
+      id.length === 0 ||
+      typeof p.filename !== "string" ||
+      typeof p.sha256 !== "string" ||
+      typeof partIndex !== "number" ||
+      !Number.isInteger(partIndex) ||
+      typeof partCount !== "number" ||
+      !Number.isInteger(partCount) ||
+      partCount < 1 ||
+      partIndex < 0 ||
+      partIndex >= partCount
+    ) {
+      continue;
+    }
+    let entry = byId.get(id);
+    if (!entry) {
+      entry = { filename: p.filename, sha256: p.sha256, partCount, parts: new Set() };
+      byId.set(id, entry);
+    }
+    if (entry.partCount === partCount && entry.filename === p.filename && entry.sha256 === p.sha256) {
+      entry.parts.add(partIndex);
+    }
+  }
+  const keys = new Set<string>();
+  for (const entry of byId.values()) {
+    if (entry.parts.size !== entry.partCount) continue;
+    let all = true;
+    for (let i = 0; i < entry.partCount; i++) {
+      if (!entry.parts.has(i)) {
+        all = false;
+        break;
+      }
+    }
+    if (all) keys.add(`${entry.filename}\0${entry.sha256}`);
+  }
+  return keys;
+}
+
 export class Daemon {
   readonly store: EventStore;
   readonly broker: Broker;
@@ -4007,12 +4061,13 @@ export class Daemon {
    * in flight exactly like the diff capture above, and NEVER throws
    * into teardown. Reads every file the model placed in the session
    * outbox through the session channel and appends one
-   * session.artifact_captured event per artifact, so the bytes sit
-   * in per-tenant transit custody in the event log. A missing or
-   * empty outbox is a clean no-op. Files already captured (same
-   * filename and SHA-256 on the log) are not captured again, so a
-   * repeated teardown sweep stays idempotent. Setup sessions never
-   * sweep.
+   * session.artifact_captured event per 48 KiB chunk part, so the
+   * bytes sit in per-tenant transit custody in the event log under
+   * the broker message cap. A missing or empty outbox is a clean
+   * no-op. A file with a COMPLETE artifact (every part present) for
+   * the same filename and SHA-256 on the log is not captured again;
+   * partial prior custody re-captures under a new artifact_id.
+   * Setup sessions never sweep.
    */
   private captureSessionArtifactsNow(tenantId: string, sessionId: string, channel: ExecChannel): Promise<void> {
     const key = `${tenantId}\n${sessionId}`;
@@ -4031,12 +4086,7 @@ export class Daemon {
       if (!reg || reg.kind !== "run") return;
       const artifacts = await captureSessionArtifacts(channel, { sessionId });
       if (artifacts.length === 0) return;
-      const alreadyCaptured = new Set(
-        this.store
-          .getEvents(tenantId, sessionId)
-          .filter((e) => e.type === "session.artifact_captured")
-          .map((e) => `${String(e.payload.filename)}\0${String(e.payload.sha256)}`),
-      );
+      const alreadyCaptured = completeArtifactKeys(this.store.getEvents(tenantId, sessionId));
       for (const artifact of artifacts) {
         if (alreadyCaptured.has(`${artifact.filename}\0${artifact.sha256}`)) continue;
         await this.emitSerializedSessionEvent(tenantId, sessionId, "session.artifact_captured", {
@@ -4045,6 +4095,8 @@ export class Daemon {
           mime: artifact.mime,
           size: artifact.size,
           sha256: artifact.sha256,
+          part_index: artifact.part_index,
+          part_count: artifact.part_count,
           content_base64: artifact.content_base64,
         });
       }

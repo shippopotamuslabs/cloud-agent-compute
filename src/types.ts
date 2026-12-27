@@ -33,11 +33,13 @@ export const EVENT_TYPES = [
   // environment sessions. Payload {base, diff, truncated}; appended
   // once per session by the daemon before teardown destroys the VM.
   "session.diff_captured",
-  // CAC-95: settle-time outbox sweep. One event per artifact the
-  // daemon captures from the session outbox before teardown.
-  // Payload {artifact_id, filename, mime, size, sha256,
-  // content_base64}; the bytes live here in per-tenant transit
-  // custody until a later claim step (CAC-96) acks and purges them.
+  // CAC-95: settle-time outbox sweep. One event per 48 KiB chunk
+  // part of an artifact the daemon captures from the session outbox
+  // before teardown, so each event stays under the broker message
+  // cap. Payload {artifact_id, filename, mime, size (total),
+  // sha256 (total), part_index, part_count, content_base64 (this
+  // part)}; the bytes live here in per-tenant transit custody until
+  // a later claim step (CAC-96) acks and purges them.
   "session.artifact_captured",
   // Phase 3: environment setup lifecycle. These events are carried by the
   // environment's setup session (same broker/store pipeline, same tenant),

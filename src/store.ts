@@ -1467,6 +1467,7 @@ export class EventStore {
       state,
       toolCalls: new Map<string, ToolCallRecord>(),
       processes: new Map<string, ProcessRecord>(),
+      artifactParts: new Map(),
     };
 
     for (const ev of this.getEvents(tenantId, sessionId)) {
