@@ -33,6 +33,12 @@ export const EVENT_TYPES = [
   // environment sessions. Payload {base, diff, truncated}; appended
   // once per session by the daemon before teardown destroys the VM.
   "session.diff_captured",
+  // CAC-95: settle-time outbox sweep. One event per artifact the
+  // daemon captures from the session outbox before teardown.
+  // Payload {artifact_id, filename, mime, size, sha256,
+  // content_base64}; the bytes live here in per-tenant transit
+  // custody until a later claim step (CAC-96) acks and purges them.
+  "session.artifact_captured",
   // Phase 3: environment setup lifecycle. These events are carried by the
   // environment's setup session (same broker/store pipeline, same tenant),
   // and environment state is folded from them — see store.foldEnvironmentState.
@@ -155,6 +161,21 @@ export interface SessionDiffInfo {
   truncated: boolean;
 }
 
+/**
+ * One artifact captured from the session outbox at settle
+ * (session.artifact_captured, CAC-95). The fold carries custody
+ * metadata only; the bytes live in the event payload.
+ */
+export interface SessionArtifactInfo {
+  /** Server-generated id, unique per capture event. */
+  artifact_id: string;
+  /** Path relative to the session outbox directory. */
+  filename: string;
+  mime: string;
+  size: number;
+  sha256: string;
+}
+
 /** Terminal outcome of a failed session (session.failed). */
 export interface FailureInfo {
   error: string | null;
@@ -249,6 +270,8 @@ export interface SessionState {
   restore_fallback: RestoreFallbackInfo | null;
   /** Set by session.diff_captured (ENC-1013); null for non-repo sessions and sessions that never settled with a live VM. Exposed on detail reads only; list summaries omit the diff text. */
   diff: SessionDiffInfo | null;
+  /** Artifacts captured from the session outbox at settle (CAC-95), in capture order. Metadata only; custody bytes live in the session.artifact_captured event payloads. */
+  artifacts: SessionArtifactInfo[];
   archived: boolean;
   archived_at: string | null;
   last_seq: number;

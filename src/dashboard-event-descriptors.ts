@@ -375,6 +375,31 @@ export const EVENT_DESCRIPTORS: Record<EventType, EventDescriptor> = {
       return out;
     },
   },
+  "session.artifact_captured": {
+    label: "Artifact captured",
+    badge: "artifact",
+    summary: (raw) => {
+      const p = evObj(raw);
+      const filename = evStr(p, "filename");
+      const size = evNum(p, "size");
+      const parts: string[] = [];
+      if (filename) parts.push(filename);
+      if (size !== null) parts.push(`${size} bytes`);
+      return parts.length ? `Artifact captured (${parts.join(", ")})` : "Artifact captured";
+    },
+    fields: (raw) => {
+      const p = evObj(raw);
+      const out = evFields(p, [
+        ["artifact_id", "Artifact ID"],
+        ["filename", "Filename"],
+        ["mime", "Mime type"],
+        ["sha256", "SHA-256"],
+      ]);
+      const size = evNum(p, "size");
+      if (size !== null) out.push({ label: "Size", value: `${size} bytes` });
+      return out;
+    },
+  },
   "env.setup_started": {
     label: "Environment setup started",
     badge: "env+",

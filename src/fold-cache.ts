@@ -183,6 +183,34 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
         state.diff = { base: p.base, diff: p.diff, truncated: p.truncated === true };
       }
       break;
+    case "session.artifact_captured":
+      // CAC-95 settle sweep: custody metadata folds onto the
+      // session; the bytes stay in the event payload. A malformed
+      // payload folds no artifact rather than a partial one, and a
+      // repeated artifact_id never folds twice.
+      if (
+        typeof p.artifact_id === "string" &&
+        p.artifact_id.length > 0 &&
+        typeof p.filename === "string" &&
+        p.filename.length > 0 &&
+        typeof p.mime === "string" &&
+        p.mime.length > 0 &&
+        typeof p.size === "number" &&
+        Number.isFinite(p.size) &&
+        p.size >= 0 &&
+        typeof p.sha256 === "string" &&
+        /^[a-f0-9]{64}$/.test(p.sha256) &&
+        !state.artifacts.some((a) => a.artifact_id === p.artifact_id)
+      ) {
+        state.artifacts.push({
+          artifact_id: p.artifact_id,
+          filename: p.filename,
+          mime: p.mime,
+          size: p.size,
+          sha256: p.sha256,
+        });
+      }
+      break;
     case "todos.updated":
       if (Array.isArray(p.todos)) state.todos = p.todos.map(normalizeTodo);
       break;

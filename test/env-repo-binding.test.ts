@@ -229,8 +229,10 @@ test("baseline and diff helpers: sha parsing, cached-first diff, fallback, trunc
   const cached = new FakeChannel((cmd) => (cmd.includes("diff --cached") ? ok("diff --git a/f b/f\n+new\n") : ok("")));
   const cap1 = await captureSessionDiff(cached, sha);
   assert.deepEqual(cap1, { base: sha, diff: "diff --git a/f b/f\n+new\n", truncated: false });
-  assert.equal(cached.commands[0], "git add -A");
+  // CAC-95: the outbox pathspec exclusion rides every capture command.
+  assert.equal(cached.commands[0], "git add -A -- . ':(exclude)outbox'");
   assert.match(cached.commands[1], /git diff --cached --no-color/);
+  assert.match(cached.commands[1], /-- \. ':\(exclude\)outbox'$/);
 
   const fallback = new FakeChannel((cmd) =>
     cmd.includes("diff --cached") ? { stdout: "", stderr: "bad", exit_code: 129 } : ok("fallback-diff\n"),
@@ -423,6 +425,44 @@ test("baseline + complete/stop capture: detail state carries the diff once, list
     const list = parse(await mcp.callTool("session.list", {}, principal)) as any[];
     const row = list.find((s) => s.session_id === sid);
     assert.equal("diff" in row, false, "MCP session.list summary carries no diff key");
+  } finally {
+    await cleanup(t);
+  }
+});
+
+void test("repo-bound stop: outbox deliverable stays out of the settle diff and sweeps into custody (CAC-95)", { timeout: 120_000 }, async () => {
+  const t = makeDaemon();
+  try {
+    const principal = tenantPrincipal(TENANT);
+    registerInstallation(t.daemon, TENANT);
+    await publishRepoEnv(t, principal, "outbox-env");
+    const created = await t.daemon.createSession({ environment: "outbox-env", project: "alpha", principal });
+    const sid = created.session_id;
+    await waitFor("session running", () => t.daemon.getState(sid, principal)?.status === "running");
+
+    const agent = t.daemon.agentFor(sid, principal);
+    await agent.write("app.txt", "line1\nrepo change\n");
+    await agent.write("outbox/report.txt", "deliverable-planted-95\n");
+    await t.daemon.flushEvents();
+    await t.daemon.stopSession(sid, principal);
+
+    const events = t.daemon.store.getEvents(TENANT, sid);
+    const diffEvents = events.filter((e) => e.type === "session.diff_captured");
+    assert.equal(diffEvents.length, 1, "settle diff captured once");
+    const diffText = String(diffEvents[0].payload.diff);
+    assert.match(diffText, /\+repo change/, "repository work is in the settle diff");
+    assert.equal(diffText.includes("outbox/report.txt"), false, "outbox path stays out of the settle diff");
+    assert.equal(diffText.includes("deliverable-planted-95"), false, "outbox content stays out of the settle diff");
+
+    const artifacts = events.filter((e) => e.type === "session.artifact_captured");
+    assert.equal(artifacts.length, 1, "the deliverable sweeps into transit custody instead");
+    assert.equal(artifacts[0].payload.filename, "report.txt");
+    assert.equal(
+      Buffer.from(String(artifacts[0].payload.content_base64), "base64").toString("utf8"),
+      "deliverable-planted-95\n",
+    );
+    const state = t.daemon.getState(sid, principal)!;
+    assert.deepEqual(state.artifacts.map((a) => a.filename), ["report.txt"]);
   } finally {
     await cleanup(t);
   }

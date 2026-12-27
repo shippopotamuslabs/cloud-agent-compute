@@ -271,6 +271,7 @@
     "bootstrap_stages": null,
     "restore_fallback": null,
     "diff": null,
+    "artifacts": [],
     "archived": false,
     "archived_at": null,
     "last_seq": 8,

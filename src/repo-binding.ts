@@ -8,6 +8,7 @@
 // shapes shell commands and sanitizes anything that comes back.
 
 import { shq } from "./agent.js";
+import { SESSION_OUTBOX_DIR } from "./artifact-outbox.js";
 import type { ExecChannel } from "./channel.js";
 import { createGitCaptureBudget, isValidBaselineSha, truncateUtf8Head } from "./git-capture.js";
 import { redactSecrets } from "./script-safety.js";
@@ -155,6 +156,11 @@ export interface SessionDiffCapture {
  * SESSION_DIFF_MAX_BYTES with `truncated: true`, and secrets redact
  * before anything is persisted. Throws on channel or git failure;
  * the caller (daemon settle capture) catches and continues.
+ *
+ * The session outbox (CAC-95) holds transit-custody deliverables,
+ * not repository work: a pathspec exclusion keeps outbox files out
+ * of staging and out of both diff shapes, including files the
+ * session itself staged earlier.
  */
 export async function captureSessionDiff(
   channel: ExecChannel,
@@ -164,11 +170,13 @@ export async function captureSessionDiff(
   if (!isValidBaselineSha(base)) throw new Error(`invalid diff baseline: ${base}`);
   const timeoutMs = opts?.timeoutMs ?? SESSION_DIFF_CAPTURE_TIMEOUT_MS;
   const budget = createGitCaptureBudget(channel, timeoutMs);
+  const exclude = `:(exclude)${SESSION_OUTBOX_DIR}`;
+  const scope = `-- . ${shq(exclude)}`;
   try {
-    await budget.run("git add -A").catch(() => undefined);
-    let res = await budget.run(`git diff --cached --no-color ${shq(base)}`);
+    await budget.run(`git add -A ${scope}`).catch(() => undefined);
+    let res = await budget.run(`git diff --cached --no-color ${shq(base)} ${scope}`);
     if (res.exit_code !== 0) {
-      res = await budget.run(`git diff --no-color ${shq(base)}`);
+      res = await budget.run(`git diff --no-color ${shq(base)} ${scope}`);
     }
     if (res.exit_code !== 0) {
       throw new Error(`git diff failed (${res.exit_code}): ${errorText(res) || "no output"}`);
