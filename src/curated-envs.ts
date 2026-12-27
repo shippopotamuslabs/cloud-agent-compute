@@ -20,7 +20,10 @@ export const CURATED_ENVIRONMENTS: readonly CuratedEnvironment[] = [
     displayName: "Python (documents & data)",
     description: buildSessionOutboxGuidance({
       environmentDescription:
-        "Python environment with Pandoc, LibreOffice headless, ffmpeg, ImageMagick, poppler-utils, and Python document and data libraries.",
+        "Python environment with Pandoc, LibreOffice headless, ffmpeg, ImageMagick, poppler-utils, and Python document and data libraries. " +
+        "After you place an Office document in outbox/, run cac-render-preview on the document. " +
+        "The preview PDF sits beside the document. " +
+        "Its name is the full document filename plus .preview.pdf.",
     }),
   },
   {
