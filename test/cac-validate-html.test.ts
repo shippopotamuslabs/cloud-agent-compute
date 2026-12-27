@@ -342,6 +342,75 @@ void test("cac-validate-html: a synchronous infinite loop fails fast with a scri
   }
 });
 
+void test("cac-validate-html: a top-level loop after an await fails with a timed-out script error", () => {
+  const fx = makeFixture();
+  try {
+    const script = "const s = await window.CACBridge.getState();\nwhile (true) {}";
+    const p = writePage(fx, "post-await-loop.html", page({ script }));
+    const started = Date.now();
+    const run = runHelper(fx, [p], { timeout: 30000 });
+    const elapsed = Date.now() - started;
+    assert.equal(run.error, undefined, `helper must finish on its own: ${String(run.error)}`);
+    assert.equal(run.status, 1, run.stderr);
+    assert.match(run.stderr, /script error: timed out after 5s/);
+    assert.equal(run.stdout, "", "no stdout path on failure");
+    assert.ok(elapsed < 15000, `post-await loop page failed fast, took ${elapsed}ms`);
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+void test("cac-validate-html: a load-handler loop after an await fails with a timed-out script error", () => {
+  const fx = makeFixture();
+  try {
+    const script = [
+      "window.addEventListener('load', async () => {",
+      "  const s = await window.CACBridge.getState();",
+      "  while (true) {}",
+      "});",
+    ].join("\n");
+    const p = writePage(fx, "handler-post-await-loop.html", page({ script }));
+    const started = Date.now();
+    const run = runHelper(fx, [p], { timeout: 30000 });
+    const elapsed = Date.now() - started;
+    assert.equal(run.error, undefined, `helper must finish on its own: ${String(run.error)}`);
+    assert.equal(run.status, 1, run.stderr);
+    assert.match(run.stderr, /script error: timed out after 5s/);
+    assert.equal(run.stdout, "", "no stdout path on failure");
+    assert.ok(elapsed < 15000, `post-await handler loop page failed fast, took ${elapsed}ms`);
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+void test("cac-validate-html: a circular setState value fails with a script error", () => {
+  const fx = makeFixture();
+  try {
+    const script = [
+      "window.addEventListener('load', async () => {",
+      "  const bad = { bogus: 1 };",
+      "  bad.self = bad;",
+      "  await window.CACBridge.setState(bad);",
+      "});",
+    ].join("\n");
+    const p = writePage(fx, "circular-setstate.html", page({ script }));
+    assertFails(runHelper(fx, [p]), /script error: setState value is not JSON-serializable/);
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+void test("cac-validate-html: a BigInt setState value fails with a script error", () => {
+  const fx = makeFixture();
+  try {
+    const script = "window.addEventListener('load', async () => { await window.CACBridge.setState({ title: 10n }); });";
+    const p = writePage(fx, "bigint-setstate.html", page({ script }));
+    assertFails(runHelper(fx, [p]), /script error: setState value is not JSON-serializable/);
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
 void test("cac-validate-html: a page interval does not keep the helper alive", () => {
   const fx = makeFixture();
   try {
