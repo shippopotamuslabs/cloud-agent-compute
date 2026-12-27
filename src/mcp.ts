@@ -23,7 +23,7 @@ const TOOLS = [
   {
     name: "session.create",
     description:
-      `Start a session on a named environment, in a named project. Returns the session_id, initial status ('running' for default, 'provisioning' while a named environment script replays asynchronously), outbox_dir ('${SESSION_OUTBOX_DIR}'), and guidance for deliverables. Pass title with a short plain-language name for the work (shown in the dashboard instead of the raw session id).`,
+      `Start a session on a named environment, in a named project. Returns the session_id, initial status ('running' for default, 'provisioning' while a named environment script replays asynchronously), outbox_dir ('${SESSION_OUTBOX_DIR}'), and outbox_guidance. ${buildSessionOutboxGuidance()} Pass title with a short plain-language name for the work (shown in the dashboard instead of the raw session id).`,
     inputSchema: {
       type: "object",
       properties: {
@@ -59,8 +59,7 @@ const TOOLS = [
   },
   {
     name: "session.write",
-    description:
-      `Write a file in the session workspace (path relative to the workspace). Put every file the user should keep under ${SESSION_OUTBOX_DIR}/.`,
+    description: `Write a file in the session workspace (path relative to the workspace). ${buildSessionOutboxGuidance()}`,
     inputSchema: {
       type: "object",
       properties: { session_id: { type: "string" }, path: { type: "string" }, content: { type: "string" } },

@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,6 +32,25 @@ function parseTool(result: Record<string, unknown>): Record<string, unknown> {
 
 function repoFileText(relPath: string): string {
   return readFileSync(fileURLToPath(new URL(`../../${relPath}`, import.meta.url)), "utf8");
+}
+
+/**
+ * Execute a provider `mkdir -p "a" "b"` shell against a fake guest root
+ * and let assertions read fake FS state (CAC-94 review: behaviour over
+ * string inclusion). Absolute guest paths map under `fakeRoot`.
+ */
+function applyProviderMkdir(shell: string, fakeRoot: string): void {
+  // Exec channels prepend their own workdir mkdir, so apply every
+  // `mkdir -p "..."` segment in the shell, not just the first.
+  for (const m of shell.matchAll(/mkdir -p((?:\s+"[^"]+")+)/g)) {
+    for (const match of m[1].matchAll(/"([^"]+)"/g)) {
+      mkdirSync(join(fakeRoot, match[1]), { recursive: true });
+    }
+  }
+}
+
+function fakeFsPath(fakeRoot: string, guestPath: string): string {
+  return join(fakeRoot, guestPath);
 }
 
 function seedPublishedCuratedEnv(daemon: Daemon, ownerTenant: string, slug: string): void {
@@ -136,9 +155,73 @@ void test("consumers reference artifact-outbox.ts instead of duplicating the pat
   }
 });
 
-void test("MCP initialize, tools/list, env.list/get, and session.create surface outbox guidance", { timeout: 60_000 }, async () => {
+void test("MCP initialize returns base guidance and tools/list composes guidance", { timeout: 60_000 }, async () => {
   const h = await makeTestHarness({
-    dataDirPrefix: "cac-outbox-mcp-",
+    dataDirPrefix: "cac-outbox-mcp-init-",
+    tenantId: "owner-tenant",
+    tenantA: "tenant-a",
+    tenantB: "tenant-b",
+  });
+  const mcp = new McpServer(h.daemon);
+  try {
+    const tenant = tenantPrincipal("tenant-a");
+    const base = buildSessionOutboxGuidance();
+    const init = (await mcp.handleJsonRpc(
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } },
+      tenant,
+    )) as { result: { instructions: string } };
+    assert.equal(init.result.instructions, base);
+
+    const toolsRes = (await mcp.handleJsonRpc(
+      { jsonrpc: "2.0", id: 2, method: "tools/list" },
+      tenant,
+    )) as { result: { tools: Array<{ name: string; description: string }> } };
+    const createTool = toolsRes.result.tools.find((t) => t.name === "session.create");
+    const writeTool = toolsRes.result.tools.find((t) => t.name === "session.write");
+    assert.ok(createTool?.description.includes("outbox_guidance"), "session.create description names its outbox_guidance return field");
+    assert.ok(createTool?.description.includes(base), "session.create description embeds the composed guidance");
+    assert.ok(writeTool?.description.includes(base), "session.write description embeds the composed guidance");
+  } finally {
+    await cleanupTestHarness(h);
+  }
+});
+
+void test("MCP env.list/env.get show curated description for tenant and operator", { timeout: 60_000 }, async () => {
+  const h = await makeTestHarness({
+    dataDirPrefix: "cac-outbox-mcp-env-",
+    tenantId: "owner-tenant",
+    tenantA: "tenant-a",
+    tenantB: "tenant-b",
+  });
+  const mcp = new McpServer(h.daemon);
+  try {
+    for (const env of CURATED_ENVIRONMENTS) {
+      seedPublishedCuratedEnv(h.daemon, "owner-tenant", env.slug);
+    }
+    h.daemon.store.upsertEnvironment("tenant-a", "default", "local");
+    const tenant = tenantPrincipal("tenant-a");
+    const operator = h.owner;
+
+    for (const viewer of [tenant, operator]) {
+      const envList = parseTool(await mcp.callTool("env.list", {}, viewer)) as unknown as Array<Record<string, unknown>>;
+      for (const env of CURATED_ENVIRONMENTS) {
+        const listed = envList.find((e) => e.name === env.slug);
+        assert.equal(listed?.description, curatedDescription(env.slug), `env.list description for ${env.slug}`);
+        const detail = parseTool(await mcp.callTool("env.get", { environment: env.slug }, viewer));
+        assert.equal(detail.description, curatedDescription(env.slug), `env.get description for ${env.slug}`);
+      }
+    }
+
+    const customEnv = parseTool(await mcp.callTool("env.get", { environment: "default" }, tenant));
+    assert.equal(customEnv.description, null, "own non-curated environment keeps a null description");
+  } finally {
+    await cleanupTestHarness(h);
+  }
+});
+
+void test("session.create returns outbox_guidance and creates the session artifact outbox", { timeout: 60_000 }, async () => {
+  const h = await makeTestHarness({
+    dataDirPrefix: "cac-outbox-mcp-create-",
     tenantId: "owner-tenant",
     tenantA: "tenant-a",
     tenantB: "tenant-b",
@@ -149,31 +232,11 @@ void test("MCP initialize, tools/list, env.list/get, and session.create surface 
       seedPublishedCuratedEnv(h.daemon, "owner-tenant", env.slug);
     }
     const tenant = tenantPrincipal("tenant-a");
-    const init = (await mcp.handleJsonRpc(
-      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } },
-      tenant,
-    )) as { result: { instructions: string } };
-    assert.equal(init.result.instructions, buildSessionOutboxGuidance());
-
-    const toolsRes = (await mcp.handleJsonRpc(
-      { jsonrpc: "2.0", id: 2, method: "tools/list" },
-      tenant,
-    )) as { result: { tools: Array<{ name: string; description: string }> } };
-    const createTool = toolsRes.result.tools.find((t) => t.name === "session.create");
-    const writeTool = toolsRes.result.tools.find((t) => t.name === "session.write");
-    assert.ok(createTool?.description.includes(SESSION_OUTBOX_DIR));
-    assert.ok(writeTool?.description.includes(`${SESSION_OUTBOX_DIR}/`));
-
-    const envList = parseTool(await mcp.callTool("env.list", {}, tenant)) as unknown as Array<Record<string, unknown>>;
     for (const env of CURATED_ENVIRONMENTS) {
-      const listed = envList.find((e) => e.name === env.slug);
-      assert.equal(listed?.description, curatedDescription(env.slug));
-      const detail = parseTool(await mcp.callTool("env.get", { environment: env.slug }, tenant));
-      assert.equal(detail.description, curatedDescription(env.slug));
-
       const created = parseTool(await mcp.callTool("session.create", { environment: env.slug }, tenant));
       assert.equal(created.outbox_dir, SESSION_OUTBOX_DIR);
-      assert.equal(created.guidance, curatedDescription(env.slug));
+      assert.equal(created.outbox_guidance, curatedDescription(env.slug));
+      assert.equal("guidance" in created, false, "return field is outbox_guidance, not guidance");
       assert.equal(existsSync(sessionOutboxPath(String(created.workdir))), true);
       await waitFor(
         `${env.slug} session reaches running`,
@@ -185,26 +248,24 @@ void test("MCP initialize, tools/list, env.list/get, and session.create surface 
 
     const defaultCreated = parseTool(await mcp.callTool("session.create", { environment: "default" }, tenant));
     assert.equal(defaultCreated.outbox_dir, SESSION_OUTBOX_DIR);
-    assert.equal(defaultCreated.guidance, buildSessionOutboxGuidance());
+    assert.equal(defaultCreated.outbox_guidance, buildSessionOutboxGuidance());
     assert.equal(existsSync(sessionOutboxPath(String(defaultCreated.workdir))), true);
     await mcp.callTool("session.stop", { session_id: defaultCreated.session_id }, tenant);
-
-    const customEnv = parseTool(await mcp.callTool("env.get", { environment: "default" }, tenant));
-    assert.equal(customEnv.description, null);
 
     // Owner break-glass also receives outbox guidance on default sessions.
     const ownerCreated = parseTool(
       await mcp.callTool("session.create", { environment: "default" }, ownerBreakglassPrincipal("owner-tenant")),
     );
     assert.equal(ownerCreated.outbox_dir, SESSION_OUTBOX_DIR);
-    assert.equal(ownerCreated.guidance, buildSessionOutboxGuidance());
+    assert.equal(ownerCreated.outbox_guidance, buildSessionOutboxGuidance());
+    assert.equal(existsSync(sessionOutboxPath(String(ownerCreated.workdir))), true);
     await mcp.callTool("session.stop", { session_id: ownerCreated.session_id }, ownerBreakglassPrincipal("owner-tenant"));
   } finally {
     await cleanupTestHarness(h);
   }
 });
 
-void test("LocalProvider creates outbox only when prepareOutbox is true", async () => {
+void test("LocalProvider creates outbox when prepareOutbox is true", async () => {
   const root = mkdtempSync(join(tmpdir(), "cac-outbox-local-"));
   const provider = new LocalProvider(root);
   try {
@@ -217,7 +278,15 @@ void test("LocalProvider creates outbox only when prepareOutbox is true", async 
     });
     assert.equal(existsSync(sessionOutboxPath(withOutbox.channel.workdir)), true);
     await provider.destroySession(withOutbox);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
+void test("LocalProvider leaves workdir empty when prepareOutbox is omitted", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cac-outbox-local-"));
+  const provider = new LocalProvider(root);
+  try {
     const withoutOutbox = await provider.createSession({
       tenant_id: "tenant-a",
       session_id: "sess-without",
@@ -232,10 +301,12 @@ void test("LocalProvider creates outbox only when prepareOutbox is true", async 
   }
 });
 
-void test("SpritesProvider prepares outbox path in mkdir only when prepareOutbox is true", { timeout: 30_000 }, async () => {
+void test("SpritesProvider creates outbox in fake FS only when prepareOutbox is true", { timeout: 30_000 }, async () => {
+  const fakeRoot = mkdtempSync(join(tmpdir(), "cac-outbox-sprites-fs-"));
   const mock = await startMockSpritesServer({
-    extra: ({ req, res, url }) => {
+    extra: ({ req, res, url, body }) => {
       if (req.method === "POST" && url.pathname.endsWith("/exec")) {
+        applyProviderMkdir(execShellFromBody(body), fakeRoot);
         res.statusCode = 200;
         res.setHeader("Content-Type", "application/x-ndjson");
         res.end(ndjsonExec({}, 0));
@@ -252,28 +323,34 @@ void test("SpritesProvider prepares outbox path in mkdir only when prepareOutbox
       project: "p",
       prepareOutbox: true,
     });
-    const firstExec = mock.seen.find((r) => r.url.endsWith("/exec"));
-    assert.ok(firstExec);
-    assert.ok(execShellFromBody(firstExec.body).includes(`mkdir -p "${withOutbox.channel.workdir}" "${sessionOutboxPath(withOutbox.channel.workdir)}"`));
+    assert.equal(
+      existsSync(fakeFsPath(fakeRoot, sessionOutboxPath(withOutbox.channel.workdir))),
+      true,
+      "prepareOutbox creates the outbox directory in the guest FS",
+    );
 
-    mock.seen.length = 0;
+    rmSync(fakeRoot, { recursive: true, force: true });
+    mkdirSync(fakeRoot, { recursive: true });
     const withoutOutbox = await mock.provider.createSession({
       tenant_id: "tenant-a",
       session_id: "22222222-2222-4222-8222-222222222222",
       environment: "default",
       project: "p",
     });
-    const secondExec = mock.seen.find((r) => r.url.endsWith("/exec"));
-    assert.ok(secondExec);
-    const secondShell = execShellFromBody(secondExec.body);
-    assert.equal(secondShell.includes(sessionOutboxPath(withoutOutbox.channel.workdir)), false);
+    assert.equal(existsSync(fakeFsPath(fakeRoot, withoutOutbox.channel.workdir)), true, "workdir still created");
+    assert.equal(
+      existsSync(fakeFsPath(fakeRoot, sessionOutboxPath(withoutOutbox.channel.workdir))),
+      false,
+      "no outbox created without prepareOutbox",
+    );
   } finally {
     await mock.close();
+    rmSync(fakeRoot, { recursive: true, force: true });
   }
 });
 
-void test("FlyMachinesProvider prepares outbox path in mkdir only when prepareOutbox is true", { timeout: 30_000 }, async () => {
-  const execCommands: string[] = [];
+void test("FlyMachinesProvider creates outbox in fake FS only when prepareOutbox is true", { timeout: 30_000 }, async () => {
+  const fakeRoot = mkdtempSync(join(tmpdir(), "cac-outbox-fly-fs-"));
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c) => chunks.push(c as Buffer));
@@ -287,7 +364,7 @@ void test("FlyMachinesProvider prepares outbox path in mkdir only when prepareOu
       } else if (req.method === "GET" && u.pathname.endsWith("/wait")) {
         res.end(JSON.stringify({ ok: true, state: "started" }));
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
-        execCommands.push(String(body?.command?.[2] ?? ""));
+        applyProviderMkdir(String(body?.command?.[2] ?? ""), fakeRoot);
         res.end(JSON.stringify({ stdout: "", stderr: "", exit_code: 0, exit_signal: 0 }));
       } else {
         res.statusCode = 404;
@@ -312,19 +389,28 @@ void test("FlyMachinesProvider prepares outbox path in mkdir only when prepareOu
       project: "p",
       prepareOutbox: true,
     });
-    assert.ok(
-      execCommands[0]?.includes(`mkdir -p "${withOutbox.channel.workdir}" "${sessionOutboxPath(withOutbox.channel.workdir)}"`),
+    assert.equal(
+      existsSync(fakeFsPath(fakeRoot, sessionOutboxPath(withOutbox.channel.workdir))),
+      true,
+      "prepareOutbox creates the outbox directory in the guest FS",
     );
 
-    execCommands.length = 0;
+    rmSync(fakeRoot, { recursive: true, force: true });
+    mkdirSync(fakeRoot, { recursive: true });
     const withoutOutbox = await provider.createSession({
       tenant_id: "tenant-a",
       session_id: "44444444-4444-4444-8444-444444444444",
       environment: "default",
       project: "p",
     });
-    assert.equal(execCommands[0]?.includes(sessionOutboxPath(withoutOutbox.channel.workdir)), false);
+    assert.equal(existsSync(fakeFsPath(fakeRoot, withoutOutbox.channel.workdir)), true, "workdir still created");
+    assert.equal(
+      existsSync(fakeFsPath(fakeRoot, sessionOutboxPath(withoutOutbox.channel.workdir))),
+      false,
+      "no outbox created without prepareOutbox",
+    );
   } finally {
     await new Promise<void>((r) => server.close(() => r()));
+    rmSync(fakeRoot, { recursive: true, force: true });
   }
 });

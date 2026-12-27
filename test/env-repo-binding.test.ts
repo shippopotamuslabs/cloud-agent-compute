@@ -10,7 +10,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -35,6 +35,7 @@ import { makeKeypair } from "./helpers/tenant-vault.js";
 import { makeTestHarness, cleanupTestHarness } from "./helpers/dashboard-harness.js";
 import { EntitlementGate, type EntitlementClient } from "../src/entitlement.js";
 import { alwaysOpenLedgerGate } from "./helpers/usage-ledger.js";
+import { sessionOutboxPath } from "../src/artifact-outbox.js";
 
 const SLUG = "shippopotamuslabs/stratum";
 const TENANT = "tenant-a";
@@ -58,6 +59,8 @@ function ok(stdout = ""): ExecResult {
 interface CloneCall {
   repository: string;
   token: string;
+  /** Workdir entries visible at clone time (CAC-94: no outbox before clone). */
+  workdirEntries: string[];
 }
 
 interface TestDaemon {
@@ -95,8 +98,8 @@ function makeDaemon(): TestDaemon {
       installationId: "987",
       apiUrl: "https://github.fake",
       fetchFn: fakeGitHubApi(calls),
-      cloneFn: async ({ repository, token }) => {
-        clones.push({ repository, token });
+      cloneFn: async ({ channel, repository, token }) => {
+        clones.push({ repository, token, workdirEntries: readdirSync(channel.workdir) });
         if (holder.cloneError) throw holder.cloneError;
       },
     },
@@ -319,7 +322,9 @@ test("creation validation: bad slug, missing installation, inaccessible repo, th
     const started = await t.daemon.startSetupSession({ environment: "bound-env", repo: SLUG, principal });
     assert.equal(started.repo, SLUG);
     assert.equal(t.clones.length, 1, "clone ran once at setup start");
-    assert.deepEqual(t.clones[0], { repository: SLUG, token: "fake-minted-token" });
+    assert.equal(t.clones[0].repository, SLUG);
+    assert.equal(t.clones[0].token, "fake-minted-token");
+    assert.deepEqual(t.clones[0].workdirEntries, [], "setup clone observed an empty workdir");
     const listed = t.daemon.listEnvironmentStates(principal);
     assert.equal(listed.find((e) => e.name === "bound-env")!.repo, SLUG, "list summary carries repo");
     assert.equal(t.daemon.getEnvironmentState("bound-env", principal)!.repo, SLUG, "detail carries repo");
@@ -538,8 +543,8 @@ test("dashboard POST /api/environments: repo validation 400s are plain, success 
       installationId: "987",
       apiUrl: "https://github.fake",
       fetchFn: fakeGitHubApi(calls),
-      cloneFn: async ({ repository, token }) => {
-        clones.push({ repository, token });
+      cloneFn: async ({ channel, repository, token }) => {
+        clones.push({ repository, token, workdirEntries: readdirSync(channel.workdir) });
       },
     },
   });
@@ -580,5 +585,49 @@ test("dashboard POST /api/environments: repo validation 400s are plain, success 
     assert.equal(((await detailRes.json())).repo, SLUG, "detail carries repo");
   } finally {
     await cleanupTestHarness(h);
+  }
+});
+
+void test("CAC-94: async repo-bound run session reaches running with session artifact outbox, clone saw empty workdir", { timeout: 120_000 }, async () => {
+  const t = makeDaemon();
+  try {
+    const principal = tenantPrincipal(TENANT);
+    registerInstallation(t.daemon, TENANT);
+    await publishRepoEnv(t, principal, "outbox-env");
+    const clonesAfterPublish = t.clones.length;
+
+    const created = await t.daemon.createSession({ environment: "outbox-env", project: "alpha", principal });
+    await waitFor("outbox-env session running", () => t.daemon.getState(created.session_id, principal)?.status === "running");
+    assert.equal(
+      existsSync(sessionOutboxPath(created.workdir)),
+      true,
+      "session artifact outbox exists on disk once the repo-bound session runs",
+    );
+    const runClones = t.clones.slice(clonesAfterPublish);
+    assert.equal(runClones.length, 1, "run bootstrap cloned exactly once");
+    assert.deepEqual(runClones[0].workdirEntries, [], "clone observed an empty workdir (no outbox created before clone)");
+    await t.daemon.stopSession(created.session_id, principal);
+  } finally {
+    await cleanup(t);
+  }
+});
+
+void test("CAC-94: sync repo-bound default session reaches running with session artifact outbox", { timeout: 60_000 }, async () => {
+  const t = makeDaemon();
+  try {
+    const principal = tenantPrincipal(TENANT);
+    // The sync path serves the default environment only, so seed its
+    // registry row repo-bound directly (no published script, no clone).
+    t.daemon.store.upsertEnvironment(TENANT, "default", "local", null, null, SLUG);
+    const created = await t.daemon.createSession({ environment: "default", principal });
+    assert.equal(created.status, "running", "sync create returns running");
+    assert.equal(
+      existsSync(sessionOutboxPath(created.workdir)),
+      true,
+      "session artifact outbox exists on disk for the sync repo-bound session (daemon ensures it unconditionally)",
+    );
+    await t.daemon.stopSession(created.session_id, principal);
+  } finally {
+    await cleanup(t);
   }
 });

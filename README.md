@@ -350,11 +350,14 @@ does not exist. Every other operator environment stays operator-only.
 
 #### Session outbox
 
-Every session workspace reserves `outbox/` for user deliverables
-(`src/artifact-outbox.ts` is the single code definition). `session.create`
-returns `outbox_dir` and `guidance`, and MCP `initialize` returns the
-same guidance in `instructions`. Put every file the user should keep in
-`outbox/`. At session end, everything in `outbox/` transfers to the user
+Every run session workspace reserves `outbox/` for files the user
+should keep (`src/artifact-outbox.ts` is the single code definition).
+Setup sessions do not reserve `outbox/`. `session.create` returns
+`outbox_dir` and `outbox_guidance`: the base guidance for a plain
+environment, extended with the environment description for a curated
+environment. MCP `initialize` returns the base guidance in
+`instructions`. Put every file the user should keep in `outbox/`. At
+session end, everything in `outbox/` transfers to the user
 unconditionally. Files left outside `outbox/` stay temporary and are
 removed when the session ends.
 

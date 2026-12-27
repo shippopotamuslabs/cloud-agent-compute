@@ -1661,10 +1661,10 @@ export class Daemon {
     vault_bootstrap_file: string | null;
     /** Normalized agent-supplied name (ENC-1011) as stored, or null when unnamed. */
     title: string | null;
-    /** Relative workspace directory holding user deliverables (CAC-94). */
+    /** Relative workspace directory holding files the user should keep (CAC-94). */
     outbox_dir: typeof SESSION_OUTBOX_DIR;
     /** Session guidance describing the workspace outbox contract (CAC-94). */
-    guidance: string;
+    outbox_guidance: string;
   }> {
     // Entitlement gate first, before any VM or provider work. Every
     // tenant below comes from the acting principal (ENC-801); no tenant
@@ -1795,8 +1795,14 @@ export class Daemon {
       // Synchronous (non-replay) sessions on a repo-bound environment
       // capture their settle baseline now (ENC-1013); named environments
       // capture after their async clone+replay in runSessionBootstrap.
-      if (!isAsyncBootstrap && this.store.getEnvironment(tenantId, environment)?.repo) {
-        await this.captureRepoBaseline(tenantId, session_id, providerSession.channel);
+      // The daemon ensures the session artifact outbox at every running
+      // transition, sync and async alike (CAC-94); providers only
+      // pre-create it where the workdir is empty before any clone.
+      if (!isAsyncBootstrap) {
+        if (this.store.getEnvironment(tenantId, environment)?.repo) {
+          await this.captureRepoBaseline(tenantId, session_id, providerSession.channel);
+        }
+        await this.ensureSessionOutbox(session_id, providerSession.channel);
       }
       agent.emitCreated({
         environment,
@@ -1828,7 +1834,7 @@ export class Daemon {
       }
 
       this.telemetry.counter("cac_sessions_created_total", {environment, provider: providerName});
-      const guidance = buildSessionOutboxGuidance({
+      const outbox_guidance = buildSessionOutboxGuidance({
         environmentDescription: curatedDescription(environment),
       });
       return {
@@ -1841,7 +1847,7 @@ export class Daemon {
         vault_bootstrap_file: vaultBootstrapFile,
         title,
         outbox_dir: SESSION_OUTBOX_DIR,
-        guidance,
+        outbox_guidance,
       };
       },
     });
@@ -1911,9 +1917,7 @@ export class Daemon {
     if (this.live.get(live.tenantId, sessionId) !== live) return;
     this.clearHoldHeartbeat(live);
     if (refreshBaseline) await refreshBaseline();
-    if (this.store.getEnvironment(live.tenantId, environment)?.repo) {
-      await this.ensureSessionOutbox(sessionId, live.providerSession.channel);
-    }
+    await this.ensureSessionOutbox(sessionId, live.providerSession.channel);
     await this.issueVaultBootstrap({
       tenantId: live.tenantId,
       session_id: sessionId,
@@ -1941,12 +1945,12 @@ export class Daemon {
       if (res.exit_code !== 0) {
         const detail = redactSecrets(res.stderr.trim()).slice(0, 300);
         process.stderr.write(
-          `[cac] outbox mkdir failed (session ${sessionId}): exit ${res.exit_code}${detail ? ` ${detail}` : ""}\n`,
+          `[cac] session artifact outbox mkdir failed (session ${sessionId}): exit ${res.exit_code}${detail ? ` ${detail}` : ""}\n`,
         );
       }
     } catch (err) {
       const msg = redactSecrets(err instanceof Error ? err.message : String(err));
-      process.stderr.write(`[cac] outbox mkdir failed (session ${sessionId}): ${msg}\n`);
+      process.stderr.write(`[cac] session artifact outbox mkdir failed (session ${sessionId}): ${msg}\n`);
     }
   }
 
@@ -3210,6 +3214,20 @@ export class Daemon {
     );
   }
 
+  /**
+   * Fill the curated description (CAC-94) at the daemon state-read
+   * boundary: the fold seeds `description: null` for own environments,
+   * so an operator-owned curated slug would read null here while the
+   * tenant projection carries the curated text. Enriching once here
+   * keeps MCP, the dashboard, and every other reader on one value.
+   */
+  private withCuratedDescription(state: EnvironmentState): EnvironmentState {
+    if (state.description == null && isCuratedEnvironmentSlug(state.name)) {
+      state.description = curatedDescription(state.name) ?? null;
+    }
+    return state;
+  }
+
   getEnvironmentState(name: string, principal: Principal): EnvironmentState | null {
     const tenantId = principal.tenantId;
     const state = this.store.foldEnvironmentState(tenantId, name);
@@ -3219,7 +3237,7 @@ export class Daemon {
     // background, ENC-807).
     if (state) {
       state.vault_secret_names = this.vaultSecretNamesFor(principal);
-      return state;
+      return this.withCuratedDescription(state);
     }
     // No own environment of this name: a tenant principal may still read
     // a published curated environment (ENC-806). Anything else is null,
@@ -3232,7 +3250,7 @@ export class Daemon {
     const names = this.vaultSecretNamesFor(principal);
     const own = this.store.listEnvironmentStates(tenantId).map((s) => {
       s.vault_secret_names = names;
-      return s;
+      return this.withCuratedDescription(s);
     });
     if (!isTenantAccount(principal)) return own;
     // Curated views follow own states, deduped by name: a slug the

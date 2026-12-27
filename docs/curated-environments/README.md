@@ -53,8 +53,9 @@ flow.
 
 ## Session outbox
 
-Every session workspace reserves `outbox/` for user deliverables
-(single code definition in `src/artifact-outbox.ts`). Put every file
+Every run session workspace reserves `outbox/` for files the user
+should keep (single code definition in `src/artifact-outbox.ts`).
+Setup sessions do not reserve `outbox/`. Put every file
 the user should keep in `outbox/`. At session end, everything in
 `outbox/` transfers to the user unconditionally. Files left outside
 `outbox/` stay temporary and are removed when the session ends.

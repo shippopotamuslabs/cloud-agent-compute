@@ -6,7 +6,7 @@
 
 import { posix } from "node:path";
 
-/** Relative directory inside every session workspace holding user deliverables. */
+/** Relative directory inside every run session workspace holding files the user should keep. */
 export const SESSION_OUTBOX_DIR = "outbox" as const;
 
 /** Absolute path of the session outbox directory inside a session workspace. */

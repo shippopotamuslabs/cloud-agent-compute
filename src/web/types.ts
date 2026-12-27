@@ -62,8 +62,6 @@ export type EnvironmentView = EnvironmentState & {
   setup_session_live?: boolean;
   /** ENC-1003 dashboard enrichment: true for ENC-806 curated slugs (operator-owned or tenant-projected). */
   curated_default?: boolean;
-  /** Curated environment description (CAC-94). */
-  description?: string | null;
 };
 
 export interface SystemDlqItem {
