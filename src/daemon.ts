@@ -665,10 +665,12 @@ export class Daemon {
           sessionId,
           rec ?? { provider: SPRITES_PROVIDER_NAME, provider_ref: providerRef, workdir: null },
         );
-        // Honor the reconciler retry contract: an incomplete sweep
-        // throws, so the reconciler keeps the sprite for the next
-        // tick instead of destroying custody with it.
-        if (channel && !(await this.captureSessionArtifactsNow(tenantId, sessionId, channel))) {
+        // Honor the reconciler retry contract: a missing channel
+        // throws like an incomplete sweep, so the reconciler keeps
+        // the sprite for the next tick instead of destroying
+        // custody with it. The reconciler logs the failure.
+        if (!channel) throw new Error("artifact sweep channel unavailable");
+        if (!(await this.captureSessionArtifactsNow(tenantId, sessionId, channel))) {
           throw new Error("artifact sweep incomplete");
         }
       },

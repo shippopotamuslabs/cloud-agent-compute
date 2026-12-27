@@ -371,22 +371,18 @@ export function materializeSession(acc: SessionFoldAcc): SessionState {
   // consistent metadata, canonical base64 on every part, and
   // decoded lengths summing to the recorded size appear, in
   // first-part arrival order. No total hash is computed here;
-  // the assembler verifies bytes at dedupe and download. A
-  // second complete copy of the same file (same filename and
-  // SHA-256 under a new artifact_id) folds once.
-  const seenIds = new Set<string>();
-  const seenFiles = new Set<string>();
-  const artifacts: SessionArtifactInfo[] = [];
+  // the assembler verifies bytes at dedupe and download.
+  // Round 5: dedupe is by filename alone — the latest complete
+  // capture of a filename replaces any earlier complete entry,
+  // regardless of sha256 or artifact_id.
+  const byFilename = new Map<string, SessionArtifactInfo>();
   for (const entry of acc.artifactParts.values()) {
     if (!entry.consistent || !entry.shapeValid || entry.partLengths.size < entry.part_count) continue;
     let decodedBytes = 0;
     for (const length of entry.partLengths.values()) decodedBytes += length;
     if (decodedBytes !== entry.size) continue;
-    const fileKey = `${entry.filename}\0${entry.sha256}`;
-    if (seenIds.has(entry.artifact_id) || seenFiles.has(fileKey)) continue;
-    seenIds.add(entry.artifact_id);
-    seenFiles.add(fileKey);
-    artifacts.push({
+    byFilename.delete(entry.filename);
+    byFilename.set(entry.filename, {
       artifact_id: entry.artifact_id,
       filename: entry.filename,
       mime: entry.mime,
@@ -394,7 +390,7 @@ export function materializeSession(acc: SessionFoldAcc): SessionState {
       sha256: entry.sha256,
     });
   }
-  acc.state.artifacts = artifacts;
+  acc.state.artifacts = [...byFilename.values()];
   return acc.state;
 }
 

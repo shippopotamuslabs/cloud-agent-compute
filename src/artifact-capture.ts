@@ -205,9 +205,12 @@ function parseArtifactPart(
  *   the end is incomplete. An artifact with every index present
  *   verifies reassembled length against size and SHA-256 over
  *   the reassembled bytes; a mismatch is invalid.
- * - Across captures, the first complete artifact for a given
- *   filename + sha256 wins. Later complete duplicates are
- *   omitted from the result entirely.
+ * - Across captures, the latest complete artifact for a given
+ *   filename supersedes any earlier complete version of that
+ *   filename, regardless of sha256: the earlier complete entry
+ *   is omitted from the result entirely. An exact filename +
+ *   sha256 duplicate is the special case of this rule (the
+ *   later copy supersedes, the earlier is omitted).
  * Complete results carry the reassembled bytes unless the caller
  * passes {withContent: false} (dedupe callers need only the
  * verdict and must not retain a second copy of every byte).
@@ -264,7 +267,6 @@ export function assembleCapturedArtifacts(
   }
 
   const results: AssembledArtifact[] = [];
-  const seenComplete = new Set<string>();
   for (const [artifactId, group] of groups) {
     const base = group.meta
       ? {
@@ -305,9 +307,14 @@ export function assembleCapturedArtifacts(
       results.push({ status: "invalid", artifact_id: artifactId, ...base, reason: "sha256 mismatch" });
       continue;
     }
-    const key = `${meta.filename}\0${meta.sha256}`;
-    if (seenComplete.has(key)) continue;
-    seenComplete.add(key);
+    // Round 5: the latest complete capture per filename wins.
+    // Remove any earlier complete entry for this filename (an
+    // exact filename+sha256 duplicate is the special case).
+    // Incomplete and invalid entries keep their places.
+    const earlierIndex = results.findIndex(
+      (r) => r.status === "complete" && r.filename === meta.filename,
+    );
+    if (earlierIndex >= 0) results.splice(earlierIndex, 1);
     results.push({ status: "complete", artifact_id: artifactId, ...meta, content });
   }
   return results;
@@ -527,12 +534,13 @@ export async function captureSessionArtifacts(
   const listed = await listOutboxFiles(channel, opts.sessionId, deadlineMs);
   if (listed.outcome !== "ok") return { listing: listed.outcome, failures: 0 };
   let files = listed.files;
+  let failures = 0;
   if (files.length > maxFiles) {
+    failures += files.length - maxFiles;
     diagnose(opts.sessionId, `outbox holds ${files.length} files; capturing the first ${maxFiles}`);
     files = files.slice(0, maxFiles);
   }
   let remainingBytes = maxTotalBytes;
-  let failures = 0;
   for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
     const relPath = files[fileIndex];
     if (Date.now() >= deadlineMs) {

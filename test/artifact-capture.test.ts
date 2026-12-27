@@ -313,7 +313,9 @@ void test("captureSessionArtifacts: bounds drop excess files and bytes with diag
         ["sixteen.txt"],
         "total cap keeps the first files in sorted order (16 of 16 bytes)",
       );
-      const { parts: fewFiles } = await collectArtifacts(guest.channel, { maxFiles: 2, sessionId: "sess-cap" });
+      const fewFilesResult = await collectArtifacts(guest.channel, { maxFiles: 2, sessionId: "sess-cap" });
+      const fewFiles = fewFilesResult.parts;
+      assert.equal(fewFilesResult.failures, 1, "the sliced-off file counts as a capture failure");
       assert.deepEqual(
         [...new Set(fewFiles.map((a) => a.filename))],
         ["sixteen.txt", "tiny.txt"],
@@ -555,7 +557,7 @@ void test("fold: wrong-sha256 field still materializes (no total hashing), lengt
   assert.deepEqual(materializeSession(inconsistentAcc).artifacts, [], "inconsistent metadata never materializes");
 });
 
-void test("fold: an empty file appears and a second complete copy folds once", () => {
+void test("fold: an empty file appears and a second complete copy folds once (latest wins)", () => {
   const acc = makeFoldAcc();
   const emptySha = sha256Hex(Buffer.alloc(0));
   applyPart(acc, 1, partPayload("art-empty", 0, 1, Buffer.alloc(0), {
@@ -569,7 +571,20 @@ void test("fold: an empty file appears and a second complete copy folds once", (
   const folded = materializeSession(acc);
   assert.deepEqual(folded.artifacts, [
     { artifact_id: "art-empty", filename: "empty.txt", mime: "text/plain", size: 0, sha256: emptySha },
-    { artifact_id: "art-1", filename: "report.txt", mime: "text/plain", size: 5, sha256: helloSha },
+    { artifact_id: "art-2", filename: "report.txt", mime: "text/plain", size: 5, sha256: helloSha },
+  ]);
+});
+
+void test("fold: two complete captures of one filename fold to the later one, regardless of sha", () => {
+  const acc = makeFoldAcc();
+  const v1Sha = sha256Hex(Buffer.from("hello", "utf8"));
+  const v2Content = Buffer.from("world!", "utf8");
+  const v2Sha = sha256Hex(v2Content);
+  applyPart(acc, 1, partPayload("art-v1", 0, 1, Buffer.from("hello", "utf8"), { size: 5, sha256: v1Sha }));
+  applyPart(acc, 2, partPayload("art-v2", 0, 1, v2Content, { size: v2Content.length, sha256: v2Sha }));
+  const folded = materializeSession(acc);
+  assert.deepEqual(folded.artifacts, [
+    { artifact_id: "art-v2", filename: "report.txt", mime: "text/plain", size: v2Content.length, sha256: v2Sha },
   ]);
 });
 
@@ -672,7 +687,7 @@ void test("assembler: unsafe filenames are invalid; spaces stay legal", () => {
   assert.equal(spaced[0].status, "complete");
 });
 
-void test("assembler: first complete filename+sha256 wins; foreign and unattributable events are ignored", () => {
+void test("assembler: latest complete copy wins (exact duplicates included); foreign and unattributable events are ignored", () => {
   const helloSha = sha256Hex(Buffer.from("hello", "utf8"));
   const results = assembleCapturedArtifacts([
     { type: "session.created", payload: { artifact_id: "art-x" } },
@@ -680,7 +695,27 @@ void test("assembler: first complete filename+sha256 wins; foreign and unattribu
     partEvent(partPayload("art-1", 0, 1, Buffer.from("hello", "utf8"), { size: 5, sha256: helloSha })),
     partEvent(partPayload("art-2", 0, 1, Buffer.from("hello", "utf8"), { size: 5, sha256: helloSha })),
   ]);
-  assert.deepEqual(results.map((r) => [r.artifact_id, r.status]), [["art-1", "complete"]]);
+  assert.deepEqual(results.map((r) => [r.artifact_id, r.status]), [["art-2", "complete"]]);
+});
+
+void test("assembler: a later complete version supersedes the earlier one in both content modes", () => {
+  const v1 = Buffer.from("hello", "utf8");
+  const v2 = Buffer.from("world-younger", "utf8");
+  const events = [
+    partEvent(partPayload("art-v1", 0, 1, v1, { size: v1.length, sha256: sha256Hex(v1) })),
+    partEvent(partPayload("art-v2", 0, 1, v2, { size: v2.length, sha256: sha256Hex(v2) })),
+  ];
+  const withBytes = assembleCapturedArtifacts(events);
+  assert.deepEqual(withBytes.map((r) => [r.artifact_id, r.status]), [["art-v2", "complete"]], "earlier version omitted");
+  const only = withBytes[0];
+  assert.equal(only.status, "complete");
+  if (only.status === "complete") assert.deepEqual(only.content, v2, "later bytes win");
+
+  const withoutBytes = assembleCapturedArtifacts(events, { withContent: false });
+  assert.deepEqual(withoutBytes.map((r) => [r.artifact_id, r.status]), [["art-v2", "complete"]]);
+  const bare = withoutBytes[0];
+  assert.equal(bare.status, "complete");
+  if (bare.status === "complete") assert.equal(bare.content, null);
 });
 
 void test("size proof: a 320 KiB file rides parts under the broker cap and reassembles to the recorded hash", async () => {
