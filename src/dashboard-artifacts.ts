@@ -17,6 +17,12 @@
 // dashboard gate like the wake and vault domains, so the
 // dashboard credential never enters this surface at all.
 //
+// Reserved manifest: the outbox manifest filename comes from
+// artifact-outbox.ts (OUTBOX_MANIFEST_FILENAME, CAC-100). This
+// surface treats that file as an ordinary artifact: it lists,
+// downloads, and acks it like any other captured file, and it
+// never parses it here.
+//
 // Purge semantics: the event log is append-only. An ack does
 // not delete or rewrite custody events. It ends daemon custody:
 // the artifact leaves the list, download answers the shared
