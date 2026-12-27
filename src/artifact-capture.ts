@@ -132,7 +132,8 @@ export type AssembledArtifact =
       size: number;
       sha256: string;
       part_count: number;
-      content: Buffer;
+      /** Reassembled bytes, or null when the caller opted out (withContent: false). */
+      content: Buffer | null;
     }
   | {
       status: "incomplete";
@@ -217,11 +218,14 @@ function parseArtifactPart(
  * - Across captures, the first complete artifact for a given
  *   filename + sha256 wins. Later complete duplicates are
  *   omitted from the result entirely.
- * Complete results carry the reassembled bytes. This function is
- * pure: it reads no store, clock, or guest.
+ * Complete results carry the reassembled bytes unless the caller
+ * passes {withContent: false} (dedupe callers need only the
+ * verdict and must not retain a second copy of every byte).
+ * This function is pure: it reads no store, clock, or guest.
  */
 export function assembleCapturedArtifacts(
   events: readonly { type?: unknown; payload?: unknown }[],
+  opts?: { withContent?: boolean },
 ): AssembledArtifact[] {
   interface Group {
     meta: ArtifactPartMeta | null;
@@ -282,27 +286,32 @@ export function assembleCapturedArtifacts(
         }
       : {};
     if (group.invalidReason !== null) {
+      group.parts.clear();
       results.push({ status: "invalid", artifact_id: artifactId, ...base, reason: group.invalidReason });
       continue;
     }
     const meta = group.meta;
     if (!meta || group.parts.size < meta.part_count) {
+      group.parts.clear();
       results.push({ status: "incomplete", artifact_id: artifactId, ...base });
       continue;
     }
     const ordered: Buffer[] = [];
+    const hash = createHash("sha256");
     let total = 0;
     for (let i = 0; i < meta.part_count; i++) {
       const part = group.parts.get(i)!;
       ordered.push(part);
+      hash.update(part);
       total += part.length;
     }
+    const content = opts?.withContent === false ? null : Buffer.concat(ordered);
+    group.parts.clear();
     if (total !== meta.size) {
       results.push({ status: "invalid", artifact_id: artifactId, ...base, reason: "size mismatch" });
       continue;
     }
-    const content = Buffer.concat(ordered);
-    if (createHash("sha256").update(content).digest("hex") !== meta.sha256) {
+    if (hash.digest("hex") !== meta.sha256) {
       results.push({ status: "invalid", artifact_id: artifactId, ...base, reason: "sha256 mismatch" });
       continue;
     }
@@ -480,7 +489,10 @@ async function readOutboxFile(
  * or "ok". A failed listing returns listing "failed" and the
  * caller diagnoses it distinctly. Individual file failures are
  * diagnosed and skipped, and a throwing `onFile` skips only that
- * file; this function never throws.
+ * file; this function never throws. `failures` counts every file
+ * the sweep did not deliver (read failures, emit failures, and
+ * files dropped unattempted by a bound), so retry callers can
+ * tell a complete sweep from a partial one.
  *
  * Bounds: at most maxFiles files (the first in sorted order), at
  * most maxFileBytes per file, at most maxTotalBytes across the
@@ -498,7 +510,7 @@ export async function captureSessionArtifacts(
     maxTotalBytes?: number;
     timeoutMs?: number;
   },
-): Promise<{ listing: ArtifactListingOutcome }> {
+): Promise<{ listing: ArtifactListingOutcome; failures: number }> {
   const chunkBytes = opts.chunkBytes ?? ARTIFACT_EVENT_CHUNK_BYTES;
   const blockBytes = chunkBytes <= 64 * 1024 ? chunkBytes : 64 * 1024;
   const maxFiles = opts.maxFiles ?? ARTIFACT_MAX_FILES;
@@ -510,24 +522,28 @@ export async function captureSessionArtifacts(
   );
   if (!Number.isInteger(chunkBytes) || chunkBytes <= 0 || chunkBytes % blockBytes !== 0 || !boundsValid) {
     diagnose(opts.sessionId, "invalid capture bounds");
-    return { listing: "failed" };
+    return { listing: "failed", failures: 0 };
   }
   const deadlineMs = Date.now() + timeoutMs;
   const listed = await listOutboxFiles(channel, deadlineMs);
-  if (listed.outcome !== "ok") return { listing: listed.outcome };
+  if (listed.outcome !== "ok") return { listing: listed.outcome, failures: 0 };
   let files = listed.files;
   if (files.length > maxFiles) {
     diagnose(opts.sessionId, `outbox holds ${files.length} files; capturing the first ${maxFiles}`);
     files = files.slice(0, maxFiles);
   }
   let remainingBytes = maxTotalBytes;
-  for (const relPath of files) {
+  let failures = 0;
+  for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
+    const relPath = files[fileIndex];
     if (Date.now() >= deadlineMs) {
       diagnose(opts.sessionId, "capture timeout exceeded; skipping remaining files");
+      failures += files.length - fileIndex;
       break;
     }
     if (remainingBytes <= 0) {
       diagnose(opts.sessionId, `total capture cap ${maxTotalBytes} bytes reached; skipping remaining files`);
+      failures += files.length - fileIndex;
       break;
     }
     const parts = await readOutboxFile(
@@ -542,13 +558,17 @@ export async function captureSessionArtifacts(
       diagnose(opts.sessionId, `skipped ${SESSION_OUTBOX_DIR}/${relPath}: ${errorDetail(err)}`);
       return null;
     });
-    if (!parts) continue;
+    if (!parts) {
+      failures++;
+      continue;
+    }
     remainingBytes -= parts[0].size;
     try {
       await opts.onFile(parts);
     } catch (err) {
+      failures++;
       diagnose(opts.sessionId, `skipped ${SESSION_OUTBOX_DIR}/${relPath}: emit failed (${errorDetail(err)})`);
     }
   }
-  return { listing: "ok" };
+  return { listing: "ok", failures };
 }

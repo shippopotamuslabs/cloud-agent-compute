@@ -572,7 +572,7 @@ export class Daemon {
   /** In-flight settle diff captures by tenant+session key (same join rule). */
   private readonly diffCaptureInflight = new Map<string, Promise<void>>();
   /** In-flight settle artifact sweeps by tenant+session key (same join rule). */
-  private readonly artifactCaptureInflight = new Map<string, Promise<void>>();
+  private readonly artifactCaptureInflight = new Map<string, Promise<boolean>>();
   private readonly spriteReconciler: SpriteReconciler;
   /** Delivered bootstrap-file path per session (shred target at exchange). */
   private vaultDeliveredPaths = new TenantScopedMap<string>();
@@ -664,7 +664,12 @@ export class Daemon {
           sessionId,
           rec ?? { provider: SPRITES_PROVIDER_NAME, provider_ref: providerRef, workdir: null },
         );
-        if (channel) await this.captureSessionArtifactsNow(tenantId, sessionId, channel);
+        // Honor the reconciler retry contract: an incomplete sweep
+        // throws, so the reconciler keeps the sprite for the next
+        // tick instead of destroying custody with it.
+        if (channel && !(await this.captureSessionArtifactsNow(tenantId, sessionId, channel))) {
+          throw new Error("artifact sweep incomplete");
+        }
       },
     });
   }
@@ -4049,9 +4054,12 @@ export class Daemon {
    * assembler proves every part, length, and SHA-256) for the same
    * filename and SHA-256 on the log is not captured again; partial
    * or invalid prior custody re-captures under a new artifact_id.
-   * Setup sessions never sweep.
+   * Setup sessions never sweep. Resolves false when the sweep is
+   * incomplete (listing failed or any file failed), so retry
+   * callers such as the sprite orphan hook can react; teardown
+   * callers ignore the verdict and proceed either way.
    */
-  private captureSessionArtifactsNow(tenantId: string, sessionId: string, channel: ExecChannel): Promise<void> {
+  private captureSessionArtifactsNow(tenantId: string, sessionId: string, channel: ExecChannel): Promise<boolean> {
     const key = `${tenantId}\n${sessionId}`;
     const existing = this.artifactCaptureInflight.get(key);
     if (existing) return existing;
@@ -4062,16 +4070,16 @@ export class Daemon {
     return promise;
   }
 
-  private async captureSessionArtifactsNowInner(tenantId: string, sessionId: string, channel: ExecChannel): Promise<void> {
+  private async captureSessionArtifactsNowInner(tenantId: string, sessionId: string, channel: ExecChannel): Promise<boolean> {
     try {
       const reg = this.store.getSessionRecord(tenantId, sessionId);
-      if (!reg || reg.kind !== "run") return;
+      if (!reg || reg.kind !== "run") return true;
       // The one assembler owns completeness: only a verified
       // complete artifact (every part, length and SHA-256 proven)
       // suppresses a re-capture. Partial or invalid prior custody
       // re-captures whole under a new artifact_id.
       const alreadyCaptured = new Set<string>();
-      for (const assembled of assembleCapturedArtifacts(this.store.getEvents(tenantId, sessionId))) {
+      for (const assembled of assembleCapturedArtifacts(this.store.getEvents(tenantId, sessionId), { withContent: false })) {
         if (assembled.status === "complete") {
           alreadyCaptured.add(`${assembled.filename}\0${assembled.sha256}`);
         }
@@ -4079,7 +4087,8 @@ export class Daemon {
       // One file at a time: emit its parts, free them, capture the
       // next. A file whose emit fails is diagnosed and skipped;
       // the sweep continues with the next file.
-      const { listing } = await captureSessionArtifacts(channel, {
+      let emitFailed = false;
+      const { listing, failures } = await captureSessionArtifacts(channel, {
         sessionId,
         onFile: async (parts) => {
           try {
@@ -4097,6 +4106,7 @@ export class Daemon {
               });
             }
           } catch (err) {
+            emitFailed = true;
             const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 512);
             process.stderr.write(
               `[cac] session artifact capture failed (session ${sessionId}): skipped ${SESSION_OUTBOX_DIR}/${parts[0].filename}: ${msg}\n`,
@@ -4109,9 +4119,11 @@ export class Daemon {
           `[cac] session artifact capture failed (session ${sessionId}): outbox listing failed; no artifacts captured\n`,
         );
       }
+      return listing !== "failed" && failures === 0 && !emitFailed;
     } catch (err) {
       const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 512);
       process.stderr.write(`[cac] session artifact capture failed (session ${sessionId}): ${msg}\n`);
+      return false;
     }
   }
 

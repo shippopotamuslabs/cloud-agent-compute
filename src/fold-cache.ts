@@ -24,11 +24,15 @@ const SESSION_CACHE_CAP = 512;
 const ENV_CACHE_CAP = 128;
 
 /**
- * Per-artifact part presence for one artifact_id (CAC-95 chunked
- * custody, review F2). The fold tracks indexes and metadata
- * only: no bytes, no hashing. Byte-level verification lives in
- * the one assembler (assembleCapturedArtifacts); this entry only
- * proves every index arrived under consistent metadata.
+ * Per-artifact part presence-plus-shape for one artifact_id
+ * (CAC-95 chunked custody, reviews F2 + round 3). The fold
+ * tracks decoded part lengths and metadata only: it retains no
+ * bytes and computes no total hash. An artifact materializes
+ * when every part index is present under consistent metadata, a
+ * valid filename, canonical base64 on every part, and decoded
+ * lengths summing to size. Byte-level verification (total
+ * SHA-256) lives in the one assembler
+ * (assembleCapturedArtifacts) for dedupe and download.
  */
 export interface ArtifactPartsAcc {
   artifact_id: string;
@@ -37,9 +41,12 @@ export interface ArtifactPartsAcc {
   size: number;
   sha256: string;
   part_count: number;
-  indexes: Set<number>;
+  /** Decoded byte length per part index (first delivery wins). */
+  partLengths: Map<number, number>;
   /** False once any accepted part disagrees on file metadata. */
   consistent: boolean;
+  /** False once any first-delivery part is non-canonical base64. */
+  shapeValid: boolean;
 }
 
 /** Mutable accumulator behind foldSessionState; shared by full folds and incremental appends. */
@@ -129,13 +136,16 @@ function applyBootstrapTimings(state: SessionState, p: Record<string, unknown>):
 }
 
 /**
- * CAC-95 chunked custody presence (review F2): fold one
- * session.artifact_captured part into its per-artifact index
- * set. A malformed payload folds no part. The first part for an
- * artifact_id sets the file metadata; a later part with
- * differing metadata marks the entry inconsistent forever. The
- * fold never decodes or hashes bytes; assembleCapturedArtifacts
- * owns byte-level completeness for custody readers.
+ * CAC-95 chunked custody presence-plus-shape (reviews F2 +
+ * round 3): fold one session.artifact_captured part into its
+ * per-artifact length map. A malformed payload folds no part.
+ * The first part for an artifact_id sets the file metadata; a
+ * later part with differing metadata marks the entry
+ * inconsistent forever. A repeated part_index keeps the first
+ * delivery entirely. Each first delivery decodes transiently
+ * for its length and canonical-base64 check; no bytes are
+ * retained and no total hash is computed here.
+ * assembleCapturedArtifacts owns total byte verification.
  */
 function applyArtifactPart(acc: SessionFoldAcc, p: Record<string, unknown>): void {
   const artifactId = p.artifact_id;
@@ -168,6 +178,7 @@ function applyArtifactPart(acc: SessionFoldAcc, p: Record<string, unknown>): voi
   ) {
     return;
   }
+  const contentBase64 = p.content_base64;
 
   let entry = acc.artifactParts.get(artifactId);
   if (!entry) {
@@ -178,8 +189,9 @@ function applyArtifactPart(acc: SessionFoldAcc, p: Record<string, unknown>): voi
       size,
       sha256,
       part_count: partCount,
-      indexes: new Set(),
+      partLengths: new Map(),
       consistent: true,
+      shapeValid: true,
     };
     acc.artifactParts.set(artifactId, entry);
   } else if (
@@ -192,7 +204,13 @@ function applyArtifactPart(acc: SessionFoldAcc, p: Record<string, unknown>): voi
     entry.consistent = false;
     return;
   }
-  entry.indexes.add(partIndex);
+  if (entry.partLengths.has(partIndex)) return;
+  const bytes = Buffer.from(contentBase64, "base64");
+  if (bytes.toString("base64") !== contentBase64) {
+    entry.shapeValid = false;
+    return;
+  }
+  entry.partLengths.set(partIndex, bytes.length);
 }
 
 /**
@@ -273,7 +291,7 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
       }
       break;
     case "session.artifact_captured":
-      // CAC-95 chunked custody presence: track this part index.
+      // CAC-95 chunked custody presence-plus-shape: track this part.
       // Only a fully present, consistent artifact materializes.
       applyArtifactPart(acc, p);
       break;
@@ -349,15 +367,21 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
 export function materializeSession(acc: SessionFoldAcc): SessionState {
   acc.state.tool_calls = [...acc.toolCalls.values()];
   acc.state.processes = [...acc.processes.values()];
-  // CAC-95: only artifacts with every part index present under
-  // consistent metadata appear, in first-part arrival order. A
+  // CAC-95 round 3: only artifacts with every part present under
+  // consistent metadata, canonical base64 on every part, and
+  // decoded lengths summing to the recorded size appear, in
+  // first-part arrival order. No total hash is computed here;
+  // the assembler verifies bytes at dedupe and download. A
   // second complete copy of the same file (same filename and
   // SHA-256 under a new artifact_id) folds once.
   const seenIds = new Set<string>();
   const seenFiles = new Set<string>();
   const artifacts: SessionArtifactInfo[] = [];
   for (const entry of acc.artifactParts.values()) {
-    if (!entry.consistent || entry.indexes.size < entry.part_count) continue;
+    if (!entry.consistent || !entry.shapeValid || entry.partLengths.size < entry.part_count) continue;
+    let decodedBytes = 0;
+    for (const length of entry.partLengths.values()) decodedBytes += length;
+    if (decodedBytes !== entry.size) continue;
     const fileKey = `${entry.filename}\0${entry.sha256}`;
     if (seenIds.has(entry.artifact_id) || seenFiles.has(fileKey)) continue;
     seenIds.add(entry.artifact_id);

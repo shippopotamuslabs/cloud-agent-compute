@@ -165,8 +165,13 @@ export interface SessionDiffInfo {
 
 /**
  * One artifact captured from the session outbox at settle
- * (session.artifact_captured, CAC-95). The fold carries custody
- * metadata only; the bytes live in the event payload.
+ * (session.artifact_captured, CAC-95). Presence-plus-shape fold:
+ * an artifact appears here when all parts are present with
+ * consistent metadata, a valid filename, canonical base64 on
+ * every part, and decoded part lengths summing to size. The fold
+ * retains no bytes and computes no total hash; byte verification
+ * happens at download (the assembler is the authority for dedupe
+ * and download). The bytes live in the event payloads.
  */
 export interface SessionArtifactInfo {
   /** Server-generated id, shared by every part of one captured file. */

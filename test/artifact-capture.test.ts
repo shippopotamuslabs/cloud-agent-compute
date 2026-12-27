@@ -73,7 +73,7 @@ type CaptureTestOpts = {
 async function collectArtifacts(
   channel: ExecChannel,
   opts?: CaptureTestOpts,
-): Promise<{ parts: CapturedArtifact[]; listing: string }> {
+): Promise<{ parts: CapturedArtifact[]; listing: string; failures: number }> {
   const parts: CapturedArtifact[] = [];
   const result = await captureSessionArtifacts(channel, {
     ...opts,
@@ -81,7 +81,7 @@ async function collectArtifacts(
       parts.push(...fileParts);
     },
   });
-  return { parts, listing: result.listing };
+  return { parts, listing: result.listing, failures: result.failures };
 }
 
 /** Wrap a real channel, letting a handler short-circuit chosen commands. */
@@ -360,7 +360,9 @@ void test("captureSessionArtifacts: hash mismatch skips only that file and diagn
     const restore = captureStderr(lines);
     let artifacts;
     try {
-      artifacts = (await collectArtifacts(channel, { sessionId: "sess-hash" })).parts;
+      const captured = await collectArtifacts(channel, { sessionId: "sess-hash" });
+      artifacts = captured.parts;
+      assert.equal(captured.failures, 1, "the skipped file counts as a capture failure");
     } finally {
       restore();
     }
@@ -486,23 +488,33 @@ void test("fold: a duplicate part delivery is idempotent", () => {
   applyPart(acc, 3, partPayload("art-1", 1, 3, Buffer.from("defg", "utf8"), {}));
   applyPart(acc, 4, partPayload("art-1", 2, 3, Buffer.from("hij", "utf8"), {}));
   applyPart(acc, 5, partPayload("art-1", 2, 3, Buffer.from("hij", "utf8"), {}));
+  applyPart(acc, 6, { ...partPayload("art-1", 1, 3, Buffer.from("defg", "utf8"), {}), content_base64: "####" });
   const folded = materializeSession(acc);
   assert.equal(folded.artifacts.length, 1, "duplicate deliveries fold one artifact");
   assert.equal(folded.artifacts[0].artifact_id, "art-1");
 });
 
-void test("fold: byte mismatches still appear (the assembler verifies bytes), malformed and inconsistent parts never do", () => {
-  // Review F2: the fold tracks presence only. A complete-index
-  // artifact with a wrong SHA-256 still materializes here; the
-  // assembler tests below prove custody readers reject it.
+void test("fold: wrong-sha256 field still materializes (no total hashing), length mismatch and non-canonical parts do not", () => {
+  // Round 3 presence-plus-shape: the fold checks canonical
+  // base64 and decoded length sums, but computes no total hash.
+  // A complete-shape artifact with a wrong SHA-256 field still
+  // materializes here; the assembler tests below prove custody
+  // readers reject it at dedupe and download.
   const wrongShaAcc = makeFoldAcc();
   const wrongSha = sha256Hex(Buffer.from("other content", "utf8"));
   applyPart(wrongShaAcc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), { sha256: wrongSha }));
-  assert.equal(materializeSession(wrongShaAcc).artifacts.length, 1, "fold presence ignores byte mismatch");
+  assert.equal(materializeSession(wrongShaAcc).artifacts.length, 1, "fold computes no total hash");
 
   const wrongSizeAcc = makeFoldAcc();
   applyPart(wrongSizeAcc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), { size: 999 }));
-  assert.equal(materializeSession(wrongSizeAcc).artifacts.length, 1, "fold presence ignores size mismatch");
+  assert.deepEqual(materializeSession(wrongSizeAcc).artifacts, [], "decoded lengths must sum to size");
+
+  const nonCanonicalAcc = makeFoldAcc();
+  applyPart(nonCanonicalAcc, 1, {
+    ...partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), {}),
+    content_base64: "####",
+  });
+  assert.deepEqual(materializeSession(nonCanonicalAcc).artifacts, [], "non-canonical base64 never materializes");
 
   const malformedAcc = makeFoldAcc();
   applyPart(malformedAcc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), { sha256: "not-a-sha256" }));
@@ -557,6 +569,16 @@ void test("assembler: out-of-order parts complete with bytes, duplicates keep th
   }
 });
 
+void test("assembler: withContent false verifies without retaining bytes", () => {
+  const results = assembleCapturedArtifacts(
+    [partEvent(partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), {}))],
+    { withContent: false },
+  );
+  assert.equal(results.length, 1);
+  assert.equal(results[0].status, "complete");
+  if (results[0].status === "complete") assert.equal(results[0].content, null);
+});
+
 void test("assembler: missing parts are incomplete, an empty file completes", () => {
   const results = assembleCapturedArtifacts([
     partEvent(partPayload("art-1", 0, 2, Buffer.from("abcde", "utf8"), {})),
@@ -574,7 +596,7 @@ void test("assembler: missing parts are incomplete, an empty file completes", ()
   ]);
   const empty = results[1];
   assert.equal(empty.status, "complete");
-  if (empty.status === "complete") assert.equal(empty.content.length, 0);
+  if (empty.status === "complete") assert.equal(empty.content?.length, 0);
 });
 
 void test("assembler: inconsistent metadata, hash and size mismatch, and non-canonical bytes are invalid", () => {
