@@ -146,6 +146,10 @@ void test("consumers reference artifact-outbox.ts instead of duplicating the pat
     "src/providers/local.ts",
     "src/providers/sprites.ts",
     "src/providers/fly-machines.ts",
+    "src/artifact-capture.ts",
+    "src/fold-cache.ts",
+    "src/repo-binding.ts",
+    "src/working-diff.ts",
   ];
   const hardcodedLiteral = new RegExp(`["'\`]\\/?${SESSION_OUTBOX_DIR}(?:\\/|["'\`])`);
   for (const file of consumers) {

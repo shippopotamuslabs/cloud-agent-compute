@@ -8,7 +8,7 @@
 // shapes shell commands and sanitizes anything that comes back.
 
 import { shq } from "./agent.js";
-import { SESSION_OUTBOX_DIR } from "./artifact-outbox.js";
+import { outboxExcludePathspec } from "./artifact-outbox.js";
 import type { ExecChannel } from "./channel.js";
 import { createGitCaptureBudget, isValidBaselineSha, truncateUtf8Head } from "./git-capture.js";
 import { redactSecrets } from "./script-safety.js";
@@ -171,8 +171,7 @@ export async function captureSessionDiff(
   if (!isValidBaselineSha(base)) throw new Error(`invalid diff baseline: ${base}`);
   const timeoutMs = opts?.timeoutMs ?? SESSION_DIFF_CAPTURE_TIMEOUT_MS;
   const budget = createGitCaptureBudget(channel, timeoutMs);
-  const exclude = `:(exclude)${SESSION_OUTBOX_DIR}`;
-  const scope = `-- . ${shq(exclude)}`;
+  const scope = `-- . ${shq(outboxExcludePathspec())}`;
   try {
     await budget.run(`git add -A ${scope}`).catch(() => undefined);
     let res = await budget.run(`git diff --cached --no-color ${shq(base)} ${scope}`);

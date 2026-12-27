@@ -6,7 +6,7 @@
 // holds one FoldCache instance; the store still owns persistence and
 // decides when a fold is needed.
 
-import { isValidCapturedArtifactFilename } from "./artifact-capture.js";
+import { isValidCapturedArtifactFilename } from "./artifact-outbox.js";
 import type {
   EnvironmentState,
   ProcessRecord,

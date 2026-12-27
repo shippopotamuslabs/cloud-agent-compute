@@ -79,6 +79,7 @@ async function collectArtifacts(
     ...opts,
     onFile: (fileParts) => {
       parts.push(...fileParts);
+      return fileParts[0]?.size ?? 0;
     },
   });
   return { parts, listing: result.listing, failures: result.failures };
@@ -237,6 +238,30 @@ void test("captureSessionArtifacts: a hardlinked outside file is not captured", 
       ["kept.txt"],
       "multi-link files skip: an outside inode linked in must not ride custody",
     );
+  } finally {
+    guest.cleanup();
+  }
+});
+
+void test("captureSessionArtifacts: invalid listing entries are diagnosed once with a count, not silently skipped", async () => {
+  const guest = makeGuest();
+  const lines: string[] = [];
+  try {
+    mkdirSync(join(guest.dir, SESSION_OUTBOX_DIR), { recursive: true });
+    writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "back\\slash.txt"), "bad name\n");
+    writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "kept.txt"), "kept\n");
+    const restore = captureStderr(lines);
+    let result;
+    try {
+      result = await collectArtifacts(guest.channel, { sessionId: "sess-invalid-name" });
+    } finally {
+      restore();
+    }
+    assert.deepEqual(result.parts.map((a) => a.filename), ["kept.txt"]);
+    const diagLines = lines.filter((l) => l.includes("invalid filenames"));
+    assert.equal(diagLines.length, 1, `exactly one diagnostic line: ${lines.join(" | ")}`);
+    assert.match(diagLines[0], /skipped 1 outbox entries/);
+    assert.ok(diagLines[0].includes("session artifact capture failed"), "unified diagnostic term");
   } finally {
     guest.cleanup();
   }

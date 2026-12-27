@@ -656,7 +656,8 @@ export class Daemon {
       reapZombie: (tenantId, sessionId, nowMs) => this.reapZombieSessionCore(tenantId, sessionId, nowMs),
       // CAC-95: sweep a registered session's outbox through a
       // rebuilt channel before the reconciler destroys its VM.
-      // The sweep never throws; a channel miss simply skips.
+      // Artifacts-only here: no settle diff is taken at this site.
+      // An incomplete sweep throws so the reconciler retries.
       captureArtifacts: async (tenantId, sessionId, providerRef) => {
         const rec = this.store.getSessionRecord(tenantId, sessionId);
         const channel = this.channelForSession(
@@ -1326,6 +1327,7 @@ export class Daemon {
       // CAC-95: a registered run session's outbox still sweeps
       // before this destroy. The sweep's kind guard keeps setup
       // sessions out; it never throws into the cleanup.
+      // Artifacts-only here: no settle diff is taken at this site.
       await this.captureSessionArtifactsNow(args.tenantId, args.sessionId, args.providerSession.channel);
     } else {
       this.releaseLedger(args.sessionId);
@@ -4091,6 +4093,7 @@ export class Daemon {
       const { listing, failures } = await captureSessionArtifacts(channel, {
         sessionId,
         onFile: async (parts) => {
+          let emittedBytes = 0;
           try {
             for (const artifact of parts) {
               if (alreadyCaptured.has(`${artifact.filename}\0${artifact.sha256}`)) continue;
@@ -4104,14 +4107,17 @@ export class Daemon {
                 part_count: artifact.part_count,
                 content_base64: artifact.content_base64,
               });
+              emittedBytes += Buffer.from(artifact.content_base64, "base64").length;
             }
           } catch (err) {
             emitFailed = true;
-            const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 512);
-            process.stderr.write(
-              `[cac] session artifact capture failed (session ${sessionId}): skipped ${SESSION_OUTBOX_DIR}/${parts[0].filename}: ${msg}\n`,
-            );
+            const detail = err instanceof Error ? err.message : String(err);
+            const line = redactSecrets(
+              `[cac] session artifact capture failed (session ${sessionId}): skipped ${SESSION_OUTBOX_DIR}/${parts[0].filename}: ${detail}`,
+            ).slice(0, 512);
+            process.stderr.write(`${line}\n`);
           }
+          return emittedBytes;
         },
       });
       if (listing === "failed") {
@@ -4981,7 +4987,7 @@ export class Daemon {
     const s = typeof summary === "string" ? summary.trim() : "";
     if (s.length > 4000) throw new Error("summary too long (max 4000 chars)");
     const ev = await this.emitViaLiveAgent(sessionId, principal, (agent) => agent.completeSession(s || undefined));
-    await this.captureDiffForLive(principal, sessionId);
+    await this.captureSettleForLive(principal, sessionId);
     return ev;
   }
 
@@ -4990,7 +4996,7 @@ export class Daemon {
     const s = typeof error === "string" ? error.trim() : "";
     if (s.length > 4000) throw new Error("error text too long (max 4000 chars)");
     const ev = await this.emitViaLiveAgent(sessionId, principal, (agent) => agent.failSession(s || undefined));
-    await this.captureDiffForLive(principal, sessionId);
+    await this.captureSettleForLive(principal, sessionId);
     return ev;
   }
 
@@ -4999,7 +5005,7 @@ export class Daemon {
    * CAC-95: the outbox also sweeps here as a safety net, so custody
    * lands even when no stop follows; the teardown sweep dedupes
    * against the verified-complete artifacts already on the log. */
-  private async captureDiffForLive(principal: Principal, sessionId: string): Promise<void> {
+  private async captureSettleForLive(principal: Principal, sessionId: string): Promise<void> {
     const live = await this.assertLiveSpend(sessionId, principal);
     await this.captureSettleNow(principal.tenantId, sessionId, live.providerSession.channel);
   }

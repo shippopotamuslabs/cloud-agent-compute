@@ -9,6 +9,25 @@ import { posix } from "node:path";
 /** Relative directory inside every run session workspace holding files the user should keep. */
 export const SESSION_OUTBOX_DIR = "outbox" as const;
 
+/**
+ * A custody filename is a relative POSIX path with no empty, `.`,
+ * or `..` segment, no absolute prefix, no backslash, and no NUL.
+ * Spaces and other ordinary filename bytes stay legal. This leaf
+ * module stays dependency-free so every consumer shares one
+ * definition (CAC-95 review round 4).
+ */
+export function isValidCapturedArtifactFilename(filename: string): boolean {
+  if (filename.length === 0 || filename.startsWith("/") || filename.includes("\\") || filename.includes("\0")) {
+    return false;
+  }
+  return filename.split("/").every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+}
+
+/** Git pathspec magic excluding the session outbox from a diff scope. */
+export function outboxExcludePathspec(): string {
+  return `:(exclude)${SESSION_OUTBOX_DIR}`;
+}
+
 /** Absolute path of the session outbox directory inside a session workspace. */
 export function sessionOutboxPath(workdir: string): string {
   if (workdir.trim().length === 0) {

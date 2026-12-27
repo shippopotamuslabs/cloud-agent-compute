@@ -8,7 +8,7 @@
 // it never aborts the sweep.
 
 import { createHash, randomUUID } from "node:crypto";
-import { SESSION_OUTBOX_DIR } from "./artifact-outbox.js";
+import { SESSION_OUTBOX_DIR, isValidCapturedArtifactFilename } from "./artifact-outbox.js";
 import { CHANNEL_MAX_OUTPUT_CHARS, shq, type ExecChannel } from "./channel.js";
 import { redactSecrets } from "./script-safety.js";
 
@@ -94,25 +94,13 @@ const FALLBACK_MIME_TYPE = "application/octet-stream";
  * sweep with a diagnostic; custody captured so far stands.
  */
 /** Most files one sweep captures. */
-export const ARTIFACT_MAX_FILES = 1000;
+const ARTIFACT_MAX_FILES = 1000;
 /** Most bytes one captured file may hold. */
-export const ARTIFACT_MAX_FILE_BYTES = 128 * 1024 * 1024;
+const ARTIFACT_MAX_FILE_BYTES = 128 * 1024 * 1024;
 /** Most bytes one whole sweep may capture. */
-export const ARTIFACT_MAX_TOTAL_BYTES = 512 * 1024 * 1024;
+const ARTIFACT_MAX_TOTAL_BYTES = 512 * 1024 * 1024;
 /** Overall sweep budget; capture never stalls teardown past this. */
-export const ARTIFACT_CAPTURE_TIMEOUT_MS = 120_000;
-
-/**
- * A custody filename is a relative POSIX path with no empty, `.`,
- * or `..` segment, no absolute prefix, no backslash, and no NUL.
- * Spaces and other ordinary filename bytes stay legal.
- */
-export function isValidCapturedArtifactFilename(filename: string): boolean {
-  if (filename.length === 0 || filename.startsWith("/") || filename.includes("\\") || filename.includes("\0")) {
-    return false;
-  }
-  return filename.split("/").every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
-}
+const ARTIFACT_CAPTURE_TIMEOUT_MS = 120_000;
 
 /** Mime type for a filename from its extension; octet-stream fallback. */
 export function mimeTypeForFilename(filename: string): string {
@@ -210,7 +198,9 @@ function parseArtifactPart(
  *   occurrence at a part index (bad filename, bad field shapes,
  *   out-of-range index, or non-canonical base64).
  * - A repeated part_index keeps the first bytes and ignores the
- *   later delivery entirely.
+ *   later delivery entirely. Any other malformed part poisons
+ *   its group: the artifact is invalid no matter what else
+ *   arrives for that artifact_id.
  * - An artifact with consistent metadata but missing indexes at
  *   the end is incomplete. An artifact with every index present
  *   verifies reassembled length against size and SHA-256 over
@@ -355,6 +345,7 @@ function execTimeoutFor(deadlineMs: number): number {
  */
 async function listOutboxFiles(
   channel: ExecChannel,
+  sessionId: string | undefined,
   deadlineMs: number,
 ): Promise<{ outcome: ArtifactListingOutcome; files: string[] }> {
   const dir = shq(SESSION_OUTBOX_DIR);
@@ -381,11 +372,18 @@ async function listOutboxFiles(
   }
   const prefix = `${SESSION_OUTBOX_DIR}/`;
   const files = new Set<string>();
+  let invalidCount = 0;
   for (const entry of res.stdout.split("\0")) {
     if (!entry.startsWith(prefix)) continue;
     const rel = entry.slice(prefix.length);
-    if (!isValidCapturedArtifactFilename(rel)) continue;
+    if (!isValidCapturedArtifactFilename(rel)) {
+      invalidCount++;
+      continue;
+    }
     files.add(rel);
+  }
+  if (invalidCount > 0) {
+    diagnose(sessionId, `skipped ${invalidCount} outbox entries with invalid filenames`);
   }
   return { outcome: "ok", files: [...files].sort() };
 }
@@ -489,7 +487,8 @@ async function readOutboxFile(
  * or "ok". A failed listing returns listing "failed" and the
  * caller diagnoses it distinctly. Individual file failures are
  * diagnosed and skipped, and a throwing `onFile` skips only that
- * file; this function never throws. `failures` counts every file
+ * file; this function never throws. `onFile` returns the byte
+ * count it emitted for that file. `failures` counts every file
  * the sweep did not deliver (read failures, emit failures, and
  * files dropped unattempted by a bound), so retry callers can
  * tell a complete sweep from a partial one.
@@ -502,7 +501,7 @@ async function readOutboxFile(
 export async function captureSessionArtifacts(
   channel: ExecChannel,
   opts: {
-    onFile: (parts: CapturedArtifact[]) => Promise<void> | void;
+    onFile: (parts: CapturedArtifact[]) => Promise<number> | number;
     sessionId?: string;
     chunkBytes?: number;
     maxFiles?: number;
@@ -525,7 +524,7 @@ export async function captureSessionArtifacts(
     return { listing: "failed", failures: 0 };
   }
   const deadlineMs = Date.now() + timeoutMs;
-  const listed = await listOutboxFiles(channel, deadlineMs);
+  const listed = await listOutboxFiles(channel, opts.sessionId, deadlineMs);
   if (listed.outcome !== "ok") return { listing: listed.outcome, failures: 0 };
   let files = listed.files;
   if (files.length > maxFiles) {
@@ -562,9 +561,12 @@ export async function captureSessionArtifacts(
       failures++;
       continue;
     }
-    remainingBytes -= parts[0].size;
     try {
-      await opts.onFile(parts);
+      // The total cap charges bytes the caller actually emitted,
+      // not the pre-read guest size: a deduped or partially
+      // emitted file costs only what landed.
+      const emitted = await opts.onFile(parts);
+      if (Number.isFinite(emitted) && emitted > 0) remainingBytes -= emitted;
     } catch (err) {
       failures++;
       diagnose(opts.sessionId, `skipped ${SESSION_OUTBOX_DIR}/${relPath}: emit failed (${errorDetail(err)})`);

@@ -9,6 +9,7 @@ import {
   parseSessionSpriteName,
   tenantNameSegment,
 } from "./providers/sprites.js";
+import { redactSecrets } from "./script-safety.js";
 import type { EventStore } from "./store.js";
 
 /** One dead session settled by a sprite reap (ENC-811 seam; shape only in ENC-809). */
@@ -455,11 +456,12 @@ export class SpriteReconciler {
       // CAC-95: a registered session's outbox sweeps into custody
       // before its VM dies here. A hook failure keeps the sprite
       // for the next tick instead of destroying custody with it.
+      // Artifacts-only here: no settle diff is taken at this site.
       if (found.sessionId && this.deps.captureArtifacts) {
         try {
           await this.deps.captureArtifacts(found.tenantId, found.sessionId, name);
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300);
           process.stderr.write(
             `[cac] sprite reconciler: session artifact capture failed (session ${found.sessionId}) (${name}): ${msg}\n`,
           );

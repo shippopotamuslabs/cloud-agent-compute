@@ -5,7 +5,7 @@
 // failure is an explicit error, never an empty diff that looks clean.
 
 import { shq } from "./agent.js";
-import { SESSION_OUTBOX_DIR } from "./artifact-outbox.js";
+import { outboxExcludePathspec } from "./artifact-outbox.js";
 import { CHANNEL_MAX_OUTPUT_CHARS, type ExecChannel } from "./channel.js";
 import { parseUnifiedDiff, type ParsedDiffFileStatus } from "./dashboard-diff.js";
 import {
@@ -249,7 +249,7 @@ export async function captureWorkingDiff(
   const totalMaxBytes = opts?.totalMaxBytes ?? WORKING_DIFF_TOTAL_MAX_BYTES;
   const budget = createGitCaptureBudget(channel, timeoutMs);
   const run = (command: string) => budget.run(command).then(capChannelResult);
-  const scope = `-- . ${shq(`:(exclude)${SESSION_OUTBOX_DIR}`)}`;
+  const scope = `-- . ${shq(outboxExcludePathspec())}`;
 
   try {
     await probeWorkspace(run);
