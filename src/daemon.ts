@@ -10,7 +10,7 @@ import { Telemetry } from "./telemetry.js";
 import { LocalBroker, type Broker, type DlqEntry } from "./broker.js";
 import { Outbox } from "./outbox.js";
 import { SESSION_OUTBOX_DIR, buildSessionOutboxGuidance } from "./artifact-outbox.js";
-import { captureSessionArtifacts } from "./artifact-capture.js";
+import { assembleCapturedArtifacts, captureSessionArtifacts } from "./artifact-capture.js";
 import { EventPump } from "./pump.js";
 import { makeBootstrapFile, PUBLISH_STRATEGY, runBootstrapScript } from "./env-bootstrap.js";
 import { assertScriptHasNoSecrets, redactSecrets, validateSetupScriptSize } from "./script-safety.js";
@@ -526,60 +526,6 @@ function hasRunnablePublishedSnapshot(envState: EnvironmentState | null): envSta
   return hasPublishedSnapshot(envState) && !envState.archived;
 }
 
-/**
- * CAC-95 sweep dedupe input: `filename\0sha256` keys for artifacts
- * whose every part (0..part_count-1) is already on the log, grouped
- * by artifact_id. Partial custody yields no key, so a retried sweep
- * re-captures the whole file under a new artifact_id; the fold then
- * keeps the complete copy and ignores the partial one.
- */
-function completeArtifactKeys(events: SessionEvent[]): Set<string> {
-  const byId = new Map<string, { filename: string; sha256: string; partCount: number; parts: Set<number> }>();
-  for (const ev of events) {
-    if (ev.type !== "session.artifact_captured") continue;
-    const p = ev.payload;
-    const id = p.artifact_id;
-    const partIndex = p.part_index;
-    const partCount = p.part_count;
-    if (
-      typeof id !== "string" ||
-      id.length === 0 ||
-      typeof p.filename !== "string" ||
-      typeof p.sha256 !== "string" ||
-      typeof partIndex !== "number" ||
-      !Number.isInteger(partIndex) ||
-      typeof partCount !== "number" ||
-      !Number.isInteger(partCount) ||
-      partCount < 1 ||
-      partIndex < 0 ||
-      partIndex >= partCount
-    ) {
-      continue;
-    }
-    let entry = byId.get(id);
-    if (!entry) {
-      entry = { filename: p.filename, sha256: p.sha256, partCount, parts: new Set() };
-      byId.set(id, entry);
-    }
-    if (entry.partCount === partCount && entry.filename === p.filename && entry.sha256 === p.sha256) {
-      entry.parts.add(partIndex);
-    }
-  }
-  const keys = new Set<string>();
-  for (const entry of byId.values()) {
-    if (entry.parts.size !== entry.partCount) continue;
-    let all = true;
-    for (let i = 0; i < entry.partCount; i++) {
-      if (!entry.parts.has(i)) {
-        all = false;
-        break;
-      }
-    }
-    if (all) keys.add(`${entry.filename}\0${entry.sha256}`);
-  }
-  return keys;
-}
-
 export class Daemon {
   readonly store: EventStore;
   readonly broker: Broker;
@@ -708,6 +654,18 @@ export class Daemon {
       onSettled: this.onDeadSessionSettled,
       listZombieCandidates: (nowMs) => this.listZombieCandidates(nowMs),
       reapZombie: (tenantId, sessionId, nowMs) => this.reapZombieSessionCore(tenantId, sessionId, nowMs),
+      // CAC-95: sweep a registered session's outbox through a
+      // rebuilt channel before the reconciler destroys its VM.
+      // The sweep never throws; a channel miss simply skips.
+      captureArtifacts: async (tenantId, sessionId, providerRef) => {
+        const rec = this.store.getSessionRecord(tenantId, sessionId);
+        const channel = this.channelForSession(
+          tenantId,
+          sessionId,
+          rec ?? { provider: SPRITES_PROVIDER_NAME, provider_ref: providerRef, workdir: null },
+        );
+        if (channel) await this.captureSessionArtifactsNow(tenantId, sessionId, channel);
+      },
     });
   }
 
@@ -1357,8 +1315,13 @@ export class Daemon {
     const live = this.live.get(args.tenantId, args.sessionId);
     if (live) this.clearHoldHeartbeat(live);
     this.live.delete(args.tenantId, args.sessionId);
-    if (this.store.getSessionRecord(args.tenantId, args.sessionId)) {
+    const hasRecord = this.store.getSessionRecord(args.tenantId, args.sessionId) !== null;
+    if (hasRecord) {
       this.settleSession(args.tenantId, args.sessionId, new Date().toISOString(), "bootstrap-failure");
+      // CAC-95: a registered run session's outbox still sweeps
+      // before this destroy. The sweep's kind guard keeps setup
+      // sessions out; it never throws into the cleanup.
+      await this.captureSessionArtifactsNow(args.tenantId, args.sessionId, args.providerSession.channel);
     } else {
       this.releaseLedger(args.sessionId);
     }
@@ -4064,9 +4027,10 @@ export class Daemon {
    * session.artifact_captured event per 48 KiB chunk part, so the
    * bytes sit in per-tenant transit custody in the event log under
    * the broker message cap. A missing or empty outbox is a clean
-   * no-op. A file with a COMPLETE artifact (every part present) for
-   * the same filename and SHA-256 on the log is not captured again;
-   * partial prior custody re-captures under a new artifact_id.
+   * no-op. A file with a verified COMPLETE artifact (the one
+   * assembler proves every part, length, and SHA-256) for the same
+   * filename and SHA-256 on the log is not captured again; partial
+   * or invalid prior custody re-captures under a new artifact_id.
    * Setup sessions never sweep.
    */
   private captureSessionArtifactsNow(tenantId: string, sessionId: string, channel: ExecChannel): Promise<void> {
@@ -4086,7 +4050,16 @@ export class Daemon {
       if (!reg || reg.kind !== "run") return;
       const artifacts = await captureSessionArtifacts(channel, { sessionId });
       if (artifacts.length === 0) return;
-      const alreadyCaptured = completeArtifactKeys(this.store.getEvents(tenantId, sessionId));
+      // The one assembler owns completeness: only a verified
+      // complete artifact (every part, length and SHA-256 proven)
+      // suppresses a re-capture. Partial or invalid prior custody
+      // re-captures whole under a new artifact_id.
+      const alreadyCaptured = new Set<string>();
+      for (const assembled of assembleCapturedArtifacts(this.store.getEvents(tenantId, sessionId))) {
+        if (assembled.status === "complete") {
+          alreadyCaptured.add(`${assembled.filename}\0${assembled.sha256}`);
+        }
+      }
       for (const artifact of artifacts) {
         if (alreadyCaptured.has(`${artifact.filename}\0${artifact.sha256}`)) continue;
         await this.emitSerializedSessionEvent(tenantId, sessionId, "session.artifact_captured", {
@@ -4960,10 +4933,14 @@ export class Daemon {
   }
 
   /** Agent-terminal capture (ENC-1013): re-check spend, then diff once
-   * at complete/fail while the VM is live. Stop captures nothing again. */
+   * at complete/fail while the VM is live. Stop captures nothing again.
+   * CAC-95: the outbox also sweeps here as a safety net, so custody
+   * lands even when no stop follows; the teardown sweep dedupes
+   * against the verified-complete artifacts already on the log. */
   private async captureDiffForLive(principal: Principal, sessionId: string): Promise<void> {
     const live = await this.assertLiveSpend(sessionId, principal);
     await this.captureSessionDiffNow(principal.tenantId, sessionId, live.providerSession.channel);
+    await this.captureSessionArtifactsNow(principal.tenantId, sessionId, live.providerSession.channel);
   }
 
   // ---- Phase 4: wake feed + DLQ (read surfaces for dashboard / hook) ----

@@ -79,12 +79,225 @@ const MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
 
 export const FALLBACK_MIME_TYPE = "application/octet-stream";
 
+/** Most files one sweep captures. */
+export const ARTIFACT_MAX_FILES = 1000;
+/** Most bytes one captured file may hold. */
+export const ARTIFACT_MAX_FILE_BYTES = 32 * 1024 * 1024;
+/** Most bytes one whole sweep may capture. */
+export const ARTIFACT_MAX_TOTAL_BYTES = 128 * 1024 * 1024;
+/** Overall sweep budget; capture never stalls teardown past this. */
+export const ARTIFACT_CAPTURE_TIMEOUT_MS = 120_000;
+
+/**
+ * A custody filename is a relative POSIX path with no empty, `.`,
+ * or `..` segment, no absolute prefix, no backslash, and no NUL.
+ * Spaces and other ordinary filename bytes stay legal.
+ */
+export function isValidCapturedArtifactFilename(filename: string): boolean {
+  if (filename.length === 0 || filename.startsWith("/") || filename.includes("\\") || filename.includes("\0")) {
+    return false;
+  }
+  return filename.split("/").every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+}
+
 /** Mime type for a filename from its extension; octet-stream fallback. */
 export function mimeTypeForFilename(filename: string): string {
   const base = filename.slice(filename.lastIndexOf("/") + 1);
   const dot = base.lastIndexOf(".");
   if (dot <= 0) return FALLBACK_MIME_TYPE;
   return MIME_BY_EXTENSION[base.slice(dot).toLowerCase()] ?? FALLBACK_MIME_TYPE;
+}
+
+/** Assembly outcome for one artifact_id (see assembleCapturedArtifacts). */
+export type AssembledArtifact =
+  | {
+      status: "complete";
+      artifact_id: string;
+      filename: string;
+      mime: string;
+      size: number;
+      sha256: string;
+      part_count: number;
+      content: Buffer;
+    }
+  | {
+      status: "incomplete";
+      artifact_id: string;
+      filename?: string;
+      mime?: string;
+      size?: number;
+      sha256?: string;
+      part_count?: number;
+    }
+  | {
+      status: "invalid";
+      artifact_id: string;
+      filename?: string;
+      mime?: string;
+      size?: number;
+      sha256?: string;
+      part_count?: number;
+      reason: string;
+    };
+
+interface ArtifactPartMeta {
+  filename: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  part_count: number;
+}
+
+function parseArtifactPart(
+  p: Record<string, unknown>,
+): { meta: ArtifactPartMeta; partIndex: number; bytes: Buffer } | { error: string } {
+  const filename = p.filename;
+  if (typeof filename !== "string" || !isValidCapturedArtifactFilename(filename)) {
+    return { error: "invalid filename" };
+  }
+  const mime = p.mime;
+  if (typeof mime !== "string" || mime.length === 0) return { error: "invalid mime type" };
+  const size = p.size;
+  if (typeof size !== "number" || !Number.isInteger(size) || size < 0) return { error: "invalid size" };
+  const sha256 = p.sha256;
+  if (typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256)) return { error: "invalid sha256" };
+  const partCount = p.part_count;
+  const partIndex = p.part_index;
+  if (
+    typeof partCount !== "number" ||
+    !Number.isInteger(partCount) ||
+    partCount < 1 ||
+    typeof partIndex !== "number" ||
+    !Number.isInteger(partIndex) ||
+    partIndex < 0 ||
+    partIndex >= partCount
+  ) {
+    return { error: "invalid part index/count" };
+  }
+  const contentBase64 = p.content_base64;
+  if (typeof contentBase64 !== "string") return { error: "invalid content_base64" };
+  const bytes = Buffer.from(contentBase64, "base64");
+  if (bytes.toString("base64") !== contentBase64) return { error: "non-canonical content_base64" };
+  return { meta: { filename, mime, size, sha256, part_count: partCount }, partIndex, bytes };
+}
+
+/**
+ * The one custody assembler (CAC-95): fold a session's
+ * session.artifact_captured part events into per-artifact
+ * outcomes. Semantics, stated once:
+ * - Only artifact_captured events with a string artifact_id are
+ *   considered; anything else is ignored (unattributable).
+ * - Parts group by artifact_id in first-appearance order. The
+ *   first valid part sets the file metadata (filename, mime,
+ *   total size, total sha256, part_count). Every later accepted
+ *   part must repeat that metadata exactly; a mismatch makes the
+ *   artifact invalid, as does any intrinsically malformed first
+ *   occurrence at a part index (bad filename, bad field shapes,
+ *   out-of-range index, or non-canonical base64).
+ * - A repeated part_index keeps the first bytes and ignores the
+ *   later delivery entirely.
+ * - An artifact with consistent metadata but missing indexes at
+ *   the end is incomplete. An artifact with every index present
+ *   verifies reassembled length against size and SHA-256 over
+ *   the reassembled bytes; a mismatch is invalid.
+ * - Across captures, the first complete artifact for a given
+ *   filename + sha256 wins. Later complete duplicates are
+ *   omitted from the result entirely.
+ * Complete results carry the reassembled bytes. This function is
+ * pure: it reads no store, clock, or guest.
+ */
+export function assembleCapturedArtifacts(
+  events: readonly { type?: unknown; payload?: unknown }[],
+): AssembledArtifact[] {
+  interface Group {
+    meta: ArtifactPartMeta | null;
+    parts: Map<number, Buffer>;
+    invalidReason: string | null;
+  }
+  const groups = new Map<string, Group>();
+  for (const ev of events) {
+    if (!ev || ev.type !== "session.artifact_captured") continue;
+    const p = ev.payload;
+    if (!p || typeof p !== "object" || Array.isArray(p)) continue;
+    const payload = p as Record<string, unknown>;
+    const artifactId = payload.artifact_id;
+    if (typeof artifactId !== "string" || artifactId.length === 0) continue;
+    let group = groups.get(artifactId);
+    if (!group) {
+      group = { meta: null, parts: new Map(), invalidReason: null };
+      groups.set(artifactId, group);
+    }
+    if (group.invalidReason !== null) continue;
+
+    if (group.meta) {
+      const meta = group.meta;
+      const sameMeta =
+        payload.filename === meta.filename &&
+        payload.mime === meta.mime &&
+        payload.size === meta.size &&
+        payload.sha256 === meta.sha256 &&
+        payload.part_count === meta.part_count;
+      const dupIndex = payload.part_index;
+      if (sameMeta && typeof dupIndex === "number" && Number.isInteger(dupIndex) && group.parts.has(dupIndex)) {
+        continue;
+      }
+      if (!sameMeta) {
+        group.invalidReason = "inconsistent metadata across parts";
+        continue;
+      }
+    }
+    const parsed = parseArtifactPart(payload);
+    if ("error" in parsed) {
+      group.invalidReason = parsed.error;
+      continue;
+    }
+    if (!group.meta) group.meta = parsed.meta;
+    group.parts.set(parsed.partIndex, parsed.bytes);
+  }
+
+  const results: AssembledArtifact[] = [];
+  const seenComplete = new Set<string>();
+  for (const [artifactId, group] of groups) {
+    const base = group.meta
+      ? {
+          filename: group.meta.filename,
+          mime: group.meta.mime,
+          size: group.meta.size,
+          sha256: group.meta.sha256,
+          part_count: group.meta.part_count,
+        }
+      : {};
+    if (group.invalidReason !== null) {
+      results.push({ status: "invalid", artifact_id: artifactId, ...base, reason: group.invalidReason });
+      continue;
+    }
+    const meta = group.meta;
+    if (!meta || group.parts.size < meta.part_count) {
+      results.push({ status: "incomplete", artifact_id: artifactId, ...base });
+      continue;
+    }
+    const ordered: Buffer[] = [];
+    let total = 0;
+    for (let i = 0; i < meta.part_count; i++) {
+      const part = group.parts.get(i)!;
+      ordered.push(part);
+      total += part.length;
+    }
+    if (total !== meta.size) {
+      results.push({ status: "invalid", artifact_id: artifactId, ...base, reason: "size mismatch" });
+      continue;
+    }
+    const content = Buffer.concat(ordered);
+    if (createHash("sha256").update(content).digest("hex") !== meta.sha256) {
+      results.push({ status: "invalid", artifact_id: artifactId, ...base, reason: "sha256 mismatch" });
+      continue;
+    }
+    const key = `${meta.filename}\0${meta.sha256}`;
+    if (seenComplete.has(key)) continue;
+    seenComplete.add(key);
+    results.push({ status: "complete", artifact_id: artifactId, ...meta, content });
+  }
+  return results;
 }
 
 function diagnose(sessionId: string | undefined, message: string): void {
@@ -104,11 +317,24 @@ function errorDetail(err: unknown): string {
  * a diagnostic: the sweep is best-effort and closing over a partial
  * listing could silently drop deliverables.
  */
-async function listOutboxFiles(channel: ExecChannel, sessionId: string | undefined): Promise<string[]> {
+/** Remaining exec timeout under a sweep deadline (never positive past it). */
+function execTimeoutFor(deadlineMs: number): number {
+  return Math.min(ARTIFACT_EXEC_TIMEOUT_MS, deadlineMs - Date.now());
+}
+
+async function listOutboxFiles(
+  channel: ExecChannel,
+  sessionId: string | undefined,
+  deadlineMs: number,
+): Promise<string[]> {
   const dir = shq(SESSION_OUTBOX_DIR);
+  if (execTimeoutFor(deadlineMs) <= 0) {
+    diagnose(sessionId, "outbox listing failed: capture timeout exceeded");
+    return [];
+  }
   let present: Awaited<ReturnType<ExecChannel["run"]>>;
   try {
-    present = await channel.run(`test -d ${dir}`, { timeout_ms: ARTIFACT_EXEC_TIMEOUT_MS });
+    present = await channel.run(`test -d ${dir}`, { timeout_ms: execTimeoutFor(deadlineMs) });
   } catch (err) {
     diagnose(sessionId, `outbox listing failed: ${errorDetail(err)}`);
     return [];
@@ -117,7 +343,7 @@ async function listOutboxFiles(channel: ExecChannel, sessionId: string | undefin
   let res: Awaited<ReturnType<ExecChannel["run"]>>;
   try {
     // -print0 keeps filenames with spaces (and any other bytes) intact.
-    res = await channel.run(`find ${dir} -type f -print0`, { timeout_ms: ARTIFACT_EXEC_TIMEOUT_MS });
+    res = await channel.run(`find ${dir} -type f -print0`, { timeout_ms: execTimeoutFor(deadlineMs) });
   } catch (err) {
     diagnose(sessionId, `outbox listing failed: ${errorDetail(err)}`);
     return [];
@@ -131,16 +357,16 @@ async function listOutboxFiles(channel: ExecChannel, sessionId: string | undefin
   for (const entry of res.stdout.split("\0")) {
     if (!entry.startsWith(prefix)) continue;
     const rel = entry.slice(prefix.length);
-    if (!rel || rel.startsWith("/") || rel.split("/").includes("..")) continue;
+    if (!isValidCapturedArtifactFilename(rel)) continue;
     files.add(rel);
   }
   return [...files].sort();
 }
 
 /** Guest-side SHA-256 for one outbox file, or null when it cannot be read. */
-async function guestSha256(channel: ExecChannel, relPath: string): Promise<string | null> {
+async function guestSha256(channel: ExecChannel, relPath: string, timeoutMs: number): Promise<string | null> {
   const path = `${SESSION_OUTBOX_DIR}/${relPath}`;
-  const res = await channel.run(`sha256sum -- ${shq(path)}`, { timeout_ms: ARTIFACT_EXEC_TIMEOUT_MS });
+  const res = await channel.run(`sha256sum -- ${shq(path)}`, { timeout_ms: timeoutMs });
   if (res.exit_code !== 0 || res.truncated === true) return null;
   const match = /^([a-f0-9]{64})(?:\s|$)/.exec(res.stdout.trimStart());
   return match ? match[1] : null;
@@ -157,6 +383,8 @@ async function readOutboxFile(
   relPath: string,
   chunkBytes: number,
   blockBytes: number,
+  limitBytes: number,
+  deadlineMs: number,
   sessionId: string | undefined,
 ): Promise<CapturedArtifact[] | null> {
   const path = `${SESSION_OUTBOX_DIR}/${relPath}`;
@@ -164,9 +392,10 @@ async function readOutboxFile(
     diagnose(sessionId, `skipped ${path}: ${message}`);
     return null;
   };
+  if (execTimeoutFor(deadlineMs) <= 0) return skip("capture timeout exceeded");
   let expectedHash: string | null;
   try {
-    expectedHash = await guestSha256(channel, relPath);
+    expectedHash = await guestSha256(channel, relPath, execTimeoutFor(deadlineMs));
   } catch (err) {
     return skip(`hash unavailable (${errorDetail(err)})`);
   }
@@ -177,11 +406,12 @@ async function readOutboxFile(
   const hash = createHash("sha256");
   let totalBytes = 0;
   for (let offset = 0; ; offset += chunkBytes) {
+    if (execTimeoutFor(deadlineMs) <= 0) return skip("capture timeout exceeded");
     let res: Awaited<ReturnType<ExecChannel["run"]>>;
     try {
       res = await channel.run(
         `set -o pipefail; dd if=${shq(path)} bs=${blockBytes} skip=${offset / blockBytes} count=${blocksPerChunk} 2>/dev/null | base64 -w0`,
-        { timeout_ms: ARTIFACT_EXEC_TIMEOUT_MS },
+        { timeout_ms: execTimeoutFor(deadlineMs) },
       );
     } catch (err) {
       return skip(`read failed (${errorDetail(err)})`);
@@ -199,6 +429,7 @@ async function readOutboxFile(
     chunks.push(bytes);
     hash.update(bytes);
     totalBytes += bytes.length;
+    if (totalBytes > limitBytes) return skip(`file exceeds the ${limitBytes} byte capture cap`);
     if (bytes.length < chunkBytes) break;
   }
 
@@ -227,25 +458,69 @@ async function readOutboxFile(
  * one part record per chunk (files in sorted order, parts in file
  * order). Missing or empty outbox returns []. Individual file
  * failures are diagnosed and skipped; this function never throws.
+ *
+ * Bounds: at most maxFiles files (the first in sorted order), at
+ * most maxFileBytes per file, at most maxTotalBytes across the
+ * sweep, and at most timeoutMs overall. A bound that trips drops
+ * the rest of the sweep with a diagnostic; custody so far stands.
  */
 export async function captureSessionArtifacts(
   channel: ExecChannel,
-  opts?: { sessionId?: string; chunkBytes?: number },
+  opts?: {
+    sessionId?: string;
+    chunkBytes?: number;
+    maxFiles?: number;
+    maxFileBytes?: number;
+    maxTotalBytes?: number;
+    timeoutMs?: number;
+  },
 ): Promise<CapturedArtifact[]> {
   const chunkBytes = opts?.chunkBytes ?? ARTIFACT_EVENT_CHUNK_BYTES;
   const blockBytes = chunkBytes <= 64 * 1024 ? chunkBytes : 64 * 1024;
-  if (!Number.isInteger(chunkBytes) || chunkBytes <= 0 || chunkBytes % blockBytes !== 0) {
-    diagnose(opts?.sessionId, `invalid chunk size ${String(chunkBytes)}`);
+  const maxFiles = opts?.maxFiles ?? ARTIFACT_MAX_FILES;
+  const maxFileBytes = opts?.maxFileBytes ?? ARTIFACT_MAX_FILE_BYTES;
+  const maxTotalBytes = opts?.maxTotalBytes ?? ARTIFACT_MAX_TOTAL_BYTES;
+  const timeoutMs = opts?.timeoutMs ?? ARTIFACT_CAPTURE_TIMEOUT_MS;
+  const boundsValid = [maxFiles, maxFileBytes, maxTotalBytes, timeoutMs].every(
+    (n) => Number.isInteger(n) && n > 0,
+  );
+  if (!Number.isInteger(chunkBytes) || chunkBytes <= 0 || chunkBytes % blockBytes !== 0 || !boundsValid) {
+    diagnose(opts?.sessionId, "invalid capture bounds");
     return [];
   }
-  const files = await listOutboxFiles(channel, opts?.sessionId);
+  const deadlineMs = Date.now() + timeoutMs;
+  let files = await listOutboxFiles(channel, opts?.sessionId, deadlineMs);
+  if (files.length > maxFiles) {
+    diagnose(opts?.sessionId, `outbox holds ${files.length} files; capturing the first ${maxFiles}`);
+    files = files.slice(0, maxFiles);
+  }
   const artifacts: CapturedArtifact[] = [];
+  let remainingBytes = maxTotalBytes;
   for (const relPath of files) {
-    const parts = await readOutboxFile(channel, relPath, chunkBytes, blockBytes, opts?.sessionId).catch((err: unknown) => {
+    if (Date.now() >= deadlineMs) {
+      diagnose(opts?.sessionId, "capture timeout exceeded; skipping remaining files");
+      break;
+    }
+    if (remainingBytes <= 0) {
+      diagnose(opts?.sessionId, `total capture cap ${maxTotalBytes} bytes reached; skipping remaining files`);
+      break;
+    }
+    const parts = await readOutboxFile(
+      channel,
+      relPath,
+      chunkBytes,
+      blockBytes,
+      Math.min(maxFileBytes, remainingBytes),
+      deadlineMs,
+      opts?.sessionId,
+    ).catch((err: unknown) => {
       diagnose(opts?.sessionId, `skipped ${SESSION_OUTBOX_DIR}/${relPath}: ${errorDetail(err)}`);
       return null;
     });
-    if (parts) artifacts.push(...parts);
+    if (parts) {
+      remainingBytes -= parts[0].size;
+      artifacts.push(...parts);
+    }
   }
   return artifacts;
 }

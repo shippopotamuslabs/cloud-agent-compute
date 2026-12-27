@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LocalExecChannel, type ExecChannel } from "../src/channel.js";
 import {
+  assembleCapturedArtifacts,
   captureSessionArtifacts,
   mimeTypeForFilename,
   type CapturedArtifact,
@@ -179,6 +180,54 @@ void test("captureSessionArtifacts: an invalid chunk size captures nothing", asy
   }
 });
 
+void test("captureSessionArtifacts: bounds drop excess files and bytes with diagnostics", async () => {
+  const guest = makeGuest();
+  const lines: string[] = [];
+  try {
+    mkdirSync(join(guest.dir, SESSION_OUTBOX_DIR), { recursive: true });
+    writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "twenty.txt"), "0123456789abcdefghij");
+    writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "sixteen.txt"), "0123456789abcdef");
+    writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "tiny.txt"), "tiny");
+    const restore = captureStderr(lines);
+    try {
+      const overFile = await captureSessionArtifacts(guest.channel, { chunkBytes: 8, maxFileBytes: 10, sessionId: "sess-cap" });
+      assert.deepEqual([...new Set(overFile.map((a) => a.filename))], ["tiny.txt"], "oversize files skip, small files ride");
+      const capped = await captureSessionArtifacts(guest.channel, { chunkBytes: 8, maxTotalBytes: 16, sessionId: "sess-cap" });
+      assert.deepEqual(
+        [...new Set(capped.map((a) => a.filename))],
+        ["sixteen.txt"],
+        "total cap keeps the first files in sorted order (16 of 16 bytes)",
+      );
+      const fewFiles = await captureSessionArtifacts(guest.channel, { maxFiles: 2, sessionId: "sess-cap" });
+      assert.deepEqual(
+        [...new Set(fewFiles.map((a) => a.filename))],
+        ["sixteen.txt", "tiny.txt"],
+        "file cap keeps the first files in sorted order",
+      );
+    } finally {
+      restore();
+    }
+    assert.ok(lines.some((l) => l.includes("capture cap")), `per-file cap diagnosed: ${lines.join(" | ")}`);
+    assert.ok(lines.some((l) => l.includes("total capture cap")), `total cap diagnosed: ${lines.join(" | ")}`);
+    assert.ok(lines.some((l) => l.includes("capturing the first")), `file cap diagnosed: ${lines.join(" | ")}`);
+  } finally {
+    guest.cleanup();
+  }
+});
+
+void test("captureSessionArtifacts: invalid bounds capture nothing", async () => {
+  const guest = makeGuest();
+  try {
+    mkdirSync(join(guest.dir, SESSION_OUTBOX_DIR), { recursive: true });
+    writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "kept.txt"), "kept\n");
+    for (const opts of [{ timeoutMs: 0 }, { maxFiles: 0 }, { maxFileBytes: -1 }, { maxTotalBytes: 1.5 }]) {
+      assert.deepEqual(await captureSessionArtifacts(guest.channel, opts), [], JSON.stringify(opts));
+    }
+  } finally {
+    guest.cleanup();
+  }
+});
+
 void test("mimeTypeForFilename: extension map with octet-stream fallback", () => {
   assert.equal(mimeTypeForFilename("notes.txt"), "text/plain");
   assert.equal(mimeTypeForFilename("dir/Report.PDF"), "application/pdf");
@@ -324,7 +373,7 @@ void test("fold: parts assemble out of order and appear only when every part lan
   assert.deepEqual(materializeSession(acc).artifacts, folded.artifacts, "rematerializing never duplicates");
 });
 
-void test("fold: a duplicate part is idempotent and the first bytes win", () => {
+void test("fold: a duplicate part delivery is idempotent", () => {
   const acc = makeFoldAcc();
   applyPart(acc, 1, partPayload("art-1", 0, 3, Buffer.from("abc", "utf8"), {}));
   applyPart(acc, 2, partPayload("art-1", 0, 3, Buffer.from("XYZ", "utf8"), {}));
@@ -336,22 +385,31 @@ void test("fold: a duplicate part is idempotent and the first bytes win", () => 
   assert.equal(folded.artifacts[0].artifact_id, "art-1");
 });
 
-void test("fold: hash mismatch, size mismatch, and malformed parts never appear", () => {
+void test("fold: byte mismatches still appear (the assembler verifies bytes), malformed and inconsistent parts never do", () => {
+  // Review F2: the fold tracks presence only. A complete-index
+  // artifact with a wrong SHA-256 still materializes here; the
+  // assembler tests below prove custody readers reject it.
   const wrongShaAcc = makeFoldAcc();
   const wrongSha = sha256Hex(Buffer.from("other content", "utf8"));
   applyPart(wrongShaAcc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), { sha256: wrongSha }));
-  assert.deepEqual(materializeSession(wrongShaAcc).artifacts, [], "hash mismatch excludes the artifact");
+  assert.equal(materializeSession(wrongShaAcc).artifacts.length, 1, "fold presence ignores byte mismatch");
 
   const wrongSizeAcc = makeFoldAcc();
   applyPart(wrongSizeAcc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), { size: 999 }));
-  assert.deepEqual(materializeSession(wrongSizeAcc).artifacts, [], "size mismatch excludes the artifact");
+  assert.equal(materializeSession(wrongSizeAcc).artifacts.length, 1, "fold presence ignores size mismatch");
 
   const malformedAcc = makeFoldAcc();
   applyPart(malformedAcc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), { sha256: "not-a-sha256" }));
   const noPartIndex = partPayload("art-2", 0, 1, Buffer.from("abcdefghij", "utf8"), {});
   delete noPartIndex.part_index;
   applyPart(malformedAcc, 2, noPartIndex);
+  applyPart(malformedAcc, 3, partPayload("art-3", 0, 1, Buffer.from("abcdefghij", "utf8"), { filename: "../escape.txt" }));
   assert.deepEqual(materializeSession(malformedAcc).artifacts, [], "malformed payloads fold no part");
+
+  const inconsistentAcc = makeFoldAcc();
+  applyPart(inconsistentAcc, 1, partPayload("art-1", 0, 2, Buffer.from("abcde", "utf8"), {}));
+  applyPart(inconsistentAcc, 2, partPayload("art-1", 1, 2, Buffer.from("fghij", "utf8"), { size: 999 }));
+  assert.deepEqual(materializeSession(inconsistentAcc).artifacts, [], "inconsistent metadata never materializes");
 });
 
 void test("fold: an empty file appears and a second complete copy folds once", () => {
@@ -370,6 +428,106 @@ void test("fold: an empty file appears and a second complete copy folds once", (
     { artifact_id: "art-empty", filename: "empty.txt", mime: "text/plain", size: 0, sha256: emptySha },
     { artifact_id: "art-1", filename: "report.txt", mime: "text/plain", size: 5, sha256: helloSha },
   ]);
+});
+
+function partEvent(payload: Record<string, unknown>) {
+  return { type: "session.artifact_captured", payload };
+}
+
+void test("assembler: out-of-order parts complete with bytes, duplicates keep the first delivery", () => {
+  const results = assembleCapturedArtifacts([
+    partEvent(partPayload("art-1", 1, 3, Buffer.from("defg", "utf8"), {})),
+    partEvent(partPayload("art-1", 0, 3, Buffer.from("abc", "utf8"), {})),
+    partEvent(partPayload("art-1", 0, 3, Buffer.from("XYZ", "utf8"), {})),
+    partEvent(partPayload("art-1", 2, 3, Buffer.from("hij", "utf8"), {})),
+  ]);
+  assert.equal(results.length, 1);
+  const only = results[0];
+  assert.equal(only.status, "complete");
+  if (only.status === "complete") {
+    assert.deepEqual(only.content, Buffer.from("abcdefghij", "utf8"));
+    assert.equal(only.filename, "report.txt");
+    assert.equal(only.size, 10);
+  }
+});
+
+void test("assembler: missing parts are incomplete, an empty file completes", () => {
+  const results = assembleCapturedArtifacts([
+    partEvent(partPayload("art-1", 0, 2, Buffer.from("abcde", "utf8"), {})),
+    partEvent(
+      partPayload("art-empty", 0, 1, Buffer.alloc(0), {
+        filename: "empty.txt",
+        size: 0,
+        sha256: sha256Hex(Buffer.alloc(0)),
+      }),
+    ),
+  ]);
+  assert.deepEqual(results.map((r) => [r.artifact_id, r.status]), [
+    ["art-1", "incomplete"],
+    ["art-empty", "complete"],
+  ]);
+  const empty = results[1];
+  assert.equal(empty.status, "complete");
+  if (empty.status === "complete") assert.equal(empty.content.length, 0);
+});
+
+void test("assembler: inconsistent metadata, hash and size mismatch, and non-canonical bytes are invalid", () => {
+  const inconsistent = assembleCapturedArtifacts([
+    partEvent(partPayload("art-1", 0, 2, Buffer.from("abcde", "utf8"), {})),
+    partEvent(partPayload("art-1", 1, 2, Buffer.from("fghij", "utf8"), { size: 999 })),
+  ]);
+  assert.equal(inconsistent[0].status, "invalid");
+  assert.match((inconsistent[0] as { reason?: string }).reason ?? "", /inconsistent metadata/);
+
+  const wrongSha = assembleCapturedArtifacts([
+    partEvent(
+      partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), {
+        sha256: sha256Hex(Buffer.from("other", "utf8")),
+      }),
+    ),
+  ]);
+  assert.equal(wrongSha[0].status, "invalid");
+
+  const wrongSize = assembleCapturedArtifacts([
+    partEvent(partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), { size: 999 })),
+  ]);
+  assert.equal(wrongSize[0].status, "invalid");
+
+  const nonCanonical = assembleCapturedArtifacts([
+    partEvent({ ...partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), {}), content_base64: "####" }),
+  ]);
+  assert.equal(nonCanonical[0].status, "invalid");
+});
+
+void test("assembler: unsafe filenames are invalid; spaces stay legal", () => {
+  const bad = ["/abs.txt", "../escape.txt", "a/../b.txt", "a/./b.txt", "a//b.txt", "a\\b.txt", "a\0b.txt", ""];
+  for (const [i, filename] of bad.entries()) {
+    const results = assembleCapturedArtifacts([
+      partEvent(partPayload(`art-${i}`, 0, 1, Buffer.from("x", "utf8"), { filename, size: 1, sha256: sha256Hex(Buffer.from("x", "utf8")) })),
+    ]);
+    assert.equal(results[0].status, "invalid", JSON.stringify(filename));
+  }
+  const spaced = assembleCapturedArtifacts([
+    partEvent(
+      partPayload("art-spaced", 0, 1, Buffer.from("x", "utf8"), {
+        filename: "sub dir/report final.txt",
+        size: 1,
+        sha256: sha256Hex(Buffer.from("x", "utf8")),
+      }),
+    ),
+  ]);
+  assert.equal(spaced[0].status, "complete");
+});
+
+void test("assembler: first complete filename+sha256 wins; foreign and unattributable events are ignored", () => {
+  const helloSha = sha256Hex(Buffer.from("hello", "utf8"));
+  const results = assembleCapturedArtifacts([
+    { type: "session.created", payload: { artifact_id: "art-x" } },
+    partEvent({ filename: "no-id.txt" }),
+    partEvent(partPayload("art-1", 0, 1, Buffer.from("hello", "utf8"), { size: 5, sha256: helloSha })),
+    partEvent(partPayload("art-2", 0, 1, Buffer.from("hello", "utf8"), { size: 5, sha256: helloSha })),
+  ]);
+  assert.deepEqual(results.map((r) => [r.artifact_id, r.status]), [["art-1", "complete"]]);
 });
 
 void test("size proof: a 320 KiB file rides parts under the broker cap and reassembles to the recorded hash", async () => {
@@ -468,12 +626,12 @@ void test("daemon stop sweeps the outbox into custody events and the fold; outsi
     const atComplete = daemon.store
       .getEvents(TENANT, sid)
       .filter((e) => e.type === "session.artifact_captured");
-    assert.equal(atComplete.length, 0, "complete does not sweep; only teardown does");
+    assert.equal(atComplete.length, 2, "complete sweeps as a safety net while the VM is live");
 
     await daemon.stopSession(sid, principal);
     const events = daemon.store.getEvents(TENANT, sid);
     const captured = events.filter((e) => e.type === "session.artifact_captured");
-    assert.equal(captured.length, 2, "one custody part event per small artifact");
+    assert.equal(captured.length, 2, "the teardown sweep dedupes against the complete custody from complete");
     assert.ok(
       captured.every((e) => e.payload.part_index === 0 && e.payload.part_count === 1),
       "small files ride a single part",
