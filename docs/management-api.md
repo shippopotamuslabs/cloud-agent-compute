@@ -53,7 +53,16 @@ domains stay separate:
 | Per-user MCP token (`cac_mcp_...`) | `/mcp` only | No, answers 401 here |
 | Wake token (`CAC_WAKE_TOKEN`) | Wake feed (`/api/wake...`) only | No, answers 401 here |
 | Vault session credential | Vault machine endpoints only | No |
+| Gateway tenant assertion + MCP service credential | Artifact fetch routes and `/mcp` gateway calls only | Assertion routes only |
 | Legacy dashboard password or token | Owner break-glass (operator path) | Break-glass only, not a client path |
+
+The artifact fetch routes (CAC-96) form their own domain. The
+gateway presents its service credential plus a short-lived signed
+tenant assertion in the `x-cac-tenant-assertion` header. The
+daemon verifies the assertion and acts as the asserted tenant.
+Dashboard credentials and Firebase sign-ins do not open these
+routes. An operator account receives the same treatment as any
+tenant account here.
 
 Legacy dashboard credentials bind the owner break-glass principal.
 They keep working for the operator. Client software uses Firebase ID
@@ -329,7 +338,8 @@ end-of-session copy captures a file, and the file contents ride
 the `session.artifact_captured` events. An artifact appears here
 when all parts are present with consistent metadata and shapes
 that sum to `size`; byte verification happens at download, not
-here. Errors: 401; 404 `{"error": "unknown session"}` for an
+here. An acknowledged artifact (CAC-96) leaves this list at the
+ack. Errors: 401; 404 `{"error": "unknown session"}` for an
 unknown id or another tenant's session, byte-identical either way.
 
 #### GET /api/sessions/:id/working-diff
@@ -393,6 +403,72 @@ recorded baseline; 500 `{"error": "git diff failed"}` when git
 cannot produce the diff, including when a git listing or diff is
 cut by the channel output cap. A failure never answers 200 with an
 empty `files` list.
+
+#### GET /api/sessions/:id/artifacts
+
+200 with the session's captured artifacts that sit in daemon
+custody and await acknowledgement (CAC-96). The tenant comes
+from the verified tenant assertion only. The same service
+credential transports the assertion, as on `/mcp`.
+
+```json
+{
+  "session_id": "example-session-id",
+  "artifacts": [
+    {
+      "artifact_id": "example-artifact-id",
+      "filename": "report.txt",
+      "mime": "text/plain",
+      "size": 6,
+      "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+    }
+  ]
+}
+```
+
+Each entry carries `artifact_id`, `filename`, `mime`, `size`,
+and `sha256`. `size` is the total byte count. `sha256` is the
+hex digest of the whole file. The daemon assembles the custody
+parts and verifies length and hash before an artifact appears
+here. Incomplete or damaged custody stays out of the list. An
+acknowledged artifact leaves custody and leaves this list.
+
+Errors: 401 for a missing, forged, or expired assertion, and
+for an assertion presented without the service credential.
+404 `{"error": "not found"}` for an unknown session id or
+another tenant's session, byte-identical either way.
+
+#### GET /api/sessions/:id/artifacts/:artifactId
+
+200 with the artifact bytes. The daemon reassembles the custody
+parts and verifies the total length and SHA-256 first. The
+response carries the artifact mime type as the content type, a
+`Content-Disposition: attachment` header with the file basename,
+and `cache-control: no-store`. The tenant comes from the
+verified tenant assertion only.
+
+Errors: 401 for a missing, forged, or expired assertion, and
+for an assertion presented without the service credential.
+404 `{"error": "not found"}` for every lookup failure: an
+unknown session, an unknown artifact id, another tenant's
+session or artifact, an acknowledged artifact, and incomplete
+or damaged custody. The body is byte-identical in all cases.
+
+#### POST /api/sessions/:id/artifacts/:artifactId/ack
+
+201 with `{ok, session_id, artifact_id, seq, type}`. The daemon
+appends one `session.artifact_acked` event carrying the
+artifact id, verifies the event persisted, and replies. The
+event log stays append-only. The ack ends daemon custody: the
+artifact leaves the list above, download answers the shared
+404 body, and the folded session state drops the artifact. The
+tenant comes from the verified tenant assertion only.
+
+Errors: 401 for a missing, forged, or expired assertion, and
+for an assertion presented without the service credential.
+404 `{"error": "not found"}` for every lookup failure,
+byte-identical as on download. A second ack for the same
+artifact answers 404.
 
 #### GET /api/sessions/:id/pull-requests
 

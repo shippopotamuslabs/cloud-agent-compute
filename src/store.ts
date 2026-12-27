@@ -1468,6 +1468,7 @@ export class EventStore {
       toolCalls: new Map<string, ToolCallRecord>(),
       processes: new Map<string, ProcessRecord>(),
       artifactParts: new Map(),
+      ackedArtifactIds: new Set<string>(),
     };
 
     for (const ev of this.getEvents(tenantId, sessionId)) {

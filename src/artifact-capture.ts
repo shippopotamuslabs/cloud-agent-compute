@@ -320,6 +320,27 @@ export function assembleCapturedArtifacts(
   return results;
 }
 
+/**
+ * Artifact ids a session's log has acknowledged (CAC-96):
+ * every string artifact_id carried by a session.artifact_acked
+ * event. Callers assemble custody first and then drop acked ids,
+ * so an acked latest copy never resurrects an earlier copy of
+ * the same filename. Pure, like the assembler.
+ */
+export function ackedArtifactIds(
+  events: readonly { type?: unknown; payload?: unknown }[],
+): Set<string> {
+  const acked = new Set<string>();
+  for (const ev of events) {
+    if (!ev || ev.type !== "session.artifact_acked") continue;
+    const p = ev.payload;
+    if (!p || typeof p !== "object" || Array.isArray(p)) continue;
+    const artifactId = (p as Record<string, unknown>).artifact_id;
+    if (typeof artifactId === "string" && artifactId.length > 0) acked.add(artifactId);
+  }
+  return acked;
+}
+
 function diagnose(sessionId: string | undefined, message: string): void {
   const detail = redactSecrets(message).slice(0, 300);
   const where = sessionId ? ` (session ${sessionId})` : "";

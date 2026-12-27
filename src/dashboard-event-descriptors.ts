@@ -405,6 +405,18 @@ export const EVENT_DESCRIPTORS: Record<EventType, EventDescriptor> = {
       return out;
     },
   },
+  "session.artifact_acked": {
+    // CAC-96: the ack payload carries the artifact id only. No
+    // filename, size, or bytes ever ride this event.
+    label: "Artifact acknowledged",
+    badge: "artifact",
+    summary: (raw) => {
+      const p = evObj(raw);
+      const artifactId = evStr(p, "artifact_id");
+      return artifactId ? `Artifact acknowledged (${artifactId})` : "Artifact acknowledged";
+    },
+    fields: (raw) => evFields(evObj(raw), [["artifact_id", "Artifact ID"]]),
+  },
   "env.setup_started": {
     label: "Environment setup started",
     badge: "env+",

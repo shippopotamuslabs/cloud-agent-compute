@@ -460,7 +460,13 @@ function makeFoldAcc(): SessionFoldAcc {
     last_seq: 0,
     event_count: 0,
   };
-  return { state, toolCalls: new Map(), processes: new Map(), artifactParts: new Map() };
+  return {
+    state,
+    toolCalls: new Map(),
+    processes: new Map(),
+    artifactParts: new Map(),
+    ackedArtifactIds: new Set<string>(),
+  };
 }
 
 function partPayload(
