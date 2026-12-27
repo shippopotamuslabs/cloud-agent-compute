@@ -332,8 +332,8 @@ void test("artifact fetch CAC-97: complete holds completing through list/downloa
     // Archive waits for the terminal fold.
     await assert.rejects(
       rig.daemon.setSessionArchived(sid, true, principal),
-      /stop this session before archiving/,
-      "a completing session cannot archive yet",
+      /acknowledge this session's artifacts before archiving/,
+      "a completing session cannot archive yet, and the conflict names the ack",
     );
 
     const listPath = `/api/sessions/${sid}/artifacts`;

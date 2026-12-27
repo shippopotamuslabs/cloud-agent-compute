@@ -265,10 +265,15 @@ function materializedArtifacts(acc: SessionFoldAcc): SessionArtifactInfo[] {
  * terminal outcome in the same fold step. Derived from the log
  * on every fold, so a fresh fold after a restart reproduces the
  * hold with no in-memory state. No-op before any terminal event.
+ * Accepted risk: the hold is presence-based, so a shape-valid but
+ * hash-invalid capture holds with no ack path; only corrupted
+ * custody produces one (capture verifies the hash before emit),
+ * and the assembler stays the download authority.
  */
-function syncHeldStatus(acc: SessionFoldAcc): void {
+function syncHeldStatus(acc: SessionFoldAcc, artifacts?: SessionArtifactInfo[]): void {
   if (!acc.terminalOutcome) return;
-  acc.state.status = materializedArtifacts(acc).length > 0 ? "completing" : acc.terminalOutcome;
+  const list = artifacts ?? materializedArtifacts(acc);
+  acc.state.status = list.length > 0 ? "completing" : acc.terminalOutcome;
 }
 
 /**
@@ -443,10 +448,19 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
     default:
       break; // checkpoint.created, session.heartbeat: recorded, no state change
   }
-  // CAC-97: derive the held display status last, so a capture that
-  // lands after the terminal event flips the session to
-  // "completing" and the ack that empties custody releases it.
-  syncHeldStatus(acc);
+  // CAC-97: sync only on event types that can change the outcome
+  // or custody, so a capture that lands after the terminal event
+  // flips the session to "completing" and the ack that empties
+  // custody releases it. materializeSession re-derives on read.
+  if (
+    ev.type === "session.artifact_captured" ||
+    ev.type === "session.artifact_acked" ||
+    ev.type === "session.completed" ||
+    ev.type === "session.failed" ||
+    ev.type === "session.state_changed"
+  ) {
+    syncHeldStatus(acc);
+  }
 }
 
 /** Materialize an accumulator's Map-backed records into insertion-ordered arrays. */
@@ -455,12 +469,9 @@ export function materializeSession(acc: SessionFoldAcc): SessionState {
   acc.state.processes = [...acc.processes.values()];
   acc.state.artifacts = materializedArtifacts(acc);
   // CAC-97: re-derive the held status from the materialized list
-  // so a cached accumulator read (incremental appends fold through
-  // applySessionEvent, which already synced) can never serve a
-  // stale terminal/completing status.
-  if (acc.terminalOutcome) {
-    acc.state.status = acc.state.artifacts.length > 0 ? "completing" : acc.terminalOutcome;
-  }
+  // so a cached accumulator read can never serve a stale
+  // terminal/completing status.
+  syncHeldStatus(acc, acc.state.artifacts);
   return acc.state;
 }
 

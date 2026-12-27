@@ -682,6 +682,23 @@ void test("fold CAC-97: teardown stopped after done stays held for done, and the
   assert.equal(materializeSession(acc).status, "done", "the final ack releases to done, not stopped");
 });
 
+void test("fold CAC-97: session.waiting after a terminal outcome does not resurrect the session", () => {
+  const heldAcc = makeFoldAcc();
+  applyPart(heldAcc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), {}));
+  applyFoldEvent(heldAcc, 2, "session.completed", { summary: "work done" });
+  applyFoldEvent(heldAcc, 3, "session.waiting", { question: "late question" });
+  const held = materializeSession(heldAcc);
+  assert.equal(held.status, "completing", "a late waiting event cannot resurrect a held session");
+  assert.equal(held.waiting, null, "no waiting info folds in after the outcome");
+
+  const doneAcc = makeFoldAcc();
+  applyFoldEvent(doneAcc, 1, "session.completed", { summary: "work done" });
+  applyFoldEvent(doneAcc, 2, "session.waiting", { question: "late question" });
+  const done = materializeSession(doneAcc);
+  assert.equal(done.status, "done", "a late waiting event cannot resurrect a finished session");
+  assert.equal(done.waiting, null);
+});
+
 function partEvent(payload: Record<string, unknown>) {
   return { type: "session.artifact_captured", payload };
 }
@@ -1086,6 +1103,94 @@ void test("CAC-97 restart: completing folds held after a daemon restart and the 
     assert.deepEqual(released.artifacts, []);
   } finally {
     await daemon2.shutdown().catch(() => undefined);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+void test("CAC-97 repeat stop: a second dashboard stop on a held session conflicts and appends nothing", { timeout: 120_000 }, async () => {
+  const { daemon: daemon1, dataDir } = makeDaemon();
+  const principal = tenantPrincipal(TENANT);
+  let sid!: string;
+  try {
+    const created = await daemon1.createSession({ environment: "default", principal });
+    sid = created.session_id;
+    await daemon1.agentFor(sid, principal).write("outbox/report.txt", "held deliverable\n");
+    await daemon1.flushEvents();
+    await daemon1.completeSession(sid, principal, "work done");
+    assert.equal(daemon1.getState(sid, principal)!.status, "completing");
+    assert.equal(
+      daemon1.store.getEvents(TENANT, sid).some((e) => e.type === "session.state_changed" && e.payload.status === "stopped"),
+      false,
+      "no teardown stop has landed yet",
+    );
+  } finally {
+    await daemon1.shutdown().catch(() => undefined);
+  }
+
+  const { daemon: daemon2 } = makeDaemon({ dataDir, disableReaper: true });
+  try {
+    assert.equal(daemon2.getState(sid, principal)!.status, "completing", "still held after the restart");
+    assert.equal(daemon2.isSessionLive(sid, principal), false, "non-live after the restart");
+    const first = await daemon2.stopSessionFromDashboard(sid, principal);
+    assert.equal(first.stopped, true);
+    assert.equal(first.status, "completing", "the first post-outcome stop lands; the done outcome stays held");
+    const stoppedCount = () =>
+      daemon2.store.getEvents(TENANT, sid).filter((e) => e.type === "session.state_changed" && e.payload.status === "stopped").length;
+    assert.equal(stoppedCount(), 1, "exactly one stopped event landed");
+    const eventCount = daemon2.store.getEvents(TENANT, sid).length;
+    await assert.rejects(
+      daemon2.stopSessionFromDashboard(sid, principal),
+      /already completing/,
+      "a repeat stop on a held session conflicts",
+    );
+    assert.equal(daemon2.store.getEvents(TENANT, sid).length, eventCount, "the repeat stop appends no event");
+    assert.equal(stoppedCount(), 1, "no second stopped event lands");
+    assert.equal(daemon2.getState(sid, principal)!.status, "completing", "still held for the ack alone");
+  } finally {
+    await daemon2.shutdown().catch(() => undefined);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+void test("CAC-97 setWaiting refuses after a terminal outcome, held or done", { timeout: 120_000 }, async () => {
+  const { daemon, dataDir } = makeDaemon();
+  try {
+    const principal = tenantPrincipal(TENANT);
+    const heldCreated = await daemon.createSession({ environment: "default", principal });
+    const heldSid = heldCreated.session_id;
+    await daemon.agentFor(heldSid, principal).write("outbox/report.txt", "held deliverable\n");
+    await daemon.flushEvents();
+    await daemon.completeSession(heldSid, principal, "work done");
+    assert.equal(daemon.getState(heldSid, principal)!.status, "completing");
+    await assert.rejects(
+      daemon.setWaiting(heldSid, "a late question", principal),
+      /already completing/,
+      "setWaiting refuses on a held session",
+    );
+    assert.equal(
+      daemon.store.getEvents(TENANT, heldSid).some((e) => e.type === "session.waiting"),
+      false,
+      "no session.waiting event lands, so no wake can fire",
+    );
+    assert.equal(daemon.getState(heldSid, principal)!.waiting, null);
+
+    const doneCreated = await daemon.createSession({ environment: "default", principal });
+    const doneSid = doneCreated.session_id;
+    await daemon.completeSession(doneSid, principal, "work done");
+    assert.equal(daemon.getState(doneSid, principal)!.status, "done");
+    await assert.rejects(
+      daemon.setWaiting(doneSid, "a late question", principal),
+      /already done/,
+      "setWaiting refuses on a finished session",
+    );
+    assert.equal(
+      daemon.store.getEvents(TENANT, doneSid).some((e) => e.type === "session.waiting"),
+      false,
+      "no session.waiting event lands on the finished session",
+    );
+    assert.equal(daemon.getState(doneSid, principal)!.status, "done");
+  } finally {
+    await daemon.shutdown().catch(() => undefined);
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
