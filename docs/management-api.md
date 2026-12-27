@@ -44,8 +44,8 @@ Authorization: Bearer <firebase-id-token>
 
 ### Credential domains
 
-Each credential in this system unlocks exactly one surface. The
-domains stay separate:
+Each credential in this system unlocks exactly one credential
+domain. The domains stay separate:
 
 | Credential | Surface it unlocks | This API accepts it? |
 |---|---|---|

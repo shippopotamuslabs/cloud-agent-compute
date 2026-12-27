@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { LocalBroker, type Broker } from "../src/broker.js";
 import { Daemon } from "../src/daemon.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
@@ -22,7 +23,7 @@ import {
   CAC_ASSERTION_TTL_MS,
   type AssertionKeyring,
 } from "../src/tenant-assertion.js";
-import { ackedArtifactIds } from "../src/artifact-capture.js";
+import { ackedArtifactIdFromPayload, ackedArtifactIds } from "../src/artifact-capture.js";
 import {
   ARTIFACT_NOT_FOUND_BODY,
   contentDispositionForFilename,
@@ -51,7 +52,10 @@ interface Rig {
   cleanup: () => Promise<void>;
 }
 
-async function startRig(withKeyring = true): Promise<Rig> {
+async function startRig(
+  withKeyring = true,
+  makeBroker?: (dataDir: string) => Broker,
+): Promise<Rig> {
   const dataDir = mkdtempSync(join(tmpdir(), "cac-artifact-fetch-"));
   const daemon = new Daemon({
     dataDir,
@@ -60,6 +64,7 @@ async function startRig(withKeyring = true): Promise<Rig> {
       client: { check: () => Promise.resolve("entitled") } satisfies EntitlementClient,
     }),
     usageLedgerGate: alwaysOpenLedgerGate(),
+    ...(makeBroker ? { broker: makeBroker(dataDir) } : {}),
   });
   daemon.start();
   const dash = await startDashboard(daemon, {
@@ -159,6 +164,22 @@ async function makeCustody(rig: Rig): Promise<{
       { filename: "sub dir/report final.txt", bytes: reportBytes },
     ],
   };
+}
+
+/** Custody rig for the split behaviour tests: rig plus a swept session and one real artifact id. */
+async function makeCustodyRig(): Promise<{
+  rig: Rig;
+  sessionId: string;
+  listPath: string;
+  realId: string;
+}> {
+  const rig = await startRig();
+  const { sessionId } = await makeCustody(rig);
+  const listPath = `/api/sessions/${sessionId}/artifacts`;
+  const list = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+  assert.equal(list.status, 200);
+  const realId = (list.body as ArtifactListBody).artifacts[0].artifact_id;
+  return { rig, sessionId, listPath, realId };
 }
 
 void test("artifact fetch: list, download, and ack over real sweep custody", { timeout: 120_000 }, async () => {
@@ -272,17 +293,12 @@ void test("artifact fetch: list, download, and ack over real sweep custody", { t
   }
 });
 
-void test("artifact fetch: cross-tenant, unknown, phantom, and assertion failures share one discipline", { timeout: 120_000 }, async () => {
-  const rig = await startRig();
+void test("artifact fetch: a wrong-sha phantom never surfaces in list, download, or ack", { timeout: 120_000 }, async () => {
+  const { rig, sessionId, listPath } = await makeCustodyRig();
   try {
-    const { sessionId } = await makeCustody(rig);
-    const listPath = `/api/sessions/${sessionId}/artifacts`;
-    const list = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
-    assert.equal(list.status, 200);
-    const listBody = list.body as ArtifactListBody;
-    const realId = listBody.artifacts[0].artifact_id;
-
-    // A shape-complete but wrong-sha capture: the presence fold
+    const before = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    const beforeIds = (before.body as ArtifactListBody).artifacts.map((a) => a.artifact_id);
+    // Shape-complete but wrong-sha capture: the presence fold
     // lists it, the assembler rejects it, and fetch never does.
     const phantomBytes = Buffer.from("phantom body\n", "utf8");
     rig.daemon.store.appendEvent({
@@ -302,35 +318,30 @@ void test("artifact fetch: cross-tenant, unknown, phantom, and assertion failure
         content_base64: phantomBytes.toString("base64"),
       },
     });
-    const principalA = tenantPrincipal(TENANT_A);
     assert.ok(
-      rig.daemon.getState(sessionId, principalA)!.artifacts.some((a) => a.artifact_id === "phantom-artifact"),
+      rig.daemon.getState(sessionId, tenantPrincipal(TENANT_A))!.artifacts.some((a) => a.artifact_id === "phantom-artifact"),
       "fold lists the phantom (shape holds, hash unchecked there)",
     );
-    const listAfterPhantom = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    const list = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
     assert.deepEqual(
-      (listAfterPhantom.body as ArtifactListBody).artifacts.map((a) => a.artifact_id),
-      listBody.artifacts.map((a) => a.artifact_id),
+      (list.body as ArtifactListBody).artifacts.map((a) => a.artifact_id),
+      beforeIds,
       "list never surfaces the phantom",
     );
-    const phantomDownload = await callArtifact(
-      rig,
-      "GET",
-      `${listPath}/phantom-artifact`,
-      gateway(TENANT_A),
-    );
-    assert.equal(phantomDownload.status, 404);
-    assert.equal(phantomDownload.text, NOT_FOUND_TEXT);
-    const phantomAck = await callArtifact(
-      rig,
-      "POST",
-      `${listPath}/phantom-artifact/ack`,
-      gateway(TENANT_A),
-    );
-    assert.equal(phantomAck.status, 404);
-    assert.equal(phantomAck.text, NOT_FOUND_TEXT);
+    const download = await callArtifact(rig, "GET", `${listPath}/phantom-artifact`, gateway(TENANT_A));
+    assert.equal(download.status, 404);
+    assert.equal(download.text, NOT_FOUND_TEXT);
+    const ack = await callArtifact(rig, "POST", `${listPath}/phantom-artifact/ack`, gateway(TENANT_A));
+    assert.equal(ack.status, 404);
+    assert.equal(ack.text, NOT_FOUND_TEXT);
+  } finally {
+    await rig.cleanup();
+  }
+});
 
-    // Every not-found path answers byte-identical bodies.
+void test("artifact fetch: every not-found path answers the one constant body", { timeout: 120_000 }, async () => {
+  const { rig, listPath, realId } = await makeCustodyRig();
+  try {
     const notFounds = [
       await callArtifact(rig, "GET", listPath, gateway(TENANT_B)),
       await callArtifact(rig, "GET", `/api/sessions/nope-artifacts/artifacts`, gateway(TENANT_A)),
@@ -344,15 +355,28 @@ void test("artifact fetch: cross-tenant, unknown, phantom, and assertion failure
       assert.equal(res.status, 404, `not-found case ${i}`);
       assert.equal(res.text, NOT_FOUND_TEXT, `not-found case ${i} body is the one constant`);
     }
+  } finally {
+    await rig.cleanup();
+  }
+});
 
-    // Missing assertion fails closed with zero artifact data.
-    const noAssertion = await callArtifact(rig, "GET", listPath, {
+void test("artifact fetch: missing assertion fails closed with zero artifact data", { timeout: 120_000 }, async () => {
+  const { rig, listPath } = await makeCustodyRig();
+  try {
+    const res = await callArtifact(rig, "GET", listPath, {
       authorization: `Bearer ${MCP}`,
     });
-    assert.equal(noAssertion.status, 401);
-    assert.deepEqual(noAssertion.body, { error: "assertion_required" });
-    assert.ok(!noAssertion.text.includes("report"), "no artifact data crosses a refused call");
+    assert.equal(res.status, 401);
+    assert.deepEqual(res.body, { error: "assertion_required" });
+    assert.ok(!res.text.includes("report"), "no artifact data crosses a refused call");
+  } finally {
+    await rig.cleanup();
+  }
+});
 
+void test("artifact fetch: assertion without the service credential refuses", { timeout: 120_000 }, async () => {
+  const { rig, listPath } = await makeCustodyRig();
+  try {
     // Dashboard credential plus a valid assertion still refuses:
     // the dashboard password is not the service credential, and
     // the operator path gets nothing special on this surface.
@@ -369,8 +393,14 @@ void test("artifact fetch: cross-tenant, unknown, phantom, and assertion failure
     });
     assert.equal(assertionOnly.status, 401);
     assert.deepEqual(assertionOnly.body, { error: "assertion_without_service_credential" });
+  } finally {
+    await rig.cleanup();
+  }
+});
 
-    // Forged signature refuses as bad_signature.
+void test("artifact fetch: forged and expired assertions refuse with typed codes", { timeout: 120_000 }, async () => {
+  const { rig, listPath } = await makeCustodyRig();
+  try {
     const forged = await callArtifact(rig, "GET", listPath, {
       authorization: `Bearer ${MCP}`,
       [CAC_ASSERTION_HEADER_NAME]: craftAssertion({ sub: TENANT_A, secret: "wrong-secret" }),
@@ -378,7 +408,6 @@ void test("artifact fetch: cross-tenant, unknown, phantom, and assertion failure
     assert.equal(forged.status, 401);
     assert.deepEqual(forged.body, { error: "assertion_bad_signature" });
 
-    // Expired assertion refuses as expired.
     const past = Date.now() - CAC_ASSERTION_TTL_MS - 1000;
     const expired = await callArtifact(rig, "GET", listPath, {
       authorization: `Bearer ${MCP}`,
@@ -390,8 +419,14 @@ void test("artifact fetch: cross-tenant, unknown, phantom, and assertion failure
     });
     assert.equal(expired.status, 401);
     assert.deepEqual(expired.body, { error: "assertion_expired" });
+  } finally {
+    await rig.cleanup();
+  }
+});
 
-    // One assertion, one use: a replayed jti refuses.
+void test("artifact fetch: a replayed assertion refuses on second use", { timeout: 120_000 }, async () => {
+  const { rig, listPath } = await makeCustodyRig();
+  try {
     const oneShot = craftAssertion({ sub: TENANT_A });
     const firstUse = await callArtifact(rig, "GET", listPath, {
       authorization: `Bearer ${MCP}`,
@@ -404,6 +439,147 @@ void test("artifact fetch: cross-tenant, unknown, phantom, and assertion failure
     });
     assert.equal(replay.status, 401);
     assert.deepEqual(replay.body, { error: "assertion_replayed" });
+  } finally {
+    await rig.cleanup();
+  }
+});
+
+void test("artifact fetch: auth resolves before the method gate", { timeout: 120_000 }, async () => {
+  const rig = await startRig();
+  try {
+    // Wrong-method probes meet the assertion gate first: no
+    // unauthenticated 405 side path, and the probe consumes the
+    // same throttle budget as a real call.
+    const unauthenticated = await callArtifact(rig, "DELETE", "/api/sessions/sess/artifacts", {
+      authorization: `Bearer ${MCP}`,
+    });
+    assert.equal(unauthenticated.status, 401);
+    assert.deepEqual(unauthenticated.body, { error: "assertion_required" });
+
+    // Past the gate, the method check answers 405 as before.
+    const wrongMethod = await callArtifact(rig, "DELETE", "/api/sessions/sess/artifacts", gateway(TENANT_A));
+    assert.equal(wrongMethod.status, 405);
+    assert.deepEqual(wrongMethod.body, { error: "method not allowed on this route" });
+    const getOnAck = await callArtifact(rig, "GET", "/api/sessions/sess/artifacts/a-1/ack", gateway(TENANT_A));
+    assert.equal(getOnAck.status, 405);
+  } finally {
+    await rig.cleanup();
+  }
+});
+
+void test("artifact fetch: Unicode filename downloads with a sanitized disposition", { timeout: 120_000 }, async () => {
+  const rig = await startRig();
+  try {
+    const store = rig.daemon.store;
+    store.registerSession({
+      tenant_id: TENANT_A,
+      session_id: "sess-unicode",
+      environment: "default",
+      project: "p",
+      provider: "local",
+      provider_ref: null,
+      workdir: "/tmp/sess-unicode",
+      kind: "run",
+    });
+    const bytes = Buffer.from("unicode body\n", "utf8");
+    const filename = "レポート 📄.txt";
+    store.appendEvent({
+      tenant_id: TENANT_A,
+      session_id: "sess-unicode",
+      seq: 1,
+      type: "session.artifact_captured",
+      ts: new Date().toISOString(),
+      payload: {
+        artifact_id: "unicode-artifact",
+        filename,
+        mime: "text/plain",
+        size: bytes.length,
+        sha256: sha256Hex(bytes),
+        part_index: 0,
+        part_count: 1,
+        content_base64: bytes.toString("base64"),
+      },
+    });
+    const listPath = "/api/sessions/sess-unicode/artifacts";
+    const list = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    assert.equal(list.status, 200);
+    assert.equal(
+      (list.body as ArtifactListBody).artifacts[0].filename,
+      filename,
+      "list keeps the true Unicode filename",
+    );
+    const download = await callArtifact(rig, "GET", `${listPath}/unicode-artifact`, gateway(TENANT_A));
+    assert.equal(download.status, 200, "Unicode names download instead of failing");
+    assert.equal(download.headers.get("content-disposition"), 'attachment; filename="____ _.txt"');
+    assert.deepEqual(Buffer.from(download.text, "utf8"), bytes);
+    assert.equal(sha256Hex(Buffer.from(download.text, "utf8")), sha256Hex(bytes));
+  } finally {
+    await rig.cleanup();
+  }
+});
+
+void test("artifact fetch: concurrent double-ack lands exactly one 201", { timeout: 120_000 }, async () => {
+  // Delayed broker publish widens the race window: without the
+  // serialized guard, both acks pass eligibility before either
+  // lands. The guard re-checks inside the per-session chain.
+  const rig = await startRig(true, (dataDir) => {
+    const inner = new LocalBroker(join(dataDir, "broker.db"));
+    return {
+      publish: async (ev) => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return inner.publish(ev);
+      },
+      receive: (max) => inner.receive(max),
+      ack: (id) => inner.ack(id),
+      nack: (id, error) => inner.nack(id, error),
+      pendingCount: () => inner.pendingCount(),
+      listDlq: (tenantId) => inner.listDlq(tenantId),
+      close: () => inner.close(),
+    };
+  });
+  try {
+    const store = rig.daemon.store;
+    store.registerSession({
+      tenant_id: TENANT_A,
+      session_id: "sess-concurrent",
+      environment: "default",
+      project: "p",
+      provider: "local",
+      provider_ref: null,
+      workdir: "/tmp/sess-concurrent",
+      kind: "run",
+    });
+    const bytes = Buffer.from("concurrent\n", "utf8");
+    store.appendEvent({
+      tenant_id: TENANT_A,
+      session_id: "sess-concurrent",
+      seq: 1,
+      type: "session.artifact_captured",
+      ts: new Date().toISOString(),
+      payload: {
+        artifact_id: "concurrent-artifact",
+        filename: "concurrent.txt",
+        mime: "text/plain",
+        size: bytes.length,
+        sha256: sha256Hex(bytes),
+        part_index: 0,
+        part_count: 1,
+        content_base64: bytes.toString("base64"),
+      },
+    });
+    const ackPath = "/api/sessions/sess-concurrent/artifacts/concurrent-artifact/ack";
+    const [a, b] = await Promise.all([
+      callArtifact(rig, "POST", ackPath, gateway(TENANT_A)),
+      callArtifact(rig, "POST", ackPath, gateway(TENANT_A)),
+    ]);
+    const statuses = [a.status, b.status].sort((x, y) => x - y);
+    assert.deepEqual(statuses, [201, 404], "exactly one concurrent ack succeeds");
+    const loser = a.status === 404 ? a : b;
+    assert.equal(loser.text, NOT_FOUND_TEXT);
+    const ackEvents = store
+      .getEvents(TENANT_A, "sess-concurrent")
+      .filter((e) => e.type === "session.artifact_acked");
+    assert.equal(ackEvents.length, 1, "exactly one ack event lands");
   } finally {
     await rig.cleanup();
   }
@@ -481,14 +657,16 @@ void test("artifact fetch: acking the latest copy never resurrects an earlier co
   }
 });
 
-void test("artifact fetch units: header sanitizers and acked-id reader", () => {
+void test("artifact fetch units: download mime sanitizer", () => {
   assert.equal(sanitizeDownloadMime("text/plain"), "text/plain");
   assert.equal(sanitizeDownloadMime("application/octet-stream"), "application/octet-stream");
   assert.equal(sanitizeDownloadMime("text/plain; charset=utf-8"), "application/octet-stream");
   assert.equal(sanitizeDownloadMime("text/plain\r\nx-injected: 1"), "application/octet-stream");
   assert.equal(sanitizeDownloadMime(""), "application/octet-stream");
   assert.equal(sanitizeDownloadMime("not a mime"), "application/octet-stream");
+});
 
+void test("artifact fetch units: content disposition sanitizer", () => {
   assert.equal(
     contentDispositionForFilename("sub dir/report final.txt"),
     'attachment; filename="report final.txt"',
@@ -507,6 +685,24 @@ void test("artifact fetch units: header sanitizers and acked-id reader", () => {
     contentDispositionForFilename("back\\slash.txt"),
     'attachment; filename="back_slash.txt"',
   );
+  // Every codepoint above 0x7E replaces with one underscore:
+  // CJK chars and one emoji codepoint each become a single "_".
+  assert.equal(
+    contentDispositionForFilename("レポート 📄.txt"),
+    'attachment; filename="____ _.txt"',
+  );
+  assert.equal(contentDispositionForFilename("café.txt"), 'attachment; filename="caf_.txt"');
+  assert.equal(contentDispositionForFilename("plain-ascii.txt"), 'attachment; filename="plain-ascii.txt"');
+});
+
+void test("artifact fetch units: ack payload extractor and acked-id reader", () => {
+  assert.equal(ackedArtifactIdFromPayload({ artifact_id: "a-1" }), "a-1");
+  assert.equal(ackedArtifactIdFromPayload({ artifact_id: "" }), null);
+  assert.equal(ackedArtifactIdFromPayload({ artifact_id: 7 }), null);
+  assert.equal(ackedArtifactIdFromPayload({}), null);
+  assert.equal(ackedArtifactIdFromPayload(null), null);
+  assert.equal(ackedArtifactIdFromPayload(["a-1"]), null);
+  assert.equal(ackedArtifactIdFromPayload("a-1"), null);
 
   const acked = ackedArtifactIds([
     { type: "session.artifact_captured", payload: { artifact_id: "a-1" } },

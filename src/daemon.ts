@@ -386,6 +386,17 @@ export class EnvDecisionValidationError extends Error {}
 export class SessionManagementConflictError extends Error {}
 
 /**
+ * Internal sentinel (CAC-96 fix round): a serialized session emit
+ * whose guard refused at emit time. The ack path catches it and
+ * answers not-found; it never reaches a caller as a failure.
+ */
+class SessionEmitGuardRefusedError extends Error {
+  constructor() {
+    super("session emit refused by its guard");
+  }
+}
+
+/**
  * ENC-999 zombie threshold default (shared definition: non-terminal
  * status, no live handle, last activity older than this). The periodic
  * reconciler sweep and reapSessionFromDashboard both use the resolved
@@ -2307,9 +2318,15 @@ export class Daemon {
     type: EventType,
     payload: Record<string, unknown>,
     notPersistedMessage?: string,
+    guard?: () => boolean,
   ): Promise<SessionEvent> {
     const prev = this.sessionEventChains.get(tenantId, sessionId) ?? Promise.resolve();
     const run = prev.catch(() => undefined).then(async () => {
+      // The guard runs inside the serialized chain (CAC-96 fix
+      // round): eligibility re-checked here sees every earlier
+      // emit on this session fully persisted, so check-and-emit
+      // stay atomic per session.
+      if (guard && !guard()) throw new SessionEmitGuardRefusedError();
       let ev: SessionEvent;
       const live = this.live.get(tenantId, sessionId);
       if (live) {
@@ -4399,18 +4416,36 @@ export class Daemon {
    * the fold drops it. Returns null when the artifact is not
    * currently listable under this tenant (unknown, cross-tenant,
    * already acked, superseded, incomplete, or invalid).
+   *
+   * Eligibility is checked twice (CAC-96 fix round): once here
+   * for a fast not-found, and again inside the serialized emit
+   * guard, so two concurrent acks for one artifact cannot both
+   * pass. The second guard evaluation sees the first ack landed
+   * and refuses; this method then returns null.
    */
   async ackSessionArtifact(
     sessionId: string,
     artifactId: string,
     principal: Principal,
   ): Promise<SessionEvent | null> {
-    const assembled = this.unackedCompleteArtifacts(sessionId, principal, false);
-    if (!assembled) return null;
-    if (!assembled.complete.some((a) => a.artifact_id === artifactId)) return null;
-    return this.emitSerializedSessionEvent(principal.tenantId, sessionId, "session.artifact_acked", {
-      artifact_id: artifactId,
-    });
+    const stillEligible = (): boolean => {
+      const assembled = this.unackedCompleteArtifacts(sessionId, principal, false);
+      return !!assembled && assembled.complete.some((a) => a.artifact_id === artifactId);
+    };
+    if (!stillEligible()) return null;
+    try {
+      return await this.emitSerializedSessionEvent(
+        principal.tenantId,
+        sessionId,
+        "session.artifact_acked",
+        { artifact_id: artifactId },
+        undefined,
+        stillEligible,
+      );
+    } catch (err) {
+      if (err instanceof SessionEmitGuardRefusedError) return null;
+      throw err;
+    }
   }
 
   /** Stop a live session (tearing down its VM) or reconcile a non-live active session to stopped. */

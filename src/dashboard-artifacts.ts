@@ -28,15 +28,15 @@
 // body below, byte-identical, so these routes never confirm
 // whether an id exists under another tenant.
 
-import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Daemon } from "./daemon.js";
-import { tenantPrincipal, type Principal } from "./principal.js";
+import type { Principal } from "./principal.js";
 import {
-  CAC_ASSERTION_HEADER_NAME,
+  resolveAssertionAuth,
   type TenantAssertionVerifier,
 } from "./tenant-assertion.js";
-import { AuthThrottle, clientKey, sleep } from "./auth-throttle.js";
+import { AuthThrottle } from "./auth-throttle.js";
+import { redactSecrets } from "./script-safety.js";
 import type { DashboardSendJson } from "./dashboard-handler-types.js";
 
 /** The one not-found body for every artifact lookup failure (CAC-96). */
@@ -49,32 +49,6 @@ const ACK_RE = /^\/api\/sessions\/([^/]+)\/artifacts\/([^/]+)\/ack$/;
 /** True when the path has one of the three artifact shapes (any method). */
 export function isArtifactRoute(path: string): boolean {
   return LIST_RE.test(path) || DOWNLOAD_RE.test(path) || ACK_RE.test(path);
-}
-
-/**
- * The presented assertion, or null when the header is absent.
- * Presence follows the header key alone, mirroring mcp-http.ts:
- * a present-but-empty value still counts as presented and fails
- * closed in the verifier.
- */
-function presentedAssertion(req: IncomingMessage): string | null {
-  if (!Object.prototype.hasOwnProperty.call(req.headers, CAC_ASSERTION_HEADER_NAME)) {
-    return null;
-  }
-  const raw = req.headers[CAC_ASSERTION_HEADER_NAME];
-  const value = Array.isArray(raw) ? raw[0] : raw;
-  return typeof value === "string" ? value : "";
-}
-
-function bearerMatches(req: IncomingMessage, expected: string | null): boolean {
-  if (!expected) return false;
-  const header = req.headers.authorization ?? "";
-  if (!header.startsWith("Bearer ")) return false;
-  const provided = header.slice("Bearer ".length);
-  if (!provided) return false;
-  const a = Buffer.from(provided);
-  const b = Buffer.from(expected);
-  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 function decodeSegment(raw: string): string | null {
@@ -100,7 +74,10 @@ export function sanitizeDownloadMime(mime: string): string {
 /**
  * Content-Disposition for one download: the custody filename's
  * basename (the outbox may nest it), double-quoted, with quotes,
- * backslashes, CR, LF, and control marks stripped to underscores.
+ * backslashes, control marks, and every codepoint above 0x7E
+ * stripped to underscores. Node refuses header values outside
+ * latin-1, so a Unicode name must sanitize here instead of
+ * failing the download. The list route keeps the true filename.
  * An empty or dot-only result falls back to "artifact".
  */
 export function contentDispositionForFilename(filename: string): string {
@@ -108,7 +85,7 @@ export function contentDispositionForFilename(filename: string): string {
   const cleaned = [...base]
     .map((ch) => {
       const code = ch.codePointAt(0) ?? 0;
-      return ch === '"' || ch === "\\" || code < 0x20 || code === 0x7f ? "_" : ch;
+      return ch === '"' || ch === "\\" || code < 0x20 || code > 0x7e ? "_" : ch;
     })
     .join("");
   const safe = cleaned === "" || cleaned === "." || cleaned === ".." ? "artifact" : cleaned;
@@ -129,59 +106,43 @@ export interface DashboardArtifactsRequest {
 }
 
 /**
- * Resolve the assertion principal, or answer the refusal and
- * return null. Refusal shapes mirror the /mcp gateway outcomes
- * (mcp-http.ts): assertion_required, assertion_unconfigured,
+ * Resolve the assertion principal through the shared resolver
+ * (tenant-assertion.ts, CAC-96 F1), or answer the refusal and
+ * return null. Refusal shapes mirror the /mcp gateway outcomes:
+ * assertion_required, assertion_unconfigured,
  * assertion_without_service_credential, assertion_<code>.
  * Security logs carry codes only, never credential values.
  */
 async function resolveAssertionPrincipal(
   request: DashboardArtifactsRequest,
 ): Promise<Principal | null> {
-  const { req, res, sendJson, throttle } = request;
-  const refuse = async (code: string, logLine: string): Promise<null> => {
-    process.stderr.write(logLine);
-    await sleep(throttle.recordFailure(clientKey(req, "artifact-fetch")));
-    sendJson(res, 401, { error: code });
+  const resolved = await resolveAssertionAuth({
+    req: request.req,
+    throttle: request.throttle,
+    throttleScope: "artifact-fetch",
+    logPrefix: "[cac] artifact-fetch",
+    serviceToken: request.serviceToken,
+    verifyTenantAssertion: request.verifyTenantAssertion,
+    assertionRequired: true,
+  });
+  if (!resolved.ok) {
+    request.sendJson(request.res, 401, { error: resolved.error });
     return null;
-  };
-
-  const assertion = presentedAssertion(req);
-  if (assertion === null) {
-    return refuse(
-      "assertion_required",
-      "[cac] artifact-fetch security: assertion_required (tenant assertion absent)\n",
-    );
   }
-  if (!bearerMatches(req, request.serviceToken)) {
-    return refuse(
-      "assertion_without_service_credential",
-      "[cac] artifact-fetch security: assertion_without_service_credential (tenant assertion presented, service credential invalid or absent)\n",
-    );
-  }
-  if (!request.verifyTenantAssertion) {
-    return refuse(
-      "assertion_unconfigured",
-      "[cac] artifact-fetch security: assertion_unconfigured (tenant assertion presented, no assertion secret configured)\n",
-    );
-  }
-  const verified = request.verifyTenantAssertion(assertion);
-  if (!verified.ok) {
-    return refuse(
-      `assertion_${verified.code}`,
-      `[cac] artifact-fetch security: assertion_${verified.code} (gateway tenant assertion refused)\n`,
-    );
-  }
-  throttle.recordSuccess(clientKey(req, "artifact-fetch"));
-  return tenantPrincipal(verified.tenantUid);
+  return resolved.principal;
 }
 
 /** Handles one artifact route; always answers (the caller claimed the shape). */
 export async function handleDashboardArtifacts(request: DashboardArtifactsRequest): Promise<void> {
   const { daemon, req, res, path, sendJson } = request;
 
-  // Method gate first, mirroring the vault domain: only the
-  // three documented method+path pairs exist on this surface.
+  // Auth first (CAC-96 fix round): a wrong-method probe meets the
+  // same assertion gate and throttle budget as a real call, so
+  // the method check opens no unauthenticated side path. Only
+  // the three documented method+path pairs exist past the gate.
+  const principal = await resolveAssertionPrincipal(request);
+  if (!principal) return;
+
   const list = path.match(LIST_RE);
   const download = path.match(DOWNLOAD_RE);
   const ack = path.match(ACK_RE);
@@ -190,9 +151,6 @@ export async function handleDashboardArtifacts(request: DashboardArtifactsReques
     sendJson(res, 405, { error: "method not allowed on this route" });
     return;
   }
-
-  const principal = await resolveAssertionPrincipal(request);
-  if (!principal) return;
 
   const notFound = (): void => sendJson(res, 404, ARTIFACT_NOT_FOUND_BODY);
 
@@ -239,8 +197,8 @@ export async function handleDashboardArtifacts(request: DashboardArtifactsReques
       type: ev.type,
     });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`[cac] artifact-fetch failed: ${msg}\n`);
+    const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300);
+    process.stderr.write(`[cac] artifact-fetch failed: ${detail}\n`);
     sendJson(res, 500, { error: "artifact request failed" });
   }
 }

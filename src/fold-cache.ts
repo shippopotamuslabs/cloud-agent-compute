@@ -6,6 +6,7 @@
 // holds one FoldCache instance; the store still owns persistence and
 // decides when a fold is needed.
 
+import { ackedArtifactIdFromPayload } from "./artifact-capture.js";
 import { isValidCapturedArtifactFilename } from "./artifact-outbox.js";
 import type {
   EnvironmentState,
@@ -297,14 +298,14 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
       // Only a fully present, consistent artifact materializes.
       applyArtifactPart(acc, p);
       break;
-    case "session.artifact_acked":
+    case "session.artifact_acked": {
       // CAC-96: the tenant holds this artifact now. Custody ends at
       // the fold: the acked id leaves the materialized list (see
       // materializeSession). Event rows stay untouched.
-      if (typeof p.artifact_id === "string" && p.artifact_id.length > 0) {
-        acc.ackedArtifactIds.add(p.artifact_id);
-      }
+      const ackedId = ackedArtifactIdFromPayload(p);
+      if (ackedId !== null) acc.ackedArtifactIds.add(ackedId);
       break;
+    }
     case "todos.updated":
       if (Array.isArray(p.todos)) state.todos = p.todos.map(normalizeTodo);
       break;

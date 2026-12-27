@@ -145,6 +145,13 @@ export interface DashboardOptions {
      * `x-cac-tenant-assertion` header presented with the legacy bearer
      * verifies against it and the call acts as the asserted tenant.
      * When unset, a presented assertion fails closed.
+     *
+     * CAC-96: the artifact fetch routes (list, download, ack) ride
+     * this same mount. They take no separate option: the legacy
+     * bearer above (`token`) is their service credential and this
+     * keyring is their verifier, through the one shared resolver
+     * and verifier instance. Without either, the artifact routes
+     * fail closed and startup says so in one log line.
      */
     assertionKeyring?: AssertionKeyring | null;
     /**
@@ -269,6 +276,15 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
   const assertionVerifier: TenantAssertionVerifier | undefined = opts.mcp?.assertionKeyring
     ? createTenantAssertionVerifier(opts.mcp.assertionKeyring)
     : undefined;
+  // CAC-96: the artifact routes claim their shapes on every mount.
+  // Name the fail-closed state once at boot when the shared
+  // service credential or keyring is absent, so an operator never
+  // has to discover it from a refused call.
+  if (!assertionVerifier || !opts.mcp?.token) {
+    process.stderr.write(
+      "[cac] artifact fetch: gateway tenant assertion or service credential unconfigured; artifact routes refuse all calls (fail closed)\n",
+    );
+  }
   const hashMode = !!opts.passwordHash;
   /**
    * Cookie sessions: session id -> bound principal + expiry epoch ms.
