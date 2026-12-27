@@ -143,7 +143,8 @@ void test("python-documents-data description carries the cac-render-preview conv
   const desc = curatedDescription("python-documents-data");
   assert.ok(desc?.includes("cac-render-preview"), "description names the preview helper");
   assert.ok(desc?.includes(".preview.pdf"), "description names the preview suffix");
-  assert.ok(desc?.includes("outbox/"), "description ties previews to the outbox");
+  assert.ok(desc?.includes(`${SESSION_OUTBOX_DIR}/`), "description ties previews to the outbox");
+  assert.ok(desc?.includes("PDF preview"), "description calls it a PDF preview");
   assert.equal(desc?.includes("—"), false, "description uses no em dash");
   const base = buildSessionOutboxGuidance();
   assert.equal(desc?.split(base).length - 1, 1, "outbox guidance appears exactly once");

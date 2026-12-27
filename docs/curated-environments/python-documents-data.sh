@@ -69,7 +69,7 @@ fi
 doc_dir="$(dirname -- "$doc")"
 doc_base="$(basename -- "$doc")"
 
-abs_dir="$(cd -- "$doc_dir" && pwd)"
+abs_dir="$(cd -- "$doc_dir" && pwd -P)"
 case "/$abs_dir/" in
   */outbox/*)
     ;;
@@ -79,6 +79,13 @@ case "/$abs_dir/" in
     ;;
 esac
 
+preview="$doc_dir/$doc_base.preview.pdf"
+
+if [ -d "$preview" ]; then
+  echo "cac-render-preview: preview path is a directory: $preview" >&2
+  exit 1
+fi
+
 if ! command -v soffice >/dev/null 2>&1; then
   echo "cac-render-preview: soffice is missing" >&2
   exit 1
@@ -87,37 +94,38 @@ fi
 tmpdir="$(mktemp -d)"
 trap 'rm -rf -- "$tmpdir"' EXIT
 
-if ! soffice --headless --convert-to pdf --outdir "$tmpdir" "$doc"; then
+if ! soffice --headless -env:UserInstallation="file://$tmpdir/lo-profile" --convert-to pdf --outdir "$tmpdir" "$doc" 1>&2; then
   echo "cac-render-preview: soffice conversion failed: $doc" >&2
   exit 1
 fi
 
-case "$doc_base" in
-  *.*) stem="${doc_base%.*}" ;;
-  *) stem="$doc_base" ;;
-esac
-if [ -z "$stem" ]; then
-  stem="$doc_base"
-fi
-
-converted="$tmpdir/$stem.pdf"
-if [ ! -f "$converted" ]; then
-  converted=""
-  for candidate in "$tmpdir"/*.pdf; do
-    if [ -f "$candidate" ]; then
-      converted="$candidate"
-    fi
-  done
-  if [ -z "$converted" ]; then
-    echo "cac-render-preview: soffice produced no PDF: $doc" >&2
-    exit 1
+converted=""
+count=0
+for candidate in "$tmpdir"/*.pdf; do
+  if [ -f "$candidate" ]; then
+    count=$((count + 1))
+    converted="$candidate"
   fi
+done
+if [ "$count" -eq 0 ]; then
+  echo "cac-render-preview: soffice produced no PDF: $doc" >&2
+  exit 1
+fi
+if [ "$count" -ne 1 ]; then
+  echo "cac-render-preview: soffice produced multiple PDFs: $doc" >&2
+  exit 1
 fi
 
-preview="$doc_dir/$doc_base.preview.pdf"
+staging="$doc_dir/.cac-render-preview.$$"
 
-if ! mv -- "$converted" "$preview"; then
-  rm -f -- "$preview"
+if ! mv -- "$converted" "$staging"; then
+  rm -f -- "$staging"
+  echo "cac-render-preview: could not place preview beside document: $doc" >&2
+  exit 1
+fi
+
+if ! mv -- "$staging" "$preview"; then
+  rm -f -- "$staging"
   echo "cac-render-preview: could not place preview beside document: $doc" >&2
   exit 1
 fi

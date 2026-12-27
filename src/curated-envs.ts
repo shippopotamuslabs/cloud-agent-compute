@@ -6,7 +6,7 @@
 // environment's owner tenant.
 
 import type { EnvironmentState } from "./types.js";
-import { buildSessionOutboxGuidance } from "./artifact-outbox.js";
+import { SESSION_OUTBOX_DIR, buildSessionOutboxGuidance } from "./artifact-outbox.js";
 
 export interface CuratedEnvironment {
   slug: string;
@@ -21,8 +21,8 @@ export const CURATED_ENVIRONMENTS: readonly CuratedEnvironment[] = [
     description: buildSessionOutboxGuidance({
       environmentDescription:
         "Python environment with Pandoc, LibreOffice headless, ffmpeg, ImageMagick, poppler-utils, and Python document and data libraries. " +
-        "After you place an Office document in outbox/, run cac-render-preview on the document. " +
-        "The preview PDF sits beside the document. " +
+        `After you place an Office document in ${SESSION_OUTBOX_DIR}/, run cac-render-preview on the document. ` +
+        "The PDF preview sits beside the document. " +
         "Its name is the full document filename plus .preview.pdf.",
     }),
   },

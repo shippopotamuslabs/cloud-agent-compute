@@ -5,10 +5,22 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { SESSION_OUTBOX_DIR } from "../src/artifact-outbox.js";
 
 const SETUP_SCRIPT = "docs/curated-environments/python-documents-data.sh";
 const BEGIN_MARKER = "# BEGIN cac-render-preview";
@@ -47,6 +59,7 @@ while [ "$#" -gt 0 ]; do
     --outdir) outdir="$2"; shift 2 ;;
     --outdir=*) outdir="\${1#--outdir=}"; shift ;;
     --headless) shift ;;
+    -env:*) shift ;;
     --convert-to) shift 2 ;;
     *) input="$1"; shift ;;
   esac
@@ -58,6 +71,19 @@ case "$base" in
 esac
 if [ -z "$stem" ]; then
   stem="$base"
+fi
+printf 'fake soffice stdout noise\\n'
+if [ "\${FAKE_SOFFICE_MODE:-}" = "renamed" ]; then
+  printf 'fake-pdf:%s\\n' "$base" > "$outdir/converted-output.pdf"
+  exit 0
+fi
+if [ "\${FAKE_SOFFICE_MODE:-}" = "ambiguous" ]; then
+  printf 'fake-pdf:%s\\n' "$base" > "$outdir/a.pdf"
+  printf 'fake-pdf:%s\\n' "$base" > "$outdir/b.pdf"
+  exit 0
+fi
+if [ "\${FAKE_SOFFICE_MODE:-}" = "nopdf" ]; then
+  exit 0
 fi
 printf 'fake-pdf:%s\\n' "$base" > "$outdir/$stem.pdf"
 `;
@@ -74,7 +100,7 @@ function makeFixture(): Fixture {
   const root = mkdtempSync(join(tmpdir(), "cac-render-preview-"));
   const binDir = join(root, "bin");
   const workspace = join(root, "workspace");
-  const outbox = join(workspace, "outbox");
+  const outbox = join(workspace, SESSION_OUTBOX_DIR);
   mkdirSync(binDir, { recursive: true });
   mkdirSync(outbox, { recursive: true });
   const helper = join(root, "cac-render-preview");
@@ -95,9 +121,18 @@ function runHelper(fx: Fixture, args: string[], env: Record<string, string> = {}
 
 void test("cac-render-preview: setup script installs the helper and checks it loudly", () => {
   const text = repoFileText(SETUP_SCRIPT);
-  extractHelper();
+  const helper = extractHelper();
   assert.ok(text.includes("$SUDO tee /usr/local/bin/cac-render-preview"), "helper installs to /usr/local/bin");
+  assert.ok(text.includes("$SUDO chmod 0755 /usr/local/bin/cac-render-preview"), "helper installs executable");
   assert.ok(text.includes("command -v cac-render-preview >/dev/null"), "fail-loud check names the helper");
+  assert.ok(helper.includes(`*/${SESSION_OUTBOX_DIR}/*)`), "helper pin matches the outbox segment constant");
+  assert.ok(helper.includes("pwd -P"), "helper resolves the directory physically");
+  assert.ok(
+    helper.includes('-env:UserInstallation="file://$tmpdir/lo-profile"'),
+    "helper uses a per-run LibreOffice profile",
+  );
+  assert.ok(helper.includes(".cac-render-preview.$$"), "helper stages beside the destination");
+  assert.equal(helper.includes('rm -f -- "$preview"'), false, "helper never deletes the preview path");
   const fx = makeFixture();
   try {
     const helperCheck = spawnSync("bash", ["-n", fx.helper], { encoding: "utf8" });
@@ -121,7 +156,7 @@ void test("cac-render-preview: document inside outbox gets a paired preview besi
     const xlsxRun = runHelper(fx, [xlsx]);
     assert.equal(xlsxRun.status, 0, xlsxRun.stderr);
     const xlsxPreview = join(fx.outbox, "report.xlsx.preview.pdf");
-    assert.equal(xlsxRun.stdout.trim(), xlsxPreview);
+    assert.equal(xlsxRun.stdout, `${xlsxPreview}\n`, "stdout carries only the preview path");
     assert.equal(readFileSync(xlsxPreview, "utf8"), "fake-pdf:report.xlsx\n");
 
     const docxRun = runHelper(fx, [docx]);
@@ -236,6 +271,112 @@ void test("cac-render-preview: rejects a missing argument and non-regular files"
     const dirRun = runHelper(fx, [fx.outbox]);
     assert.notEqual(dirRun.status, 0);
     assert.match(dirRun.stderr, /not a regular file/);
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+void test("cac-render-preview: symlinked dirs cannot escape the outbox gate", () => {
+  const fx = makeFixture();
+  try {
+    const outside = join(fx.root, "outside");
+    mkdirSync(outside);
+    const escapeBase = join(fx.workspace, "escape");
+    mkdirSync(escapeBase);
+    symlinkSync(outside, join(escapeBase, SESSION_OUTBOX_DIR), "dir");
+    const escaped = join(escapeBase, SESSION_OUTBOX_DIR, "report.xlsx");
+    writeFileSync(escaped, "spreadsheet");
+    const escapedRun = runHelper(fx, [escaped]);
+    assert.notEqual(escapedRun.status, 0);
+    assert.match(escapedRun.stderr, /outside an outbox/);
+    assert.equal(existsSync(join(outside, "report.xlsx.preview.pdf")), false);
+
+    const storage = join(fx.workspace, "storage");
+    const realOutbox = join(storage, SESSION_OUTBOX_DIR);
+    mkdirSync(realOutbox, { recursive: true });
+    const linkDir = join(fx.workspace, "link");
+    symlinkSync(storage, linkDir, "dir");
+    const linked = join(linkDir, SESSION_OUTBOX_DIR, "report.xlsx");
+    writeFileSync(linked, "spreadsheet");
+    const linkedRun = runHelper(fx, [linked]);
+    assert.equal(linkedRun.status, 0, linkedRun.stderr);
+    assert.equal(linkedRun.stdout, `${linked}.preview.pdf\n`);
+    assert.equal(readFileSync(join(realOutbox, "report.xlsx.preview.pdf"), "utf8"), "fake-pdf:report.xlsx\n");
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+void test("cac-render-preview: rejects when the preview path is a directory", () => {
+  const fx = makeFixture();
+  try {
+    const doc = join(fx.outbox, "report.xlsx");
+    const previewDir = `${doc}.preview.pdf`;
+    writeFileSync(doc, "spreadsheet");
+    mkdirSync(previewDir);
+    const run = runHelper(fx, [doc]);
+    assert.notEqual(run.status, 0);
+    assert.match(run.stderr, /preview path is a directory/);
+    assert.equal(statSync(previewDir).isDirectory(), true);
+    assert.deepEqual(readdirSync(previewDir), []);
+    assert.deepEqual(
+      readdirSync(fx.outbox).filter((name) => name.startsWith(".cac-render-preview.")),
+      [],
+      "no staging file remains",
+    );
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+void test("cac-render-preview: a failed placement keeps the existing preview", () => {
+  if (typeof process.getuid === "function" && process.getuid() === 0) return;
+  const fx = makeFixture();
+  const lockedDir = join(fx.outbox, "locked");
+  try {
+    mkdirSync(lockedDir);
+    const doc = join(lockedDir, "report.xlsx");
+    const preview = `${doc}.preview.pdf`;
+    writeFileSync(doc, "spreadsheet");
+    writeFileSync(preview, "previous preview\n");
+    chmodSync(lockedDir, 0o555);
+    const run = runHelper(fx, [doc]);
+    assert.notEqual(run.status, 0);
+    assert.match(run.stderr, /could not place preview/);
+    assert.equal(readFileSync(preview, "utf8"), "previous preview\n", "existing preview survives a failed placement");
+    assert.deepEqual(
+      readdirSync(lockedDir).filter((name) => name.startsWith(".cac-render-preview.")),
+      [],
+      "no staging file remains",
+    );
+  } finally {
+    chmodSync(lockedDir, 0o755);
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+void test("cac-render-preview: fallback accepts exactly one converted PDF", () => {
+  const fx = makeFixture();
+  try {
+    const renamed = join(fx.outbox, "renamed.xlsx");
+    writeFileSync(renamed, "spreadsheet");
+    const renamedRun = runHelper(fx, [renamed], { FAKE_SOFFICE_MODE: "renamed" });
+    assert.equal(renamedRun.status, 0, renamedRun.stderr);
+    assert.equal(readFileSync(`${renamed}.preview.pdf`, "utf8"), "fake-pdf:renamed.xlsx\n");
+
+    const ambiguous = join(fx.outbox, "ambiguous.xlsx");
+    writeFileSync(ambiguous, "spreadsheet");
+    const ambiguousRun = runHelper(fx, [ambiguous], { FAKE_SOFFICE_MODE: "ambiguous" });
+    assert.notEqual(ambiguousRun.status, 0);
+    assert.match(ambiguousRun.stderr, /multiple PDFs/);
+    assert.equal(existsSync(`${ambiguous}.preview.pdf`), false);
+
+    const nopdf = join(fx.outbox, "nopdf.xlsx");
+    writeFileSync(nopdf, "spreadsheet");
+    const nopdfRun = runHelper(fx, [nopdf], { FAKE_SOFFICE_MODE: "nopdf" });
+    assert.notEqual(nopdfRun.status, 0);
+    assert.match(nopdfRun.stderr, /no PDF/);
+    assert.equal(existsSync(`${nopdf}.preview.pdf`), false);
   } finally {
     rmSync(fx.root, { recursive: true, force: true });
   }
