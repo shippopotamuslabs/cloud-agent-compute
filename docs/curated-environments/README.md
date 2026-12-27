@@ -100,3 +100,40 @@ Keep `replaces_item_id` stable for updates.
 Run `cac-validate-html` on the file inside the session before you
 leave it in `outbox/`. The check helps you catch contract errors
 early. The Enclave on-device gate stays the publish authority.
+
+Both curated setup scripts install `cac-validate-html`. The
+`python-documents-data` script and the `node-typescript` script
+install the same helper. Run the helper like this:
+
+```
+cac-validate-html <file.html> [--state <sample-state.json>] [--manifest <outbox-manifest.json>]
+```
+
+Pass exactly one HTML file. Pass `--state` with a sample state file
+when you want the helper to feed that state to the page. Pass
+`--manifest` with an outbox manifest file when you want the helper
+to check the manifest entry and the state migrations for the file.
+On success the helper prints the file path exactly as you pass it
+and exits `0`. On failure the helper prints each error to stderr
+with the prefix `cac-validate-html: ` and exits `1`. Usage errors
+also exit `1`. The helper writes no files.
+
+The helper checks that the target is a regular readable file. The
+helper rejects forbidden persistence APIs. The helper rejects
+external and relative references, including `srcset` candidates,
+poster images, and object data. The helper requires exactly one
+valid state schema block. The helper loads the page scripts in a
+headless stub and checks every `CACBridge.setState` call against
+the schema. With `--state`, the helper checks the sample state
+against the schema. With `--manifest`, the helper checks the
+manifest and the entry for the file. The helper matches the entry
+by the longest exact filename suffix of the target path. With a
+manifest entry and a schema, the helper checks rename targets and
+migration defaults against the schema, with or without `--state`.
+With `--state` and `--manifest`, the helper also checks the sample
+state after the migrations apply.
+
+`cac-validate-html` is a fast-loop advisory check inside the
+session. The Enclave on-device headless WebView gate (ENC-1096)
+remains the publish authority. A script edit voids prior approval
+under the publish flow above.
