@@ -18,10 +18,10 @@ import { redactSecrets } from "./script-safety.js";
  * the Cloudflare Queues 128 KB message cap with every other
  * field present (CAC-95 chunked custody).
  */
-export const ARTIFACT_EVENT_CHUNK_BYTES = 48 * 1024;
+const ARTIFACT_EVENT_CHUNK_BYTES = 48 * 1024;
 
 /** Per-exec budget for listing, hashing, and chunk reads. */
-export const ARTIFACT_EXEC_TIMEOUT_MS = 30_000;
+const ARTIFACT_EXEC_TIMEOUT_MS = 30_000;
 
 /** One chunk part of a captured outbox file, ready to ride one session.artifact_captured event. */
 export interface CapturedArtifact {
@@ -75,16 +75,30 @@ const MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
   ".bz2": "application/x-bzip2",
   ".xz": "application/x-xz",
   ".7z": "application/x-7z-compressed",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".odt": "application/vnd.oasis.opendocument.text",
+  ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+  ".odp": "application/vnd.oasis.opendocument.presentation",
+  ".rtf": "application/rtf",
 };
 
-export const FALLBACK_MIME_TYPE = "application/octet-stream";
+const FALLBACK_MIME_TYPE = "application/octet-stream";
 
+/**
+ * Sweep bounds. These are runaway-guest safety valves, not
+ * deliverable policy: they exist so a guest that fills its
+ * outbox without bound cannot exhaust daemon memory or stall
+ * teardown forever. A bound that trips drops the rest of the
+ * sweep with a diagnostic; custody captured so far stands.
+ */
 /** Most files one sweep captures. */
 export const ARTIFACT_MAX_FILES = 1000;
 /** Most bytes one captured file may hold. */
-export const ARTIFACT_MAX_FILE_BYTES = 32 * 1024 * 1024;
+export const ARTIFACT_MAX_FILE_BYTES = 128 * 1024 * 1024;
 /** Most bytes one whole sweep may capture. */
-export const ARTIFACT_MAX_TOTAL_BYTES = 128 * 1024 * 1024;
+export const ARTIFACT_MAX_TOTAL_BYTES = 512 * 1024 * 1024;
 /** Overall sweep budget; capture never stalls teardown past this. */
 export const ARTIFACT_CAPTURE_TIMEOUT_MS = 120_000;
 
@@ -310,47 +324,51 @@ function errorDetail(err: unknown): string {
   return redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300);
 }
 
-/**
- * List regular files under the outbox, relative to it, sorted.
- * A missing outbox directory reads as an empty list. A listing
- * failure (non-zero exit, truncated output) also reads empty, with
- * a diagnostic: the sweep is best-effort and closing over a partial
- * listing could silently drop deliverables.
- */
+/** How the outbox listing ended: present, absent, or failed. */
+export type ArtifactListingOutcome = "ok" | "missing" | "failed";
+
 /** Remaining exec timeout under a sweep deadline (never positive past it). */
 function execTimeoutFor(deadlineMs: number): number {
   return Math.min(ARTIFACT_EXEC_TIMEOUT_MS, deadlineMs - Date.now());
 }
 
+/**
+ * List regular files under the outbox, relative to it, sorted.
+ * `test -d` exit 1 means the outbox is missing (a clean no-op);
+ * exit above 1, a channel throw, a find failure, or truncated
+ * output means the listing failed. The caller diagnoses a failed
+ * listing distinctly from a clean empty sweep. The find never
+ * follows symlinks (-P: a symlinked outbox root or subdir yields
+ * nothing) and skips multi-link files (-links 1: a hard link to
+ * an outside file would smuggle outside content in, and one
+ * inode must count once). -print0 keeps filenames with spaces
+ * and other bytes intact.
+ */
 async function listOutboxFiles(
   channel: ExecChannel,
-  sessionId: string | undefined,
   deadlineMs: number,
-): Promise<string[]> {
+): Promise<{ outcome: ArtifactListingOutcome; files: string[] }> {
   const dir = shq(SESSION_OUTBOX_DIR);
-  if (execTimeoutFor(deadlineMs) <= 0) {
-    diagnose(sessionId, "outbox listing failed: capture timeout exceeded");
-    return [];
-  }
+  const failed = { outcome: "failed" as const, files: [] };
+  if (execTimeoutFor(deadlineMs) <= 0) return failed;
   let present: Awaited<ReturnType<ExecChannel["run"]>>;
   try {
     present = await channel.run(`test -d ${dir}`, { timeout_ms: execTimeoutFor(deadlineMs) });
-  } catch (err) {
-    diagnose(sessionId, `outbox listing failed: ${errorDetail(err)}`);
-    return [];
+  } catch {
+    return failed;
   }
-  if (present.exit_code !== 0) return [];
+  if (present.exit_code === 1) return { outcome: "missing", files: [] };
+  if (present.exit_code !== 0) return failed;
   let res: Awaited<ReturnType<ExecChannel["run"]>>;
   try {
-    // -print0 keeps filenames with spaces (and any other bytes) intact.
-    res = await channel.run(`find ${dir} -type f -print0`, { timeout_ms: execTimeoutFor(deadlineMs) });
-  } catch (err) {
-    diagnose(sessionId, `outbox listing failed: ${errorDetail(err)}`);
-    return [];
+    res = await channel.run(`find -P ${dir} -type f -links 1 -print0`, {
+      timeout_ms: execTimeoutFor(deadlineMs),
+    });
+  } catch {
+    return failed;
   }
   if (res.exit_code !== 0 || res.truncated === true || res.stdout.length >= CHANNEL_MAX_OUTPUT_CHARS) {
-    diagnose(sessionId, `outbox listing failed (exit ${res.exit_code})`);
-    return [];
+    return failed;
   }
   const prefix = `${SESSION_OUTBOX_DIR}/`;
   const files = new Set<string>();
@@ -360,7 +378,7 @@ async function listOutboxFiles(
     if (!isValidCapturedArtifactFilename(rel)) continue;
     files.add(rel);
   }
-  return [...files].sort();
+  return { outcome: "ok", files: [...files].sort() };
 }
 
 /** Guest-side SHA-256 for one outbox file, or null when it cannot be read. */
@@ -454,10 +472,15 @@ async function readOutboxFile(
 }
 
 /**
- * Capture every file in the session outbox through `channel`, as
- * one part record per chunk (files in sorted order, parts in file
- * order). Missing or empty outbox returns []. Individual file
- * failures are diagnosed and skipped; this function never throws.
+ * Capture every file in the session outbox through `channel`,
+ * one file at a time (sorted order). Each file's part records go
+ * to `onFile` as soon as the file is read and verified, then the
+ * caller owns them; nothing accumulates a whole-sweep copy here.
+ * Missing or empty outbox is a clean no-op with listing "missing"
+ * or "ok". A failed listing returns listing "failed" and the
+ * caller diagnoses it distinctly. Individual file failures are
+ * diagnosed and skipped, and a throwing `onFile` skips only that
+ * file; this function never throws.
  *
  * Bounds: at most maxFiles files (the first in sorted order), at
  * most maxFileBytes per file, at most maxTotalBytes across the
@@ -466,7 +489,8 @@ async function readOutboxFile(
  */
 export async function captureSessionArtifacts(
   channel: ExecChannel,
-  opts?: {
+  opts: {
+    onFile: (parts: CapturedArtifact[]) => Promise<void> | void;
     sessionId?: string;
     chunkBytes?: number;
     maxFiles?: number;
@@ -474,35 +498,36 @@ export async function captureSessionArtifacts(
     maxTotalBytes?: number;
     timeoutMs?: number;
   },
-): Promise<CapturedArtifact[]> {
-  const chunkBytes = opts?.chunkBytes ?? ARTIFACT_EVENT_CHUNK_BYTES;
+): Promise<{ listing: ArtifactListingOutcome }> {
+  const chunkBytes = opts.chunkBytes ?? ARTIFACT_EVENT_CHUNK_BYTES;
   const blockBytes = chunkBytes <= 64 * 1024 ? chunkBytes : 64 * 1024;
-  const maxFiles = opts?.maxFiles ?? ARTIFACT_MAX_FILES;
-  const maxFileBytes = opts?.maxFileBytes ?? ARTIFACT_MAX_FILE_BYTES;
-  const maxTotalBytes = opts?.maxTotalBytes ?? ARTIFACT_MAX_TOTAL_BYTES;
-  const timeoutMs = opts?.timeoutMs ?? ARTIFACT_CAPTURE_TIMEOUT_MS;
+  const maxFiles = opts.maxFiles ?? ARTIFACT_MAX_FILES;
+  const maxFileBytes = opts.maxFileBytes ?? ARTIFACT_MAX_FILE_BYTES;
+  const maxTotalBytes = opts.maxTotalBytes ?? ARTIFACT_MAX_TOTAL_BYTES;
+  const timeoutMs = opts.timeoutMs ?? ARTIFACT_CAPTURE_TIMEOUT_MS;
   const boundsValid = [maxFiles, maxFileBytes, maxTotalBytes, timeoutMs].every(
     (n) => Number.isInteger(n) && n > 0,
   );
   if (!Number.isInteger(chunkBytes) || chunkBytes <= 0 || chunkBytes % blockBytes !== 0 || !boundsValid) {
-    diagnose(opts?.sessionId, "invalid capture bounds");
-    return [];
+    diagnose(opts.sessionId, "invalid capture bounds");
+    return { listing: "failed" };
   }
   const deadlineMs = Date.now() + timeoutMs;
-  let files = await listOutboxFiles(channel, opts?.sessionId, deadlineMs);
+  const listed = await listOutboxFiles(channel, deadlineMs);
+  if (listed.outcome !== "ok") return { listing: listed.outcome };
+  let files = listed.files;
   if (files.length > maxFiles) {
-    diagnose(opts?.sessionId, `outbox holds ${files.length} files; capturing the first ${maxFiles}`);
+    diagnose(opts.sessionId, `outbox holds ${files.length} files; capturing the first ${maxFiles}`);
     files = files.slice(0, maxFiles);
   }
-  const artifacts: CapturedArtifact[] = [];
   let remainingBytes = maxTotalBytes;
   for (const relPath of files) {
     if (Date.now() >= deadlineMs) {
-      diagnose(opts?.sessionId, "capture timeout exceeded; skipping remaining files");
+      diagnose(opts.sessionId, "capture timeout exceeded; skipping remaining files");
       break;
     }
     if (remainingBytes <= 0) {
-      diagnose(opts?.sessionId, `total capture cap ${maxTotalBytes} bytes reached; skipping remaining files`);
+      diagnose(opts.sessionId, `total capture cap ${maxTotalBytes} bytes reached; skipping remaining files`);
       break;
     }
     const parts = await readOutboxFile(
@@ -512,15 +537,18 @@ export async function captureSessionArtifacts(
       blockBytes,
       Math.min(maxFileBytes, remainingBytes),
       deadlineMs,
-      opts?.sessionId,
+      opts.sessionId,
     ).catch((err: unknown) => {
-      diagnose(opts?.sessionId, `skipped ${SESSION_OUTBOX_DIR}/${relPath}: ${errorDetail(err)}`);
+      diagnose(opts.sessionId, `skipped ${SESSION_OUTBOX_DIR}/${relPath}: ${errorDetail(err)}`);
       return null;
     });
-    if (parts) {
-      remainingBytes -= parts[0].size;
-      artifacts.push(...parts);
+    if (!parts) continue;
+    remainingBytes -= parts[0].size;
+    try {
+      await opts.onFile(parts);
+    } catch (err) {
+      diagnose(opts.sessionId, `skipped ${SESSION_OUTBOX_DIR}/${relPath}: emit failed (${errorDetail(err)})`);
     }
   }
-  return artifacts;
+  return { listing: "ok" };
 }

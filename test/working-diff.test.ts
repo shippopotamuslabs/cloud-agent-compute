@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -104,6 +104,26 @@ void test("captureWorkingDiff: clean tree reports clean with no files", async ()
     assert.equal(diff.head_sha, repo.base);
     assert.equal(diff.file_max_bytes, WORKING_DIFF_FILE_MAX_BYTES);
     assert.equal(diff.total_max_bytes, WORKING_DIFF_TOTAL_MAX_BYTES);
+  } finally {
+    rmSync(repo.dir, { recursive: true, force: true });
+  }
+});
+
+void test("captureWorkingDiff: outbox deliverables stay out of the live diff (CAC-95)", async () => {
+  const repo = initRepo();
+  try {
+    mkdirSync(join(repo.dir, "outbox", "nested"), { recursive: true });
+    writeFileSync(join(repo.dir, "outbox", "nested", "report.txt"), "deliverable-planted\n");
+
+    const onlyOutbox = await captureWorkingDiff(repo.channel, repo.base, "sess-outbox");
+    assert.equal(onlyOutbox.clean, true, "an outbox-only workspace reads clean");
+    assert.deepEqual(onlyOutbox.files, []);
+
+    writeFileSync(join(repo.dir, "app.txt"), "line1\nrepo change\n");
+    const mixed = await captureWorkingDiff(repo.channel, repo.base, "sess-outbox");
+    assert.equal(mixed.clean, false);
+    assert.deepEqual(mixed.files.map((f) => f.path), ["app.txt"], "repository work shows, the deliverable does not");
+    assert.match(fileByPath(mixed, "app.txt").diff, /\+repo change/);
   } finally {
     rmSync(repo.dir, { recursive: true, force: true });
   }

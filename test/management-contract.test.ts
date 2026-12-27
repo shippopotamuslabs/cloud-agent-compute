@@ -131,6 +131,18 @@ function seedTenant(h: Harness): void {
   seedEvent(h, TENANT_A, "sess-a", 6, "process.started", ts(6), { process_id: "proc-1", command: "npm test", pid: 4242 });
   seedEvent(h, TENANT_A, "sess-a", 7, "process.exited", ts(7), { process_id: "proc-1", exit_code: 0 });
   seedEvent(h, TENANT_A, "sess-a", 8, "intent.note_left", ts(8), { text: "seeded note" });
+  // CAC-95: one assembled (single-part) artifact so the fixture
+  // pins the exact materialized element keys.
+  seedEvent(h, TENANT_A, "sess-a", 9, "session.artifact_captured", ts(9), {
+    artifact_id: "example-artifact-id",
+    filename: "report.txt",
+    mime: "text/plain",
+    size: 6,
+    sha256: "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+    part_index: 0,
+    part_count: 1,
+    content_base64: "aGVsbG8K",
+  });
 
   // Tenant B session, for cross-tenant 404 checks.
   daemon.store.registerSession({

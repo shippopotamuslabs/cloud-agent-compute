@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LocalExecChannel, type ExecChannel } from "../src/channel.js";
@@ -60,6 +60,30 @@ function partsByFilename(parts: CapturedArtifact[]): Map<string, CapturedArtifac
   return byName;
 }
 
+type CaptureTestOpts = {
+  sessionId?: string;
+  chunkBytes?: number;
+  maxFiles?: number;
+  maxFileBytes?: number;
+  maxTotalBytes?: number;
+  timeoutMs?: number;
+};
+
+/** Run a capture and collect every file's parts in callback order. */
+async function collectArtifacts(
+  channel: ExecChannel,
+  opts?: CaptureTestOpts,
+): Promise<{ parts: CapturedArtifact[]; listing: string }> {
+  const parts: CapturedArtifact[] = [];
+  const result = await captureSessionArtifacts(channel, {
+    ...opts,
+    onFile: (fileParts) => {
+      parts.push(...fileParts);
+    },
+  });
+  return { parts, listing: result.listing };
+}
+
 /** Wrap a real channel, letting a handler short-circuit chosen commands. */
 class InterceptChannel implements ExecChannel {
   constructor(
@@ -83,7 +107,8 @@ void test("captureSessionArtifacts: recursive listing keeps spaces, relative nam
     writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "raw bytes.bin"), binary);
     writeFileSync(join(guest.dir, "outside.txt"), "never captured\n");
 
-    const artifacts = await captureSessionArtifacts(guest.channel);
+    const { parts: artifacts, listing } = await collectArtifacts(guest.channel);
+    assert.equal(listing, "ok");
     assert.deepEqual(
       artifacts.map((a) => a.filename),
       ["raw bytes.bin", "sub dir/report final.txt"],
@@ -117,7 +142,7 @@ void test("captureSessionArtifacts: chunked reads reassemble across chunks, incl
     writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "sixteen.txt"), sixteen);
     writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "empty.txt"), Buffer.alloc(0));
 
-    const artifacts = await captureSessionArtifacts(guest.channel, { chunkBytes: 8 });
+    const { parts: artifacts } = await collectArtifacts(guest.channel, { chunkBytes: 8 });
     const byName = partsByFilename(artifacts);
 
     const twentyParts = byName.get("twenty.txt")!;
@@ -145,9 +170,13 @@ void test("captureSessionArtifacts: chunked reads reassemble across chunks, incl
 void test("captureSessionArtifacts: missing and empty outbox are clean no-ops", async () => {
   const guest = makeGuest();
   try {
-    assert.deepEqual(await captureSessionArtifacts(guest.channel), [], "missing outbox captures nothing");
+    const missing = await collectArtifacts(guest.channel);
+    assert.deepEqual(missing.parts, [], "missing outbox captures nothing");
+    assert.equal(missing.listing, "missing");
     mkdirSync(join(guest.dir, SESSION_OUTBOX_DIR), { recursive: true });
-    assert.deepEqual(await captureSessionArtifacts(guest.channel), [], "empty outbox captures nothing");
+    const empty = await collectArtifacts(guest.channel);
+    assert.deepEqual(empty.parts, [], "empty outbox captures nothing");
+    assert.equal(empty.listing, "ok");
   } finally {
     guest.cleanup();
   }
@@ -161,8 +190,69 @@ void test("captureSessionArtifacts: a symlink inside the outbox is never followe
     symlinkSync(join(guest.dir, "secret-outside.txt"), join(guest.dir, SESSION_OUTBOX_DIR, "linked.txt"));
     writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "kept.txt"), "kept\n");
 
-    const artifacts = await captureSessionArtifacts(guest.channel);
+    const { parts: artifacts } = await collectArtifacts(guest.channel);
     assert.deepEqual(artifacts.map((a) => a.filename), ["kept.txt"]);
+  } finally {
+    guest.cleanup();
+  }
+});
+
+void test("captureSessionArtifacts: a symlinked outbox root and a symlinked subdir capture nothing extra", async () => {
+  const rootGuest = makeGuest();
+  try {
+    mkdirSync(join(rootGuest.dir, "elsewhere"), { recursive: true });
+    writeFileSync(join(rootGuest.dir, "elsewhere", "hidden.txt"), "not in an outbox\n");
+    symlinkSync(join(rootGuest.dir, "elsewhere"), join(rootGuest.dir, SESSION_OUTBOX_DIR));
+    const rooted = await collectArtifacts(rootGuest.channel);
+    assert.deepEqual(rooted.parts, [], "find -P never descends a symlinked outbox root");
+  } finally {
+    rootGuest.cleanup();
+  }
+
+  const guest = makeGuest();
+  try {
+    mkdirSync(join(guest.dir, SESSION_OUTBOX_DIR, "real"), { recursive: true });
+    mkdirSync(join(guest.dir, "outside-dir"), { recursive: true });
+    writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "real", "kept.txt"), "kept\n");
+    writeFileSync(join(guest.dir, "outside-dir", "sneaky.txt"), "outside\n");
+    symlinkSync(join(guest.dir, "outside-dir"), join(guest.dir, SESSION_OUTBOX_DIR, "linked-dir"));
+    const { parts } = await collectArtifacts(guest.channel);
+    assert.deepEqual(parts.map((a) => a.filename), ["real/kept.txt"], "a symlinked subdir is never descended");
+  } finally {
+    guest.cleanup();
+  }
+});
+
+void test("captureSessionArtifacts: a hardlinked outside file is not captured", async () => {
+  const guest = makeGuest();
+  try {
+    mkdirSync(join(guest.dir, SESSION_OUTBOX_DIR), { recursive: true });
+    writeFileSync(join(guest.dir, "outside.txt"), "outside content\n");
+    linkSync(join(guest.dir, "outside.txt"), join(guest.dir, SESSION_OUTBOX_DIR, "hardlinked.txt"));
+    writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "kept.txt"), "kept\n");
+
+    const { parts } = await collectArtifacts(guest.channel);
+    assert.deepEqual(
+      parts.map((a) => a.filename),
+      ["kept.txt"],
+      "multi-link files skip: an outside inode linked in must not ride custody",
+    );
+  } finally {
+    guest.cleanup();
+  }
+});
+
+void test("captureSessionArtifacts: a listing error reports failed, distinct from missing", async () => {
+  const guest = makeGuest();
+  try {
+    const channel = new InterceptChannel(guest.dir, guest.channel, (command) =>
+      command.startsWith("test -d")
+        ? { stdout: "", stderr: "test: error", exit_code: 2 }
+        : null,
+    );
+    const failed = await collectArtifacts(channel);
+    assert.equal(failed.listing, "failed");
+    assert.deepEqual(failed.parts, []);
   } finally {
     guest.cleanup();
   }
@@ -173,8 +263,8 @@ void test("captureSessionArtifacts: an invalid chunk size captures nothing", asy
   try {
     mkdirSync(join(guest.dir, SESSION_OUTBOX_DIR), { recursive: true });
     writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "kept.txt"), "kept\n");
-    assert.deepEqual(await captureSessionArtifacts(guest.channel, { chunkBytes: 0 }), []);
-    assert.deepEqual(await captureSessionArtifacts(guest.channel, { chunkBytes: 100_000 }), [], "not a dd-block multiple");
+    assert.deepEqual((await collectArtifacts(guest.channel, { chunkBytes: 0 })).parts, []);
+    assert.deepEqual((await collectArtifacts(guest.channel, { chunkBytes: 100_000 })).parts, [], "not a dd-block multiple");
   } finally {
     guest.cleanup();
   }
@@ -190,15 +280,15 @@ void test("captureSessionArtifacts: bounds drop excess files and bytes with diag
     writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "tiny.txt"), "tiny");
     const restore = captureStderr(lines);
     try {
-      const overFile = await captureSessionArtifacts(guest.channel, { chunkBytes: 8, maxFileBytes: 10, sessionId: "sess-cap" });
+      const { parts: overFile } = await collectArtifacts(guest.channel, { chunkBytes: 8, maxFileBytes: 10, sessionId: "sess-cap" });
       assert.deepEqual([...new Set(overFile.map((a) => a.filename))], ["tiny.txt"], "oversize files skip, small files ride");
-      const capped = await captureSessionArtifacts(guest.channel, { chunkBytes: 8, maxTotalBytes: 16, sessionId: "sess-cap" });
+      const { parts: capped } = await collectArtifacts(guest.channel, { chunkBytes: 8, maxTotalBytes: 16, sessionId: "sess-cap" });
       assert.deepEqual(
         [...new Set(capped.map((a) => a.filename))],
         ["sixteen.txt"],
         "total cap keeps the first files in sorted order (16 of 16 bytes)",
       );
-      const fewFiles = await captureSessionArtifacts(guest.channel, { maxFiles: 2, sessionId: "sess-cap" });
+      const { parts: fewFiles } = await collectArtifacts(guest.channel, { maxFiles: 2, sessionId: "sess-cap" });
       assert.deepEqual(
         [...new Set(fewFiles.map((a) => a.filename))],
         ["sixteen.txt", "tiny.txt"],
@@ -221,7 +311,7 @@ void test("captureSessionArtifacts: invalid bounds capture nothing", async () =>
     mkdirSync(join(guest.dir, SESSION_OUTBOX_DIR), { recursive: true });
     writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, "kept.txt"), "kept\n");
     for (const opts of [{ timeoutMs: 0 }, { maxFiles: 0 }, { maxFileBytes: -1 }, { maxTotalBytes: 1.5 }]) {
-      assert.deepEqual(await captureSessionArtifacts(guest.channel, opts), [], JSON.stringify(opts));
+      assert.deepEqual((await collectArtifacts(guest.channel, opts)).parts, [], JSON.stringify(opts));
     }
   } finally {
     guest.cleanup();
@@ -234,6 +324,22 @@ void test("mimeTypeForFilename: extension map with octet-stream fallback", () =>
   assert.equal(mimeTypeForFilename("photo.JPEG"), "image/jpeg");
   assert.equal(mimeTypeForFilename("data.json"), "application/json");
   assert.equal(mimeTypeForFilename("archive.tar.gz"), "application/gzip");
+  assert.equal(
+    mimeTypeForFilename("report.docx"),
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  );
+  assert.equal(
+    mimeTypeForFilename("ledger.xlsx"),
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  );
+  assert.equal(
+    mimeTypeForFilename("deck.pptx"),
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  );
+  assert.equal(mimeTypeForFilename("notes.odt"), "application/vnd.oasis.opendocument.text");
+  assert.equal(mimeTypeForFilename("data.ods"), "application/vnd.oasis.opendocument.spreadsheet");
+  assert.equal(mimeTypeForFilename("slides.odp"), "application/vnd.oasis.opendocument.presentation");
+  assert.equal(mimeTypeForFilename("letter.rtf"), "application/rtf");
   assert.equal(mimeTypeForFilename("no-extension"), "application/octet-stream");
   assert.equal(mimeTypeForFilename(".hidden"), "application/octet-stream");
   assert.equal(mimeTypeForFilename("mystery.xyz"), "application/octet-stream");
@@ -254,7 +360,7 @@ void test("captureSessionArtifacts: hash mismatch skips only that file and diagn
     const restore = captureStderr(lines);
     let artifacts;
     try {
-      artifacts = await captureSessionArtifacts(channel, { sessionId: "sess-hash" });
+      artifacts = (await collectArtifacts(channel, { sessionId: "sess-hash" })).parts;
     } finally {
       restore();
     }
@@ -284,7 +390,7 @@ void test("captureSessionArtifacts: a mid-read failure skips only that file", as
     const restore = captureStderr(lines);
     let artifacts;
     try {
-      artifacts = await captureSessionArtifacts(channel, { sessionId: "sess-read" });
+      artifacts = (await collectArtifacts(channel, { sessionId: "sess-read" })).parts;
     } finally {
       restore();
     }
@@ -539,7 +645,7 @@ void test("size proof: a 320 KiB file rides parts under the broker cap and reass
     const filename = "big deliverable 320k.bin";
     writeFileSync(join(guest.dir, SESSION_OUTBOX_DIR, filename), content);
 
-    const parts = await captureSessionArtifacts(guest.channel);
+    const { parts } = await collectArtifacts(guest.channel);
     assert.equal(parts.length, 7, "320 KiB at 48 KiB parts is seven parts");
     assert.deepEqual(parts.map((p) => p.part_index), [0, 1, 2, 3, 4, 5, 6]);
     assert.ok(parts.every((p) => p.part_count === 7 && p.filename === filename));

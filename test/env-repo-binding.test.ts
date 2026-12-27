@@ -652,6 +652,52 @@ void test("CAC-94: async repo-bound run session reaches running with session art
   }
 });
 
+void test("CAC-95: inherited outbox contents are cleared at the running transition, dir remains", { timeout: 120_000 }, async () => {
+  const t = makeDaemon();
+  try {
+    const principal = tenantPrincipal(TENANT);
+    registerInstallation(t.daemon, TENANT);
+    // Publish an env whose replay script leaves a stale file in
+    // the outbox before the running transition ensures it.
+    const staleScript = [GIT_SCRIPT.trimEnd(), "mkdir -p outbox", "printf 'stale\\n' > outbox/stale.txt", ""].join("\n");
+    const setup = await t.daemon.startSetupSession({ environment: "stale-outbox-env", repo: SLUG, principal });
+    const scripted = await t.daemon.setEnvScript(setup.session_id, staleScript, principal);
+    await t.daemon.requestEnvApproval(setup.session_id, principal);
+    await t.daemon.appendEnvDecision(
+      "stale-outbox-env",
+      "approved",
+      { script_revision: scripted.script_revision, script_sha256: scripted.script_sha256 },
+      principal,
+    );
+    await t.daemon.publishEnvironment(setup.session_id, principal);
+    await waitFor("publish of stale-outbox-env", () =>
+      t.daemon.store.foldEnvironmentState(TENANT, "stale-outbox-env")?.status === "published",
+    );
+
+    const created = await t.daemon.createSession({ environment: "stale-outbox-env", project: "alpha", principal });
+    await waitFor("stale-outbox session running", () => t.daemon.getState(created.session_id, principal)?.status === "running");
+    assert.equal(existsSync(sessionOutboxPath(created.workdir)), true, "the outbox dir itself remains");
+    assert.equal(
+      existsSync(join(created.workdir, "outbox", "stale.txt")),
+      false,
+      "the inherited stale file is gone before the agent acts",
+    );
+
+    await t.daemon.agentFor(created.session_id, principal).write("outbox/fresh.txt", "fresh\n");
+    await t.daemon.stopSession(created.session_id, principal);
+    const captured = t.daemon.store
+      .getEvents(TENANT, created.session_id)
+      .filter((e) => e.type === "session.artifact_captured");
+    assert.deepEqual(
+      captured.map((e) => String(e.payload.filename)),
+      ["fresh.txt"],
+      "only this session's deliverable sweeps; the stale file never rode custody",
+    );
+  } finally {
+    await cleanup(t);
+  }
+});
+
 void test("CAC-94: sync repo-bound default session reaches running with session artifact outbox", { timeout: 60_000 }, async () => {
   const t = makeDaemon();
   try {

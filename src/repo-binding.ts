@@ -157,10 +157,11 @@ export interface SessionDiffCapture {
  * before anything is persisted. Throws on channel or git failure;
  * the caller (daemon settle capture) catches and continues.
  *
- * The session outbox (CAC-95) holds transit-custody deliverables,
- * not repository work: a pathspec exclusion keeps outbox files out
- * of staging and out of both diff shapes, including files the
- * session itself staged earlier.
+ * The session outbox (CAC-95) holds deliverables, not repository
+ * work: a pathspec exclusion keeps unstaged outbox files out of
+ * staging. It also hides outbox files from both diff shapes,
+ * including files the session staged earlier; those stay in the
+ * index (the exclusion scopes the diffs, it unstages nothing).
  */
 export async function captureSessionDiff(
   channel: ExecChannel,

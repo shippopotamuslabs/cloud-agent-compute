@@ -271,11 +271,19 @@
     "bootstrap_stages": null,
     "restore_fallback": null,
     "diff": null,
-    "artifacts": [],
+    "artifacts": [
+      {
+        "artifact_id": "example-artifact-id",
+        "filename": "report.txt",
+        "mime": "text/plain",
+        "size": 6,
+        "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+      }
+    ],
     "archived": false,
     "archived_at": null,
-    "last_seq": 8,
-    "event_count": 8,
+    "last_seq": 9,
+    "event_count": 9,
     "live": false,
     "title": null
   },
@@ -502,6 +510,21 @@
         "ts": "2026-01-01T00:00:08.000Z",
         "payload": {
           "text": "example intent note"
+        }
+      },
+      {
+        "seq": 9,
+        "type": "session.artifact_captured",
+        "ts": "2026-01-01T00:00:09.000Z",
+        "payload": {
+          "artifact_id": "example-artifact-id",
+          "filename": "report.txt",
+          "mime": "text/plain",
+          "size": 6,
+          "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+          "part_index": 0,
+          "part_count": 1,
+          "content_base64": "aGVsbG8K"
         }
       }
     ]

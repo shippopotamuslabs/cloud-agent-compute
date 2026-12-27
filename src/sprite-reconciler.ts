@@ -461,7 +461,7 @@ export class SpriteReconciler {
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           process.stderr.write(
-            `[cac] sprite reconciler: artifact capture failed for session ${found.sessionId} (${name}): ${msg}\n`,
+            `[cac] sprite reconciler: session artifact capture failed (session ${found.sessionId}) (${name}): ${msg}\n`,
           );
           continue;
         }

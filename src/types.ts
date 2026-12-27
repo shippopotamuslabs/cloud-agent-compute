@@ -169,7 +169,7 @@ export interface SessionDiffInfo {
  * metadata only; the bytes live in the event payload.
  */
 export interface SessionArtifactInfo {
-  /** Server-generated id, unique per capture event. */
+  /** Server-generated id, shared by every part of one captured file. */
   artifact_id: string;
   /** Path relative to the session outbox directory. */
   filename: string;
