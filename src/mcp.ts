@@ -140,7 +140,7 @@ const TOOLS = [
   {
     name: "session.complete",
     description:
-      "Phase 4: mark the session's work COMPLETE (emits session.completed; folded status becomes 'done'). This is the terminal-outcome marker that distinguishes finished work from an abandoned session — session.stop alone only records 'stopped'. Completion records a wake for the hook. It does not tear the session down; call session.stop afterwards as usual.",
+      "Phase 4: mark the session's work COMPLETE (emits session.completed; folded status becomes 'done', or 'completing' while captured outbox artifacts await acknowledgment — the last ack releases it to 'done'). This is the terminal-outcome marker that distinguishes finished work from an abandoned session — session.stop alone only records 'stopped'. Completion records a wake for the hook. It does not tear the session down; call session.stop afterwards as usual.",
     inputSchema: {
       type: "object",
       properties: { session_id: { type: "string" }, summary: { type: "string" } },
@@ -150,7 +150,7 @@ const TOOLS = [
   {
     name: "session.fail",
     description:
-      "Phase 4: mark the session's work FAILED (emits session.failed; folded status becomes 'failed'). Records a wake for the hook. Does not tear the session down; call session.stop afterwards if the workspace should be destroyed.",
+      "Phase 4: mark the session's work FAILED (emits session.failed; folded status becomes 'failed', or 'completing' while captured outbox artifacts await acknowledgment — the last ack releases it to 'failed'). Records a wake for the hook. Does not tear the session down; call session.stop afterwards if the workspace should be destroyed.",
     inputSchema: {
       type: "object",
       properties: { session_id: { type: "string" }, error: { type: "string" } },

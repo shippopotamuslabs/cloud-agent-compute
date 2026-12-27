@@ -31,6 +31,7 @@ import {
 } from "../src/dashboard-artifacts.js";
 import { TEST_ASSERTION_SECRET, craftAssertion } from "./helpers/tenant-assertion.js";
 import { alwaysOpenLedgerGate } from "./helpers/usage-ledger.js";
+import { isFinishedStatus } from "../src/dashboard-format.js";
 
 const DASH = "test-dashboard-password";
 const MCP = "test-mcp-credential";
@@ -186,6 +187,11 @@ void test("artifact fetch: list, download, and ack over real sweep custody", { t
   const rig = await startRig();
   try {
     const { sessionId, files } = await makeCustody(rig);
+    // CAC-97: the stop outcome is held non-terminal while both
+    // swept artifacts stay unacked.
+    const heldState = rig.daemon.getState(sessionId, tenantPrincipal(TENANT_A))!;
+    assert.equal(heldState.status, "completing", "stop with pending custody folds completing");
+    assert.equal(isFinishedStatus(heldState.status), false, "completing is not a finished status");
     const listPath = `/api/sessions/${sessionId}/artifacts`;
 
     const list = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
@@ -288,6 +294,70 @@ void test("artifact fetch: list, download, and ack over real sweep custody", { t
       .getEvents(TENANT_A, sessionId)
       .filter((e) => e.type === "session.artifact_captured");
     assert.equal(custodyEvents.length, 2, "custody rows stay on the append-only log");
+    assert.equal(state.status, "completing", "one artifact still unacked: still completing");
+    // Acking the last pending artifact releases the held stopped outcome.
+    const raw = expected.find((e) => e.filename === "raw bytes.bin")!;
+    const finalAck = await callArtifact(rig, "POST", `${listPath}/${raw.artifact_id}/ack`, gateway(TENANT_A));
+    assert.equal(finalAck.status, 201);
+    const released = rig.daemon.getState(sessionId, tenantPrincipal(TENANT_A))!;
+    assert.equal(released.status, "stopped", "the final ack releases the stop outcome");
+    assert.equal(isFinishedStatus(released.status), true);
+    assert.deepEqual(released.artifacts, []);
+  } finally {
+    await rig.cleanup();
+  }
+});
+
+void test("artifact fetch CAC-97: complete holds completing through list/download/ack until the ack releases done", { timeout: 120_000 }, async () => {
+  const rig = await startRig();
+  try {
+    const principal = tenantPrincipal(TENANT_A);
+    const created = await rig.daemon.createSession({ environment: "default", principal });
+    const sid = created.session_id;
+    const bytes = Buffer.from("deliverable at complete\n", "utf8");
+    await rig.daemon.agentFor(sid, principal).write("outbox/report.txt", bytes.toString("utf8"));
+    await rig.daemon.flushEvents();
+    await rig.daemon.completeSession(sid, principal, "work done");
+
+    const held = rig.daemon.getState(sid, principal)!;
+    assert.equal(held.status, "completing", "completed session with pending custody folds completing");
+    assert.equal(isFinishedStatus(held.status), false);
+    assert.equal(held.artifacts.length, 1, "the complete-time sweep landed custody");
+    // Teardown stop removes the live handle but cannot erase the
+    // held done outcome; archive still waits for the terminal fold.
+    await rig.daemon.stopSession(sid, principal);
+    const tornDown = rig.daemon.getState(sid, principal)!;
+    assert.equal(tornDown.status, "completing", "teardown stop keeps the done outcome held");
+    assert.equal(rig.daemon.isSessionLive(sid, principal), false, "no live handle blocks the archive path");
+    // Archive waits for the terminal fold.
+    await assert.rejects(
+      rig.daemon.setSessionArchived(sid, true, principal),
+      /stop this session before archiving/,
+      "a completing session cannot archive yet",
+    );
+
+    const listPath = `/api/sessions/${sid}/artifacts`;
+    const list = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    assert.equal(list.status, 200);
+    const listed = (list.body as ArtifactListBody).artifacts;
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].artifact_id, held.artifacts[0].artifact_id);
+    const download = await callArtifact(rig, "GET", `${listPath}/${listed[0].artifact_id}`, gateway(TENANT_A));
+    assert.equal(download.status, 200);
+    assert.deepEqual(Buffer.from(download.text, "utf8"), bytes, "download serves the swept bytes during the hold");
+    assert.equal(
+      rig.daemon.getState(sid, principal)!.status,
+      "completing",
+      "a download alone does not release the hold",
+    );
+
+    const ack = await callArtifact(rig, "POST", `${listPath}/${listed[0].artifact_id}/ack`, gateway(TENANT_A));
+    assert.equal(ack.status, 201);
+    const released = rig.daemon.getState(sid, principal)!;
+    assert.equal(released.status, "done", "the ack releases the held completed outcome");
+    assert.equal(isFinishedStatus(released.status), true);
+    assert.deepEqual(released.artifacts, []);
+    assert.equal(released.completion?.summary, "work done");
   } finally {
     await rig.cleanup();
   }

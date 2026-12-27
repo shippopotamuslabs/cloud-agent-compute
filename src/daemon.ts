@@ -4493,7 +4493,10 @@ export class Daemon {
     if (!persisted) throw new Error("stop event was not persisted (broker delivery failed)");
     // ENC-810: the reconcile branch settles with the reconcile event ts.
     this.settleSession(tenantId, sessionId, ev.ts, "reconcile");
-    return { stopped: true, was_live: false, status: "stopped" };
+    // CAC-97: the folded status may stay "completing" (or keep a
+    // sticky done/failed outcome) while artifacts remain unacked;
+    // report the folded status, not the reconcile event's payload.
+    return { stopped: true, was_live: false, status: this.getState(sessionId, principal)?.status ?? "stopped" };
   }
 
   /** Resolved zombie stale threshold in ms (ENC-999), for the dashboard. */
@@ -4558,7 +4561,9 @@ export class Daemon {
         core.destroyedRef ?? "no sprite"
       }\n`,
     );
-    return { reaped: true, destroyed_sprite: core.destroyedRef !== null, status: "stopped" };
+    // CAC-97: a reaped completing session keeps its held (or sticky
+    // terminal) folded status until its artifacts ack.
+    return { reaped: true, destroyed_sprite: core.destroyedRef !== null, status: this.getState(sessionId, principal)?.status ?? "stopped" };
   }
 
   /**
@@ -4709,7 +4714,10 @@ export class Daemon {
         state.status === "provisioning" ||
         state.status === "running" ||
         state.status === "idle" ||
-        state.status === "waiting"
+        state.status === "waiting" ||
+        // CAC-97: a completing session is held non-terminal until
+        // its artifacts ack; archiving waits for the terminal fold.
+        state.status === "completing"
       ) {
         throw new SessionManagementConflictError("stop this session before archiving it");
       }

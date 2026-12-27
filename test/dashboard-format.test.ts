@@ -418,6 +418,7 @@ test("filterSessions, sortSessions, computeSessionCounts, and filterToolCalls wo
     active: 2,
     live: 2,
     waiting: 1,
+    completing: 0,
     done: 0,
     failed: 0,
     stopped: 0,
@@ -683,6 +684,7 @@ test("sessionStatusCategory and sessionFilterCategory map every SessionStatus va
   assert.equal(sessionStatusCategory("publishing"), "active");
   assert.equal(sessionStatusCategory("some-future-status"), "active");
   assert.equal(sessionStatusCategory("waiting"), "waiting");
+  assert.equal(sessionStatusCategory("completing"), "completing");
   assert.equal(sessionStatusCategory("done"), "done");
   assert.equal(sessionStatusCategory("failed"), "failed");
   assert.equal(sessionStatusCategory("stopped"), "stopped");
@@ -728,9 +730,9 @@ test("filterSessions multi-select categories and environments, and sortSessions 
     { session_id: "s4", status: "done", live: false, archived: false, environment: "ios", project: "delta", created_at: "2026-12-06T02:30:00Z", last_activity_at: "2026-12-06T05:00:00Z" },
   ];
   assert.deepEqual(
-    filterSessions(sessions, { categories: ["active", "waiting", "done", "failed", "stopped"], includeArchived: false }).map((s) => s.session_id),
+    filterSessions(sessions, { categories: ["active", "waiting", "completing", "done", "failed", "stopped"], includeArchived: false }).map((s) => s.session_id),
     ["s1", "s2", "s4"],
-    "all five categories with archived excluded matches the default view",
+    "all six categories with archived excluded matches the default view",
   );
   assert.deepEqual(
     filterSessions(sessions, { categories: ["done"], includeArchived: false }).map((s) => s.session_id),
@@ -751,11 +753,11 @@ test("filterSessions multi-select categories and environments, and sortSessions 
     ["s3"],
   );
   assert.deepEqual(
-    filterSessions(sessions, { categories: ["active", "waiting", "done", "failed", "stopped"], environments: ["android"] }).map((s) => s.session_id),
+    filterSessions(sessions, { categories: ["active", "waiting", "completing", "done", "failed", "stopped"], environments: ["android"] }).map((s) => s.session_id),
     ["s1"],
   );
   assert.deepEqual(
-    filterSessions(sessions, { categories: ["active", "waiting", "done", "failed", "stopped"], environments: [] }).map((s) => s.session_id),
+    filterSessions(sessions, { categories: ["active", "waiting", "completing", "done", "failed", "stopped"], environments: [] }).map((s) => s.session_id),
     [],
   );
   assert.deepEqual(
@@ -774,7 +776,7 @@ test("filterSessions multi-select categories and environments, and sortSessions 
 
 test("sessions filter URL encoding round-trips and parses legacy params", () => {
   const dflt = parseSessionsFilterFromSearch("");
-  assert.deepEqual(dflt.statusCategories, ["active", "waiting", "done", "failed", "stopped"]);
+  assert.deepEqual(dflt.statusCategories, ["active", "waiting", "completing", "done", "failed", "stopped"]);
   assert.equal(dflt.includeArchived, false);
   assert.equal(dflt.environments, null);
   assert.equal(dflt.sortBy, "activity");
@@ -1337,7 +1339,7 @@ test("parseUnifiedDiff handles an escaped quote-space inside a quoted header pat
 
 test("isFinishedStatus covers exactly done, failed, and stopped (ENC-1010)", () => {
   for (const status of ["done", "failed", "stopped"]) assert.equal(isFinishedStatus(status), true, status);
-  for (const status of ["running", "waiting", "idle", "provisioning", "", null, undefined, 42]) {
+  for (const status of ["running", "waiting", "completing", "idle", "provisioning", "", null, undefined, 42]) {
     assert.equal(isFinishedStatus(status), false, String(status));
   }
 });
@@ -1347,6 +1349,7 @@ test("isArchivableSession requires unarchived, not live, and finished (ENC-1010)
   assert.equal(isArchivableSession({ archived: true, live: false, status: "done" }), false);
   assert.equal(isArchivableSession({ archived: false, live: true, status: "failed" }), false);
   assert.equal(isArchivableSession({ archived: false, live: false, status: "running" }), false);
+  assert.equal(isArchivableSession({ archived: false, live: false, status: "completing" }), false, "CAC-97 held sessions are not archivable yet");
   assert.equal(isArchivableSession({}), false);
   assert.equal(isArchivableSession(null), false);
 });
@@ -1360,7 +1363,7 @@ test("deriveSessionFacets excludes archived from status buckets but counts them 
     { status: "mystery", archived: false, environment: "" },
   ]);
   assert.deepEqual(facets, {
-    status: { active: 2, waiting: 1, done: 1, failed: 0, stopped: 0 },
+    status: { active: 2, waiting: 1, completing: 0, done: 1, failed: 0, stopped: 0 },
     environments: { "env-a": 2, "env-b": 1 },
     archived: 1,
   });

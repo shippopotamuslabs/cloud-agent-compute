@@ -45,7 +45,7 @@ export type SessionDetail = Omit<SessionState, "diff"> & {
 export interface SessionFacets {
   status: Record<string, number>;
   environments: Record<string, number>;
-  /** Archived sessions sit outside the five status buckets, as in the funnel menu. */
+  /** Archived sessions sit outside the six status buckets, as in the funnel menu. */
   archived: number;
 }
 
@@ -152,7 +152,7 @@ export type MintedMcpTokenInfo = MintedMcpToken;
 
 export interface SessionsFilterState {
   query: string;
-  /** Selected status category ids (active/waiting/done/failed/stopped); all five by default. */
+  /** Selected status category ids (active/waiting/completing/done/failed/stopped); all six by default. */
   statusCategories: string[];
   /** Archived sessions shown (orthogonal to statusCategories); off by default. */
   includeArchived: boolean;

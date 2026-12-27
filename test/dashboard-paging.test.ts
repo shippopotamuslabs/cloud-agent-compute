@@ -128,7 +128,7 @@ test("dashboard paging (ENC-1010): sessions envelope, filters, sorts, facets, va
     assert.equal(page1.body.session_total, 7);
     assert.equal(page1.body.running_total, 1);
     assert.equal(page1.body.archivable_total, 4);
-    assert.deepEqual(page1.body.facets.status, { active: 1, waiting: 1, done: 2, failed: 1, stopped: 1 });
+    assert.deepEqual(page1.body.facets.status, { active: 1, waiting: 1, completing: 0, done: 2, failed: 1, stopped: 1 });
     assert.deepEqual(page1.body.facets.environments, { "env-a": 4, "env-b": 3 });
     assert.equal(page1.body.facets.archived, 1);
     assert.deepEqual(page1.body.duplicate_title_counts, { alpha: 2, beta: 2, delta: 1, gamma: 1 }, "duplicate counts cover the full filtered set, not the loaded page");

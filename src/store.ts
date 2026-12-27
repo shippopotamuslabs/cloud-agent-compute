@@ -1469,6 +1469,7 @@ export class EventStore {
       processes: new Map<string, ProcessRecord>(),
       artifactParts: new Map(),
       ackedArtifactIds: new Set<string>(),
+      terminalOutcome: null,
     };
 
     for (const ev of this.getEvents(tenantId, sessionId)) {

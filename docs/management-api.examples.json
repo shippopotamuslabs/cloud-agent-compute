@@ -204,6 +204,7 @@
       "status": {
         "active": 3,
         "waiting": 0,
+        "completing": 0,
         "done": 0,
         "failed": 0,
         "stopped": 0

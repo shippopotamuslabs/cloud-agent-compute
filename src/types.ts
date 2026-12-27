@@ -104,7 +104,14 @@ export interface SessionEvent {
   payload: Record<string, unknown>;
 }
 
-export type SessionStatus = "provisioning" | "running" | "idle" | "waiting" | "done" | "failed" | "stopped";
+/**
+ * "completing" (CAC-97) is the held, non-terminal status folded
+ * while a session's terminal outcome is recorded but unacked
+ * materialized artifacts remain in custody. The ack that empties
+ * custody releases the fold to the terminal outcome (done, failed,
+ * or stopped) in the same step. See fold-cache.ts.
+ */
+export type SessionStatus = "provisioning" | "running" | "idle" | "waiting" | "completing" | "done" | "failed" | "stopped";
 
 export interface ToolCallRecord {
   call_id: string;
