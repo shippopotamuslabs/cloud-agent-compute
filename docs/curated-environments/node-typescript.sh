@@ -48,8 +48,11 @@ $SUDO tee /usr/local/bin/cac-validate-html >/dev/null <<'CAC_VALIDATE_HTML_EOF'
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { Worker, isMainThread, parentPort, workerData } = require("node:worker_threads");
 const PREFIX = "cac-validate-html: ";
 const VM_TIMEOUT_MS = 3000;
+const HEADLESS_BUDGET_MS = 5000;
+const WORKER_TERMINATE_MS = 6000; // The extra second is worker shutdown grace.
 function failUsage(msg) { process.stderr.write(PREFIX + msg + "\n"); process.exit(1); }
 function isPlain(v) { return typeof v === "object" && v !== null && !Array.isArray(v); }
 function has(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
@@ -354,6 +357,36 @@ async function runHeadless(bodies, bridgeState, errors) {
   drain();
   return snapshotCalls();
 }
+async function runHeadlessBounded(bodies, bridgeState, errors) {
+  // The boundary uses structured clone for bodies and bridgeState (null or a JSON.parse result); calls return as callsJson.
+  let worker;
+  try {
+    worker = new Worker(__filename, { workerData: { bodies, bridgeState } });
+  } catch (e) {
+    errors.push(`script error: ${e && e.message ? e.message : String(e)}`);
+    return [];
+  }
+  let timer = null;
+  const done = new Promise((resolve, reject) => {
+    let settled = false;
+    const settle = (fn, v) => { if (!settled) { settled = true; fn(v); } };
+    worker.once("message", (m) => settle(resolve, m));
+    worker.once("error", (e) => settle(reject, e));
+    worker.once("exit", (code) => settle(reject, new Error(code !== 0 ? `worker exited with code ${code}` : "worker exited without a result")));
+  });
+  const timedOut = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`timed out after ${HEADLESS_BUDGET_MS / 1000}s`)), WORKER_TERMINATE_MS); });
+  try {
+    const result = await Promise.race([done, timedOut]);
+    if (result && Array.isArray(result.errors)) for (const e of result.errors) errors.push(e);
+    try { const calls = JSON.parse(result && typeof result.callsJson === "string" ? result.callsJson : "[]"); return Array.isArray(calls) ? calls : []; } catch (e) { return []; }
+  } catch (e) {
+    errors.push(`script error: ${e && e.message ? e.message : String(e)}`);
+    return [];
+  } finally {
+    if (timer) clearTimeout(timer);
+    try { worker.terminate(); } catch (e) {}
+  }
+}
 function readJsonFile(p, label, errors) {
   let text;
   try { text = fs.readFileSync(p, "utf8"); } catch (e) { errors.push(`${label}: cannot read ${p}: ${e.message}`); return { ok: false }; }
@@ -441,12 +474,9 @@ async function main() {
   const sampleState = stateRead && stateRead.ok && isPlain(stateRead.value) ? stateRead.value : null;
   const classic = scriptsAll.filter((s) => { const t = (s.attrs.type || "").trim().toLowerCase(); return t === "" || t === "text/javascript" || t === "module" || t === "javascript"; }).map((s) => s.body);
   let setStateCalls = [];
-  let timer = null;
   try {
-    const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("timed out after 5s")), 5000); });
-    setStateCalls = await Promise.race([runHeadless(classic, sampleState, buckets.headless), timeout]);
+    setStateCalls = await runHeadlessBounded(classic, sampleState, buckets.headless);
   } catch (e) { buckets.headless.push(`script error: ${e && e.message ? e.message : String(e)}`); }
-  finally { if (timer) clearTimeout(timer); }
   if (schemaKeys) {
     for (const call of setStateCalls) {
       if (isPlain(call)) checkStateAgainstSchema(call, schemaKeys, buckets.headless, "setState");
@@ -511,7 +541,20 @@ async function main() {
   fs.writeSync(1, target + "\n");
   process.exit(0);
 }
-main().catch((e) => { process.stderr.write(PREFIX + (e && e.message ? e.message : String(e)) + "\n"); process.exit(1); });
+if (!isMainThread) {
+  const data = workerData || {};
+  const bodies = Array.isArray(data.bodies) ? data.bodies : [];
+  const bridgeState = isPlain(data.bridgeState) ? data.bridgeState : null;
+  const errors = [];
+  const post = (calls) => {
+    let callsJson = "[]";
+    try { callsJson = JSON.stringify(calls); } catch (e) { errors.push("script error: setState value is not JSON-serializable"); callsJson = "[]"; }
+    if (parentPort) parentPort.postMessage({ callsJson, errors });
+  };
+  runHeadless(bodies, bridgeState, errors).then(post, (e) => { errors.push(`script error: ${e && e.message ? e.message : String(e)}`); post([]); });
+} else {
+  main().catch((e) => { process.stderr.write(PREFIX + (e && e.message ? e.message : String(e)) + "\n"); process.exit(1); });
+}
 CAC_VALIDATE_HTML_EOF
 $SUDO chmod 0755 /usr/local/bin/cac-validate-html
 # END cac-validate-html

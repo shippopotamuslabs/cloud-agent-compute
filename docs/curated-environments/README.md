@@ -116,7 +116,10 @@ to check the manifest entry and the state migrations for the file.
 On success the helper prints the file path exactly as you pass it
 and exits `0`. On failure the helper prints each error to stderr
 with the prefix `cac-validate-html: ` and exits `1`. Usage errors
-also exit `1`. The helper writes no files.
+also exit `1`. The helper writes no files. The helper gives
+headless page code a 5 second budget. It terminates the worker
+thread shortly after the budget ends, so a synchronous loop
+after an await still fails with a timed-out script error.
 
 The helper checks that the target is a regular readable file. The
 helper rejects forbidden persistence APIs. The helper rejects
