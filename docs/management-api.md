@@ -437,6 +437,17 @@ parts and verifies length and hash before an artifact appears
 here. Incomplete or damaged custody stays out of the list. An
 acknowledged artifact leaves custody and leaves this list.
 
+The reserved manifest file `outbox/outbox-manifest.json`
+returns as a normal artifact entry in this list. The daemon
+transfers it unconditionally like any other outbox file. The
+daemon never parses or executes it at capture time. Enclave
+ingest owns document identity and migration execution. Tenant
+identity comes only from the verified assertion. The manifest
+carries no tenant field. A manifest entry that references
+another tenant's item ID does nothing in the daemon. Enclave
+enforces ownership on ingest. The full manifest contract
+lives in the [Session outbox section of the README](../README.md#session-outbox).
+
 Errors: 401 for a missing, forged, or expired assertion, and
 for an assertion presented without the service credential.
 404 `{"error": "not found"}` for an unknown session id or

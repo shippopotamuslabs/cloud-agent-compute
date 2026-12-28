@@ -361,6 +361,63 @@ session end, everything in `outbox/` transfers to the user
 unconditionally. Files left outside `outbox/` stay temporary and are
 removed when the session ends.
 
+The reserved manifest file `outbox/outbox-manifest.json` gives
+stable document identity for replaced files. The daemon
+transfers it unconditionally like any other outbox file. It
+returns as a normal artifact entry by
+`GET /api/sessions/:id/artifacts`. The daemon never parses or
+executes it at capture time. Enclave ingest owns LibraryItem
+identity and migration execution. Tenant identity comes only
+from the verified assertion. The manifest carries no tenant
+field. A manifest entry that references another tenant's item
+ID does nothing in the daemon. Enclave enforces ownership on
+ingest.
+
+Manifest contract:
+
+```json
+{
+  "version": 1,
+  "items": [
+    { "filename": "notes/new-doc.md" },
+    {
+      "filename": "notes/updated-doc.md",
+      "replaces_item_id": "item-123",
+      "schema_version": 2,
+      "schema_hash": "abc123",
+      "migrations": {
+        "renames": { "old_title": "title" },
+        "drops": ["legacy"],
+        "defaults": { "status": "draft" }
+      }
+    }
+  ]
+}
+```
+
+The root allows only `version` and `items`. `version` equals
+`1`. Each entry allows only `filename`, `replaces_item_id`,
+`schema_version`, `schema_hash`, and `migrations`. `filename`
+is required. It names a file under `outbox/`. It does not name
+the manifest itself. `replaces_item_id` gives the stable
+LibraryItem ID for an update. A new document omits it.
+`schema_version` is a positive integer. `schema_hash` is a
+non-empty string. `migrations` allows only `renames`, `drops`,
+and `defaults`. `renames` maps old state keys to new state
+keys. `drops` lists state keys to remove. `defaults` sets a
+key only when the key is absent. The parser also rejects
+duplicate filenames. It rejects duplicate `replaces_item_id`
+values. It rejects duplicate `drops` entries. It rejects
+duplicate rename targets. It rejects a rename source that
+also appears in `drops`. It rejects a rename target that is
+also a rename source. It rejects `__proto__` as a rename
+source. It rejects `__proto__` as a rename target. It rejects
+`__proto__` as a `drops` entry. It rejects `__proto__` as a
+`defaults` key. It rejects an empty rename source. It rejects
+an empty rename target. It rejects empty `defaults` keys. It
+rejects whitespace or control characters (including C1) in
+`replaces_item_id`.
+
 ### 8. Wake notifications: webhook or `cac-hook` (optional)
 
 The daemon records a durable wake whenever a session completes, fails,
