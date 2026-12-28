@@ -1067,3 +1067,52 @@ test("ENC-999 zombie sweep runs when the Sprites provider is unavailable", { tim
   assert.deepEqual(reapedIds, ["no-provider-zombie"]);
   assert.equal(reconciler.getStatus().zombie_sessions_reaped, 1);
 });
+
+void test("CAC-95 orphan destroy sweeps artifacts first; a hook failure keeps the sprite for the next tick", { timeout: 30_000 }, async () => {
+  const { SpriteReconciler } = await import("../src/sprite-reconciler.js");
+  const order: string[] = [];
+  let hookFails = true;
+  const reconciler = new SpriteReconciler({
+    store: {
+      listSessionProviderRefs: () => [
+        { tenant_id: "tenant-a", session_id: "sess-1", provider_ref: "cac-orphan-1" },
+      ],
+      listTenants: () => ["tenant-a"],
+    },
+    provider: () => ({
+      listSessionVms: () => Promise.resolve([{ provider_ref: "cac-orphan-1", label: "cac-orphan-1" }]),
+      destroyByRef: (ref: string) => {
+        order.push(`destroy:${ref}`);
+        return Promise.resolve();
+      },
+    }),
+    providerName: "sprites",
+    ownerTenantId: "owner-tenant",
+    liveRefs: () => new Set<string>(),
+    liveTenants: () => [],
+    now: () => 1_700_000_000_000,
+    graceMs: 0,
+    enabled: true,
+    captureArtifacts: (tenantId, sessionId, providerRef) => {
+      order.push(`capture:${tenantId}/${sessionId}/${providerRef}`);
+      return hookFails ? Promise.reject(new Error("guest unreachable")) : Promise.resolve();
+    },
+  });
+
+  const blocked = await reconciler.reconcileOnce();
+  assert.equal(blocked.reaped, 0, "hook failure reaps nothing");
+  assert.deepEqual(order, ["capture:tenant-a/sess-1/cac-orphan-1"], "no destroy while the sweep fails");
+
+  hookFails = false;
+  const swept = await reconciler.reconcileOnce();
+  assert.equal(swept.reaped, 1);
+  assert.deepEqual(
+    order,
+    [
+      "capture:tenant-a/sess-1/cac-orphan-1",
+      "capture:tenant-a/sess-1/cac-orphan-1",
+      "destroy:cac-orphan-1",
+    ],
+    "the retry sweeps before the destroy",
+  );
+});

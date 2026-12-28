@@ -6,9 +6,11 @@
 // holds one FoldCache instance; the store still owns persistence and
 // decides when a fold is needed.
 
+import { isValidCapturedArtifactFilename } from "./artifact-outbox.js";
 import type {
   EnvironmentState,
   ProcessRecord,
+  SessionArtifactInfo,
   SessionEvent,
   SessionState,
   SessionStatus,
@@ -21,11 +23,38 @@ import { sanitizeStageTimings } from "./bootstrap-stages.js";
 const SESSION_CACHE_CAP = 512;
 const ENV_CACHE_CAP = 128;
 
+/**
+ * Per-artifact part presence-plus-shape for one artifact_id
+ * (CAC-95 chunked custody, reviews F2 + round 3). The fold
+ * tracks decoded part lengths and metadata only: it retains no
+ * bytes and computes no total hash. An artifact materializes
+ * when every part index is present under consistent metadata, a
+ * valid filename, canonical base64 on every part, and decoded
+ * lengths summing to size. Byte-level verification (total
+ * SHA-256) lives in the one assembler
+ * (assembleCapturedArtifacts) for dedupe and download.
+ */
+export interface ArtifactPartsAcc {
+  artifact_id: string;
+  filename: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  part_count: number;
+  /** Decoded byte length per part index (first delivery wins). */
+  partLengths: Map<number, number>;
+  /** False once any accepted part disagrees on file metadata. */
+  consistent: boolean;
+  /** False once any first-delivery part is non-canonical base64. */
+  shapeValid: boolean;
+}
+
 /** Mutable accumulator behind foldSessionState; shared by full folds and incremental appends. */
 export interface SessionFoldAcc {
   state: SessionState;
   toolCalls: Map<string, ToolCallRecord>;
   processes: Map<string, ProcessRecord>;
+  artifactParts: Map<string, ArtifactPartsAcc>;
 }
 
 export interface SessionCacheEntry {
@@ -107,6 +136,84 @@ function applyBootstrapTimings(state: SessionState, p: Record<string, unknown>):
 }
 
 /**
+ * CAC-95 chunked custody presence-plus-shape (reviews F2 +
+ * round 3): fold one session.artifact_captured part into its
+ * per-artifact length map. A malformed payload folds no part.
+ * The first part for an artifact_id sets the file metadata; a
+ * later part with differing metadata marks the entry
+ * inconsistent forever. A repeated part_index keeps the first
+ * delivery entirely. Each first delivery decodes transiently
+ * for its length and canonical-base64 check; no bytes are
+ * retained and no total hash is computed here.
+ * assembleCapturedArtifacts owns total byte verification.
+ */
+function applyArtifactPart(acc: SessionFoldAcc, p: Record<string, unknown>): void {
+  const artifactId = p.artifact_id;
+  const filename = p.filename;
+  const mime = p.mime;
+  const size = p.size;
+  const sha256 = p.sha256;
+  const partIndex = p.part_index;
+  const partCount = p.part_count;
+  if (
+    typeof artifactId !== "string" ||
+    artifactId.length === 0 ||
+    typeof filename !== "string" ||
+    !isValidCapturedArtifactFilename(filename) ||
+    typeof mime !== "string" ||
+    mime.length === 0 ||
+    typeof size !== "number" ||
+    !Number.isInteger(size) ||
+    size < 0 ||
+    typeof sha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(sha256) ||
+    typeof partIndex !== "number" ||
+    !Number.isInteger(partIndex) ||
+    partIndex < 0 ||
+    typeof partCount !== "number" ||
+    !Number.isInteger(partCount) ||
+    partCount < 1 ||
+    partIndex >= partCount ||
+    typeof p.content_base64 !== "string"
+  ) {
+    return;
+  }
+  const contentBase64 = p.content_base64;
+
+  let entry = acc.artifactParts.get(artifactId);
+  if (!entry) {
+    entry = {
+      artifact_id: artifactId,
+      filename,
+      mime,
+      size,
+      sha256,
+      part_count: partCount,
+      partLengths: new Map(),
+      consistent: true,
+      shapeValid: true,
+    };
+    acc.artifactParts.set(artifactId, entry);
+  } else if (
+    entry.filename !== filename ||
+    entry.mime !== mime ||
+    entry.size !== size ||
+    entry.sha256 !== sha256 ||
+    entry.part_count !== partCount
+  ) {
+    entry.consistent = false;
+    return;
+  }
+  if (entry.partLengths.has(partIndex)) return;
+  const bytes = Buffer.from(contentBase64, "base64");
+  if (bytes.toString("base64") !== contentBase64) {
+    entry.shapeValid = false;
+    return;
+  }
+  entry.partLengths.set(partIndex, bytes.length);
+}
+
+/**
  * Apply one event to a session accumulator. This single function drives
  * both the full fold replay and the incremental cache update on append,
  * so the two paths cannot drift (ENC-812 fold-cache identity).
@@ -183,6 +290,11 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
         state.diff = { base: p.base, diff: p.diff, truncated: p.truncated === true };
       }
       break;
+    case "session.artifact_captured":
+      // CAC-95 chunked custody presence-plus-shape: track this part.
+      // Only a fully present, consistent artifact materializes.
+      applyArtifactPart(acc, p);
+      break;
     case "todos.updated":
       if (Array.isArray(p.todos)) state.todos = p.todos.map(normalizeTodo);
       break;
@@ -255,6 +367,30 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
 export function materializeSession(acc: SessionFoldAcc): SessionState {
   acc.state.tool_calls = [...acc.toolCalls.values()];
   acc.state.processes = [...acc.processes.values()];
+  // CAC-95 round 3: only artifacts with every part present under
+  // consistent metadata, canonical base64 on every part, and
+  // decoded lengths summing to the recorded size appear, in
+  // first-part arrival order. No total hash is computed here;
+  // the assembler verifies bytes at dedupe and download.
+  // Round 5: dedupe is by filename alone — the latest complete
+  // capture of a filename replaces any earlier complete entry,
+  // regardless of sha256 or artifact_id.
+  const byFilename = new Map<string, SessionArtifactInfo>();
+  for (const entry of acc.artifactParts.values()) {
+    if (!entry.consistent || !entry.shapeValid || entry.partLengths.size < entry.part_count) continue;
+    let decodedBytes = 0;
+    for (const length of entry.partLengths.values()) decodedBytes += length;
+    if (decodedBytes !== entry.size) continue;
+    byFilename.delete(entry.filename);
+    byFilename.set(entry.filename, {
+      artifact_id: entry.artifact_id,
+      filename: entry.filename,
+      mime: entry.mime,
+      size: entry.size,
+      sha256: entry.sha256,
+    });
+  }
+  acc.state.artifacts = [...byFilename.values()];
   return acc.state;
 }
 

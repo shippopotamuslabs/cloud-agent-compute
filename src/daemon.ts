@@ -10,6 +10,7 @@ import { Telemetry } from "./telemetry.js";
 import { LocalBroker, type Broker, type DlqEntry } from "./broker.js";
 import { Outbox } from "./outbox.js";
 import { SESSION_OUTBOX_DIR, buildSessionOutboxGuidance } from "./artifact-outbox.js";
+import { assembleCapturedArtifacts, captureSessionArtifacts } from "./artifact-capture.js";
 import { EventPump } from "./pump.js";
 import { makeBootstrapFile, PUBLISH_STRATEGY, runBootstrapScript } from "./env-bootstrap.js";
 import { assertScriptHasNoSecrets, redactSecrets, validateSetupScriptSize } from "./script-safety.js";
@@ -570,6 +571,8 @@ export class Daemon {
   private readonly zombieReapInflight = new Map<string, Promise<{ destroyedRef: string | null; ageMs: number } | null>>();
   /** In-flight settle diff captures by tenant+session key (same join rule). */
   private readonly diffCaptureInflight = new Map<string, Promise<void>>();
+  /** In-flight settle artifact sweeps by tenant+session key (same join rule). */
+  private readonly artifactCaptureInflight = new Map<string, Promise<boolean>>();
   private readonly spriteReconciler: SpriteReconciler;
   /** Delivered bootstrap-file path per session (shred target at exchange). */
   private vaultDeliveredPaths = new TenantScopedMap<string>();
@@ -651,6 +654,26 @@ export class Daemon {
       onSettled: this.onDeadSessionSettled,
       listZombieCandidates: (nowMs) => this.listZombieCandidates(nowMs),
       reapZombie: (tenantId, sessionId, nowMs) => this.reapZombieSessionCore(tenantId, sessionId, nowMs),
+      // CAC-95: sweep a registered session's outbox through a
+      // rebuilt channel before the reconciler destroys its VM.
+      // Artifacts-only here: no settle diff is taken at this site.
+      // An incomplete sweep throws so the reconciler retries.
+      captureArtifacts: async (tenantId, sessionId, providerRef) => {
+        const rec = this.store.getSessionRecord(tenantId, sessionId);
+        const channel = this.channelForSession(
+          tenantId,
+          sessionId,
+          rec ?? { provider: SPRITES_PROVIDER_NAME, provider_ref: providerRef, workdir: null },
+        );
+        // Honor the reconciler retry contract: a missing channel
+        // throws like an incomplete sweep, so the reconciler keeps
+        // the sprite for the next tick instead of destroying
+        // custody with it. The reconciler logs the failure.
+        if (!channel) throw new Error("artifact sweep channel unavailable");
+        if (!(await this.captureSessionArtifactsNow(tenantId, sessionId, channel))) {
+          throw new Error("artifact sweep incomplete");
+        }
+      },
     });
   }
 
@@ -1300,8 +1323,14 @@ export class Daemon {
     const live = this.live.get(args.tenantId, args.sessionId);
     if (live) this.clearHoldHeartbeat(live);
     this.live.delete(args.tenantId, args.sessionId);
-    if (this.store.getSessionRecord(args.tenantId, args.sessionId)) {
+    const hasRecord = this.store.getSessionRecord(args.tenantId, args.sessionId) !== null;
+    if (hasRecord) {
       this.settleSession(args.tenantId, args.sessionId, new Date().toISOString(), "bootstrap-failure");
+      // CAC-95: a registered run session's outbox still sweeps
+      // before this destroy. The sweep's kind guard keeps setup
+      // sessions out; it never throws into the cleanup.
+      // Artifacts-only here: no settle diff is taken at this site.
+      await this.captureSessionArtifactsNow(args.tenantId, args.sessionId, args.providerSession.channel);
     } else {
       this.releaseLedger(args.sessionId);
     }
@@ -1947,10 +1976,30 @@ export class Daemon {
         process.stderr.write(
           `[cac] session artifact outbox mkdir failed (session ${sessionId}): exit ${res.exit_code}${detail ? ` ${detail}` : ""}\n`,
         );
+        return;
       }
     } catch (err) {
       const msg = redactSecrets(err instanceof Error ? err.message : String(err));
       process.stderr.write(`[cac] session artifact outbox mkdir failed (session ${sessionId}): ${msg}\n`);
+      return;
+    }
+    // CAC-95 review: clear inherited contents (a restored VM, a
+    // cloned repo, or a pre-created dir can carry files that are
+    // not this session's deliverables). The directory itself
+    // stays; -P never descends a symlinked root. Best-effort.
+    try {
+      const cleared = await channel.run(`find -P ${shq(SESSION_OUTBOX_DIR)} -mindepth 1 -delete`, {
+        timeout_ms: 10_000,
+      });
+      if (cleared.exit_code !== 0) {
+        const detail = redactSecrets(cleared.stderr.trim()).slice(0, 300);
+        process.stderr.write(
+          `[cac] session artifact outbox clear failed (session ${sessionId}): exit ${cleared.exit_code}${detail ? ` ${detail}` : ""}\n`,
+        );
+      }
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+      process.stderr.write(`[cac] session artifact outbox clear failed (session ${sessionId}): ${msg}\n`);
     }
   }
 
@@ -2073,10 +2122,11 @@ export class Daemon {
       });
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
-      // ENC-810: bootstrap failure bypasses stopSession; settle here.
-      // ENC-1013: capture any worktree diff while the VM is still up.
-      await this.captureSessionDiffNow(live.tenantId, sessionId, live.providerSession.channel);
-      this.settleSession(live.tenantId, sessionId, new Date().toISOString(), "bootstrap-failure");
+      // ENC-810: bootstrap failure bypasses stopSession; settle here,
+      // between the settle diff and the outbox sweep (ENC-1013/CAC-95).
+      await this.captureSettleNow(live.tenantId, sessionId, live.providerSession.channel, {
+        between: () => this.settleSession(live.tenantId, sessionId, new Date().toISOString(), "bootstrap-failure"),
+      });
       await live.provider.destroySession(live.providerSession).catch(() => undefined);
       if (this.live.get(live.tenantId, sessionId) === live) this.live.delete(live.tenantId, sessionId);
     } catch (err) {
@@ -2098,10 +2148,11 @@ export class Daemon {
       });
       await live.agent.flushEvents().catch(() => undefined);
       await this.pump.drain().catch(() => undefined);
-      // ENC-810: bootstrap failure bypasses stopSession; settle here.
-      // ENC-1013: capture any worktree diff while the VM is still up.
-      await this.captureSessionDiffNow(live.tenantId, sessionId, live.providerSession.channel);
-      this.settleSession(live.tenantId, sessionId, new Date().toISOString(), "bootstrap-failure");
+      // ENC-810: bootstrap failure bypasses stopSession; settle here,
+      // between the settle diff and the outbox sweep (ENC-1013/CAC-95).
+      await this.captureSettleNow(live.tenantId, sessionId, live.providerSession.channel, {
+        between: () => this.settleSession(live.tenantId, sessionId, new Date().toISOString(), "bootstrap-failure"),
+      });
       await live.provider.destroySession(live.providerSession).catch(() => undefined);
       if (this.live.get(live.tenantId, sessionId) === live) this.live.delete(live.tenantId, sessionId);
     }
@@ -3995,6 +4046,113 @@ export class Daemon {
     }
   }
 
+  /**
+   * Settle-time outbox sweep (CAC-95): best-effort, deduped while
+   * in flight exactly like the diff capture above, and NEVER throws
+   * into teardown. Reads every file the model placed in the session
+   * outbox through the session channel and appends one
+   * session.artifact_captured event per 48 KiB chunk part, so the
+   * bytes sit in per-tenant transit custody in the event log under
+   * the broker message cap. A missing or empty outbox is a clean
+   * no-op. A file with a verified COMPLETE artifact (the one
+   * assembler proves every part, length, and SHA-256) for the same
+   * filename and SHA-256 on the log is not captured again; partial
+   * or invalid prior custody re-captures under a new artifact_id.
+   * Setup sessions never sweep. Resolves false when the sweep is
+   * incomplete (listing failed or any file failed), so retry
+   * callers such as the sprite orphan hook can react; teardown
+   * callers ignore the verdict and proceed either way.
+   */
+  private captureSessionArtifactsNow(tenantId: string, sessionId: string, channel: ExecChannel): Promise<boolean> {
+    const key = `${tenantId}\n${sessionId}`;
+    const existing = this.artifactCaptureInflight.get(key);
+    if (existing) return existing;
+    const promise = this.captureSessionArtifactsNowInner(tenantId, sessionId, channel).finally(() => {
+      if (this.artifactCaptureInflight.get(key) === promise) this.artifactCaptureInflight.delete(key);
+    });
+    this.artifactCaptureInflight.set(key, promise);
+    return promise;
+  }
+
+  private async captureSessionArtifactsNowInner(tenantId: string, sessionId: string, channel: ExecChannel): Promise<boolean> {
+    try {
+      const reg = this.store.getSessionRecord(tenantId, sessionId);
+      if (!reg || reg.kind !== "run") return true;
+      // The one assembler owns completeness: only a verified
+      // complete artifact (every part, length and SHA-256 proven)
+      // suppresses a re-capture. Partial or invalid prior custody
+      // re-captures whole under a new artifact_id.
+      const alreadyCaptured = new Set<string>();
+      for (const assembled of assembleCapturedArtifacts(this.store.getEvents(tenantId, sessionId), { withContent: false })) {
+        if (assembled.status === "complete") {
+          alreadyCaptured.add(`${assembled.filename}\0${assembled.sha256}`);
+        }
+      }
+      // One file at a time: emit its parts, free them, capture the
+      // next. A file whose emit fails is diagnosed and skipped;
+      // the sweep continues with the next file.
+      let emitFailed = false;
+      const { listing, failures } = await captureSessionArtifacts(channel, {
+        sessionId,
+        onFile: async (parts) => {
+          let emittedBytes = 0;
+          try {
+            for (const artifact of parts) {
+              if (alreadyCaptured.has(`${artifact.filename}\0${artifact.sha256}`)) continue;
+              await this.emitSerializedSessionEvent(tenantId, sessionId, "session.artifact_captured", {
+                artifact_id: artifact.artifact_id,
+                filename: artifact.filename,
+                mime: artifact.mime,
+                size: artifact.size,
+                sha256: artifact.sha256,
+                part_index: artifact.part_index,
+                part_count: artifact.part_count,
+                content_base64: artifact.content_base64,
+              });
+              emittedBytes += Buffer.from(artifact.content_base64, "base64").length;
+            }
+          } catch (err) {
+            emitFailed = true;
+            const detail = err instanceof Error ? err.message : String(err);
+            const line = redactSecrets(
+              `[cac] session artifact capture failed (session ${sessionId}): skipped ${SESSION_OUTBOX_DIR}/${parts[0].filename}: ${detail}`,
+            ).slice(0, 512);
+            process.stderr.write(`${line}\n`);
+          }
+          return emittedBytes;
+        },
+      });
+      if (listing === "failed") {
+        process.stderr.write(
+          `[cac] session artifact capture failed (session ${sessionId}): outbox listing failed; no artifacts captured\n`,
+        );
+      }
+      return listing !== "failed" && failures === 0 && !emitFailed;
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 512);
+      process.stderr.write(`[cac] session artifact capture failed (session ${sessionId}): ${msg}\n`);
+      return false;
+    }
+  }
+
+  /**
+   * Paired settle capture (CAC-95 review F5): diff first, then the
+   * outbox sweep, at every site that captures both while the VM is
+   * up. Sites keep their ordering around the pair: bootstrap
+   * passes `between` for its settle, the zombie reap passes
+   * `skipDiff` when a prior attempt already landed the diff.
+   */
+  private async captureSettleNow(
+    tenantId: string,
+    sessionId: string,
+    channel: ExecChannel,
+    opts?: { skipDiff?: boolean; between?: () => void },
+  ): Promise<void> {
+    if (!opts?.skipDiff) await this.captureSessionDiffNow(tenantId, sessionId, channel);
+    opts?.between?.();
+    await this.captureSessionArtifactsNow(tenantId, sessionId, channel);
+  }
+
   // ---- per-tenant GitHub App installations (ENC-808) ----
   // Domain logic lives in github-installations.ts (mirroring
   // mcp-tokens.ts); these methods delegate with the daemon's store,
@@ -4190,10 +4348,11 @@ export class Daemon {
     // a restart; capture its diff through a rebuilt channel before
     // the stopped event lands. Best-effort (captureSessionDiffNow
     // never throws); the VM itself is left for the reconciler.
+    // CAC-95: settle-capture through the same rebuilt channel.
     const rec = this.store.getSessionRecord(tenantId, sessionId);
     if (rec?.provider_ref) {
       const channel = this.channelForSession(tenantId, sessionId, rec);
-      if (channel) await this.captureSessionDiffNow(tenantId, sessionId, channel);
+      if (channel) await this.captureSettleNow(tenantId, sessionId, channel);
     }
     const ev: SessionEvent = {
       tenant_id: tenantId,
@@ -4347,7 +4506,10 @@ export class Daemon {
       const alreadyCaptured = this.store
         .getEvents(tenantId, sessionId)
         .some((e) => e.type === "session.diff_captured");
-      if (channel && !alreadyCaptured) await this.captureSessionDiffNow(tenantId, sessionId, channel);
+      // CAC-95: settle-capture before the destroy below; the
+      // assembler's verified-complete dedupe keeps a retried reap
+      // from capturing the same artifact twice.
+      if (channel) await this.captureSettleNow(tenantId, sessionId, channel, { skipDiff: alreadyCaptured });
       // Re-check after the capture await: a session that became live or
       // terminal while the diff ran must not be destroyed or terminated.
       if (this.live.has(tenantId, sessionId)) return null;
@@ -4503,9 +4665,10 @@ export class Daemon {
     // destroy, so a destroy failure cannot lose the record. Never
     // throws (settleSession logs and continues).
     this.settleSession(tenantId, sessionId, new Date().toISOString(), "stop");
-    // ENC-1013: capture the settle diff while the VM is still up;
-    // best-effort and never blocks or fails the teardown.
-    await this.captureSessionDiffNow(tenantId, sessionId, live.providerSession.channel);
+    // ENC-1013/CAC-95: capture the settle diff and sweep the
+    // outbox while the VM is still up; best-effort and never
+    // blocks or fails the teardown.
+    await this.captureSettleNow(tenantId, sessionId, live.providerSession.channel);
     await live.provider.destroySession(live.providerSession);
     this.live.delete(live.tenantId, sessionId);
     // A stopped session's vault credential dies with it.
@@ -4826,7 +4989,7 @@ export class Daemon {
     const s = typeof summary === "string" ? summary.trim() : "";
     if (s.length > 4000) throw new Error("summary too long (max 4000 chars)");
     const ev = await this.emitViaLiveAgent(sessionId, principal, (agent) => agent.completeSession(s || undefined));
-    await this.captureDiffForLive(principal, sessionId);
+    await this.captureSettleForLive(principal, sessionId);
     return ev;
   }
 
@@ -4835,15 +4998,18 @@ export class Daemon {
     const s = typeof error === "string" ? error.trim() : "";
     if (s.length > 4000) throw new Error("error text too long (max 4000 chars)");
     const ev = await this.emitViaLiveAgent(sessionId, principal, (agent) => agent.failSession(s || undefined));
-    await this.captureDiffForLive(principal, sessionId);
+    await this.captureSettleForLive(principal, sessionId);
     return ev;
   }
 
   /** Agent-terminal capture (ENC-1013): re-check spend, then diff once
-   * at complete/fail while the VM is live. Stop captures nothing again. */
-  private async captureDiffForLive(principal: Principal, sessionId: string): Promise<void> {
+   * at complete/fail while the VM is live. Stop captures nothing again.
+   * CAC-95: the outbox also sweeps here as a safety net, so custody
+   * lands even when no stop follows; the teardown sweep dedupes
+   * against the verified-complete artifacts already on the log. */
+  private async captureSettleForLive(principal: Principal, sessionId: string): Promise<void> {
     const live = await this.assertLiveSpend(sessionId, principal);
-    await this.captureSessionDiffNow(principal.tenantId, sessionId, live.providerSession.channel);
+    await this.captureSettleNow(principal.tenantId, sessionId, live.providerSession.channel);
   }
 
   // ---- Phase 4: wake feed + DLQ (read surfaces for dashboard / hook) ----

@@ -1454,6 +1454,9 @@ export class EventStore {
       // Settle-time diff capture (ENC-1013) folds from the
       // session.diff_captured event; null until one lands.
       diff: null,
+      // Settle-time outbox sweep (CAC-95) folds from
+      // session.artifact_captured events; empty until one lands.
+      artifacts: [],
       archived: false,
       archived_at: null,
       last_seq: 0,
@@ -1464,6 +1467,7 @@ export class EventStore {
       state,
       toolCalls: new Map<string, ToolCallRecord>(),
       processes: new Map<string, ProcessRecord>(),
+      artifactParts: new Map(),
     };
 
     for (const ev of this.getEvents(tenantId, sessionId)) {

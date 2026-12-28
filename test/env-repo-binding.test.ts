@@ -229,8 +229,10 @@ test("baseline and diff helpers: sha parsing, cached-first diff, fallback, trunc
   const cached = new FakeChannel((cmd) => (cmd.includes("diff --cached") ? ok("diff --git a/f b/f\n+new\n") : ok("")));
   const cap1 = await captureSessionDiff(cached, sha);
   assert.deepEqual(cap1, { base: sha, diff: "diff --git a/f b/f\n+new\n", truncated: false });
-  assert.equal(cached.commands[0], "git add -A");
+  // CAC-95: the outbox pathspec exclusion rides every capture command.
+  assert.equal(cached.commands[0], "git add -A -- . ':(exclude)outbox'");
   assert.match(cached.commands[1], /git diff --cached --no-color/);
+  assert.match(cached.commands[1], /-- \. ':\(exclude\)outbox'$/);
 
   const fallback = new FakeChannel((cmd) =>
     cmd.includes("diff --cached") ? { stdout: "", stderr: "bad", exit_code: 129 } : ok("fallback-diff\n"),
@@ -428,6 +430,44 @@ test("baseline + complete/stop capture: detail state carries the diff once, list
   }
 });
 
+void test("repo-bound stop: outbox deliverable stays out of the settle diff and sweeps into custody (CAC-95)", { timeout: 120_000 }, async () => {
+  const t = makeDaemon();
+  try {
+    const principal = tenantPrincipal(TENANT);
+    registerInstallation(t.daemon, TENANT);
+    await publishRepoEnv(t, principal, "outbox-env");
+    const created = await t.daemon.createSession({ environment: "outbox-env", project: "alpha", principal });
+    const sid = created.session_id;
+    await waitFor("session running", () => t.daemon.getState(sid, principal)?.status === "running");
+
+    const agent = t.daemon.agentFor(sid, principal);
+    await agent.write("app.txt", "line1\nrepo change\n");
+    await agent.write("outbox/report.txt", "deliverable-planted-95\n");
+    await t.daemon.flushEvents();
+    await t.daemon.stopSession(sid, principal);
+
+    const events = t.daemon.store.getEvents(TENANT, sid);
+    const diffEvents = events.filter((e) => e.type === "session.diff_captured");
+    assert.equal(diffEvents.length, 1, "settle diff captured once");
+    const diffText = String(diffEvents[0].payload.diff);
+    assert.match(diffText, /\+repo change/, "repository work is in the settle diff");
+    assert.equal(diffText.includes("outbox/report.txt"), false, "outbox path stays out of the settle diff");
+    assert.equal(diffText.includes("deliverable-planted-95"), false, "outbox content stays out of the settle diff");
+
+    const artifacts = events.filter((e) => e.type === "session.artifact_captured");
+    assert.equal(artifacts.length, 1, "the deliverable sweeps into transit custody instead");
+    assert.equal(artifacts[0].payload.filename, "report.txt");
+    assert.equal(
+      Buffer.from(String(artifacts[0].payload.content_base64), "base64").toString("utf8"),
+      "deliverable-planted-95\n",
+    );
+    const state = t.daemon.getState(sid, principal)!;
+    assert.deepEqual(state.artifacts.map((a) => a.filename), ["report.txt"]);
+  } finally {
+    await cleanup(t);
+  }
+});
+
 test("capture failure (git broken before stop) settles cleanly with no diff", { timeout: 120_000 }, async () => {
   const t = makeDaemon();
   try {
@@ -607,6 +647,52 @@ void test("CAC-94: async repo-bound run session reaches running with session art
     assert.equal(runClones.length, 1, "run bootstrap cloned exactly once");
     assert.deepEqual(runClones[0].workdirEntries, [], "clone observed an empty workdir (no outbox created before clone)");
     await t.daemon.stopSession(created.session_id, principal);
+  } finally {
+    await cleanup(t);
+  }
+});
+
+void test("CAC-95: inherited outbox contents are cleared at the running transition, dir remains", { timeout: 120_000 }, async () => {
+  const t = makeDaemon();
+  try {
+    const principal = tenantPrincipal(TENANT);
+    registerInstallation(t.daemon, TENANT);
+    // Publish an env whose replay script leaves a stale file in
+    // the outbox before the running transition ensures it.
+    const staleScript = [GIT_SCRIPT.trimEnd(), "mkdir -p outbox", "printf 'stale\\n' > outbox/stale.txt", ""].join("\n");
+    const setup = await t.daemon.startSetupSession({ environment: "stale-outbox-env", repo: SLUG, principal });
+    const scripted = await t.daemon.setEnvScript(setup.session_id, staleScript, principal);
+    await t.daemon.requestEnvApproval(setup.session_id, principal);
+    await t.daemon.appendEnvDecision(
+      "stale-outbox-env",
+      "approved",
+      { script_revision: scripted.script_revision, script_sha256: scripted.script_sha256 },
+      principal,
+    );
+    await t.daemon.publishEnvironment(setup.session_id, principal);
+    await waitFor("publish of stale-outbox-env", () =>
+      t.daemon.store.foldEnvironmentState(TENANT, "stale-outbox-env")?.status === "published",
+    );
+
+    const created = await t.daemon.createSession({ environment: "stale-outbox-env", project: "alpha", principal });
+    await waitFor("stale-outbox session running", () => t.daemon.getState(created.session_id, principal)?.status === "running");
+    assert.equal(existsSync(sessionOutboxPath(created.workdir)), true, "the outbox dir itself remains");
+    assert.equal(
+      existsSync(join(created.workdir, "outbox", "stale.txt")),
+      false,
+      "the inherited stale file is gone before the agent acts",
+    );
+
+    await t.daemon.agentFor(created.session_id, principal).write("outbox/fresh.txt", "fresh\n");
+    await t.daemon.stopSession(created.session_id, principal);
+    const captured = t.daemon.store
+      .getEvents(TENANT, created.session_id)
+      .filter((e) => e.type === "session.artifact_captured");
+    assert.deepEqual(
+      captured.map((e) => String(e.payload.filename)),
+      ["fresh.txt"],
+      "only this session's deliverable sweeps; the stale file never rode custody",
+    );
   } finally {
     await cleanup(t);
   }

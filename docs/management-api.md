@@ -321,7 +321,15 @@ checkpoint id, the redacted provider error, and the creation
 timestamp; it stays null when no restore was attempted or the restore
 succeeded. `diff` is null until settle-time capture lands for
 a repository-bound session, then `{base, diff, truncated}`; the list
-summary never carries diff text. Errors: 401; 404 `{"error": "unknown session"}` for an
+summary never carries diff text. `artifacts` lists the files copied
+out of the session outbox when the session ends (CAC-95), each
+`{artifact_id, filename, mime, size, sha256}` with `size` the total
+decoded byte count across all parts; it stays empty until the
+end-of-session copy captures a file, and the file contents ride
+the `session.artifact_captured` events. An artifact appears here
+when all parts are present with consistent metadata and shapes
+that sum to `size`; byte verification happens at download, not
+here. Errors: 401; 404 `{"error": "unknown session"}` for an
 unknown id or another tenant's session, byte-identical either way.
 
 #### GET /api/sessions/:id/working-diff

@@ -5,6 +5,7 @@
 // failure is an explicit error, never an empty diff that looks clean.
 
 import { shq } from "./agent.js";
+import { outboxExcludePathspec } from "./artifact-outbox.js";
 import { CHANNEL_MAX_OUTPUT_CHARS, type ExecChannel } from "./channel.js";
 import { parseUnifiedDiff, type ParsedDiffFileStatus } from "./dashboard-diff.js";
 import {
@@ -230,6 +231,9 @@ async function probeWorkspace(run: (command: string) => Promise<ExecResult>): Pr
  * Capture the live working diff of `channel`'s workspace against
  * `baseSha`. Includes tracked changes versus the baseline (committed
  * or not) and untracked files as additions. Read-only: no `git add`.
+ * The session outbox (CAC-95) holds deliverables, not repository
+ * work: a pathspec exclusion keeps it out of every listing and diff,
+ * like settle capture.
  */
 export async function captureWorkingDiff(
   channel: ExecChannel,
@@ -245,6 +249,7 @@ export async function captureWorkingDiff(
   const totalMaxBytes = opts?.totalMaxBytes ?? WORKING_DIFF_TOTAL_MAX_BYTES;
   const budget = createGitCaptureBudget(channel, timeoutMs);
   const run = (command: string) => budget.run(command).then(capChannelResult);
+  const scope = `-- . ${shq(outboxExcludePathspec())}`;
 
   try {
     await probeWorkspace(run);
@@ -262,14 +267,14 @@ export async function captureWorkingDiff(
       throw new WorkingDiffCaptureError("git_failed", "git diff failed");
     }
 
-    const named = await run(`${GIT} diff --name-status -z -M --no-color --no-ext-diff --no-textconv ${shq(baseSha)}`);
+    const named = await run(`${GIT} diff --name-status -z -M --no-color --no-ext-diff --no-textconv ${shq(baseSha)} ${scope}`);
     if (named.exit_code !== 0 || outputIncomplete(named)) {
       throw new WorkingDiffCaptureError("git_failed", "git diff failed");
     }
     const listed = parseNameStatusZ(named.stdout);
     const seen = new Set(listed.map((file) => file.path));
 
-    const untracked = await run(`${GIT} ls-files -z --others --exclude-standard`);
+    const untracked = await run(`${GIT} ls-files -z --others --exclude-standard ${scope}`);
     if (untracked.exit_code !== 0 || outputIncomplete(untracked)) {
       throw new WorkingDiffCaptureError("git_failed", "git diff failed");
     }
@@ -280,7 +285,7 @@ export async function captureWorkingDiff(
     }
     listed.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
-    const numstat = await run(`${GIT} diff --numstat -z -M --no-ext-diff --no-textconv ${shq(baseSha)}`);
+    const numstat = await run(`${GIT} diff --numstat -z -M --no-ext-diff --no-textconv ${shq(baseSha)} ${scope}`);
     if (numstat.exit_code !== 0 || outputIncomplete(numstat)) {
       throw new WorkingDiffCaptureError("git_failed", "git diff failed");
     }
@@ -289,7 +294,7 @@ export async function captureWorkingDiff(
     let trackedDiffs = new Map<string, string>();
     if (listed.some((file) => !file.untracked)) {
       const tracked = await run(
-        `${GIT} diff --no-color --no-ext-diff --no-textconv -M ${shq(baseSha)}`,
+        `${GIT} diff --no-color --no-ext-diff --no-textconv -M ${shq(baseSha)} ${scope}`,
       );
       if (tracked.exit_code !== 0 || outputIncomplete(tracked)) {
         throw new WorkingDiffCaptureError("git_failed", "git diff failed");
