@@ -18,19 +18,29 @@ export function repoFileText(relPath: string): string {
   return readFileSync(fileURLToPath(new URL(`../../../${relPath}`, import.meta.url)), "utf8");
 }
 
-/** Extract the helper body from the setup script heredoc between markers. */
-export function extractHelper(): string {
-  const lines = repoFileText(SETUP_SCRIPT).split("\n");
-  const beginIndexes = lines.flatMap((line, i) => (line === BEGIN_MARKER ? [i] : []));
-  const endIndexes = lines.flatMap((line, i) => (line === END_MARKER ? [i] : []));
+/** Extract a helper body from one setup script heredoc between markers. */
+export function extractHeredocHelper(
+  scriptRelPath: string,
+  beginMarker: string,
+  endMarker: string,
+  delim: string,
+): string {
+  const lines = repoFileText(scriptRelPath).split("\n");
+  const beginIndexes = lines.flatMap((line, i) => (line === beginMarker ? [i] : []));
+  const endIndexes = lines.flatMap((line, i) => (line === endMarker ? [i] : []));
   assert.equal(beginIndexes.length, 1, "setup script has one BEGIN marker");
   assert.equal(endIndexes.length, 1, "setup script has one END marker");
   const block = lines.slice(beginIndexes[0] + 1, endIndexes[0]);
-  const heredocStart = block.findIndex((line) => line.includes(`<<'${HEREDOC_DELIM}'`));
+  const heredocStart = block.findIndex((line) => line.includes(`<<'${delim}'`));
   assert.notEqual(heredocStart, -1, "setup script has the quoted heredoc start");
-  const heredocEnd = block.findIndex((line, i) => i > heredocStart && line === HEREDOC_DELIM);
+  const heredocEnd = block.findIndex((line, i) => i > heredocStart && line === delim);
   assert.notEqual(heredocEnd, -1, "setup script has the heredoc end line");
   return `${block.slice(heredocStart + 1, heredocEnd).join("\n")}\n`;
+}
+
+/** Extract the render-preview helper body from the setup script heredoc. */
+export function extractHelper(): string {
+  return extractHeredocHelper(SETUP_SCRIPT, BEGIN_MARKER, END_MARKER, HEREDOC_DELIM);
 }
 
 export const FAKE_SOFFICE = `#!/bin/bash
