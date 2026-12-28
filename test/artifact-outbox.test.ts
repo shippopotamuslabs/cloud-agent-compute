@@ -134,8 +134,22 @@ void test("curated environment descriptions carry the canonical outbox guidance"
     assert.equal(desc, env.description);
     assert.ok(desc?.includes(`${SESSION_OUTBOX_DIR}/`), `${env.slug} description references ${SESSION_OUTBOX_DIR}/`);
     assert.ok(desc?.includes(base), `${env.slug} description includes canonical guidance`);
+    assert.equal(desc?.split(base).length - 1, 1, `${env.slug} description states the guidance once`);
   }
   assert.equal(curatedDescription("custom-unknown-env"), undefined);
+});
+
+void test("python-documents-data description carries the cac-render-preview convention once", () => {
+  const desc = curatedDescription("python-documents-data");
+  assert.ok(desc?.includes("cac-render-preview"), "description names the preview helper");
+  assert.ok(desc?.includes(".preview.pdf"), "description names the preview suffix");
+  assert.ok(desc?.includes(`${SESSION_OUTBOX_DIR}/`), "description ties previews to the outbox");
+  assert.ok(desc?.includes("PDF preview"), "description calls it a PDF preview");
+  assert.equal(desc?.includes("—"), false, "description uses no em dash");
+  const base = buildSessionOutboxGuidance();
+  assert.equal(desc?.split(base).length - 1, 1, "outbox guidance appears exactly once");
+  const nodeDesc = curatedDescription("node-typescript");
+  assert.equal(nodeDesc?.includes("cac-render-preview"), false, "preview guidance stays with python-documents-data");
 });
 
 void test("consumers reference artifact-outbox.ts instead of duplicating the path literal", () => {
