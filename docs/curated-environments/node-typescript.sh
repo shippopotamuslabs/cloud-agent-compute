@@ -6,6 +6,10 @@
 # `bash -euo pipefail`, a scrubbed environment, and stdin from
 # /dev/null. Keep it idempotent, non-interactive, and loud on failure:
 # every install step either completes or exits nonzero.
+#
+# Put every file the user should keep in outbox/ inside the session workspace.
+# At session end, everything in outbox/ transfers to the user unconditionally.
+# Files left outside outbox/ stay temporary and are removed when the session ends.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 

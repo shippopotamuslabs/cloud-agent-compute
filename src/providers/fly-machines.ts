@@ -22,6 +22,7 @@
 
 import { readFileSync } from "node:fs";
 import { deliverFileViaExec, type ExecChannel } from "../channel.js";
+import { sessionOutboxPath } from "../artifact-outbox.js";
 import type { ExecResult } from "../types.js";
 import type { BootstrapFile, ComputeProvider, OrphanVerifyVm, ProviderSession, SessionSpec } from "./index.js";
 import { normalizeBootstrapMode } from "./index.js";
@@ -321,7 +322,10 @@ export class FlyMachinesProvider implements ComputeProvider {
     try {
       await this.api.waitStarted(machine.id, machine.instance_id);
       const channel = new FlyMachinesExecChannel(machine.id, this.api);
-      const mk = await channel.run(`mkdir -p "${channel.workdir}"`);
+      const dirs = spec.prepareOutbox
+        ? `"${channel.workdir}" "${sessionOutboxPath(channel.workdir)}"`
+        : `"${channel.workdir}"`;
+      const mk = await channel.run(`mkdir -p ${dirs}`);
       if (mk.exit_code !== 0) {
         throw new Error(`fly-machines: could not create workspace in ${machine.id}: ${mk.stderr.slice(0, 300)}`);
       }

@@ -1454,6 +1454,9 @@ export class EventStore {
       // Settle-time diff capture (ENC-1013) folds from the
       // session.diff_captured event; null until one lands.
       diff: null,
+      // Settle-time outbox sweep (CAC-95) folds from
+      // session.artifact_captured events; empty until one lands.
+      artifacts: [],
       archived: false,
       archived_at: null,
       last_seq: 0,
@@ -1464,6 +1467,9 @@ export class EventStore {
       state,
       toolCalls: new Map<string, ToolCallRecord>(),
       processes: new Map<string, ProcessRecord>(),
+      artifactParts: new Map(),
+      ackedArtifactIds: new Set<string>(),
+      terminalOutcome: null,
     };
 
     for (const ev of this.getEvents(tenantId, sessionId)) {
@@ -1704,6 +1710,7 @@ export class EventStore {
       setup_session_id: null,
       curated: false,
       display_name: null,
+      description: null,
       owner_tenant_id: tenantId,
       // Bound GitHub slug (ENC-1013), registry-seeded like provider:
       // null for unbound environments, existing rows included.

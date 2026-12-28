@@ -32,6 +32,8 @@ export interface SessionSpec {
   purpose?: SessionPurpose;
   /** Optional files staged at VM creation (e.g. Fly Machines config.files). */
   bootstrapFiles?: BootstrapFile[];
+  /** Create the session outbox directory inside workdir when provisioning (CAC-94). Omitted/false for verify/checkpoint/repo-clone-first sessions. */
+  prepareOutbox?: boolean;
 }
 
 /** One provider VM reference at the provider boundary (listing results). */

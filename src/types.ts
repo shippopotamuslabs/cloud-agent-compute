@@ -33,6 +33,20 @@ export const EVENT_TYPES = [
   // environment sessions. Payload {base, diff, truncated}; appended
   // once per session by the daemon before teardown destroys the VM.
   "session.diff_captured",
+  // CAC-95: settle-time outbox sweep. One event per 48 KiB chunk
+  // part of an artifact the daemon captures from the session outbox
+  // before teardown, so each event stays under the broker message
+  // cap. Payload {artifact_id, filename, mime, size (total),
+  // sha256 (total), part_index, part_count, content_base64 (this
+  // part)}; the bytes live here in per-tenant transit custody until
+  // a later claim step (CAC-96) acks and purges them.
+  "session.artifact_captured",
+  // CAC-96: the owning tenant acknowledged one captured artifact
+  // through the artifact fetch surface. Payload {artifact_id}. The
+  // event log stays append-only: the ack ends daemon custody, so
+  // the artifact leaves the folded list and list/download stop
+  // serving it; no event rows are rewritten or deleted.
+  "session.artifact_acked",
   // Phase 3: environment setup lifecycle. These events are carried by the
   // environment's setup session (same broker/store pipeline, same tenant),
   // and environment state is folded from them — see store.foldEnvironmentState.
@@ -90,7 +104,14 @@ export interface SessionEvent {
   payload: Record<string, unknown>;
 }
 
-export type SessionStatus = "provisioning" | "running" | "idle" | "waiting" | "done" | "failed" | "stopped";
+/**
+ * "completing" (CAC-97) is the held, non-terminal status folded
+ * while a session's terminal outcome is recorded but unacked
+ * materialized artifacts remain in custody. The ack that empties
+ * custody releases the fold to the terminal outcome (done, failed,
+ * or stopped) in the same step. See fold-cache.ts.
+ */
+export type SessionStatus = "provisioning" | "running" | "idle" | "waiting" | "completing" | "done" | "failed" | "stopped";
 
 export interface ToolCallRecord {
   call_id: string;
@@ -153,6 +174,26 @@ export interface SessionDiffInfo {
   diff: string;
   /** True when the full diff exceeded the capture cap and was truncated. */
   truncated: boolean;
+}
+
+/**
+ * One artifact captured from the session outbox at settle
+ * (session.artifact_captured, CAC-95). Presence-plus-shape fold:
+ * an artifact appears here when all parts are present with
+ * consistent metadata, a valid filename, canonical base64 on
+ * every part, and decoded part lengths summing to size. The fold
+ * retains no bytes and computes no total hash; byte verification
+ * happens at download (the assembler is the authority for dedupe
+ * and download). The bytes live in the event payloads.
+ */
+export interface SessionArtifactInfo {
+  /** Server-generated id, shared by every part of one captured file. */
+  artifact_id: string;
+  /** Path relative to the session outbox directory. */
+  filename: string;
+  mime: string;
+  size: number;
+  sha256: string;
 }
 
 /** Terminal outcome of a failed session (session.failed). */
@@ -249,6 +290,8 @@ export interface SessionState {
   restore_fallback: RestoreFallbackInfo | null;
   /** Set by session.diff_captured (ENC-1013); null for non-repo sessions and sessions that never settled with a live VM. Exposed on detail reads only; list summaries omit the diff text. */
   diff: SessionDiffInfo | null;
+  /** Artifacts captured from the session outbox at settle (CAC-95), in capture order. Metadata only; custody bytes live in the session.artifact_captured event payloads. */
+  artifacts: SessionArtifactInfo[];
   archived: boolean;
   archived_at: string | null;
   last_seq: number;
@@ -406,6 +449,8 @@ export interface EnvironmentState {
   curated: boolean;
   /** Friendly name for a curated environment; null for own environments. */
   display_name: string | null;
+  /** Environment description for curated environments (CAC-94); null for own environments. */
+  description: string | null;
   /** Tenant that owns and publishes this environment (the acting tenant for own environments). */
   owner_tenant_id: string;
   /** GitHub repo slug ("owner/name") cloned into sessions of this environment (ENC-1013); null when unbound. Registry metadata seeded from the environments row. */

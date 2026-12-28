@@ -50,3 +50,24 @@ A later script edit starts a new draft revision and voids the
 outstanding approval. The last published version keeps serving
 tenant sessions until a new version publishes through the same
 flow.
+
+## Session outbox
+
+Every run session workspace reserves `outbox/` for files the user
+should keep (single code definition in `src/artifact-outbox.ts`).
+Setup sessions do not reserve `outbox/`. Put every file
+the user should keep in `outbox/`. At session end, everything in
+`outbox/` transfers to the user unconditionally. Files left outside
+`outbox/` stay temporary and are removed when the session ends.
+
+## Office document previews
+
+The `python-documents-data` setup script installs
+`cac-render-preview`. Run it on each Office document you place in
+`outbox/`. The helper renders a PDF preview beside the document
+with LibreOffice headless. The preview name is the full document
+filename plus `.preview.pdf`. `report.xlsx` pairs with
+`report.xlsx.preview.pdf`. `report.docx` pairs with
+`report.docx.preview.pdf`. The helper accepts documents inside an
+`outbox/` directory only. The helper prints the preview path on
+success.

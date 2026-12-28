@@ -16,7 +16,7 @@
   },
   "src/daemon.ts": {
     "no-useless-assignment": {
-      "count": 2
+      "count": 1
     }
   },
   "src/dashboard-diff.ts": {
@@ -35,7 +35,7 @@
       "count": 5
     },
     "@typescript-eslint/no-unsafe-member-access": {
-      "count": 93
+      "count": 96
     },
     "@typescript-eslint/no-unsafe-return": {
       "count": 7

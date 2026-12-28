@@ -488,12 +488,13 @@ export interface SessionFilterOptions {
  */
 export const ZOMBIE_STALE_MS = 24 * 60 * 60 * 1000;
 
-export type SessionStatusCategoryId = "active" | "waiting" | "done" | "failed" | "stopped";
+export type SessionStatusCategoryId = "active" | "waiting" | "completing" | "done" | "failed" | "stopped";
 export type SessionFilterCategoryId = SessionStatusCategoryId | "archived";
 
 export const SESSION_STATUS_CATEGORIES: readonly { id: SessionStatusCategoryId; label: string }[] = [
   { id: "active", label: "Active" },
   { id: "waiting", label: "Waiting" },
+  { id: "completing", label: "Completing" },
   { id: "done", label: "Done" },
   { id: "failed", label: "Failed" },
   { id: "stopped", label: "Stopped" },
@@ -501,13 +502,16 @@ export const SESSION_STATUS_CATEGORIES: readonly { id: SessionStatusCategoryId; 
 
 /**
  * Map a raw session status to its filter category. SessionStatus values
- * are provisioning, running, idle, waiting, done, failed, stopped:
- * waiting, done, failed, and stopped are their own categories, and every
- * other status (provisioning, running, idle, a publishing-shaped value,
- * or any future non-terminal status) falls in Active.
+ * are provisioning, running, idle, waiting, completing, done, failed,
+ * stopped: waiting, completing, done, failed, and stopped are their own
+ * categories, and every other status (provisioning, running, idle, a
+ * publishing-shaped value, or any future non-terminal status) falls in
+ * Active. Completing (CAC-97) is the held non-terminal status folded
+ * while unacked artifacts remain in custody.
  */
 export function sessionStatusCategory(status: string | null | undefined): SessionStatusCategoryId {
   if (status === "waiting") return "waiting";
+  if (status === "completing") return "completing";
   if (status === "done") return "done";
   if (status === "failed") return "failed";
   if (status === "stopped") return "stopped";
@@ -552,7 +556,7 @@ export function isArchivableSession(s: ArchivableSessionLike | null | undefined)
 export interface SessionFacetCounts {
   status: Record<string, number>;
   environments: Record<string, number>;
-  /** Archived sessions sit outside the five status buckets, as in the funnel menu. */
+  /** Archived sessions sit outside the six status buckets, as in the funnel menu. */
   archived: number;
 }
 
@@ -728,6 +732,7 @@ export interface SessionCounts {
   active: number;
   live: number;
   waiting: number;
+  completing: number;
   done: number;
   failed: number;
   stopped: number;
@@ -769,7 +774,7 @@ export function filterSessions<T extends FilterableSession>(
       if (archivedMode === "only" && !isArch) return false;
 
       if (status === "active") {
-        if (s.status !== "provisioning" && s.status !== "running" && s.status !== "idle" && s.status !== "waiting") {
+        if (s.status !== "provisioning" && s.status !== "running" && s.status !== "idle" && s.status !== "waiting" && s.status !== "completing") {
           return false;
         }
       } else if (status !== "all" && s.status !== status) {
@@ -880,6 +885,7 @@ export function computeSessionCounts(sessions: readonly FilterableSession[]): Se
     active: 0,
     live: 0,
     waiting: 0,
+    completing: 0,
     done: 0,
     failed: 0,
     stopped: 0,
@@ -894,10 +900,11 @@ export function computeSessionCounts(sessions: readonly FilterableSession[]): Se
     }
     counts.total += 1;
     if (s.live) counts.live += 1;
-    if (s.status === "provisioning" || s.status === "running" || s.status === "idle" || s.status === "waiting") {
+    if (s.status === "provisioning" || s.status === "running" || s.status === "idle" || s.status === "waiting" || s.status === "completing") {
       counts.active += 1;
     }
     if (s.status === "waiting") counts.waiting += 1;
+    else if (s.status === "completing") counts.completing += 1;
     else if (s.status === "done") counts.done += 1;
     else if (s.status === "failed") counts.failed += 1;
     else if (s.status === "stopped") counts.stopped += 1;

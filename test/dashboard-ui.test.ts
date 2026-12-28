@@ -213,7 +213,7 @@ test("dashboard and login page apply dark/light gospel palette, glass sidebar, p
     assert.ok(bundleJs.includes("Appends a note to this session's event log for Tensor to read on its next turn."));
 
     // UI/UX polish: status pills, live indicator, todos, exit colors, focus rings, skip link, phone responsive
-    for (const st of ["provisioning", "running", "waiting", "done", "failed", "stopped", "publishing"]) {
+    for (const st of ["provisioning", "running", "waiting", "completing", "done", "failed", "stopped", "publishing"]) {
       assert.ok(dashHtml.includes(`.st-${st}`), `status pill style .st-${st}`);
     }
     assert.ok(dashHtml.includes("live-dot"), "SSE live indicator dot");
@@ -6131,11 +6131,12 @@ test("sessions page paged fetch (ENC-1010): envelope totals and facets, load-mor
     { session_id: "bbbb22223333", title: null, kind: "run", project: "alpha", environment: "env-two", provider: "local", status: "done", live: false, created_at: "2026-12-06T10:00:00Z", last_activity_at: "2026-12-06T11:00:00Z", event_count: 3 },
     { session_id: "cccc33334444", title: null, kind: "run", project: "beta", environment: "env-two", provider: "local", status: "done", live: false, created_at: "2026-12-06T09:00:00Z", last_activity_at: "2026-12-06T10:00:00Z", event_count: 3 },
     { session_id: "dddd44445555", title: null, kind: "run", project: "beta", environment: "env-two", provider: "local", status: "done", live: false, archived: true, created_at: "2026-12-06T08:00:00Z", last_activity_at: "2026-12-06T09:00:00Z", event_count: 3 },
+    { session_id: "eeee55556666", title: null, kind: "run", project: "beta", environment: "env-two", provider: "local", status: "completing", live: false, created_at: "2026-12-06T07:00:00Z", last_activity_at: "2026-12-06T08:00:00Z", event_count: 3 },
   ];
   const categoryOf = (s: PagedRow): string =>
-    s.status === "waiting" ? "waiting" : s.status === "done" ? "done" : s.status === "failed" ? "failed" : s.status === "stopped" ? "stopped" : "active";
+    s.status === "waiting" ? "waiting" : s.status === "completing" ? "completing" : s.status === "done" ? "done" : s.status === "failed" ? "failed" : s.status === "stopped" ? "stopped" : "active";
   const facets = {
-    status: { active: 3, waiting: 0, done: 7, failed: 0, stopped: 0 },
+    status: { active: 3, waiting: 0, completing: 2, done: 7, failed: 0, stopped: 0 },
     environments: { "env-one": 3, "env-two": 9 },
     archived: 4,
   };
@@ -6169,7 +6170,7 @@ test("sessions page paged fetch (ENC-1010): envelope totals and facets, load-mor
             total: filtered.length,
             limit: Number(u.searchParams.get("limit") ?? "50"),
             offset,
-            session_total: 4,
+            session_total: 5,
             running_total: 1,
             archivable_total: 2,
             facets,
@@ -6209,7 +6210,7 @@ test("sessions page paged fetch (ENC-1010): envelope totals and facets, load-mor
       "initial fetch is offset 0 at page size with default filter params",
     );
     const heading = view.container.querySelector(".sessions-heading-summary")?.textContent || "";
-    assert.ok(heading.includes("4 sessions"), `heading uses envelope session_total (got: ${heading})`);
+    assert.ok(heading.includes("5 sessions"), `heading uses envelope session_total (got: ${heading})`);
     assert.ok(heading.includes("1 running"), `heading uses envelope running_total (got: ${heading})`);
     const rowHrefs = () =>
       Array.from(view.container.querySelectorAll(".session-row-title")).map((el) => el.getAttribute("href"));
@@ -6233,6 +6234,7 @@ test("sessions page paged fetch (ENC-1010): envelope totals and facets, load-mor
         .find((el) => (el.textContent || "").startsWith(text))
         ?.querySelector(".filter-menu-count")?.textContent;
     assert.equal(funnelCountFor("Done"), "7", `status funnel count from facets (toolbar: ${toolbarText})`);
+    assert.equal(funnelCountFor("Completing"), "2", `completing funnel count from facets (toolbar: ${toolbarText})`);
     assert.equal(funnelCountFor("Archived"), "4", `archived funnel count from facets (toolbar: ${toolbarText})`);
     assert.ok(statusMenuText.length >= 0);
     dom.fireEvent.click(statusBtn);

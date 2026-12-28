@@ -348,6 +348,19 @@ and runs only: approve, reject, publish, archive, and setup against a
 curated name answer the same unknown-environment error as a name that
 does not exist. Every other operator environment stays operator-only.
 
+#### Session outbox
+
+Every run session workspace reserves `outbox/` for files the user
+should keep (`src/artifact-outbox.ts` is the single code definition).
+Setup sessions do not reserve `outbox/`. `session.create` returns
+`outbox_dir` and `outbox_guidance`: the base guidance for a plain
+environment, extended with the environment description for a curated
+environment. MCP `initialize` returns the base guidance in
+`instructions`. Put every file the user should keep in `outbox/`. At
+session end, everything in `outbox/` transfers to the user
+unconditionally. Files left outside `outbox/` stay temporary and are
+removed when the session ends.
+
 ### 8. Wake notifications: webhook or `cac-hook` (optional)
 
 The daemon records a durable wake whenever a session completes, fails,

@@ -6,9 +6,12 @@
 // holds one FoldCache instance; the store still owns persistence and
 // decides when a fold is needed.
 
+import { ackedArtifactIdFromPayload } from "./artifact-capture.js";
+import { isValidCapturedArtifactFilename } from "./artifact-outbox.js";
 import type {
   EnvironmentState,
   ProcessRecord,
+  SessionArtifactInfo,
   SessionEvent,
   SessionState,
   SessionStatus,
@@ -21,11 +24,51 @@ import { sanitizeStageTimings } from "./bootstrap-stages.js";
 const SESSION_CACHE_CAP = 512;
 const ENV_CACHE_CAP = 128;
 
+/**
+ * Per-artifact part presence-plus-shape for one artifact_id
+ * (CAC-95 chunked custody, reviews F2 + round 3). The fold
+ * tracks decoded part lengths and metadata only: it retains no
+ * bytes and computes no total hash. An artifact materializes
+ * when every part index is present under consistent metadata, a
+ * valid filename, canonical base64 on every part, and decoded
+ * lengths summing to size. Byte-level verification (total
+ * SHA-256) lives in the one assembler
+ * (assembleCapturedArtifacts) for dedupe and download.
+ */
+export interface ArtifactPartsAcc {
+  artifact_id: string;
+  filename: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  part_count: number;
+  /** Decoded byte length per part index (first delivery wins). */
+  partLengths: Map<number, number>;
+  /** False once any accepted part disagrees on file metadata. */
+  consistent: boolean;
+  /** False once any first-delivery part is non-canonical base64. */
+  shapeValid: boolean;
+}
+
+/** A session terminal outcome (CAC-97): the status the fold releases to once custody empties. */
+export type TerminalSessionStatus = "done" | "failed" | "stopped";
+
 /** Mutable accumulator behind foldSessionState; shared by full folds and incremental appends. */
 export interface SessionFoldAcc {
   state: SessionState;
   toolCalls: Map<string, ToolCallRecord>;
   processes: Map<string, ProcessRecord>;
+  artifactParts: Map<string, ArtifactPartsAcc>;
+  /** Artifact ids the tenant acknowledged (CAC-96); acked winners leave the materialized list. */
+  ackedArtifactIds: Set<string>;
+  /**
+   * Recorded terminal outcome (CAC-97), kept apart from the
+   * display status: while unacked materialized artifacts remain,
+   * the display status is "completing" and this field remembers
+   * the outcome it releases to. Null until a terminal event lands.
+   * Sticky rule: a later stopped never replaces done/failed.
+   */
+  terminalOutcome: TerminalSessionStatus | null;
 }
 
 export interface SessionCacheEntry {
@@ -107,6 +150,133 @@ function applyBootstrapTimings(state: SessionState, p: Record<string, unknown>):
 }
 
 /**
+ * CAC-95 chunked custody presence-plus-shape (reviews F2 +
+ * round 3): fold one session.artifact_captured part into its
+ * per-artifact length map. A malformed payload folds no part.
+ * The first part for an artifact_id sets the file metadata; a
+ * later part with differing metadata marks the entry
+ * inconsistent forever. A repeated part_index keeps the first
+ * delivery entirely. Each first delivery decodes transiently
+ * for its length and canonical-base64 check; no bytes are
+ * retained and no total hash is computed here.
+ * assembleCapturedArtifacts owns total byte verification.
+ */
+function applyArtifactPart(acc: SessionFoldAcc, p: Record<string, unknown>): void {
+  const artifactId = p.artifact_id;
+  const filename = p.filename;
+  const mime = p.mime;
+  const size = p.size;
+  const sha256 = p.sha256;
+  const partIndex = p.part_index;
+  const partCount = p.part_count;
+  if (
+    typeof artifactId !== "string" ||
+    artifactId.length === 0 ||
+    typeof filename !== "string" ||
+    !isValidCapturedArtifactFilename(filename) ||
+    typeof mime !== "string" ||
+    mime.length === 0 ||
+    typeof size !== "number" ||
+    !Number.isInteger(size) ||
+    size < 0 ||
+    typeof sha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(sha256) ||
+    typeof partIndex !== "number" ||
+    !Number.isInteger(partIndex) ||
+    partIndex < 0 ||
+    typeof partCount !== "number" ||
+    !Number.isInteger(partCount) ||
+    partCount < 1 ||
+    partIndex >= partCount ||
+    typeof p.content_base64 !== "string"
+  ) {
+    return;
+  }
+  const contentBase64 = p.content_base64;
+
+  let entry = acc.artifactParts.get(artifactId);
+  if (!entry) {
+    entry = {
+      artifact_id: artifactId,
+      filename,
+      mime,
+      size,
+      sha256,
+      part_count: partCount,
+      partLengths: new Map(),
+      consistent: true,
+      shapeValid: true,
+    };
+    acc.artifactParts.set(artifactId, entry);
+  } else if (
+    entry.filename !== filename ||
+    entry.mime !== mime ||
+    entry.size !== size ||
+    entry.sha256 !== sha256 ||
+    entry.part_count !== partCount
+  ) {
+    entry.consistent = false;
+    return;
+  }
+  if (entry.partLengths.has(partIndex)) return;
+  const bytes = Buffer.from(contentBase64, "base64");
+  if (bytes.toString("base64") !== contentBase64) {
+    entry.shapeValid = false;
+    return;
+  }
+  entry.partLengths.set(partIndex, bytes.length);
+}
+
+/**
+ * The materialized artifact list (CAC-95 presence-plus-shape,
+ * CAC-96 ack drop): only artifacts with every part present under
+ * consistent metadata, canonical base64 on every part, and
+ * decoded lengths summing to the recorded size appear, deduped
+ * by filename with the latest complete capture winning; an acked
+ * winning copy drops the filename entirely. Metadata only; no
+ * total hash is computed here.
+ */
+function materializedArtifacts(acc: SessionFoldAcc): SessionArtifactInfo[] {
+  const byFilename = new Map<string, SessionArtifactInfo>();
+  for (const entry of acc.artifactParts.values()) {
+    if (!entry.consistent || !entry.shapeValid || entry.partLengths.size < entry.part_count) continue;
+    let decodedBytes = 0;
+    for (const length of entry.partLengths.values()) decodedBytes += length;
+    if (decodedBytes !== entry.size) continue;
+    byFilename.delete(entry.filename);
+    byFilename.set(entry.filename, {
+      artifact_id: entry.artifact_id,
+      filename: entry.filename,
+      mime: entry.mime,
+      size: entry.size,
+      sha256: entry.sha256,
+    });
+  }
+  for (const [filename, info] of byFilename) {
+    if (acc.ackedArtifactIds.has(info.artifact_id)) byFilename.delete(filename);
+  }
+  return [...byFilename.values()];
+}
+
+/**
+ * CAC-97 held status: while a terminal outcome is recorded and
+ * unacked materialized artifacts remain, the display status is
+ * "completing"; the ack that empties custody releases it to the
+ * terminal outcome in the same fold step. Derived from the log
+ * on every fold, so a fresh fold after a restart reproduces the
+ * hold with no in-memory state. No-op before any terminal event.
+ * Accepted risk: the hold is presence-based, so a shape-valid but
+ * hash-invalid capture holds with no ack path; only corrupted
+ * custody produces one (capture verifies the hash before emit),
+ * and the assembler stays the download authority.
+ */
+function syncHeldStatus(acc: SessionFoldAcc, artifacts?: SessionArtifactInfo[]): void {
+  if (!acc.terminalOutcome) return;
+  const list = artifacts ?? materializedArtifacts(acc);
+  acc.state.status = list.length > 0 ? "completing" : acc.terminalOutcome;
+}
+
+/**
  * Apply one event to a session accumulator. This single function drives
  * both the full fold replay and the incremental cache update on append,
  * so the two paths cannot drift (ENC-812 fold-cache identity).
@@ -137,13 +307,23 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
     case "session.state_changed": {
       if (typeof p.status === "string") {
         const next = p.status as SessionStatus;
-        // Terminal outcomes are sticky: session.stop emits a
-        // state_changed to "stopped" as teardown, and that must not
-        // erase a recorded completion/failure — "done" vs "stopped"
-        // is exactly how finished work is told from abandoned work.
-        const stickyOutcome =
-          (state.status === "done" || state.status === "failed") && next === "stopped";
-        if (!stickyOutcome) state.status = next;
+        if (next === "done" || next === "failed" || next === "stopped") {
+          // CAC-97: record the terminal outcome apart from the
+          // display status (syncHeldStatus derives "completing"
+          // while custody remains). Terminal outcomes are sticky:
+          // session.stop emits a state_changed to "stopped" as
+          // teardown, and that must not erase a recorded
+          // completion/failure — "done" vs "stopped" is exactly how
+          // finished work is told from abandoned work.
+          const stickyOutcome =
+            (acc.terminalOutcome === "done" || acc.terminalOutcome === "failed") && next === "stopped";
+          if (!stickyOutcome) {
+            acc.terminalOutcome = next;
+            state.status = next;
+          }
+        } else if (!acc.terminalOutcome) {
+          state.status = next;
+        }
         if (next !== "waiting") state.waiting = null;
       }
       // ENC-1079: the provisioning-complete transition carries the
@@ -152,22 +332,28 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
       break;
     }
     case "session.waiting":
-      state.status = "waiting";
-      state.waiting = {
-        question: typeof p.question === "string" ? p.question : "",
-        since: ev.ts,
-      };
+      // CAC-97: a waiting entry after a terminal outcome cannot
+      // resurrect the session; the hold (or terminal) status stands.
+      if (!acc.terminalOutcome) {
+        state.status = "waiting";
+        state.waiting = {
+          question: typeof p.question === "string" ? p.question : "",
+          since: ev.ts,
+        };
+      }
       break;
     case "session.resumed":
       if (state.status === "waiting") state.status = "running";
       state.waiting = null;
       break;
     case "session.completed":
+      acc.terminalOutcome = "done";
       state.status = "done";
       state.waiting = null;
       state.completion = { summary: typeof p.summary === "string" ? p.summary : null, at: ev.ts };
       break;
     case "session.failed": {
+      acc.terminalOutcome = "failed";
       state.status = "failed";
       state.waiting = null;
       state.failure = { error: typeof p.error === "string" ? p.error : null, at: ev.ts };
@@ -183,6 +369,19 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
         state.diff = { base: p.base, diff: p.diff, truncated: p.truncated === true };
       }
       break;
+    case "session.artifact_captured":
+      // CAC-95 chunked custody presence-plus-shape: track this part.
+      // Only a fully present, consistent artifact materializes.
+      applyArtifactPart(acc, p);
+      break;
+    case "session.artifact_acked": {
+      // CAC-96: the tenant holds this artifact now. Custody ends at
+      // the fold: the acked id leaves the materialized list (see
+      // materializeSession). Event rows stay untouched.
+      const ackedId = ackedArtifactIdFromPayload(p);
+      if (ackedId !== null) acc.ackedArtifactIds.add(ackedId);
+      break;
+    }
     case "todos.updated":
       if (Array.isArray(p.todos)) state.todos = p.todos.map(normalizeTodo);
       break;
@@ -249,12 +448,30 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
     default:
       break; // checkpoint.created, session.heartbeat: recorded, no state change
   }
+  // CAC-97: sync only on event types that can change the outcome
+  // or custody, so a capture that lands after the terminal event
+  // flips the session to "completing" and the ack that empties
+  // custody releases it. materializeSession re-derives on read.
+  if (
+    ev.type === "session.artifact_captured" ||
+    ev.type === "session.artifact_acked" ||
+    ev.type === "session.completed" ||
+    ev.type === "session.failed" ||
+    ev.type === "session.state_changed"
+  ) {
+    syncHeldStatus(acc);
+  }
 }
 
 /** Materialize an accumulator's Map-backed records into insertion-ordered arrays. */
 export function materializeSession(acc: SessionFoldAcc): SessionState {
   acc.state.tool_calls = [...acc.toolCalls.values()];
   acc.state.processes = [...acc.processes.values()];
+  acc.state.artifacts = materializedArtifacts(acc);
+  // CAC-97: re-derive the held status from the materialized list
+  // so a cached accumulator read can never serve a stale
+  // terminal/completing status.
+  syncHeldStatus(acc, acc.state.artifacts);
   return acc.state;
 }
 

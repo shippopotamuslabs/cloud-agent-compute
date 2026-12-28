@@ -15,6 +15,7 @@ import { ownerBreakglassPrincipal, type Principal } from "../../src/principal.js
 import type { RateCard } from "../../src/metering.js";
 import { alwaysOpenLedgerGate } from "./usage-ledger.js";
 import type { SecretManagerLike } from "../../src/secret-manager.js";
+import type { AssertionKeyring } from "../../src/tenant-assertion.js";
 import {
   TEST_OWNER_TENANT,
   TEST_PASSWORD,
@@ -47,6 +48,8 @@ export interface TestHarnessOptions {
   wakeToken?: string;
   /** Legacy MCP bearer: when set, the dashboard mounts /mcp with this token. */
   mcpToken?: string;
+  /** Gateway tenant assertion keyring (CAC-96 artifact routes, /mcp): passed to the mcp mount. */
+  assertionKeyring?: AssertionKeyring | null;
   tenantA?: string;
   tenantB?: string;
   /** ENC-811 spend seam observer for the daemon under test. */
@@ -92,7 +95,15 @@ export async function makeTestHarness(opts: TestHarnessOptions): Promise<TestDas
     wakeToken,
     port: 0,
     firebaseVerifier: makeTestVerifier(opts.fetchJwks),
-    ...(opts.mcpToken ? { mcp: { server: new McpServer(daemon), token: opts.mcpToken } } : {}),
+    ...(opts.mcpToken
+      ? {
+          mcp: {
+            server: new McpServer(daemon),
+            token: opts.mcpToken,
+            ...(opts.assertionKeyring ? { assertionKeyring: opts.assertionKeyring } : {}),
+          },
+        }
+      : {}),
   });
   return {
     daemon,

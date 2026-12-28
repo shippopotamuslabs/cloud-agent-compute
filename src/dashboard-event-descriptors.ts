@@ -375,6 +375,48 @@ export const EVENT_DESCRIPTORS: Record<EventType, EventDescriptor> = {
       return out;
     },
   },
+  "session.artifact_captured": {
+    label: "Artifact captured",
+    badge: "artifact",
+    summary: (raw) => {
+      const p = evObj(raw);
+      const filename = evStr(p, "filename");
+      const size = evNum(p, "size");
+      const parts: string[] = [];
+      if (filename) parts.push(filename);
+      if (size !== null) parts.push(`${size} bytes`);
+      return parts.length ? `Artifact captured (${parts.join(", ")})` : "Artifact captured";
+    },
+    fields: (raw) => {
+      const p = evObj(raw);
+      const out = evFields(p, [
+        ["artifact_id", "Artifact ID"],
+        ["filename", "Filename"],
+        ["mime", "Mime type"],
+        ["sha256", "SHA-256"],
+      ]);
+      const size = evNum(p, "size");
+      if (size !== null) out.push({ label: "Size", value: `${size} bytes` });
+      const partIndex = evNum(p, "part_index");
+      const partCount = evNum(p, "part_count");
+      if (partIndex !== null && partCount !== null) {
+        out.push({ label: "Part", value: `${partIndex + 1} of ${partCount}` });
+      }
+      return out;
+    },
+  },
+  "session.artifact_acked": {
+    // CAC-96: the ack payload carries the artifact id only. No
+    // filename, size, or bytes ever ride this event.
+    label: "Artifact acknowledged",
+    badge: "artifact",
+    summary: (raw) => {
+      const p = evObj(raw);
+      const artifactId = evStr(p, "artifact_id");
+      return artifactId ? `Artifact acknowledged (${artifactId})` : "Artifact acknowledged";
+    },
+    fields: (raw) => evFields(evObj(raw), [["artifact_id", "Artifact ID"]]),
+  },
   "env.setup_started": {
     label: "Environment setup started",
     badge: "env+",

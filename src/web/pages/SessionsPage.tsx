@@ -40,7 +40,7 @@ function splitParam(raw: string | null): string[] | null {
 
 /**
  * URL encoding (ENC-1002): q is the search text; status is a comma list
- * of category ids (absent = all five, "status=" = none); archived=include
+ * of category ids (absent = all six, "status=" = none); archived=include
  * or archived=only (only = archived with no status categories, the legacy
  * only-archived view); env is a comma list (absent = all environments,
  * "env=" = none); kind is run/setup; sort is activity-desc, project-asc,
@@ -57,7 +57,7 @@ export function parseSessionsFilterFromSearch(search: string): SessionsFilterSta
     statusCategories = [...ALL_STATUS_CATEGORIES];
   } else if (statusRaw === "") {
     statusCategories = [];
-  } else if (statusRaw === "active" || statusRaw === "waiting" || statusRaw === "done" || statusRaw === "failed" || statusRaw === "stopped") {
+  } else if (statusRaw === "active" || statusRaw === "waiting" || statusRaw === "completing" || statusRaw === "done" || statusRaw === "failed" || statusRaw === "stopped") {
     statusCategories = [statusRaw];
   } else {
     statusCategories = splitParam(statusRaw)!.filter((id) => ALL_STATUS_CATEGORIES.includes(id));
@@ -154,7 +154,7 @@ const SESSIONS_PAGE_SIZE = 50;
 
 /**
  * ENC-1010 paged fetch builder: filter state becomes query params so
- * filtering, sorting, and slicing happen server-side. All five status
+ * filtering, sorting, and slicing happen server-side. All six status
  * categories omit the status param; a null environment selection omits
  * the environment param; kind all omits kind. The server sorts only
  * activity and project, so other URL sort keys omit sort and keep

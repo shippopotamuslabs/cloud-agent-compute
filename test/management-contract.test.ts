@@ -18,6 +18,8 @@ import { fakeGitHubApi } from "./helpers/github-fake.js";
 import { InMemorySecretManager } from "./helpers/tenant-vault.js";
 import type { EventType } from "../src/types.js";
 import { TEST_OWNER_TENANT as OWNER_TENANT } from "./helpers/firebase-auth.js";
+import { CAC_ASSERTION_HEADER_NAME } from "../src/tenant-assertion.js";
+import { TEST_ASSERTION_SECRET, craftAssertion } from "./helpers/tenant-assertion.js";
 import {
   cleanupTestHarness,
   makeTestHarness,
@@ -91,6 +93,9 @@ async function makeHarness(): Promise<Harness> {
     tenantA: TENANT_A,
     tenantB: TENANT_B,
     mcpToken: MCP_LEGACY,
+    // CAC-96: the artifact fetch routes verify gateway assertions
+    // transported by the MCP service credential above.
+    assertionKeyring: { current: { kid: "k1", secret: TEST_ASSERTION_SECRET } },
     secretManager,
     // ENC-808: tenant GitHub installation registration verifies
     // against this fake (installation 555 rigged in the helper).
@@ -131,6 +136,18 @@ function seedTenant(h: Harness): void {
   seedEvent(h, TENANT_A, "sess-a", 6, "process.started", ts(6), { process_id: "proc-1", command: "npm test", pid: 4242 });
   seedEvent(h, TENANT_A, "sess-a", 7, "process.exited", ts(7), { process_id: "proc-1", exit_code: 0 });
   seedEvent(h, TENANT_A, "sess-a", 8, "intent.note_left", ts(8), { text: "seeded note" });
+  // CAC-95: one assembled (single-part) artifact so the fixture
+  // pins the exact materialized element keys.
+  seedEvent(h, TENANT_A, "sess-a", 9, "session.artifact_captured", ts(9), {
+    artifact_id: "example-artifact-id",
+    filename: "report.txt",
+    mime: "text/plain",
+    size: 6,
+    sha256: "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+    part_index: 0,
+    part_count: 1,
+    content_base64: "aGVsbG8K",
+  });
 
   // Tenant B session, for cross-tenant 404 checks.
   daemon.store.registerSession({
@@ -169,6 +186,15 @@ interface CallResult {
   status: number;
   text: string;
   body: any;
+  headers: Headers;
+}
+
+/** CAC-96 gateway call: service credential plus a fresh assertion. */
+function gatewayHeaders(tenant: string): Record<string, string> {
+  return {
+    authorization: `Bearer ${MCP_LEGACY}`,
+    [CAC_ASSERTION_HEADER_NAME]: craftAssertion({ sub: tenant }),
+  };
 }
 
 async function call(h: Harness, method: string, path: string, opts: { headers?: Record<string, string>; body?: unknown } = {}): Promise<CallResult> {
@@ -184,7 +210,7 @@ async function call(h: Harness, method: string, path: string, opts: { headers?: 
   } catch {
     body = null;
   }
-  return { status: res.status, text, body };
+  return { status: res.status, text, body, headers: res.headers };
 }
 
 test("management contract805: documented GETs match the fixture; account carries version 1", { timeout: 120_000 }, async () => {
@@ -223,7 +249,7 @@ test("management contract805: documented GETs match the fixture; account carries
     assert.equal(pagedSessions.body.running_total, 3);
     assert.equal(pagedSessions.body.archivable_total, 0);
     assert.deepEqual(pagedSessions.body.facets, {
-      status: { active: 3, waiting: 0, done: 0, failed: 0, stopped: 0 },
+      status: { active: 3, waiting: 0, completing: 0, done: 0, failed: 0, stopped: 0 },
       environments: { "contract-env": 2, "reject-env": 1 },
       archived: 0,
     });
@@ -291,6 +317,29 @@ test("management contract805: documented GETs match the fixture; account carries
     const workingDiffOther = await call(h, "GET", "/api/sessions/sess-b/working-diff", { headers: h.asA });
     assert.equal(workingDiffOther.status, 404);
     assert.equal(workingDiffOther.text, workingDiffUnknown.text, "cross-tenant working-diff 404 matches unknown id");
+
+    // CAC-96: artifact list + download ride the gateway assertion
+    // domain. The seeded single-part custody (sess-a seq 9) is
+    // assembler-complete, so list matches the fixture exactly and
+    // download returns the recorded bytes under the recorded hash.
+    const artifactList = await call(h, "GET", "/api/sessions/sess-a/artifacts", { headers: gatewayHeaders(TENANT_A) });
+    assert.equal(artifactList.status, 200);
+    assertStructural(fixture["GET /api/sessions/:id/artifacts"], artifactList.body, "GET /api/sessions/:id/artifacts");
+    const artifactListBody = artifactList.body as { artifacts: { artifact_id: string; sha256: string }[] };
+    assert.equal(artifactListBody.artifacts[0].artifact_id, "example-artifact-id");
+    const artifactDownload = await call(h, "GET", "/api/sessions/sess-a/artifacts/example-artifact-id", { headers: gatewayHeaders(TENANT_A) });
+    assert.equal(artifactDownload.status, 200);
+    assert.equal(artifactDownload.text, "hello\n");
+    assert.equal(sha256Hex(artifactDownload.text), artifactListBody.artifacts[0].sha256);
+    assert.equal(artifactDownload.headers.get("content-disposition"), 'attachment; filename="report.txt"');
+    assert.equal(artifactDownload.headers.get("content-type"), "text/plain");
+    const artifactListOther = await call(h, "GET", "/api/sessions/sess-a/artifacts", { headers: gatewayHeaders(TENANT_B) });
+    const artifactListUnknown = await call(h, "GET", "/api/sessions/nope-artifacts/artifacts", { headers: gatewayHeaders(TENANT_A) });
+    assert.equal(artifactListOther.status, 404);
+    assert.equal(artifactListOther.text, artifactListUnknown.text, "cross-tenant artifact list 404 matches unknown session");
+    const artifactNoAssertion = await call(h, "GET", "/api/sessions/sess-a/artifacts", { headers: { authorization: `Bearer ${MCP_LEGACY}` } });
+    assert.equal(artifactNoAssertion.status, 401);
+    assert.deepEqual(artifactNoAssertion.body, { error: "assertion_required" });
 
     const pullListUnbound = await call(h, "GET", "/api/sessions/sess-a/pull-requests", { headers: h.asA });
     assert.equal(pullListUnbound.status, 409);
@@ -403,6 +452,19 @@ test("management contract805: documented GETs match the fixture; account carries
     const note = await call(h, "POST", "/api/sessions/sess-a/notes", { headers: json, body: { text: "contract note" } });
     assert.equal(note.status, 201);
     assertStructural(fixture["POST /api/sessions/:id/notes"], note.body, "POST /api/sessions/:id/notes");
+
+    // CAC-96 ack: appends session.artifact_acked (201, documented
+    // shape), then the artifact leaves custody everywhere.
+    const artifactAck = await call(h, "POST", "/api/sessions/sess-a/artifacts/example-artifact-id/ack", { headers: gatewayHeaders(TENANT_A) });
+    assert.equal(artifactAck.status, 201);
+    assertStructural(fixture["POST /api/sessions/:id/artifacts/:artifactId/ack"], artifactAck.body, "POST artifact ack");
+    assert.equal((artifactAck.body as { type: string }).type, "session.artifact_acked");
+    const artifactListAfterAck = await call(h, "GET", "/api/sessions/sess-a/artifacts", { headers: gatewayHeaders(TENANT_A) });
+    assert.equal(artifactListAfterAck.status, 200);
+    assert.deepEqual(artifactListAfterAck.body, { session_id: "sess-a", artifacts: [] });
+    const artifactDownloadAfterAck = await call(h, "GET", "/api/sessions/sess-a/artifacts/example-artifact-id", { headers: gatewayHeaders(TENANT_A) });
+    assert.equal(artifactDownloadAfterAck.status, 404);
+    assert.equal(artifactDownloadAfterAck.text, artifactListUnknown.text, "acked download matches the shared 404");
 
     const stop = await call(h, "POST", "/api/sessions/sess-a/stop", { headers: h.asA });
     assert.equal(stop.status, 200);

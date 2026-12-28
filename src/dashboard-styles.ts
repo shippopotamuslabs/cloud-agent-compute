@@ -1006,6 +1006,7 @@ export const DASHBOARD_CSS = `
   .st-provisioning { color: var(--info); background: var(--info-bg); border-color: var(--info-border); }
   .st-running { color: var(--success); background: var(--success-bg); border-color: var(--success-border); }
   .st-waiting { color: var(--warning); background: var(--warning-bg); border-color: var(--warning-border); }
+  .st-completing { color: var(--warning); background: var(--warning-bg); border-color: var(--warning-border); }
   .st-failed { color: var(--danger); background: var(--danger-bg); border-color: var(--danger-border); }
   .st-done { color: var(--info); background: var(--info-bg); border-color: var(--info-border); }
   .st-idle, .st-stopped { color: var(--text-tertiary); background: var(--neutral-bg); border-color: var(--neutral-border); }

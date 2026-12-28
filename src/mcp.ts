@@ -8,6 +8,7 @@
 // persisted in the store.
 
 import { createInterface } from "node:readline";
+import { SESSION_OUTBOX_DIR, buildSessionOutboxGuidance } from "./artifact-outbox.js";
 import type { Daemon } from "./daemon.js";
 import { ownerBreakglassPrincipal, type Principal } from "./principal.js";
 
@@ -22,7 +23,7 @@ const TOOLS = [
   {
     name: "session.create",
     description:
-      "Start a session on a named environment, in a named project. Returns the session_id and initial status ('running' for default, 'provisioning' while a named environment script replays asynchronously). Pass title with a short plain-language name for the work (shown in the dashboard instead of the raw session id).",
+      `Start a session on a named environment, in a named project. Returns the session_id, initial status ('running' for default, 'provisioning' while a named environment script replays asynchronously), outbox_dir ('${SESSION_OUTBOX_DIR}'), and outbox_guidance. ${buildSessionOutboxGuidance()} Pass title with a short plain-language name for the work (shown in the dashboard instead of the raw session id).`,
     inputSchema: {
       type: "object",
       properties: {
@@ -58,7 +59,7 @@ const TOOLS = [
   },
   {
     name: "session.write",
-    description: "Write a file in the session workspace (path relative to the workspace).",
+    description: `Write a file in the session workspace (path relative to the workspace). ${buildSessionOutboxGuidance()}`,
     inputSchema: {
       type: "object",
       properties: { session_id: { type: "string" }, path: { type: "string" }, content: { type: "string" } },
@@ -139,7 +140,7 @@ const TOOLS = [
   {
     name: "session.complete",
     description:
-      "Phase 4: mark the session's work COMPLETE (emits session.completed; folded status becomes 'done'). This is the terminal-outcome marker that distinguishes finished work from an abandoned session — session.stop alone only records 'stopped'. Completion records a wake for the hook. It does not tear the session down; call session.stop afterwards as usual.",
+      "Phase 4: mark the session's work COMPLETE (emits session.completed; folded status becomes 'done', or 'completing' while captured outbox artifacts await acknowledgment, the last ack releases it to 'done'). This is the terminal-outcome marker that distinguishes finished work from an abandoned session, session.stop alone only records 'stopped'. Completion records a wake for the hook. It does not tear the session down; call session.stop afterwards as usual.",
     inputSchema: {
       type: "object",
       properties: { session_id: { type: "string" }, summary: { type: "string" } },
@@ -149,7 +150,7 @@ const TOOLS = [
   {
     name: "session.fail",
     description:
-      "Phase 4: mark the session's work FAILED (emits session.failed; folded status becomes 'failed'). Records a wake for the hook. Does not tear the session down; call session.stop afterwards if the workspace should be destroyed.",
+      "Phase 4: mark the session's work FAILED (emits session.failed; folded status becomes 'failed', or 'completing' while captured outbox artifacts await acknowledgment, the last ack releases it to 'failed'). Records a wake for the hook. Does not tear the session down; call session.stop afterwards if the workspace should be destroyed.",
     inputSchema: {
       type: "object",
       properties: { session_id: { type: "string" }, error: { type: "string" } },
@@ -417,6 +418,7 @@ export class McpServer {
             repo: e.repo,
             curated: e.curated,
             display_name: e.display_name,
+            description: e.description,
             owner_tenant_id: e.owner_tenant_id,
             updated_at: e.updated_at,
           }));
@@ -457,6 +459,7 @@ export class McpServer {
             protocolVersion: (params?.protocolVersion as string) ?? "2024-11-05",
             capabilities: { tools: {} },
             serverInfo: { name: "cloud-agent-compute", version: "0.1.0" },
+            instructions: buildSessionOutboxGuidance(),
           },
         };
       case "ping":
