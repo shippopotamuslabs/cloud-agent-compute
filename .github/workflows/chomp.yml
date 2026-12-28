@@ -32,7 +32,7 @@ permissions:
 
 jobs:
   chomp-review:
-    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.8.5
+    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.8.6
     with:
       chomp_ref: v2.8.5
       chomp_agent: "on"
