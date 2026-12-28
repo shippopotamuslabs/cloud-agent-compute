@@ -98,7 +98,7 @@ import { handleDashboardWake } from "./dashboard-wake.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, getDashboardBundle, sendLoginPage } from "./dashboard-client.js";
 import { cookieValue } from "./cookies.js";
-import { curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
+import { curatedDescription, curatedDisplayName, isCuratedEnvironmentSlug } from "./curated-envs.js";
 import type { EnvironmentState, SessionEvent, SessionState } from "./types.js";
 
 export interface DashboardOptions {
@@ -236,6 +236,7 @@ function enrichEnvironment(
     setup_session_live: setupSessionLive,
     curated_default: Boolean(env.curated) || curatedSlug,
     display_name: env.display_name ?? (curatedSlug ? curatedDisplayName(env.name) ?? null : env.display_name),
+    description: env.description ?? (curatedSlug ? curatedDescription(env.name) ?? null : env.description),
   };
 }
 

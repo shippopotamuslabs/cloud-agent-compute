@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { LocalExecChannel } from "../channel.js";
+import { sessionOutboxPath } from "../artifact-outbox.js";
 import type { BootstrapFile, ComputeProvider, OrphanVerifyVm, ProviderSession, SessionSpec } from "./index.js";
 import { normalizeBootstrapMode } from "./index.js";
 
@@ -47,6 +48,9 @@ export class LocalProvider implements ComputeProvider {
       spec.purpose === "verify" || spec.purpose === "checkpoint" ? `verify-${spec.session_id}` : spec.session_id;
     const workdir = join(tenantWorkspaceDir(this.rootDir, spec.tenant_id), "sessions", dirName, "workspace");
     mkdirSync(workdir, { recursive: true });
+    if (spec.prepareOutbox) {
+      mkdirSync(sessionOutboxPath(workdir), { recursive: true });
+    }
     return { provider_ref: workdir, channel: new LocalExecChannel(workdir) };
   }
 

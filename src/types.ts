@@ -406,6 +406,8 @@ export interface EnvironmentState {
   curated: boolean;
   /** Friendly name for a curated environment; null for own environments. */
   display_name: string | null;
+  /** Environment description for curated environments (CAC-94); null for own environments. */
+  description: string | null;
   /** Tenant that owns and publishes this environment (the acting tenant for own environments). */
   owner_tenant_id: string;
   /** GitHub repo slug ("owner/name") cloned into sessions of this environment (ENC-1013); null when unbound. Registry metadata seeded from the environments row. */

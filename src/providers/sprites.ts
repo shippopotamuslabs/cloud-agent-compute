@@ -68,6 +68,7 @@
 
 import { readFileSync } from "node:fs";
 import { deliverFileViaExec, type ExecChannel } from "../channel.js";
+import { sessionOutboxPath } from "../artifact-outbox.js";
 import type { ExecResult } from "../types.js";
 import type {
   BootstrapFile,
@@ -705,10 +706,13 @@ export class SpritesProvider implements ComputeProvider {
    * never leaks a billed resource (learned live 2026-12-05, the first
    * failed bootstrap left an orphan behind).
    */
-  private async openProvisionedSession(name: string): Promise<ProviderSession> {
+  private async openProvisionedSession(name: string, prepareOutbox = false): Promise<ProviderSession> {
     if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
     const channel = new SpritesExecChannel(name, this.api);
-    const mk = await channel.run(`mkdir -p "${channel.workdir}"`);
+    const dirs = prepareOutbox
+      ? `"${channel.workdir}" "${sessionOutboxPath(channel.workdir)}"`
+      : `"${channel.workdir}"`;
+    const mk = await channel.run(`mkdir -p ${dirs}`);
     if (mk.exit_code !== 0) {
       await this.api.deleteSprite(name).catch(() => {});
       throw new Error(`sprites: could not create workspace in ${name}: ${mk.stderr.slice(0, 300)}`);
@@ -720,7 +724,7 @@ export class SpritesProvider implements ComputeProvider {
     if (!this.api) throw new Error(this.reason ?? "sprites provider unavailable");
     const name = spriteNameFor(spec);
     await this.api.createSprite(name);
-    return this.openProvisionedSession(name);
+    return this.openProvisionedSession(name, Boolean(spec.prepareOutbox));
   }
 
   async destroySession(session: ProviderSession): Promise<void> {
@@ -928,7 +932,7 @@ export class SpritesProvider implements ComputeProvider {
       // (ENC-1123 review). A refusal lands in the cleanup below.
       const forked = await this.api.getSprite(forkedName);
       generationGate(forked, `forked sprite ${forkedName}`);
-      return await this.openProvisionedSession(forkedName);
+      return await this.openProvisionedSession(forkedName, Boolean(spec.prepareOutbox));
     } catch (err) {
       // Best-effort cleanup of any partial fork under the intended
       // name, so a failed restore never leaks a billed sprite.

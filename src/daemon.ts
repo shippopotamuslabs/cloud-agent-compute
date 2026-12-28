@@ -9,6 +9,7 @@ import { SessionAgent } from "./agent.js";
 import { Telemetry } from "./telemetry.js";
 import { LocalBroker, type Broker, type DlqEntry } from "./broker.js";
 import { Outbox } from "./outbox.js";
+import { SESSION_OUTBOX_DIR, buildSessionOutboxGuidance } from "./artifact-outbox.js";
 import { EventPump } from "./pump.js";
 import { makeBootstrapFile, PUBLISH_STRATEGY, runBootstrapScript } from "./env-bootstrap.js";
 import { assertScriptHasNoSecrets, redactSecrets, validateSetupScriptSize } from "./script-safety.js";
@@ -73,7 +74,7 @@ import {
 } from "./github-oauth.js";
 import { handleGitHubWebhook, type GitHubWebhookStatus } from "./github-webhook.js";
 import { isLabelSafeAlias, type SecretManagerLike, type TenantCiphertext } from "./secret-manager.js";
-import type { ExecChannel } from "./channel.js";
+import { shq, type ExecChannel } from "./channel.js";
 import {
   RepoBindingValidationError,
   captureBaselineHead,
@@ -142,6 +143,7 @@ import {
 } from "./principal.js";
 import {
   CURATED_ENVIRONMENTS,
+  curatedDescription,
   isCuratedEnvironmentSlug,
   projectCuratedEnvironment,
   type PublishedEnvironmentSnapshot,
@@ -1659,6 +1661,10 @@ export class Daemon {
     vault_bootstrap_file: string | null;
     /** Normalized agent-supplied name (ENC-1011) as stored, or null when unnamed. */
     title: string | null;
+    /** Relative workspace directory holding user deliverables (CAC-94). */
+    outbox_dir: typeof SESSION_OUTBOX_DIR;
+    /** Session guidance describing the workspace outbox contract (CAC-94). */
+    guidance: string;
   }> {
     // Entitlement gate first, before any VM or provider work. Every
     // tenant below comes from the acting principal (ENC-801); no tenant
@@ -1713,11 +1719,18 @@ export class Daemon {
       publishedScript !== null ? makeBootstrapFile(publishedScript, bootstrapNonce) : null;
     this.notifySpend({ kind: "session", tenantId, environment, provider: providerName });
     const isAsyncBootstrap = publishedScript !== null && publishedSha !== null && bootstrapFile !== null;
+    const hasBoundRepo = Boolean((env ?? this.store.getEnvironment(tenantId, environment))?.repo);
     let title: string | null = null;
     return await this.withLedgerReservation({
       key: session_id, principal, provider: providerName, tenantId, compute: provider,
       create: async () => {
-        const spec: SessionSpec = { tenant_id: tenantId, session_id, environment, project };
+        const spec: SessionSpec = {
+          tenant_id: tenantId,
+          session_id,
+          environment,
+          project,
+          prepareOutbox: !hasBoundRepo,
+        };
         if (restoreSource) {
           const attempt = await this.tryRestoreCheckpoint({ provider, spec, restoreSource, environment });
           if (!attempt.fallback) {
@@ -1815,6 +1828,9 @@ export class Daemon {
       }
 
       this.telemetry.counter("cac_sessions_created_total", {environment, provider: providerName});
+      const guidance = buildSessionOutboxGuidance({
+        environmentDescription: curatedDescription(environment),
+      });
       return {
         session_id,
         environment,
@@ -1824,6 +1840,8 @@ export class Daemon {
         status: isAsyncBootstrap ? "provisioning" : "running",
         vault_bootstrap_file: vaultBootstrapFile,
         title,
+        outbox_dir: SESSION_OUTBOX_DIR,
+        guidance,
       };
       },
     });
@@ -1893,6 +1911,9 @@ export class Daemon {
     if (this.live.get(live.tenantId, sessionId) !== live) return;
     this.clearHoldHeartbeat(live);
     if (refreshBaseline) await refreshBaseline();
+    if (this.store.getEnvironment(live.tenantId, environment)?.repo) {
+      await this.ensureSessionOutbox(sessionId, live.providerSession.channel);
+    }
     await this.issueVaultBootstrap({
       tenantId: live.tenantId,
       session_id: sessionId,
@@ -1912,6 +1933,21 @@ export class Daemon {
     });
     await live.agent.flushEvents();
     await this.pump.drain();
+  }
+
+  private async ensureSessionOutbox(sessionId: string, channel: ExecChannel): Promise<void> {
+    try {
+      const res = await channel.run(`mkdir -p ${shq(SESSION_OUTBOX_DIR)}`, { timeout_ms: 10_000 });
+      if (res.exit_code !== 0) {
+        const detail = redactSecrets(res.stderr.trim()).slice(0, 300);
+        process.stderr.write(
+          `[cac] outbox mkdir failed (session ${sessionId}): exit ${res.exit_code}${detail ? ` ${detail}` : ""}\n`,
+        );
+      }
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+      process.stderr.write(`[cac] outbox mkdir failed (session ${sessionId}): ${msg}\n`);
+    }
   }
 
   private async runSessionBootstrap(args: {

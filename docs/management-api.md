@@ -581,9 +581,11 @@ For a tenant caller, curated entries appear in `GET
 /api/environments` after the caller's own environments and answer
 `GET /api/environments/:name` when the operator fold is published
 and not archived. A curated entry carries `curated: true`,
-`display_name`, and `owner_tenant_id` set to the operator tenant,
+`display_name`, `description` (including the session outbox guidance),
+and `owner_tenant_id` set to the operator tenant,
 and its `vault_secrets` and `vault_secret_names` are empty. Own
-environments carry `curated: false` and `display_name: null`.
+environments carry `curated: false`, `display_name: null`, and
+`description: null`.
 
 Curated visibility is read and run only. Approve, reject, publish,
 archive, and unarchive attempts on a curated name answer the same

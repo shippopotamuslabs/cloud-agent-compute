@@ -1704,6 +1704,7 @@ export class EventStore {
       setup_session_id: null,
       curated: false,
       display_name: null,
+      description: null,
       owner_tenant_id: tenantId,
       // Bound GitHub slug (ENC-1013), registry-seeded like provider:
       // null for unbound environments, existing rows included.

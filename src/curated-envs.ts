@@ -6,15 +6,31 @@
 // environment's owner tenant.
 
 import type { EnvironmentState } from "./types.js";
+import { buildSessionOutboxGuidance } from "./artifact-outbox.js";
 
 export interface CuratedEnvironment {
   slug: string;
   displayName: string;
+  description: string;
 }
 
 export const CURATED_ENVIRONMENTS: readonly CuratedEnvironment[] = [
-  { slug: "python-documents-data", displayName: "Python (documents & data)" },
-  { slug: "node-typescript", displayName: "Node / TypeScript" },
+  {
+    slug: "python-documents-data",
+    displayName: "Python (documents & data)",
+    description: buildSessionOutboxGuidance({
+      environmentDescription:
+        "Python environment with Pandoc, LibreOffice headless, ffmpeg, ImageMagick, poppler-utils, and Python document and data libraries.",
+    }),
+  },
+  {
+    slug: "node-typescript",
+    displayName: "Node / TypeScript",
+    description: buildSessionOutboxGuidance({
+      environmentDescription:
+        "Node 22 and TypeScript environment with git, jq, ripgrep, tsx, prettier, and eslint.",
+    }),
+  },
 ];
 
 export function isCuratedEnvironmentSlug(name: string): boolean {
@@ -23,6 +39,10 @@ export function isCuratedEnvironmentSlug(name: string): boolean {
 
 export function curatedDisplayName(name: string): string | undefined {
   return CURATED_ENVIRONMENTS.find((env) => env.slug === name)?.displayName;
+}
+
+export function curatedDescription(name: string): string | undefined {
+  return CURATED_ENVIRONMENTS.find((env) => env.slug === name)?.description;
 }
 
 /** An operator fold carrying a published snapshot (published fields non-null). */
@@ -77,6 +97,7 @@ export function projectCuratedEnvironment(operatorState: PublishedEnvironmentSna
     setup_session_id: null,
     curated: true,
     display_name: curatedDisplayName(operatorState.name) ?? null,
+    description: curatedDescription(operatorState.name) ?? null,
     owner_tenant_id: operatorState.tenant_id,
     // The operator repo binding never crosses to tenants (ENC-1013):
     // tenant curated sessions clone nothing and capture no baseline.

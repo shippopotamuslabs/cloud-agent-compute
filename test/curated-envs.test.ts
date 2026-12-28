@@ -11,7 +11,7 @@ import { McpServer } from "../src/mcp.js";
 import { dashboardOperatorPrincipal, tenantPrincipal, ownerBreakglassPrincipal } from "../src/principal.js";
 import { hashVaultToken, newVaultToken } from "../src/vault.js";
 import type { SpendObserverEvent } from "../src/daemon.js";
-import { projectCuratedEnvironment, type PublishedEnvironmentSnapshot } from "../src/curated-envs.js";
+import { curatedDescription, projectCuratedEnvironment, type PublishedEnvironmentSnapshot } from "../src/curated-envs.js";
 import { TEST_OWNER_TENANT as OWNER } from "./helpers/firebase-auth.js";
 import {
   cleanupTestHarness,
@@ -165,6 +165,7 @@ test("curated806: projection allowlists the published snapshot and scrubs every 
     setup_session_id: "operator-setup-session",
     curated: false,
     display_name: null,
+    description: null,
     owner_tenant_id: OWNER,
     // ENC-1013: an operator repo binding must never cross to tenants.
     repo: "shippopotamuslabs/stratum",
@@ -212,6 +213,7 @@ test("curated806: projection allowlists the published snapshot and scrubs every 
     setup_session_id: null,
     curated: true,
     display_name: "Python (documents & data)",
+    description: curatedDescription(PY_SLUG) ?? null,
     owner_tenant_id: OWNER,
     repo: null,
     archived: false,

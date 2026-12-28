@@ -50,3 +50,11 @@ A later script edit starts a new draft revision and voids the
 outstanding approval. The last published version keeps serving
 tenant sessions until a new version publishes through the same
 flow.
+
+## Session outbox
+
+Every session workspace reserves `outbox/` for user deliverables
+(single code definition in `src/artifact-outbox.ts`). Put every file
+the user should keep in `outbox/`. At session end, everything in
+`outbox/` transfers to the user unconditionally. Files left outside
+`outbox/` stay temporary and are removed when the session ends.

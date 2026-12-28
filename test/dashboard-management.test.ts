@@ -10,6 +10,7 @@ import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
 import { hashPassword } from "../src/password.js";
 import { spriteNameFor } from "../src/providers/sprites.js";
+import { curatedDescription } from "../src/curated-envs.js";
 
 function parseTool(result: any): any {
   const text = result.content?.[0]?.text ?? "";
@@ -336,9 +337,19 @@ test("dashboard environment enrichment derives curated_default from the ENC-806 
     assert.equal(curated.curated_default, true, "curated slug derives curated_default");
     assert.equal(curated.curated, false, "fold curated flag stays false for the owner");
     assert.equal(curated.display_name, "Python (documents & data)", "curated display name enriched");
+    assert.equal(
+      (curated as { description: string | null }).description,
+      curatedDescription("python-documents-data"),
+      "curated description enriched",
+    );
     assert.ok(own, "operator-private env listed");
     assert.equal(own.curated_default, false, "operator-private env is never a curated default");
     assert.equal(own.display_name, null, "operator-private env keeps a null display name");
+    assert.equal(
+      (own as { description: string | null }).description,
+      null,
+      "operator-private env keeps a null description",
+    );
 
     const detail = (await (await fetch(`${base}/api/environments/node-typescript`, { headers: authed })).json());
     // node-typescript was never set up here, so the detail route 404s; the
