@@ -41,6 +41,12 @@ export const EVENT_TYPES = [
   // part)}; the bytes live here in per-tenant transit custody until
   // a later claim step (CAC-96) acks and purges them.
   "session.artifact_captured",
+  // CAC-96: the owning tenant acknowledged one captured artifact
+  // through the artifact fetch surface. Payload {artifact_id}. The
+  // event log stays append-only: the ack ends daemon custody, so
+  // the artifact leaves the folded list and list/download stop
+  // serving it; no event rows are rewritten or deleted.
+  "session.artifact_acked",
   // Phase 3: environment setup lifecycle. These events are carried by the
   // environment's setup session (same broker/store pipeline, same tenant),
   // and environment state is folded from them — see store.foldEnvironmentState.

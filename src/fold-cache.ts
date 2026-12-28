@@ -6,6 +6,7 @@
 // holds one FoldCache instance; the store still owns persistence and
 // decides when a fold is needed.
 
+import { ackedArtifactIdFromPayload } from "./artifact-capture.js";
 import { isValidCapturedArtifactFilename } from "./artifact-outbox.js";
 import type {
   EnvironmentState,
@@ -55,6 +56,8 @@ export interface SessionFoldAcc {
   toolCalls: Map<string, ToolCallRecord>;
   processes: Map<string, ProcessRecord>;
   artifactParts: Map<string, ArtifactPartsAcc>;
+  /** Artifact ids the tenant acknowledged (CAC-96); acked winners leave the materialized list. */
+  ackedArtifactIds: Set<string>;
 }
 
 export interface SessionCacheEntry {
@@ -295,6 +298,14 @@ export function applySessionEvent(acc: SessionFoldAcc, ev: SessionEvent): void {
       // Only a fully present, consistent artifact materializes.
       applyArtifactPart(acc, p);
       break;
+    case "session.artifact_acked": {
+      // CAC-96: the tenant holds this artifact now. Custody ends at
+      // the fold: the acked id leaves the materialized list (see
+      // materializeSession). Event rows stay untouched.
+      const ackedId = ackedArtifactIdFromPayload(p);
+      if (ackedId !== null) acc.ackedArtifactIds.add(ackedId);
+      break;
+    }
     case "todos.updated":
       if (Array.isArray(p.todos)) state.todos = p.todos.map(normalizeTodo);
       break;
@@ -389,6 +400,13 @@ export function materializeSession(acc: SessionFoldAcc): SessionState {
       size: entry.size,
       sha256: entry.sha256,
     });
+  }
+  // CAC-96: an acked winning copy leaves custody entirely. Drop
+  // the filename instead of falling back to an earlier copy, so
+  // an ack never resurrects a superseded capture (the assembler
+  // filters acked ids the same way, after assembly).
+  for (const [filename, info] of byFilename) {
+    if (acc.ackedArtifactIds.has(info.artifact_id)) byFilename.delete(filename);
   }
   acc.state.artifacts = [...byFilename.values()];
   return acc.state;

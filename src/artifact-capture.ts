@@ -320,6 +320,38 @@ export function assembleCapturedArtifacts(
   return results;
 }
 
+/**
+ * The artifact id one session.artifact_acked payload carries,
+ * or null when the payload holds no non-empty string id. The one
+ * reader for ack payloads (CAC-96 F4): the fold and
+ * ackedArtifactIds both read through here so the shapes cannot
+ * drift.
+ */
+export function ackedArtifactIdFromPayload(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const artifactId = (payload as Record<string, unknown>).artifact_id;
+  return typeof artifactId === "string" && artifactId.length > 0 ? artifactId : null;
+}
+
+/**
+ * Artifact ids a session's log has acknowledged (CAC-96):
+ * every string artifact_id carried by a session.artifact_acked
+ * event. Callers assemble custody first and then drop acked ids,
+ * so an acked latest copy never resurrects an earlier copy of
+ * the same filename. Pure, like the assembler.
+ */
+export function ackedArtifactIds(
+  events: readonly { type?: unknown; payload?: unknown }[],
+): Set<string> {
+  const acked = new Set<string>();
+  for (const ev of events) {
+    if (!ev || ev.type !== "session.artifact_acked") continue;
+    const artifactId = ackedArtifactIdFromPayload(ev.payload);
+    if (artifactId !== null) acked.add(artifactId);
+  }
+  return acked;
+}
+
 function diagnose(sessionId: string | undefined, message: string): void {
   const detail = redactSecrets(message).slice(0, 300);
   const where = sessionId ? ` (session ${sessionId})` : "";

@@ -35,6 +35,12 @@
 //    controls; nothing in the page calls them): GET /api/wake lists
 //    undelivered wake records and POST /api/wake/<id>/delivered marks one
 //    delivered after the hook has surfaced it.
+//  - The artifact fetch routes (CAC-96) form their own assertion
+//    domain, checked before the dashboard gate like the wake feed:
+//    GET list/download and POST ack for captured outbox artifacts,
+//    behind the gateway tenant assertion and its service
+//    credential. The ack is the one permitted input on that
+//    surface; it appends one session.artifact_acked event.
 //  - Live updates are server-sent events pushed at the moment an event is
 //    PERSISTED (EventStore.onAppend), not polled from the raw queue.
 //  - Auth: a static bearer password from CAC_DASHBOARD_PASSWORD (or deprecated
@@ -95,6 +101,7 @@ import { handleDashboardSessions } from "./dashboard-sessions.js";
 import { parseOptionalJsonObject as parseOptionalJsonObjectShared } from "./dashboard-handler-types.js";
 import { handleDashboardSessionPullRequests } from "./dashboard-session-prs.js";
 import { handleDashboardWake } from "./dashboard-wake.js";
+import { handleDashboardArtifacts, isArtifactRoute } from "./dashboard-artifacts.js";
 import { resolveDashboardRoute } from "./dashboard-format.js";
 import { buildDashboardPage, getDashboardBundle, sendLoginPage } from "./dashboard-client.js";
 import { cookieValue } from "./cookies.js";
@@ -138,6 +145,13 @@ export interface DashboardOptions {
      * `x-cac-tenant-assertion` header presented with the legacy bearer
      * verifies against it and the call acts as the asserted tenant.
      * When unset, a presented assertion fails closed.
+     *
+     * CAC-96: the artifact fetch routes (list, download, ack) ride
+     * this same mount. They take no separate option: the legacy
+     * bearer above (`token`) is their service credential and this
+     * keyring is their verifier, through the one shared resolver
+     * and verifier instance. Without either, the artifact routes
+     * fail closed and startup says so in one log line.
      */
     assertionKeyring?: AssertionKeyring | null;
     /**
@@ -262,6 +276,15 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
   const assertionVerifier: TenantAssertionVerifier | undefined = opts.mcp?.assertionKeyring
     ? createTenantAssertionVerifier(opts.mcp.assertionKeyring)
     : undefined;
+  // CAC-96: the artifact routes claim their shapes on every mount.
+  // Name the fail-closed state once at boot when the shared
+  // service credential or keyring is absent, so an operator never
+  // has to discover it from a refused call.
+  if (!assertionVerifier || !opts.mcp?.token) {
+    process.stderr.write(
+      "[cac] artifact fetch: gateway tenant assertion or service credential unconfigured; artifact routes refuse all calls (fail closed)\n",
+    );
+  }
   const hashMode = !!opts.passwordHash;
   /**
    * Cookie sessions: session id -> bound principal + expiry epoch ms.
@@ -682,6 +705,28 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
           sendJson(res, 500, { error: "vault request failed" });
           return;
         }
+      }
+
+      // ---- artifact fetch (CAC-96): its own assertion domain ----
+      // List, download, and ack for captured outbox artifacts,
+      // checked before the dashboard gate like the wake and
+      // vault domains. The tenant comes from the verified
+      // gateway assertion only (transported by the MCP service
+      // credential); dashboard credentials never enter here.
+      // See dashboard-artifacts.ts for the claim, purge, and
+      // not-found discipline.
+      if (isArtifactRoute(path)) {
+        await handleDashboardArtifacts({
+          daemon,
+          req,
+          res,
+          path,
+          sendJson,
+          verifyTenantAssertion: assertionVerifier,
+          serviceToken: opts.mcp?.token ?? null,
+          throttle,
+        });
+        return;
       }
 
       // ---- auth: every other route, no exceptions ----

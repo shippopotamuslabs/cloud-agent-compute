@@ -10,7 +10,12 @@ import { Telemetry } from "./telemetry.js";
 import { LocalBroker, type Broker, type DlqEntry } from "./broker.js";
 import { Outbox } from "./outbox.js";
 import { SESSION_OUTBOX_DIR, buildSessionOutboxGuidance } from "./artifact-outbox.js";
-import { assembleCapturedArtifacts, captureSessionArtifacts } from "./artifact-capture.js";
+import {
+  ackedArtifactIds,
+  assembleCapturedArtifacts,
+  captureSessionArtifacts,
+  type AssembledArtifact,
+} from "./artifact-capture.js";
 import { EventPump } from "./pump.js";
 import { makeBootstrapFile, PUBLISH_STRATEGY, runBootstrapScript } from "./env-bootstrap.js";
 import { assertScriptHasNoSecrets, redactSecrets, validateSetupScriptSize } from "./script-safety.js";
@@ -32,6 +37,7 @@ import {
   type EnvironmentState,
   type EventType,
   type RestoreFallbackInfo,
+  type SessionArtifactInfo,
   type SessionEvent,
   type SessionKind,
   type SessionState,
@@ -378,6 +384,17 @@ export function validateEnvironmentName(name: unknown): string {
 export class EnvDecisionConflictError extends Error {}
 export class EnvDecisionValidationError extends Error {}
 export class SessionManagementConflictError extends Error {}
+
+/**
+ * Internal sentinel (CAC-96 fix round): a serialized session emit
+ * whose guard refused at emit time. The ack path catches it and
+ * answers not-found; it never reaches a caller as a failure.
+ */
+class SessionEmitGuardRefusedError extends Error {
+  constructor() {
+    super("session emit refused by its guard");
+  }
+}
 
 /**
  * ENC-999 zombie threshold default (shared definition: non-terminal
@@ -2301,9 +2318,15 @@ export class Daemon {
     type: EventType,
     payload: Record<string, unknown>,
     notPersistedMessage?: string,
+    guard?: () => boolean,
   ): Promise<SessionEvent> {
     const prev = this.sessionEventChains.get(tenantId, sessionId) ?? Promise.resolve();
     const run = prev.catch(() => undefined).then(async () => {
+      // The guard runs inside the serialized chain (CAC-96 fix
+      // round): eligibility re-checked here sees every earlier
+      // emit on this session fully persisted, so check-and-emit
+      // stay atomic per session.
+      if (guard && !guard()) throw new SessionEmitGuardRefusedError();
       let ev: SessionEvent;
       const live = this.live.get(tenantId, sessionId);
       if (live) {
@@ -4323,6 +4346,106 @@ export class Daemon {
     const tenantId = principal.tenantId;
     if (!this.store.sessionExists(tenantId, sessionId)) return null;
     return this.store.getEvents(tenantId, sessionId);
+  }
+
+  /**
+   * Assembler-complete, not-yet-acked artifacts for one session
+   * (CAC-96), or null when the session does not exist under the
+   * principal's tenant. The assembler is the byte-verification
+   * authority: incomplete and invalid custody never surfaces
+   * here, and neither does a wrong-sha phantom the presence fold
+   * may list. Acked ids filter after assembly, so acking the
+   * latest copy of a filename never resurrects an earlier copy.
+   * Tenant comes from the principal (the artifact routes build
+   * it from the verified tenant assertion only).
+   */
+  private unackedCompleteArtifacts(
+    sessionId: string,
+    principal: Principal,
+    withContent: boolean,
+  ): { complete: Extract<AssembledArtifact, { status: "complete" }>[] } | null {
+    const tenantId = principal.tenantId;
+    if (!this.store.sessionExists(tenantId, sessionId)) return null;
+    const events = this.store.getEvents(tenantId, sessionId);
+    const acked = ackedArtifactIds(events);
+    const complete = assembleCapturedArtifacts(events, { withContent }).filter(
+      (a): a is Extract<AssembledArtifact, { status: "complete" }> =>
+        a.status === "complete" && !acked.has(a.artifact_id),
+    );
+    return { complete };
+  }
+
+  /** Metadata for the session's unacked complete artifacts; null for an unknown or other-tenant session. */
+  listSessionArtifacts(sessionId: string, principal: Principal): SessionArtifactInfo[] | null {
+    const assembled = this.unackedCompleteArtifacts(sessionId, principal, false);
+    if (!assembled) return null;
+    return assembled.complete.map((a) => ({
+      artifact_id: a.artifact_id,
+      filename: a.filename,
+      mime: a.mime,
+      size: a.size,
+      sha256: a.sha256,
+    }));
+  }
+
+  /**
+   * Reassembled, hash-verified bytes for one unacked artifact;
+   * null for an unknown session, unknown or cross-tenant artifact
+   * id, an acked artifact, or incomplete/invalid custody. The
+   * assembler has already verified reassembled length and
+   * SHA-256 over the bytes before anything here returns them.
+   */
+  getSessionArtifactDownload(
+    sessionId: string,
+    artifactId: string,
+    principal: Principal,
+  ): { filename: string; mime: string; content: Buffer } | null {
+    const assembled = this.unackedCompleteArtifacts(sessionId, principal, true);
+    if (!assembled) return null;
+    const hit = assembled.complete.find((a) => a.artifact_id === artifactId);
+    if (!hit || !hit.content) return null;
+    return { filename: hit.filename, mime: hit.mime, content: hit.content };
+  }
+
+  /**
+   * Acknowledge one unacked complete artifact (CAC-96): appends
+   * session.artifact_acked through the serialized session emit
+   * and returns the persisted event. Purge is observable, not a
+   * rewrite: the append-only log keeps its rows, and the ack
+   * ends custody, so list/download stop serving the artifact and
+   * the fold drops it. Returns null when the artifact is not
+   * currently listable under this tenant (unknown, cross-tenant,
+   * already acked, superseded, incomplete, or invalid).
+   *
+   * Eligibility is checked twice (CAC-96 fix round): once here
+   * for a fast not-found, and again inside the serialized emit
+   * guard, so two concurrent acks for one artifact cannot both
+   * pass. The second guard evaluation sees the first ack landed
+   * and refuses; this method then returns null.
+   */
+  async ackSessionArtifact(
+    sessionId: string,
+    artifactId: string,
+    principal: Principal,
+  ): Promise<SessionEvent | null> {
+    const stillEligible = (): boolean => {
+      const assembled = this.unackedCompleteArtifacts(sessionId, principal, false);
+      return !!assembled && assembled.complete.some((a) => a.artifact_id === artifactId);
+    };
+    if (!stillEligible()) return null;
+    try {
+      return await this.emitSerializedSessionEvent(
+        principal.tenantId,
+        sessionId,
+        "session.artifact_acked",
+        { artifact_id: artifactId },
+        undefined,
+        stillEligible,
+      );
+    } catch (err) {
+      if (err instanceof SessionEmitGuardRefusedError) return null;
+      throw err;
+    }
   }
 
   /** Stop a live session (tearing down its VM) or reconcile a non-live active session to stopped. */

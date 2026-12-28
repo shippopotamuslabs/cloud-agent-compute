@@ -529,6 +529,25 @@
       }
     ]
   },
+  "GET /api/sessions/:id/artifacts": {
+    "session_id": "example-session-id",
+    "artifacts": [
+      {
+        "artifact_id": "example-artifact-id",
+        "filename": "report.txt",
+        "mime": "text/plain",
+        "size": 6,
+        "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+      }
+    ]
+  },
+  "POST /api/sessions/:id/artifacts/:artifactId/ack": {
+    "ok": true,
+    "session_id": "example-session-id",
+    "artifact_id": "example-artifact-id",
+    "seq": 10,
+    "type": "session.artifact_acked"
+  },
   "POST /api/sessions/:id/stop": {
     "ok": true,
     "session_id": "example-session-id",
