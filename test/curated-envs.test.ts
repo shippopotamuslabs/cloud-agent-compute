@@ -265,6 +265,10 @@ test("curated806: tenant reads own plus published curated envs; operator non-cur
     const detail = await call(h, "GET", `/api/environments/${PY_SLUG}`, { headers: h.asA });
     assert.equal(detail.status, 200);
     assert.equal(detail.body.curated, true);
+    assert.ok(detail.text.includes(JSON.stringify(curatedDescription(PY_SLUG))), "tenant detail description carries the curated text");
+    assert.ok(detail.text.includes("CACBridge.getState"), "tenant detail carries the living contract");
+    assert.ok(detail.text.includes("data-cac-state-schema"), "tenant detail carries the schema marker");
+    assert.ok(detail.text.includes("cac-validate-html"), "tenant detail carries the validator name");
     assert.equal(detail.body.display_name, "Python (documents & data)");
     assert.equal(detail.body.owner_tenant_id, OWNER);
     assert.deepEqual(detail.body.vault_secrets, []);

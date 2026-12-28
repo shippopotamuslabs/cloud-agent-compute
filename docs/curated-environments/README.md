@@ -71,3 +71,32 @@ filename plus `.preview.pdf`. `report.xlsx` pairs with
 `report.docx.preview.pdf`. The helper accepts documents inside an
 `outbox/` directory only. The helper prints the preview path on
 success.
+
+## Living HTML documents
+
+A living HTML document stores its state through the host bridge.
+Enclave ENC-1088 provides `window.CACBridge` on device. Call
+`window.CACBridge.getState()` on load to read the item state as one
+JSON object. Call `window.CACBridge.setState(state)` on every change
+with the whole JSON object. Store state through the bridge only.
+Never use `localStorage`, `sessionStorage`, `IndexedDB`, or invented
+storage APIs.
+
+Write each living document as one self-contained HTML file. Put CSS
+and JS inline. Use assets only as data URIs or generated inline
+content. Use no sibling asset paths and no external references.
+
+Declare the state schema inside the HTML. Add a script element with
+type `application/json` and the attribute
+`data-cac-state-schema`. Give the element version 1 plus a `keys`
+map. Give each key a type (`string`, `number`, `boolean`, `array`,
+or `object`) and a default value that matches its type.
+
+Preserve existing state keys on edits. When a key must change,
+declare `renames`, `drops`, and `defaults` in the reserved outbox
+manifest (see the manifest convention in `src/artifact-outbox.ts`).
+Keep `replaces_item_id` stable for updates.
+
+Run `cac-validate-html` on the file inside the session before you
+leave it in `outbox/`. The check helps you catch contract errors
+early. The Enclave on-device gate stays the publish authority.

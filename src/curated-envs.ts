@@ -6,7 +6,11 @@
 // environment's owner tenant.
 
 import type { EnvironmentState } from "./types.js";
-import { SESSION_OUTBOX_DIR, buildSessionOutboxGuidance } from "./artifact-outbox.js";
+import {
+  SESSION_OUTBOX_DIR,
+  buildLivingDocumentGuidance,
+  buildSessionOutboxGuidance,
+} from "./artifact-outbox.js";
 
 export interface CuratedEnvironment {
   slug: string;
@@ -23,7 +27,8 @@ export const CURATED_ENVIRONMENTS: readonly CuratedEnvironment[] = [
         "Python environment with Pandoc, LibreOffice headless, ffmpeg, ImageMagick, poppler-utils, and Python document and data libraries. " +
         `After you place an Office document in ${SESSION_OUTBOX_DIR}/, run cac-render-preview on the document. ` +
         "The PDF preview sits beside the document. " +
-        "Its name is the full document filename plus .preview.pdf.",
+        "Its name is the full document filename plus .preview.pdf. " +
+        buildLivingDocumentGuidance(),
     }),
   },
   {
@@ -31,7 +36,8 @@ export const CURATED_ENVIRONMENTS: readonly CuratedEnvironment[] = [
     displayName: "Node / TypeScript",
     description: buildSessionOutboxGuidance({
       environmentDescription:
-        "Node 22 and TypeScript environment with git, jq, ripgrep, tsx, prettier, and eslint.",
+        "Node 22 and TypeScript environment with git, jq, ripgrep, tsx, prettier, and eslint. " +
+        buildLivingDocumentGuidance(),
     }),
   },
 ];
