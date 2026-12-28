@@ -23,7 +23,7 @@ import { applySessionEvent, materializeSession, type SessionFoldAcc } from "../s
 import { Daemon } from "../src/daemon.js";
 import { EntitlementGate, type EntitlementClient } from "../src/entitlement.js";
 import { tenantPrincipal } from "../src/principal.js";
-import type { ExecResult, SessionState } from "../src/types.js";
+import type { ExecResult, SessionEvent, SessionState } from "../src/types.js";
 import { captureStderr } from "./helpers/capture-stderr.js";
 import { alwaysOpenLedgerGate } from "./helpers/usage-ledger.js";
 
@@ -466,6 +466,7 @@ function makeFoldAcc(): SessionFoldAcc {
     processes: new Map(),
     artifactParts: new Map(),
     ackedArtifactIds: new Set<string>(),
+    terminalOutcome: null,
   };
 }
 
@@ -592,6 +593,110 @@ void test("fold: two complete captures of one filename fold to the later one, re
   assert.deepEqual(folded.artifacts, [
     { artifact_id: "art-v2", filename: "report.txt", mime: "text/plain", size: v2Content.length, sha256: v2Sha },
   ]);
+});
+
+function applyFoldEvent(acc: SessionFoldAcc, seq: number, type: string, payload: Record<string, unknown>): void {
+  applySessionEvent(acc, {
+    tenant_id: TENANT,
+    session_id: "sess-fold",
+    seq,
+    type: type as SessionEvent["type"],
+    ts: "2026-01-01T00:01:00.000Z",
+    payload,
+  });
+}
+
+void test("fold CAC-97: completed with a pending artifact holds completing until the ack releases done", () => {
+  const acc = makeFoldAcc();
+  applyPart(acc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), {}));
+  assert.equal(materializeSession(acc).status, "running", "capture alone does not hold a live session");
+  applyFoldEvent(acc, 2, "session.completed", { summary: "work done" });
+  const held = materializeSession(acc);
+  assert.equal(held.status, "completing", "terminal outcome plus pending custody holds completing");
+  assert.equal(held.completion?.summary, "work done", "completion info survives the hold");
+  applyFoldEvent(acc, 3, "session.artifact_acked", { artifact_id: "art-1" });
+  const released = materializeSession(acc);
+  assert.equal(released.status, "done", "the ack that empties custody releases to done in the same step");
+  assert.deepEqual(released.artifacts, []);
+});
+
+void test("fold CAC-97: failed and stopped outcomes hold completing and release to their own outcome", () => {
+  const failedAcc = makeFoldAcc();
+  applyPart(failedAcc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), {}));
+  applyFoldEvent(failedAcc, 2, "session.failed", { error: "boom" });
+  assert.equal(materializeSession(failedAcc).status, "completing");
+  assert.equal(materializeSession(failedAcc).failure?.error, "boom", "failure info survives the hold");
+  applyFoldEvent(failedAcc, 3, "session.artifact_acked", { artifact_id: "art-1" });
+  assert.equal(materializeSession(failedAcc).status, "failed");
+
+  const stoppedAcc = makeFoldAcc();
+  applyPart(stoppedAcc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), {}));
+  applyFoldEvent(stoppedAcc, 2, "session.state_changed", { status: "stopped" });
+  assert.equal(materializeSession(stoppedAcc).status, "completing", "stopped outcome holds the same way");
+  applyFoldEvent(stoppedAcc, 3, "session.artifact_acked", { artifact_id: "art-1" });
+  assert.equal(materializeSession(stoppedAcc).status, "stopped");
+});
+
+void test("fold CAC-97: a capture landing after the terminal event flips done to completing", () => {
+  const acc = makeFoldAcc();
+  applyFoldEvent(acc, 1, "session.completed", { summary: "work done" });
+  assert.equal(materializeSession(acc).status, "done", "no artifacts yet: terminal immediately");
+  // The normal complete-time sweep order (CAC-95): the completed
+  // event lands first, then the custody parts arrive.
+  applyPart(acc, 2, partPayload("art-1", 0, 2, Buffer.from("abcde", "utf8"), {}));
+  assert.equal(materializeSession(acc).status, "done", "a partial artifact does not hold yet");
+  applyPart(acc, 3, partPayload("art-1", 1, 2, Buffer.from("fghij", "utf8"), {}));
+  assert.equal(materializeSession(acc).status, "completing", "the completing part flips done to completing");
+  applyFoldEvent(acc, 4, "session.artifact_acked", { artifact_id: "art-1" });
+  assert.equal(materializeSession(acc).status, "done");
+});
+
+void test("fold CAC-97: no artifacts means terminal immediately, and an unknown ack is a no-op", () => {
+  const acc = makeFoldAcc();
+  applyFoldEvent(acc, 1, "session.completed", { summary: "work done" });
+  assert.equal(materializeSession(acc).status, "done");
+  applyFoldEvent(acc, 2, "session.artifact_acked", { artifact_id: "never-captured" });
+  assert.equal(materializeSession(acc).status, "done", "acking an unknown id changes nothing");
+  assert.deepEqual(materializeSession(acc).artifacts, []);
+
+  const heldAcc = makeFoldAcc();
+  applyPart(heldAcc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), {}));
+  applyFoldEvent(heldAcc, 2, "session.completed", { summary: "work done" });
+  applyFoldEvent(heldAcc, 3, "session.artifact_acked", { artifact_id: "never-captured" });
+  const held = materializeSession(heldAcc);
+  assert.equal(held.status, "completing", "an unknown ack does not release the hold");
+  assert.equal(held.artifacts.length, 1, "the pending artifact stays listed");
+});
+
+void test("fold CAC-97: teardown stopped after done stays held for done, and the last of two acks releases", () => {
+  const acc = makeFoldAcc();
+  applyPart(acc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), { filename: "one.txt" }));
+  applyPart(acc, 2, partPayload("art-2", 0, 1, Buffer.from("abcdefghij", "utf8"), { filename: "two.txt" }));
+  applyFoldEvent(acc, 3, "session.completed", { summary: "work done" });
+  assert.equal(materializeSession(acc).status, "completing");
+  applyFoldEvent(acc, 4, "session.state_changed", { status: "stopped" });
+  assert.equal(materializeSession(acc).status, "completing", "teardown stopped never erases the held done outcome");
+  applyFoldEvent(acc, 5, "session.artifact_acked", { artifact_id: "art-1" });
+  assert.equal(materializeSession(acc).status, "completing", "one artifact still pending: still held");
+  applyFoldEvent(acc, 6, "session.artifact_acked", { artifact_id: "art-2" });
+  assert.equal(materializeSession(acc).status, "done", "the final ack releases to done, not stopped");
+});
+
+void test("fold CAC-97: session.waiting after a terminal outcome does not resurrect the session", () => {
+  const heldAcc = makeFoldAcc();
+  applyPart(heldAcc, 1, partPayload("art-1", 0, 1, Buffer.from("abcdefghij", "utf8"), {}));
+  applyFoldEvent(heldAcc, 2, "session.completed", { summary: "work done" });
+  applyFoldEvent(heldAcc, 3, "session.waiting", { question: "late question" });
+  const held = materializeSession(heldAcc);
+  assert.equal(held.status, "completing", "a late waiting event cannot resurrect a held session");
+  assert.equal(held.waiting, null, "no waiting info folds in after the outcome");
+
+  const doneAcc = makeFoldAcc();
+  applyFoldEvent(doneAcc, 1, "session.completed", { summary: "work done" });
+  applyFoldEvent(doneAcc, 2, "session.waiting", { question: "late question" });
+  const done = materializeSession(doneAcc);
+  assert.equal(done.status, "done", "a late waiting event cannot resurrect a finished session");
+  assert.equal(done.waiting, null);
 });
 
 function partEvent(payload: Record<string, unknown>) {
@@ -855,6 +960,10 @@ void test("daemon stop sweeps the outbox into custody events and the fold; outsi
     );
     assert.equal(state.artifacts[1].sha256, sha256Hex(reportBytes));
     assert.equal(state.artifacts[1].size, reportBytes.length);
+    // CAC-97: the completed outcome is held non-terminal while the
+    // swept artifacts remain unacked (teardown stop does not erase it).
+    assert.equal(state.status, "completing", "done outcome held while custody stays unacked");
+    assert.equal(state.completion?.summary, "work done", "completion info survives the hold");
   } finally {
     await daemon.shutdown().catch(() => undefined);
     rmSync(dataDir, { recursive: true, force: true });
@@ -957,6 +1066,131 @@ void test("daemon restart sweep: partial custody re-captures whole, complete cus
     assert.deepEqual(stateB.artifacts.map((a) => a.artifact_id), ["complete-b"]);
   } finally {
     await daemon2.shutdown().catch(() => undefined);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+void test("CAC-97 restart: completing folds held after a daemon restart and the ack releases it", { timeout: 120_000 }, async () => {
+  const { daemon: daemon1, dataDir } = makeDaemon();
+  const principal = tenantPrincipal(TENANT);
+  let sid!: string;
+  let artifactId!: string;
+  try {
+    const created = await daemon1.createSession({ environment: "default", principal });
+    sid = created.session_id;
+    await daemon1.agentFor(sid, principal).write("outbox/report.txt", "restart deliverable\n");
+    await daemon1.flushEvents();
+    await daemon1.completeSession(sid, principal, "work done");
+    const held = daemon1.getState(sid, principal)!;
+    assert.equal(held.status, "completing", "complete with pending custody holds completing");
+    assert.equal(held.artifacts.length, 1);
+    artifactId = held.artifacts[0].artifact_id;
+  } finally {
+    await daemon1.shutdown().catch(() => undefined);
+  }
+
+  const { daemon: daemon2 } = makeDaemon({ dataDir, disableReaper: true });
+  try {
+    const held = daemon2.getState(sid, principal)!;
+    assert.equal(held.status, "completing", "a fresh fold after restart reproduces the hold from the log alone");
+    assert.deepEqual(held.artifacts.map((a) => a.artifact_id), [artifactId], "custody survives the restart");
+    assert.equal(held.completion?.summary, "work done");
+    const acked = await daemon2.ackSessionArtifact(sid, artifactId, principal);
+    assert.ok(acked, "the ack lands after restart");
+    assert.equal(acked.type, "session.artifact_acked");
+    const released = daemon2.getState(sid, principal)!;
+    assert.equal(released.status, "done", "ack after restart releases to the terminal outcome");
+    assert.deepEqual(released.artifacts, []);
+  } finally {
+    await daemon2.shutdown().catch(() => undefined);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+void test("CAC-97 repeat stop: a second dashboard stop on a held session conflicts and appends nothing", { timeout: 120_000 }, async () => {
+  const { daemon: daemon1, dataDir } = makeDaemon();
+  const principal = tenantPrincipal(TENANT);
+  let sid!: string;
+  try {
+    const created = await daemon1.createSession({ environment: "default", principal });
+    sid = created.session_id;
+    await daemon1.agentFor(sid, principal).write("outbox/report.txt", "held deliverable\n");
+    await daemon1.flushEvents();
+    await daemon1.completeSession(sid, principal, "work done");
+    assert.equal(daemon1.getState(sid, principal)!.status, "completing");
+    assert.equal(
+      daemon1.store.getEvents(TENANT, sid).some((e) => e.type === "session.state_changed" && e.payload.status === "stopped"),
+      false,
+      "no teardown stop has landed yet",
+    );
+  } finally {
+    await daemon1.shutdown().catch(() => undefined);
+  }
+
+  const { daemon: daemon2 } = makeDaemon({ dataDir, disableReaper: true });
+  try {
+    assert.equal(daemon2.getState(sid, principal)!.status, "completing", "still held after the restart");
+    assert.equal(daemon2.isSessionLive(sid, principal), false, "non-live after the restart");
+    const first = await daemon2.stopSessionFromDashboard(sid, principal);
+    assert.equal(first.stopped, true);
+    assert.equal(first.status, "completing", "the first post-outcome stop lands; the done outcome stays held");
+    const stoppedCount = () =>
+      daemon2.store.getEvents(TENANT, sid).filter((e) => e.type === "session.state_changed" && e.payload.status === "stopped").length;
+    assert.equal(stoppedCount(), 1, "exactly one stopped event landed");
+    const eventCount = daemon2.store.getEvents(TENANT, sid).length;
+    await assert.rejects(
+      daemon2.stopSessionFromDashboard(sid, principal),
+      /already completing/,
+      "a repeat stop on a held session conflicts",
+    );
+    assert.equal(daemon2.store.getEvents(TENANT, sid).length, eventCount, "the repeat stop appends no event");
+    assert.equal(stoppedCount(), 1, "no second stopped event lands");
+    assert.equal(daemon2.getState(sid, principal)!.status, "completing", "still held for the ack alone");
+  } finally {
+    await daemon2.shutdown().catch(() => undefined);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+void test("CAC-97 setWaiting refuses after a terminal outcome, held or done", { timeout: 120_000 }, async () => {
+  const { daemon, dataDir } = makeDaemon();
+  try {
+    const principal = tenantPrincipal(TENANT);
+    const heldCreated = await daemon.createSession({ environment: "default", principal });
+    const heldSid = heldCreated.session_id;
+    await daemon.agentFor(heldSid, principal).write("outbox/report.txt", "held deliverable\n");
+    await daemon.flushEvents();
+    await daemon.completeSession(heldSid, principal, "work done");
+    assert.equal(daemon.getState(heldSid, principal)!.status, "completing");
+    await assert.rejects(
+      daemon.setWaiting(heldSid, "a late question", principal),
+      /already completing/,
+      "setWaiting refuses on a held session",
+    );
+    assert.equal(
+      daemon.store.getEvents(TENANT, heldSid).some((e) => e.type === "session.waiting"),
+      false,
+      "no session.waiting event lands, so no wake can fire",
+    );
+    assert.equal(daemon.getState(heldSid, principal)!.waiting, null);
+
+    const doneCreated = await daemon.createSession({ environment: "default", principal });
+    const doneSid = doneCreated.session_id;
+    await daemon.completeSession(doneSid, principal, "work done");
+    assert.equal(daemon.getState(doneSid, principal)!.status, "done");
+    await assert.rejects(
+      daemon.setWaiting(doneSid, "a late question", principal),
+      /already done/,
+      "setWaiting refuses on a finished session",
+    );
+    assert.equal(
+      daemon.store.getEvents(TENANT, doneSid).some((e) => e.type === "session.waiting"),
+      false,
+      "no session.waiting event lands on the finished session",
+    );
+    assert.equal(daemon.getState(doneSid, principal)!.status, "done");
+  } finally {
+    await daemon.shutdown().catch(() => undefined);
     rmSync(dataDir, { recursive: true, force: true });
   }
 });

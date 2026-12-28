@@ -249,7 +249,7 @@ test("management contract805: documented GETs match the fixture; account carries
     assert.equal(pagedSessions.body.running_total, 3);
     assert.equal(pagedSessions.body.archivable_total, 0);
     assert.deepEqual(pagedSessions.body.facets, {
-      status: { active: 3, waiting: 0, done: 0, failed: 0, stopped: 0 },
+      status: { active: 3, waiting: 0, completing: 0, done: 0, failed: 0, stopped: 0 },
       environments: { "contract-env": 2, "reject-env": 1 },
       archived: 0,
     });

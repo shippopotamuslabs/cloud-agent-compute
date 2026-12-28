@@ -4448,6 +4448,37 @@ export class Daemon {
     }
   }
 
+  /**
+   * CAC-97 repeat-stop seam: true when the log already carries a
+   * teardown stopped event at or after the first terminal event
+   * (the event that recorded the outcome). A completing session
+   * with one landed must not append another stopped event or
+   * settle again on a repeat stop or reap; the ack alone releases
+   * it. At-or-after anchors both shapes: a stopped teardown after
+   * completed/failed, and a stopped event that is itself the
+   * recorded outcome.
+   */
+  private hasPostOutcomeStoppedEvent(tenantId: string, sessionId: string): boolean {
+    const events = this.store.getEvents(tenantId, sessionId);
+    let outcomeSeq: number | null = null;
+    for (const e of events) {
+      if (
+        e.type === "session.completed" ||
+        e.type === "session.failed" ||
+        (e.type === "session.state_changed" &&
+          (e.payload.status === "done" || e.payload.status === "failed" || e.payload.status === "stopped"))
+      ) {
+        outcomeSeq = e.seq;
+        break;
+      }
+    }
+    if (outcomeSeq === null) return false;
+    const anchor = outcomeSeq;
+    return events.some(
+      (e) => e.seq >= anchor && e.type === "session.state_changed" && e.payload.status === "stopped",
+    );
+  }
+
   /** Stop a live session (tearing down its VM) or reconcile a non-live active session to stopped. */
   async stopSessionFromDashboard(
     sessionId: string,
@@ -4464,6 +4495,12 @@ export class Daemon {
     }
     const state = this.getState(sessionId, principal)!;
     if (isFinishedStatus(state.status)) {
+      throw new SessionManagementConflictError(`session ${sessionId} is already ${state.status}`);
+    }
+    // CAC-97: a held session whose teardown stop already landed
+    // waits for the ack alone; a repeat stop appends nothing and
+    // settles nothing.
+    if (state.status === "completing" && this.hasPostOutcomeStoppedEvent(tenantId, sessionId)) {
       throw new SessionManagementConflictError(`session ${sessionId} is already ${state.status}`);
     }
     await this.pump.drain();
@@ -4493,7 +4530,10 @@ export class Daemon {
     if (!persisted) throw new Error("stop event was not persisted (broker delivery failed)");
     // ENC-810: the reconcile branch settles with the reconcile event ts.
     this.settleSession(tenantId, sessionId, ev.ts, "reconcile");
-    return { stopped: true, was_live: false, status: "stopped" };
+    // CAC-97: the folded status may stay "completing" (or keep a
+    // sticky done/failed outcome) while artifacts remain unacked;
+    // report the folded status, not the reconcile event's payload.
+    return { stopped: true, was_live: false, status: this.getState(sessionId, principal)?.status ?? "stopped" };
   }
 
   /** Resolved zombie stale threshold in ms (ENC-999), for the dashboard. */
@@ -4558,7 +4598,9 @@ export class Daemon {
         core.destroyedRef ?? "no sprite"
       }\n`,
     );
-    return { reaped: true, destroyed_sprite: core.destroyedRef !== null, status: "stopped" };
+    // CAC-97: a reaped completing session keeps its held (or sticky
+    // terminal) folded status until its artifacts ack.
+    return { reaped: true, destroyed_sprite: core.destroyedRef !== null, status: this.getState(sessionId, principal)?.status ?? "stopped" };
   }
 
   /**
@@ -4601,6 +4643,9 @@ export class Daemon {
     if (Number.isNaN(lastMs)) return null;
     const ageMs = nowMs - lastMs;
     if (ageMs <= this.zombieStaleMs) return null;
+    // CAC-97: a held session whose teardown stop already landed
+    // waits for the ack alone; a reap appends nothing.
+    if (state.status === "completing" && this.hasPostOutcomeStoppedEvent(tenantId, sessionId)) return null;
     // Capture before destroy (ENC-1013): the diff event lands while
     // the VM still exists, through a channel rebuilt from the stored
     // provider ref. Destroy before appending the terminal event
@@ -4638,6 +4683,11 @@ export class Daemon {
       if (this.live.has(tenantId, sessionId)) return null;
       const latest = this.store.foldSessionState(tenantId, sessionId);
       if (!latest || latest.status === "done" || latest.status === "failed" || latest.status === "stopped") {
+        return null;
+      }
+      // CAC-97: held and already stopped after its outcome: the
+      // capture above added custody at most; append nothing.
+      if (latest.status === "completing" && this.hasPostOutcomeStoppedEvent(tenantId, sessionId)) {
         return null;
       }
       if (row && provider?.destroyByRef) {
@@ -4690,6 +4740,9 @@ export class Daemon {
         if (Number.isNaN(lastMs)) continue;
         const ageMs = nowMs - lastMs;
         if (ageMs <= this.zombieStaleMs) continue;
+        // CAC-97: a held session whose teardown stop already landed
+        // waits for the ack alone; it is no zombie candidate.
+        if (state.status === "completing" && this.hasPostOutcomeStoppedEvent(tenantId, sessionId)) continue;
         out.push({ tenantId, sessionId, ageMs });
       }
     }
@@ -4704,13 +4757,15 @@ export class Daemon {
     }
     const state = this.getState(sessionId, principal)!;
     if (archived) {
-      if (
-        this.live.has(tenantId, sessionId) ||
-        state.status === "provisioning" ||
-        state.status === "running" ||
-        state.status === "idle" ||
-        state.status === "waiting"
-      ) {
+      if (this.live.has(tenantId, sessionId)) {
+        throw new SessionManagementConflictError("stop this session before archiving it");
+      }
+      // CAC-97: a held session archives only after the ack that
+      // empties custody releases it to its terminal outcome.
+      if (state.status === "completing") {
+        throw new SessionManagementConflictError("acknowledge this session's artifacts before archiving it");
+      }
+      if (!isFinishedStatus(state.status)) {
         throw new SessionManagementConflictError("stop this session before archiving it");
       }
       if (state.archived) {
@@ -5090,6 +5145,12 @@ export class Daemon {
     const q = typeof question === "string" ? question.trim() : "";
     if (!q) throw new Error("question is required");
     if (q.length > 4000) throw new Error("question too long (max 4000 chars)");
+    // CAC-97: a session with a recorded terminal outcome never
+    // enters waiting again; no session.waiting event, no wake.
+    const state = this.getState(sessionId, principal);
+    if (state && (state.status === "completing" || isFinishedStatus(state.status))) {
+      throw new Error(`session ${sessionId} is already ${state.status}`);
+    }
     return this.emitViaLiveAgent(sessionId, principal, (agent) => agent.setWaiting(q));
   }
 

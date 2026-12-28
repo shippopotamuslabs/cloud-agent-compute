@@ -284,13 +284,13 @@ an envelope instead of the bare array:
 "offset": <n>, "session_total": <all sessions>, "running_total":
 <raw running count>, "archivable_total": <count>,
 "duplicate_title_counts": {"<row title>": <count>}, "facets":
-{"status": {"active": n, "waiting": n, "done": n, "failed": n,
-"stopped": n}, "environments": {"<name>": n}, "archived": n}}`.
+{"status": {"active": n, "waiting": n, "completing": n, "done": n,
+"failed": n, "stopped": n}, "environments": {"<name>": n}, "archived": n}}`.
 `sessions` elements keep the summary shape above. Parameters:
 `limit` (integer 1 to 200, default 50; `offset` alone keeps the
 default), `offset` (integer >= 0, default 0), `status` (comma list
-of category ids `active`, `waiting`, `done`, `failed`, `stopped`;
-absent means all five, empty means none), `environment` (comma list
+of category ids `active`, `waiting`, `completing`, `done`, `failed`,
+`stopped`; absent means all six, empty means none), `environment` (comma list
 of names), `kind` (`run`, `setup`, or `all`), `archived` (`include`
 or `exclude`, default `exclude`), `q` (search text over project,
 environment, provider, session id, waiting question, last error,
@@ -305,7 +305,11 @@ full filtered set before slicing. `running_total` counts the raw
 Archive finished: not archived, no live handle, and a finished
 status (`done`, `failed`, or `stopped`). Status facets exclude
 archived sessions, whose count rides in `facets.archived`;
-environment facets count every session, archived included. Errors:
+environment facets count every session, archived included. A
+`completing` session (CAC-97) has its terminal outcome recorded but
+unacked artifacts still in custody; its folded `status` reads
+`completing` until the last artifact ack releases it to `done`,
+`failed`, or `stopped`. Errors:
 401; 400 for a limit outside 1 to 200 or non-integer, a negative or
 non-integer offset, an unknown status category, a kind outside
 `run`/`setup`/`all`, an archived value outside
