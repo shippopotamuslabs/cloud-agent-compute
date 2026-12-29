@@ -35,7 +35,7 @@ async function makeHarness() {
   const { privatePem } = makeKeypair();
   const sm = new InMemorySecretManager();
   const h = await makeTestHarness({ dataDirPrefix: "cac-enc1023-", secretManager: sm, vaultEnv: { [GITHUB_APP_KEY_SECRET]: privatePem },
-    github: { appId: "6089607", installationId: "987", apiUrl: "https://github.fake", fetchFn, oauthClientId: "Iv-test-client", oauthClientSecret: "test-client-secret", oauthStateSecret: STATE_SECRET, oauthCallbackOrigin: "https://cac.enclave-app.com" } });
+    github: { appId: "6089607", installationId: "987", apiUrl: "https://api.github.com", fetchFn, oauthClientId: "Iv-test-client", oauthClientSecret: "test-client-secret", oauthStateSecret: STATE_SECRET } });
   return { h, sm };
 }
 
@@ -349,8 +349,8 @@ function makeDirectCallbackHarness() {
   }) as unknown as typeof fetch;
   const baseOpts = (): GitHubOAuthOptions => ({
     oauthClientId: "Iv-test-client", oauthClientSecret: "test-client-secret", oauthStateSecret: STATE_SECRET,
-    oauthCallbackOrigin: "https://cac.enclave-app.com", appId: "6089607", privateKeyPem: privatePem,
-    operatorTenantId: "owner-tenant", configInstallationId: "987", apiUrl: "https://github.fake", fetchFn,
+    appId: "6089607", privateKeyPem: privatePem,
+    operatorTenantId: "owner-tenant", configInstallationId: "987", apiUrl: "https://api.github.com", fetchFn,
   });
   const freshState = async (store: FakeOAuthStore, opts: GitHubOAuthOptions) =>
     new URL(await createGitHubConnectUrl(store, opts, tenantPrincipal("tenant-a"))).searchParams.get("state")!;
@@ -586,7 +586,7 @@ void test("connect URL: installation-flow shape, slug cached, callback with inst
   // not poison the cache: the next mint retries and succeeds.
   knobs.appStatus = 404;
   const retryOpts = { ...baseOpts(), appId: "7770008" };
-  await assert.rejects(() => createGitHubConnectUrl(store, retryOpts, tenantPrincipal("tenant-a")), /github app lookup failed: HTTP 404/);
+  await assert.rejects(() => createGitHubConnectUrl(store, retryOpts, tenantPrincipal("tenant-a")), { message: "github app lookup failed" });
   knobs.appStatus = 200;
   const retryUrl = await createGitHubConnectUrl(store, retryOpts, tenantPrincipal("tenant-a"));
   assert.equal(new URL(retryUrl).pathname, "/apps/enclave-test-app/installations/new");

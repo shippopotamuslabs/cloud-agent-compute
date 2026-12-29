@@ -75,7 +75,6 @@ import {
   getFreshGitHubAccessToken, encryptGitHubOAuthTokens,
   githubConnectUrlIfRequired,
   handleGitHubOAuthCallback,
-  DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN,
   GITHUB_OAUTH_TOKENS_SECRET,
   type GitHubOAuthOptions,
 } from "./github-oauth.js";
@@ -246,7 +245,6 @@ export interface DaemonOptions {
     oauthStateSecret?: string;
     /** GitHub App webhook HMAC secret (ENC-1023 P2-B); secret, never logged. */
     webhookSecret?: string;
-    oauthCallbackOrigin?: string;
     oauthTokenUrl?: string;
     /**
      * Repository clone runner override for tests (ENC-1013): receives
@@ -4221,7 +4219,7 @@ export class Daemon {
     const g = this.githubOpts;
     return {
       ...this.githubInstallationOpts(), operatorTenantId: this.tenantId, oauthClientId: g.oauthClientId, oauthClientSecret: g.oauthClientSecret,
-      oauthStateSecret: g.oauthStateSecret, oauthCallbackOrigin: g.oauthCallbackOrigin ?? DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN,
+      oauthStateSecret: g.oauthStateSecret,
       tokenUrl: g.oauthTokenUrl,
     };
   }

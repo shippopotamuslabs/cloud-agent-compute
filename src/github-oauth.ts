@@ -7,11 +7,10 @@ import { assertGitHubTenantPrincipal, isGitHubTenantPrincipal, isLiveGitHubConne
 import type { Principal } from "./principal.js";
 import type { SecretManagerLike } from "./secret-manager.js";
 import type { EventStore } from "./store.js";
-import { VaultValidationError, decryptTenantSecret, encryptTenantSecret, githubApiHeaders, normalizeGitHubApiUrl, resolveGitHubFetchFn, signGitHubAppJwt, verifyGitHubInstallation } from "./vault.js";
+import { VaultValidationError, decryptTenantSecret, encryptTenantSecret, normalizeGitHubApiUrl, resolveGitHubAppSlug, verifyGitHubInstallation } from "./vault.js";
 
 export const GITHUB_OAUTH_TOKENS_SECRET = "CAC_VAULT_GITHUB_OAUTH_TOKENS";
 export const GITHUB_OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
-export const DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN = "https://cac.enclave-app.com";
 const FAIL = "github connection could not be completed", REFRESH_MARGIN_MS = 60_000, TOKEN_TIMEOUT_MS = 5_000;
 
 /** Raised when a tenant must reconnect; callers surface a fresh connect URL only. */
@@ -71,7 +70,6 @@ export interface GitHubOAuthOptions extends GitHubInstallationOptions {
   oauthClientId?: string;
   oauthClientSecret?: string;
   oauthStateSecret?: string;
-  oauthCallbackOrigin: string;
   tokenUrl?: string;
   now?: () => number;
 }
@@ -112,31 +110,24 @@ const signState = (secret: string, body: string) => createHmac("sha256", secret)
 const appSlugCache = new Map<string, Promise<string>>();
 
 /**
- * The configured app's slug, resolved once per app id via GET /app
- * with an app JWT (ENC-1338: GET /apps/{app_id} rejects app JWTs
- * live) and cached for the process lifetime; failures evict so the
- * next connect retries. No hard-coded slug anywhere.
+ * The configured app's slug (ENC-1338), resolved via GET /app with
+ * an app JWT and cached for the process lifetime; failures evict so
+ * the next connect retries. No hard-coded slug anywhere.
  */
-async function resolveGitHubAppSlug(opts: ConfiguredGitHubOAuthOptions): Promise<string> {
-  const apiUrl = normalizeGitHubApiUrl(opts.apiUrl), key = `${apiUrl}|${opts.appId}`;
+async function resolveGitHubAppSlugCached(opts: ConfiguredGitHubOAuthOptions): Promise<string> {
+  const key = `${normalizeGitHubApiUrl(opts.apiUrl)}|${opts.appId}`;
   const hit = appSlugCache.get(key);
   if (hit) return hit;
-  const promise = resolveGitHubAppSlugUncached(opts, apiUrl).catch((err: unknown) => { appSlugCache.delete(key); throw err; });
+  const promise = resolveGitHubAppSlug({ appId: opts.appId, privateKeyPem: opts.privateKeyPem, apiUrl: opts.apiUrl, fetchFn: opts.fetchFn, nowMs: (opts.now ?? Date.now)() })
+    .catch((err: unknown) => { appSlugCache.delete(key); throw err; });
   appSlugCache.set(key, promise);
   return promise;
 }
 
-async function resolveGitHubAppSlugUncached(opts: ConfiguredGitHubOAuthOptions, apiUrl: string): Promise<string> {
-  const jwt = signGitHubAppJwt(opts.appId, opts.privateKeyPem, (opts.now ?? Date.now)());
-  const controller = new AbortController(), timer = setTimeout(() => controller.abort(), TOKEN_TIMEOUT_MS);
-  let res: Response;
-  try {
-    res = await resolveGitHubFetchFn(opts.fetchFn)(`${apiUrl}/app`, { signal: controller.signal, headers: githubApiHeaders(jwt) });
-  } catch { throw new VaultValidationError("github app lookup failed"); } finally { clearTimeout(timer); }
-  if (res.status !== 200) throw new VaultValidationError(`github app lookup failed: HTTP ${res.status}`);
-  const body = (await res.json().catch(() => null)) as { slug?: unknown } | null;
-  if (typeof body?.slug !== "string" || !/^[a-z0-9][a-z0-9-]*$/i.test(body.slug)) throw new VaultValidationError("github app lookup returned an unexpected shape");
-  return body.slug;
+/** Web origin for the installation flow: api.github.com maps to github.com; an Enterprise API URL maps to its own origin. */
+function githubWebOrigin(apiUrl: string | undefined): string {
+  const url = new URL(normalizeGitHubApiUrl(apiUrl));
+  return url.hostname === "api.github.com" ? "https://github.com" : url.origin;
 }
 
 /**
@@ -150,12 +141,12 @@ async function resolveGitHubAppSlugUncached(opts: ConfiguredGitHubOAuthOptions, 
 export async function createGitHubConnectUrl(store: Store, opts: GitHubOAuthOptions, principal: Principal): Promise<string> {
   const tenantId = assertGitHubTenantPrincipal(principal);
   assertConfigured(opts);
-  const slug = await resolveGitHubAppSlug(opts);
+  const slug = await resolveGitHubAppSlugCached(opts);
   const now = (opts.now ?? Date.now)(), nonce = randomBytes(24).toString("base64url");
   const payload = { t: tenantId, n: nonce, e: now + GITHUB_OAUTH_STATE_TTL_MS }, body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   store.putGitHubOAuthState(nonce, tenantId, new Date(payload.e).toISOString(), new Date(now).toISOString());
   const state = `${body}.${signState(opts.oauthStateSecret, body)}`;
-  return `https://github.com/apps/${encodeURIComponent(slug)}/installations/new?${new URLSearchParams({ state }).toString()}`;
+  return `${githubWebOrigin(opts.apiUrl)}/apps/${encodeURIComponent(slug)}/installations/new?${new URLSearchParams({ state }).toString()}`;
 }
 
 /** Validate signature, expiry, and single-use consume; returns the bound tenant. Throws uniform. */
