@@ -90,6 +90,8 @@ import type { GoogleOidcFlowLike } from "./google-oidc.js";
 import { handleDashboardGoogleOidc } from "./dashboard-google-oidc.js";
 import {
   createTenantAssertionVerifier,
+  presentedAssertion,
+  resolveAssertionAuth,
   type AssertionKeyring,
   type TenantAssertionVerifier,
 } from "./tenant-assertion.js";
@@ -729,14 +731,45 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         return;
       }
 
+      // ---- gateway management (ENC-1336): assertion domain ----
+      // Gateway-forwarded /api/* calls ride the service credential
+      // plus a tenant assertion, before the dashboard gate. Wake,
+      // vault machine, artifact, and auth-exchange domains keep
+      // their own handling above or stay unchanged, so they are
+      // excluded here. Only a presented assertion triggers this
+      // block; with none, the request flows into the dashboard
+      // gate below and a bare service bearer never resolves a
+      // tenant.
+      let gatewayPrincipal: Principal | null = null;
+      const isGatewayManagementCandidate =
+        path.startsWith("/api/") && !isWakeRoute && !path.startsWith("/api/auth/");
+      if (isGatewayManagementCandidate && presentedAssertion(req) !== null) {
+        const resolved = await resolveAssertionAuth({
+          req,
+          throttle,
+          throttleScope: "dashboard",
+          logPrefix: "[cac] dashboard",
+          serviceToken: opts.mcp?.token ?? null,
+          verifyTenantAssertion: assertionVerifier,
+          assertionRequired: true,
+        });
+        if (!resolved.ok) {
+          sendJson(res, 401, { error: resolved.error });
+          return;
+        }
+        gatewayPrincipal = resolved.principal;
+      }
+
       // ---- auth: every other route, no exceptions ----
+      // A resolved gateway principal (above) feeds this same gate.
       // The wake routes keep their own credential domain, gated as an
       // allowlist: the wake token itself, or a legacy dashboard
       // credential (owner break-glass principal), passes. Every other
       // principal kind is refused here, tenant and dashboard operator
       // alike, so a Firebase sign-in (Bearer or cookie session, admin
       // claim or not) never unlocks the wake feed.
-      const requestPrincipal = wakeAuthed ? null : await resolvePrincipal(req, url);
+      const requestPrincipal =
+        gatewayPrincipal ?? (wakeAuthed ? null : await resolvePrincipal(req, url));
       const nonBreakglassOnWakeRoute =
         isWakeRoute && requestPrincipal !== null && !isOwnerBreakglass(requestPrincipal);
       if (!wakeAuthed && (nonBreakglassOnWakeRoute || requestPrincipal === null)) {
@@ -765,7 +798,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         sendJson(res, 401, { error: "unauthorized: dashboard auth required" });
         return;
       }
-      throttle.recordSuccess(clientKey(req, "dashboard"));
+      if (!gatewayPrincipal) throttle.recordSuccess(clientKey(req, "dashboard"));
       // Acting principal for every data route below. The wake token is a
       // legacy operator credential, so wake-authed requests act as the
       // owner break-glass principal (break-glass construction site).

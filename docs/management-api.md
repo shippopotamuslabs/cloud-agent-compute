@@ -53,7 +53,7 @@ domain. The domains stay separate:
 | Per-user MCP token (`cac_mcp_...`) | `/mcp` only | No, answers 401 here |
 | Wake token (`CAC_WAKE_TOKEN`) | Wake feed (`/api/wake...`) only | No, answers 401 here |
 | Vault session credential | Vault machine endpoints only | No |
-| Gateway tenant assertion + MCP service credential | Artifact fetch routes and `/mcp` gateway calls only | Assertion routes only |
+| Gateway tenant assertion + MCP service credential | Artifact fetch routes, `/mcp` gateway calls, and gateway-forwarded `/api/*` management calls (ENC-1336) | Assertion routes only |
 | Legacy dashboard password or token | Owner break-glass (operator path) | Break-glass only, not a client path |
 
 The artifact fetch routes (CAC-96) form their own domain. The
