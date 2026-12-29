@@ -224,6 +224,20 @@ function isDashboardHtmlPath(path: string): boolean {
   return resolveDashboardRoute(path) !== null;
 }
 
+// This names every pre-gate credential domain explicitly so gateway capture
+// never depends on handler block ordering. Tenant vault management routes
+// (/api/vault/secrets etc.) deliberately stay inside the gateway surface.
+function isGatewayManagementRoute(path: string, isWakeRoute: boolean): boolean {
+  return (
+    path.startsWith("/api/") &&
+    !isWakeRoute &&
+    !path.startsWith("/api/auth/") &&
+    path !== "/api/vault/exchange" &&
+    path !== "/api/vault/pull" &&
+    !isArtifactRoute(path)
+  );
+}
+
 function enrichEnvironment(
   env: EnvironmentState,
   sessions: readonly SessionState[],
@@ -443,6 +457,35 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     const body = JSON.stringify(value);
     res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(body);
+  };
+
+  // Resolve-or-answer for gateway management routes (ENC-1336). The
+  // resolver opts out of its throttle-success record here; the gate
+  // below records success for this path, so one layer owns the record.
+  const resolveGatewayManagementPrincipal = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    isWakeRoute: boolean,
+  ): Promise<{ answered: boolean; principal: Principal | null }> => {
+    if (!isGatewayManagementRoute(path, isWakeRoute) || presentedAssertion(req) === null) {
+      return { answered: false, principal: null };
+    }
+    const resolved = await resolveAssertionAuth({
+      req,
+      throttle,
+      throttleScope: "dashboard",
+      logPrefix: "[cac] dashboard",
+      serviceToken: opts.mcp?.token ?? null,
+      verifyTenantAssertion: assertionVerifier,
+      assertionRequired: true,
+      recordThrottleSuccess: false,
+    });
+    if (!resolved.ok) {
+      sendJson(res, 401, { error: resolved.error });
+      return { answered: true, principal: null };
+    }
+    return { answered: false, principal: resolved.principal };
   };
 
   const readRequestBody = async (
@@ -731,34 +774,11 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         return;
       }
 
-      // ---- gateway management (ENC-1336): assertion domain ----
-      // Gateway-forwarded /api/* calls ride the service credential
-      // plus a tenant assertion, before the dashboard gate. Wake,
-      // vault machine, artifact, and auth-exchange domains keep
-      // their own handling above or stay unchanged, so they are
-      // excluded here. Only a presented assertion triggers this
-      // block; with none, the request flows into the dashboard
-      // gate below and a bare service bearer never resolves a
-      // tenant.
-      let gatewayPrincipal: Principal | null = null;
-      const isGatewayManagementCandidate =
-        path.startsWith("/api/") && !isWakeRoute && !path.startsWith("/api/auth/");
-      if (isGatewayManagementCandidate && presentedAssertion(req) !== null) {
-        const resolved = await resolveAssertionAuth({
-          req,
-          throttle,
-          throttleScope: "dashboard",
-          logPrefix: "[cac] dashboard",
-          serviceToken: opts.mcp?.token ?? null,
-          verifyTenantAssertion: assertionVerifier,
-          assertionRequired: true,
-        });
-        if (!resolved.ok) {
-          sendJson(res, 401, { error: resolved.error });
-          return;
-        }
-        gatewayPrincipal = resolved.principal;
-      }
+      // Gateway management (ENC-1336): only a presented assertion on a
+      // gateway management route triggers assertion resolution here.
+      const gateway = await resolveGatewayManagementPrincipal(req, res, path, isWakeRoute);
+      if (gateway.answered) return;
+      const gatewayPrincipal = gateway.principal;
 
       // ---- auth: every other route, no exceptions ----
       // A resolved gateway principal (above) feeds this same gate.
@@ -798,7 +818,7 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         sendJson(res, 401, { error: "unauthorized: dashboard auth required" });
         return;
       }
-      if (!gatewayPrincipal) throttle.recordSuccess(clientKey(req, "dashboard"));
+      throttle.recordSuccess(clientKey(req, "dashboard"));
       // Acting principal for every data route below. The wake token is a
       // legacy operator credential, so wake-authed requests act as the
       // owner break-glass principal (break-glass construction site).

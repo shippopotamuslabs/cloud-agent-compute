@@ -343,6 +343,8 @@ export interface AssertionResolverRequest {
   onAuthEvent?: (event: AssertionAuthEvent) => void;
   /** Artifact routes: assertion absent refuses; no direct-call paths exist. */
   assertionRequired?: boolean;
+  /** When false, the caller owns the throttle success record; failure recording is unchanged. Unset keeps resolver-owned success (default). */
+  recordThrottleSuccess?: boolean;
   /** /mcp only: presented Bearer value -> tenant principal, or null. */
   resolveTokenPrincipal?: (presented: string) => Principal | null;
   /** /mcp only: principal for a bare service-credential call. */
@@ -493,7 +495,9 @@ export async function resolveAssertionAuth(
     if (assertion === null) {
       emitAssertionAuth(request, { outcome: "ok", auth: serviceBearerOk ? "legacy" : "token" });
     }
-    if (throttle) throttle.recordSuccess(clientKey(req, throttleScope));
+    if (throttle && request.recordThrottleSuccess !== false) {
+      throttle.recordSuccess(clientKey(req, throttleScope));
+    }
     return { ok: true, principal: actingPrincipal, via };
   }
 
