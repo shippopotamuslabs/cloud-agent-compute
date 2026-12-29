@@ -247,7 +247,6 @@ export interface DaemonOptions {
     /** GitHub App webhook HMAC secret (ENC-1023 P2-B); secret, never logged. */
     webhookSecret?: string;
     oauthCallbackOrigin?: string;
-    oauthAuthorizeUrl?: string;
     oauthTokenUrl?: string;
     /**
      * Repository clone runner override for tests (ENC-1013): receives
@@ -4223,12 +4222,12 @@ export class Daemon {
     return {
       ...this.githubInstallationOpts(), operatorTenantId: this.tenantId, oauthClientId: g.oauthClientId, oauthClientSecret: g.oauthClientSecret,
       oauthStateSecret: g.oauthStateSecret, oauthCallbackOrigin: g.oauthCallbackOrigin ?? DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN,
-      authorizeUrl: g.oauthAuthorizeUrl, tokenUrl: g.oauthTokenUrl,
+      tokenUrl: g.oauthTokenUrl,
     };
   }
 
-  /** Fresh GitHub authorize URL for a tenant or dashboard operator principal (ENC-1023, ENC-1127). */
-  createGitHubConnectUrl(principal: Principal): string {
+  /** Fresh GitHub installation-flow URL for a tenant or dashboard operator principal (ENC-1023, ENC-1127, ENC-1338). */
+  async createGitHubConnectUrl(principal: Principal): Promise<string> {
     return createGitHubConnectUrl(this.store, this.githubOAuthOpts(), principal);
   }
 

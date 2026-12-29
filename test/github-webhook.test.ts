@@ -21,7 +21,7 @@ async function makeHarness(webhookSecret: string | null = WEBHOOK_SECRET) {
   const sm = new InMemorySecretManager();
   const { privatePem } = makeKeypair();
   const h = await makeTestHarness({ dataDirPrefix: "cac-enc1023wh-", secretManager: sm, vaultEnv: { [GITHUB_APP_KEY_SECRET]: privatePem },
-    github: { appId: "6089607", apiUrl: "https://github.fake", oauthClientId: "Iv-test", oauthClientSecret: "test-client-secret", oauthStateSecret: STATE_SECRET, oauthCallbackOrigin: "https://cac.enclave-app.com", webhookSecret: webhookSecret ?? undefined } });
+    github: { appId: "6089607", apiUrl: "https://github.fake", fetchFn: fakeGitHubApi([]), oauthClientId: "Iv-test", oauthClientSecret: "test-client-secret", oauthStateSecret: STATE_SECRET, oauthCallbackOrigin: "https://cac.enclave-app.com", webhookSecret: webhookSecret ?? undefined } });
   const now = new Date().toISOString(), store = h.daemon.store;
   assert.equal(store.registerGitHubInstallation("tenant-a", { installationId: "555", accountLogin: "tenant-a-org", accountId: "777", createdAt: now }), true);
   store.putGitHubOAuthConnection("tenant-a", "555", "tenant-a-org", "connected", now);

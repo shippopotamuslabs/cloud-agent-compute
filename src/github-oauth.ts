@@ -7,7 +7,7 @@ import { assertGitHubTenantPrincipal, isGitHubTenantPrincipal, isLiveGitHubConne
 import type { Principal } from "./principal.js";
 import type { SecretManagerLike } from "./secret-manager.js";
 import type { EventStore } from "./store.js";
-import { VaultValidationError, decryptTenantSecret, encryptTenantSecret, verifyGitHubInstallation } from "./vault.js";
+import { VaultValidationError, decryptTenantSecret, encryptTenantSecret, githubApiHeaders, normalizeGitHubApiUrl, resolveGitHubFetchFn, signGitHubAppJwt, verifyGitHubInstallation } from "./vault.js";
 
 export const GITHUB_OAUTH_TOKENS_SECRET = "CAC_VAULT_GITHUB_OAUTH_TOKENS";
 export const GITHUB_OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
@@ -72,7 +72,6 @@ export interface GitHubOAuthOptions extends GitHubInstallationOptions {
   oauthClientSecret?: string;
   oauthStateSecret?: string;
   oauthCallbackOrigin: string;
-  authorizeUrl?: string;
   tokenUrl?: string;
   now?: () => number;
 }
@@ -110,15 +109,53 @@ export function assertGitHubOAuthSecretManager(opts: Pick<GitHubOAuthOptions, "o
 }
 const signState = (secret: string, body: string) => createHmac("sha256", secret).update(body, "utf8").digest("base64url");
 
-/** Mint a fresh connect URL for a tenant or dashboard operator principal (ENC-1087, ENC-1127). */
-export function createGitHubConnectUrl(store: Store, opts: GitHubOAuthOptions, principal: Principal): string {
+const appSlugCache = new Map<string, Promise<string>>();
+
+/**
+ * The configured app's slug, resolved once per app id via GET /app
+ * with an app JWT (ENC-1338: GET /apps/{app_id} rejects app JWTs
+ * live) and cached for the process lifetime; failures evict so the
+ * next connect retries. No hard-coded slug anywhere.
+ */
+async function resolveGitHubAppSlug(opts: ConfiguredGitHubOAuthOptions): Promise<string> {
+  const apiUrl = normalizeGitHubApiUrl(opts.apiUrl), key = `${apiUrl}|${opts.appId}`;
+  const hit = appSlugCache.get(key);
+  if (hit) return hit;
+  const promise = resolveGitHubAppSlugUncached(opts, apiUrl).catch((err: unknown) => { appSlugCache.delete(key); throw err; });
+  appSlugCache.set(key, promise);
+  return promise;
+}
+
+async function resolveGitHubAppSlugUncached(opts: ConfiguredGitHubOAuthOptions, apiUrl: string): Promise<string> {
+  const jwt = signGitHubAppJwt(opts.appId, opts.privateKeyPem, (opts.now ?? Date.now)());
+  const controller = new AbortController(), timer = setTimeout(() => controller.abort(), TOKEN_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await resolveGitHubFetchFn(opts.fetchFn)(`${apiUrl}/app`, { signal: controller.signal, headers: githubApiHeaders(jwt) });
+  } catch { throw new VaultValidationError("github app lookup failed"); } finally { clearTimeout(timer); }
+  if (res.status !== 200) throw new VaultValidationError(`github app lookup failed: HTTP ${res.status}`);
+  const body = (await res.json().catch(() => null)) as { slug?: unknown } | null;
+  if (typeof body?.slug !== "string" || !/^[a-z0-9][a-z0-9-]*$/i.test(body.slug)) throw new VaultValidationError("github app lookup returned an unexpected shape");
+  return body.slug;
+}
+
+/**
+ * Mint a fresh connect URL for a tenant or dashboard operator
+ * principal (ENC-1087, ENC-1127). ENC-1338: the URL is the app's
+ * installation flow, not a plain OAuth authorize URL, so one GitHub
+ * flow installs and authorizes; the signed state rides the
+ * installation URL and GitHub delivers it (with code and
+ * installation_id) to the callback exactly as before.
+ */
+export async function createGitHubConnectUrl(store: Store, opts: GitHubOAuthOptions, principal: Principal): Promise<string> {
   const tenantId = assertGitHubTenantPrincipal(principal);
   assertConfigured(opts);
+  const slug = await resolveGitHubAppSlug(opts);
   const now = (opts.now ?? Date.now)(), nonce = randomBytes(24).toString("base64url");
   const payload = { t: tenantId, n: nonce, e: now + GITHUB_OAUTH_STATE_TTL_MS }, body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   store.putGitHubOAuthState(nonce, tenantId, new Date(payload.e).toISOString(), new Date(now).toISOString());
-  const qs = new URLSearchParams({ client_id: opts.oauthClientId, redirect_uri: `${opts.oauthCallbackOrigin.replace(/\/$/, "")}/auth/github/callback`, state: `${body}.${signState(opts.oauthStateSecret, body)}` });
-  return `${(opts.authorizeUrl ?? "https://github.com/login/oauth/authorize").replace(/\/$/, "")}?${qs.toString()}`;
+  const state = `${body}.${signState(opts.oauthStateSecret, body)}`;
+  return `https://github.com/apps/${encodeURIComponent(slug)}/installations/new?${new URLSearchParams({ state }).toString()}`;
 }
 
 /** Validate signature, expiry, and single-use consume; returns the bound tenant. Throws uniform. */

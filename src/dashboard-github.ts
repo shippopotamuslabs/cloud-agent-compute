@@ -59,8 +59,8 @@ export async function handleDashboardGitHub(request: DashboardGitHubRequest): Pr
     });
   }
   if (req.method === "POST" && path === "/api/account/github/connect") {
-    return withVaultValidation(request, () => {
-      sendJson(res, 201, { url: daemon.createGitHubConnectUrl(principal) });
+    return withVaultValidation(request, async () => {
+      sendJson(res, 201, { url: await daemon.createGitHubConnectUrl(principal) });
     });
   }
   if (req.method === "POST" && path === "/api/account/github-installation/unregister") {
