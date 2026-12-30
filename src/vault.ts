@@ -333,6 +333,35 @@ export async function verifyGitHubInstallation(
 }
 
 /**
+ * Resolve this app's slug via GET /app with an app JWT (ENC-1338).
+ * GET /apps/{app_id} rejects app JWTs live, so the authenticated-app
+ * endpoint is the slug source. Every failure (unparsable key,
+ * transport, non-200, malformed shape) throws the one uniform
+ * message: callers surface it to tenants, so no upstream status or
+ * detail reaches the client. The abort deadline covers the headers
+ * and the body read alike.
+ */
+export async function resolveGitHubAppSlug(
+  opts: { appId: string; privateKeyPem: string; apiUrl?: string; fetchFn?: typeof fetch; nowMs?: number },
+): Promise<string> {
+  const apiUrl = normalizeGitHubApiUrl(opts.apiUrl);
+  const fetchFn = resolveGitHubFetchFn(opts.fetchFn);
+  const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 5_000);
+  try {
+    const jwt = signGitHubAppJwt(opts.appId, opts.privateKeyPem, opts.nowMs);
+    const res = await fetchFn(`${apiUrl}/app`, { signal: controller.signal, headers: githubApiHeaders(jwt) });
+    if (res.status !== 200) throw new Error("github app lookup failed");
+    const body = (await res.json()) as { slug?: unknown };
+    if (typeof body.slug !== "string" || !/^[a-z0-9][a-z0-9-]*$/i.test(body.slug)) throw new Error("github app lookup failed");
+    return body.slug;
+  } catch {
+    throw new VaultValidationError("github app lookup failed");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * AAD for per-tenant ciphertext (ENC-807), byte-compatible with the
  * Enclave client's format: AES-256-GCM over iv(12) || ciphertext ||
  * tag(16), bound to the client-side alias. Exported so tests pin it.

@@ -35,7 +35,7 @@ async function makeHarness() {
   const { privatePem } = makeKeypair();
   const sm = new InMemorySecretManager();
   const h = await makeTestHarness({ dataDirPrefix: "cac-enc1023-", secretManager: sm, vaultEnv: { [GITHUB_APP_KEY_SECRET]: privatePem },
-    github: { appId: "6089607", installationId: "987", apiUrl: "https://github.fake", fetchFn, oauthClientId: "Iv-test-client", oauthClientSecret: "test-client-secret", oauthStateSecret: STATE_SECRET, oauthCallbackOrigin: "https://cac.enclave-app.com" } });
+    github: { appId: "6089607", installationId: "987", apiUrl: "https://api.github.com", fetchFn, oauthClientId: "Iv-test-client", oauthClientSecret: "test-client-secret", oauthStateSecret: STATE_SECRET } });
   return { h, sm };
 }
 
@@ -43,8 +43,12 @@ async function connectState(h: Awaited<ReturnType<typeof makeHarness>>["h"], hea
   const res = await fetch(h.base + "/api/account/github/connect", { method: "POST", headers });
   assert.equal(res.status, 201);
   const url = ((await res.json()) as { url: string }).url;
-  assert.ok(url.startsWith("https://github.com/login/oauth/authorize?client_id=Iv-test-client&redirect_uri=https%3A%2F%2Fcac.enclave-app.com%2Fauth%2Fgithub%2Fcallback&state="), url);
-  return new URL(url).searchParams.get("state")!;
+  // ENC-1338: installation-flow URL, not a plain OAuth authorize URL.
+  const parsed = new URL(url);
+  assert.equal(parsed.host, "github.com", url);
+  assert.equal(parsed.pathname, "/apps/enclave-test-app/installations/new", url);
+  assert.ok(parsed.searchParams.get("state"), url);
+  return parsed.searchParams.get("state")!;
 }
 const callback = (h: Awaited<ReturnType<typeof makeHarness>>["h"], qs: string) => fetch(`${h.base}/auth/github/callback?${qs}`);
 function signedState(payload: Record<string, unknown>): string {
@@ -72,7 +76,8 @@ test("callback: state verified and consumed before exchange; happy path binds an
     res = await callback(h, `state=${encodeURIComponent(await connectState(h, h.asA))}`); assert.equal(res.status, 400); assert.equal(exchanges, 0, "no code: no exchange");
 
     const state = await connectState(h, h.asA);
-    res = await callback(h, `code=code-555&state=${encodeURIComponent(state)}`);
+    // ENC-1338 arrival shape: code + installation_id + signed state.
+    res = await callback(h, `code=code-555&installation_id=555&state=${encodeURIComponent(state)}`);
     const okText = await res.text();
     assert.equal(res.status, 200); assert.equal(exchanges, 1);
     assert.ok(!okText.includes("gho_") && !okText.includes("555") && !okText.includes("tenant-a"), "confirmation carries no tokens/ids");
@@ -118,7 +123,7 @@ test("taken installation uniform + intact; refresh rotates; refresh failure flip
     const mcp = new McpServer(d);
     for (const principal of [a, tenantPrincipal("tenant-b")]) {
       const out = JSON.stringify(await mcp.callTool("env.setup_start", { environment: "x-env", repo: "owner/repo" }, principal));
-      assert.ok(out.includes("connect_url") && out.includes("github.com/login/oauth/authorize?client_id="), out);
+      assert.ok(out.includes("connect_url") && out.includes("github.com/apps/enclave-test-app/installations/new?state="), out);
       assert.ok(!out.includes("gho_access") && !out.includes("gho_refresh") && !out.includes("test-client-secret"), "MCP payload carries no token material");
     }
     const origPut = sm.putCiphertext.bind(sm); sm.putCiphertext = async () => { throw new Error("vault unavailable"); };
@@ -133,7 +138,7 @@ void test("operator-tenant tenant principal: connect URL minted and nudge return
   try {
     assert.equal(d.tenantId, TEST_OWNER_TENANT);
     const asOperatorTenant = { authorization: `Bearer ${makeToken(TEST_OWNER_TENANT)}` };
-    const prefix = "https://github.com/login/oauth/authorize?client_id=Iv-test-client&redirect_uri=https%3A%2F%2Fcac.enclave-app.com%2Fauth%2Fgithub%2Fcallback&state=";
+    const prefix = "https://github.com/apps/enclave-test-app/installations/new?state=";
 
     // (2) POST connect mints a URL for the operator tenant's tenant principal.
     const res = await fetch(h.base + "/api/account/github/connect", { method: "POST", headers: asOperatorTenant });
@@ -166,7 +171,7 @@ void test("dashboard operator principal: connect URL minted, callback completes,
   try {
     const adminUid = "admin-uid-oauth";
     const asAdmin = { authorization: `Bearer ${makeTokenWithClaims({ admin: true }, { sub: adminUid })}` };
-    const prefix = "https://github.com/login/oauth/authorize?client_id=Iv-test-client&redirect_uri=https%3A%2F%2Fcac.enclave-app.com%2Fauth%2Fgithub%2Fcallback&state=";
+    const prefix = "https://github.com/apps/enclave-test-app/installations/new?state=";
 
     // Unconnected dashboard operator gets a fresh connect URL from the nudge.
     const nudge = await d.githubConnectUrlIfRequired(dashboardOperatorPrincipal(adminUid));
@@ -315,6 +320,8 @@ function makeDirectCallbackHarness() {
     userPagesRequested: [] as number[],
     verifyStatus: 200,
     verifyId: null as number | null,
+    appStatus: 200,
+    appSlugCalls: 0,
   };
   const fetchFn = ((url: unknown) => {
     const u = String(url);
@@ -330,6 +337,10 @@ function makeDirectCallbackHarness() {
       const total = knobs.userTotalCount ?? (knobs.userPages ? knobs.userPages.reduce((n, pg) => n + pg.length, 0) : knobs.userIds.length);
       return Promise.resolve(new Response(JSON.stringify({ total_count: total, installations: entries.map((id) => ({ id })) }), { status: knobs.userStatus }));
     }
+    if (u.endsWith("/app")) {
+      knobs.appSlugCalls += 1;
+      return Promise.resolve(new Response(JSON.stringify({ slug: "enclave-test-app" }), { status: knobs.appStatus }));
+    }
     const match = u.match(/\/app\/installations\/([^/]+)$/);
     if (match) {
       return Promise.resolve(new Response(JSON.stringify({ id: knobs.verifyId ?? Number(match[1]), account: { login: "tenant-a-org", id: 777 }, suspended_at: null }), { status: knobs.verifyStatus }));
@@ -338,14 +349,14 @@ function makeDirectCallbackHarness() {
   }) as unknown as typeof fetch;
   const baseOpts = (): GitHubOAuthOptions => ({
     oauthClientId: "Iv-test-client", oauthClientSecret: "test-client-secret", oauthStateSecret: STATE_SECRET,
-    oauthCallbackOrigin: "https://cac.enclave-app.com", appId: "6089607", privateKeyPem: privatePem,
-    operatorTenantId: "owner-tenant", configInstallationId: "987", apiUrl: "https://github.fake", fetchFn,
+    appId: "6089607", privateKeyPem: privatePem,
+    operatorTenantId: "owner-tenant", configInstallationId: "987", apiUrl: "https://api.github.com", fetchFn,
   });
-  const freshState = (store: FakeOAuthStore, opts: GitHubOAuthOptions) =>
-    new URL(createGitHubConnectUrl(store, opts, tenantPrincipal("tenant-a"))).searchParams.get("state")!;
-  const run = (store: FakeOAuthStore, input: { code?: unknown; installationId?: unknown }) => {
+  const freshState = async (store: FakeOAuthStore, opts: GitHubOAuthOptions) =>
+    new URL(await createGitHubConnectUrl(store, opts, tenantPrincipal("tenant-a"))).searchParams.get("state")!;
+  const run = async (store: FakeOAuthStore, input: { code?: unknown; installationId?: unknown }) => {
     const opts = baseOpts();
-    return handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts), ...input });
+    return handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: await freshState(store, opts), ...input });
   };
   const expectReason = async (runFn: () => Promise<unknown>, reason: string, message: string = FAIL) => {
     const err = await runFn().then(() => null, (e: unknown) => e);
@@ -360,6 +371,7 @@ function makeDirectCallbackHarness() {
     knobs.userStatus = 200; knobs.userThrows = false; knobs.userIds = [555];
     knobs.userPages = null; knobs.userTotalCount = null; knobs.userPagesRequested = [];
     knobs.verifyStatus = 200; knobs.verifyId = null;
+    knobs.appStatus = 200; knobs.appSlugCalls = 0;
   };
   return { knobs, baseOpts, freshState, run, expectReason, resetKnobs };
 }
@@ -387,7 +399,7 @@ void test("callback diagnostics: direct branches carry distinct reasons (ENC-114
   {
     const store = new FakeOAuthStore(); knobs.tokenStatus = 400;
     const opts = baseOpts();
-    const err = await expectReason(() => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) }), "exchange_failed");
+    const err = await expectReason(async () => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: await freshState(store, opts) }), "exchange_failed");
     assert.equal(err.tenantId, "tenant-a");
     knobs.tokenStatus = 200;
   }
@@ -396,31 +408,31 @@ void test("callback diagnostics: direct branches carry distinct reasons (ENC-114
     const store = new FakeOAuthStore();
     knobs.tokenBody = { access_token: "[REDACTED]", expires_in: 3600, installation_id: 555 };
     const opts = baseOpts();
-    await expectReason(() => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) }), "exchange_shape");
+    await expectReason(async () => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: await freshState(store, opts) }), "exchange_shape");
     knobs.tokenBody = null;
   }
   // user_installations: listing endpoint fails (status, then transport).
   {
     const store = new FakeOAuthStore(); knobs.userStatus = 500;
     const opts = baseOpts();
-    const err = await expectReason(() => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) }), "user_installations");
+    const err = await expectReason(async () => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: await freshState(store, opts) }), "user_installations");
     assert.equal(err.installationId, "555");
     knobs.userStatus = 200; knobs.userThrows = true;
-    await expectReason(() => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) }), "user_installations");
+    await expectReason(async () => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: await freshState(store, opts) }), "user_installations");
     knobs.userThrows = false;
   }
   // verify_installation: installation lookup fails.
   {
     const store = new FakeOAuthStore(); knobs.verifyStatus = 404;
     const opts = baseOpts();
-    await expectReason(() => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) }), "verify_installation");
+    await expectReason(async () => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: await freshState(store, opts) }), "verify_installation");
     knobs.verifyStatus = 200;
   }
   // verify_installation_mismatch: lookup answers a different id.
   {
     const store = new FakeOAuthStore(); knobs.verifyId = 666;
     const opts = baseOpts();
-    const err = await expectReason(() => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) }), "verify_installation_mismatch");
+    const err = await expectReason(async () => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: await freshState(store, opts) }), "verify_installation_mismatch");
     assert.equal(err.installationId, "555");
     knobs.verifyId = null;
   }
@@ -428,13 +440,13 @@ void test("callback diagnostics: direct branches carry distinct reasons (ENC-114
   {
     const store = new FakeOAuthStore(); store.registerResult = false;
     const opts = baseOpts();
-    await expectReason(() => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) }), "register_installation");
+    await expectReason(async () => handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: await freshState(store, opts) }), "register_installation");
   }
   // Happy direct path: succeeds, binds, and stores tokens as before.
   {
     const store = new FakeOAuthStore();
     const opts = baseOpts();
-    const out = await handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: freshState(store, opts) });
+    const out = await handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", state: await freshState(store, opts) });
     assert.deepEqual(out, { tenantId: "tenant-a", login: "tenant-a-org" });
     assert.equal(store.installations.get("tenant-a")?.installationId, "555");
   }
@@ -545,4 +557,37 @@ void test("startup gate: oauth configured without a secret manager fails fast (E
   assert.doesNotThrow(() => assertGitHubOAuthSecretManager({ ...configured, oauthStateSecret: undefined }, undefined));
   assert.doesNotThrow(() => assertGitHubOAuthSecretManager({ ...configured, appId: undefined }, undefined));
   assert.doesNotThrow(() => assertGitHubOAuthSecretManager({ ...configured, privateKeyPem: undefined }, undefined));
+});
+
+// ENC-1338: the connect URL is the app's installation flow. The slug
+// resolves from the configured app id via GET /app and is cached for
+// the process lifetime (a failed lookup evicts and retries); the
+// signed state on that URL verifies through the unchanged callback,
+// which completes registration from code + installation_id + state.
+void test("connect URL: installation-flow shape, slug cached, callback with installation_id completes (ENC-1338)", async () => {
+  const { knobs, baseOpts, resetKnobs } = makeDirectCallbackHarness();
+  resetKnobs();
+  const store = new FakeOAuthStore();
+  const opts = { ...baseOpts(), appId: "7770007" };
+  const url = await createGitHubConnectUrl(store, opts, tenantPrincipal("tenant-a"));
+  const parsed = new URL(url);
+  assert.equal(parsed.protocol, "https:");
+  assert.equal(parsed.host, "github.com");
+  assert.equal(parsed.pathname, "/apps/enclave-test-app/installations/new");
+  const state = parsed.searchParams.get("state");
+  assert.ok(state, url);
+  await createGitHubConnectUrl(store, opts, tenantPrincipal("tenant-a"));
+  assert.equal(knobs.appSlugCalls, 1, "second mint reuses the cached slug");
+  const out = await handleGitHubOAuthCallback(store, new InMemorySecretManager(), opts, { code: "code-555", installationId: "555", state });
+  assert.deepEqual(out, { tenantId: "tenant-a", login: "tenant-a-org" });
+  assert.equal(store.installations.get("tenant-a")?.installationId, "555");
+
+  // A failed slug lookup rejects with a status-only message and does
+  // not poison the cache: the next mint retries and succeeds.
+  knobs.appStatus = 404;
+  const retryOpts = { ...baseOpts(), appId: "7770008" };
+  await assert.rejects(() => createGitHubConnectUrl(store, retryOpts, tenantPrincipal("tenant-a")), { message: "github app lookup failed" });
+  knobs.appStatus = 200;
+  const retryUrl = await createGitHubConnectUrl(store, retryOpts, tenantPrincipal("tenant-a"));
+  assert.equal(new URL(retryUrl).pathname, "/apps/enclave-test-app/installations/new");
 });

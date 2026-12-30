@@ -191,7 +191,6 @@ const daemon = new Daemon({
     oauthClientSecret: cfg.github.oauthClientSecret,
     oauthStateSecret: cfg.github.oauthStateSecret,
     webhookSecret: cfg.github.webhookSecret,
-    oauthCallbackOrigin: cfg.github.oauthCallbackOrigin,
   },
   entitlementGate,
   secretManager,

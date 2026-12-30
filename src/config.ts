@@ -13,7 +13,6 @@ import {
 } from "./metering.js";
 import { resolveEnvWithDeprecation } from "./env.js";
 import type { StorageBudgetOptions } from "./store.js";
-import { DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN } from "./github-oauth.js";
 
 export interface CacConfigFile {
   dataDir?: string;
@@ -79,7 +78,6 @@ export interface CacConfigFile {
     oauthStateSecret?: string;
     /** GitHub App webhook HMAC secret (secret). Prefer env over committing this. */
     webhookSecret?: string;
-    oauthCallbackOrigin?: string;
     apiUrl?: string;
     /** Repository slug ("owner/repo") bound to an environment or project name. */
     environmentRepos?: Record<string, string>;
@@ -212,13 +210,12 @@ export interface CacConfig {
     /** GitHub App OAuth (ENC-1023): client id is a public identifier; the
      * client and state secrets are SECRET (masked, never logged, Fly
      * secrets in production) and unlock only the connect/callback flow.
-     * callbackOrigin is a public identifier; the callback path is fixed. */
+     * The callback target is the URL registered on the GitHub App. */
     oauthClientId?: string;
     oauthClientSecret?: string;
     oauthStateSecret?: string;
     /** Webhook HMAC secret (ENC-1023 P2-B). SECRET: masked, never logged; unlocks only POST /auth/github/webhook. */
     webhookSecret?: string;
-    oauthCallbackOrigin: string;
     apiUrl: string;
     environmentRepos: Record<string, string>;
   };
@@ -484,7 +481,6 @@ function parseConfigFile(raw: unknown, filePath: string): CacConfigFile {
       oauthClientSecret: optionalString(g, "oauthClientSecret", "github"),
       oauthStateSecret: optionalString(g, "oauthStateSecret", "github"),
       webhookSecret: optionalString(g, "webhookSecret", "github"),
-      oauthCallbackOrigin: optionalString(g, "oauthCallbackOrigin", "github"),
       apiUrl: optionalString(g, "apiUrl", "github"),
       environmentRepos,
     };
@@ -1016,7 +1012,6 @@ export function loadConfig(opts?: {
       oauthClientSecret: nonEmpty(env.CAC_GITHUB_OAUTH_CLIENT_SECRET) ?? file.github?.oauthClientSecret,
       oauthStateSecret: nonEmpty(env.CAC_GITHUB_OAUTH_STATE_SECRET) ?? file.github?.oauthStateSecret,
       webhookSecret: nonEmpty(env.CAC_GITHUB_WEBHOOK_SECRET) ?? file.github?.webhookSecret,
-      oauthCallbackOrigin: nonEmpty(env.CAC_GITHUB_OAUTH_CALLBACK_ORIGIN) ?? file.github?.oauthCallbackOrigin ?? DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN,
       apiUrl: (nonEmpty(env.CAC_GITHUB_API_URL) ?? file.github?.apiUrl ?? "https://api.github.com").replace(/\/$/, ""),
       environmentRepos: envReposOverride ?? file.github?.environmentRepos ?? {},
     },
@@ -1133,7 +1128,6 @@ export function formatRedactedConfig(cfg: CacConfig): Record<string, unknown> {
       oauthClientSecret: maskSecret(cfg.github.oauthClientSecret),
       oauthStateSecret: maskSecret(cfg.github.oauthStateSecret),
       webhookSecret: maskSecret(cfg.github.webhookSecret),
-      oauthCallbackOrigin: cfg.github.oauthCallbackOrigin,
       apiUrl: cfg.github.apiUrl,
       environmentRepos: cfg.github.environmentRepos,
     },

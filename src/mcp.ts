@@ -11,6 +11,7 @@ import { createInterface } from "node:readline";
 import { SESSION_OUTBOX_DIR, buildSessionOutboxGuidance } from "./artifact-outbox.js";
 import type { Daemon } from "./daemon.js";
 import { ownerBreakglassPrincipal, type Principal } from "./principal.js";
+import { VaultValidationError } from "./vault.js";
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -373,7 +374,18 @@ export class McpServer {
           // connect URL only — never tokens, never upstream errors.
           const effectiveRepo = (typeof args.repo === "string" && args.repo.trim() !== "") || (typeof args.environment === "string" && d.store.getEnvironment(acting.tenantId, args.environment)?.repo);
           if (effectiveRepo) {
-            const connectUrl = await d.githubConnectUrlIfRequired(acting);
+            let connectUrl: string | null;
+            try {
+              connectUrl = await d.githubConnectUrlIfRequired(acting);
+            } catch (err) {
+              // ENC-1338: minting the connect URL now resolves the app
+              // slug through a live GitHub call. Its uniform validation
+              // failure (GitHub unreachable, app misconfigured) keeps
+              // the structured sign-in-required answer — with no URL to
+              // offer — instead of raw upstream error text.
+              if (!(err instanceof VaultValidationError)) throw err;
+              return textResult({ error: "github sign-in required" }, true);
+            }
             if (connectUrl !== null) return textResult({ error: "github sign-in required", connect_url: connectUrl }, true);
           }
           const r = await d.startSetupSession({

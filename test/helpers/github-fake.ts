@@ -28,6 +28,9 @@ export function fakeGitHubApi(calls: RecordedGitHubCall[], opts?: { revoked?: Se
     let body: unknown = null;
     if (typeof init?.body === "string") body = JSON.parse(init.body);
     calls.push({ url: u, method: init?.method ?? "GET", authorization: headers.authorization ?? null, body });
+    // ENC-1338: GET /app (app JWT) resolves the app slug for the
+    // installation-flow connect URL.
+    if (u.endsWith("/app")) return new Response(JSON.stringify({ slug: "enclave-test-app" }), { status: 200 });
     const installation = u.match(/\/app\/installations\/([^/]+)(\/access_tokens)?$/);
     if (installation && !installation[2]) {
       const known = FAKE_GITHUB_INSTALLATIONS[installation[1]];

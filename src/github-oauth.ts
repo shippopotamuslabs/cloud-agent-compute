@@ -7,11 +7,10 @@ import { assertGitHubTenantPrincipal, isGitHubTenantPrincipal, isLiveGitHubConne
 import type { Principal } from "./principal.js";
 import type { SecretManagerLike } from "./secret-manager.js";
 import type { EventStore } from "./store.js";
-import { VaultValidationError, decryptTenantSecret, encryptTenantSecret, verifyGitHubInstallation } from "./vault.js";
+import { VaultValidationError, decryptTenantSecret, encryptTenantSecret, normalizeGitHubApiUrl, resolveGitHubAppSlug, verifyGitHubInstallation } from "./vault.js";
 
 export const GITHUB_OAUTH_TOKENS_SECRET = "CAC_VAULT_GITHUB_OAUTH_TOKENS";
 export const GITHUB_OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
-export const DEFAULT_GITHUB_OAUTH_CALLBACK_ORIGIN = "https://cac.enclave-app.com";
 const FAIL = "github connection could not be completed", REFRESH_MARGIN_MS = 60_000, TOKEN_TIMEOUT_MS = 5_000;
 
 /** Raised when a tenant must reconnect; callers surface a fresh connect URL only. */
@@ -71,8 +70,6 @@ export interface GitHubOAuthOptions extends GitHubInstallationOptions {
   oauthClientId?: string;
   oauthClientSecret?: string;
   oauthStateSecret?: string;
-  oauthCallbackOrigin: string;
-  authorizeUrl?: string;
   tokenUrl?: string;
   now?: () => number;
 }
@@ -110,15 +107,46 @@ export function assertGitHubOAuthSecretManager(opts: Pick<GitHubOAuthOptions, "o
 }
 const signState = (secret: string, body: string) => createHmac("sha256", secret).update(body, "utf8").digest("base64url");
 
-/** Mint a fresh connect URL for a tenant or dashboard operator principal (ENC-1087, ENC-1127). */
-export function createGitHubConnectUrl(store: Store, opts: GitHubOAuthOptions, principal: Principal): string {
+const appSlugCache = new Map<string, Promise<string>>();
+
+/**
+ * The configured app's slug (ENC-1338), resolved via GET /app with
+ * an app JWT and cached for the process lifetime; failures evict so
+ * the next connect retries. No hard-coded slug anywhere.
+ */
+async function resolveGitHubAppSlugCached(opts: ConfiguredGitHubOAuthOptions): Promise<string> {
+  const key = `${normalizeGitHubApiUrl(opts.apiUrl)}|${opts.appId}`;
+  const hit = appSlugCache.get(key);
+  if (hit) return hit;
+  const promise = resolveGitHubAppSlug({ appId: opts.appId, privateKeyPem: opts.privateKeyPem, apiUrl: opts.apiUrl, fetchFn: opts.fetchFn, nowMs: (opts.now ?? Date.now)() })
+    .catch((err: unknown) => { appSlugCache.delete(key); throw err; });
+  appSlugCache.set(key, promise);
+  return promise;
+}
+
+/** Web origin for the installation flow: api.github.com maps to github.com; an Enterprise API URL maps to its own origin. */
+function githubWebOrigin(apiUrl: string | undefined): string {
+  const url = new URL(normalizeGitHubApiUrl(apiUrl));
+  return url.hostname === "api.github.com" ? "https://github.com" : url.origin;
+}
+
+/**
+ * Mint a fresh connect URL for a tenant or dashboard operator
+ * principal (ENC-1087, ENC-1127). ENC-1338: the URL is the app's
+ * installation flow, not a plain OAuth authorize URL, so one GitHub
+ * flow installs and authorizes; the signed state rides the
+ * installation URL and GitHub delivers it (with code and
+ * installation_id) to the callback exactly as before.
+ */
+export async function createGitHubConnectUrl(store: Store, opts: GitHubOAuthOptions, principal: Principal): Promise<string> {
   const tenantId = assertGitHubTenantPrincipal(principal);
   assertConfigured(opts);
+  const slug = await resolveGitHubAppSlugCached(opts);
   const now = (opts.now ?? Date.now)(), nonce = randomBytes(24).toString("base64url");
   const payload = { t: tenantId, n: nonce, e: now + GITHUB_OAUTH_STATE_TTL_MS }, body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   store.putGitHubOAuthState(nonce, tenantId, new Date(payload.e).toISOString(), new Date(now).toISOString());
-  const qs = new URLSearchParams({ client_id: opts.oauthClientId, redirect_uri: `${opts.oauthCallbackOrigin.replace(/\/$/, "")}/auth/github/callback`, state: `${body}.${signState(opts.oauthStateSecret, body)}` });
-  return `${(opts.authorizeUrl ?? "https://github.com/login/oauth/authorize").replace(/\/$/, "")}?${qs.toString()}`;
+  const state = `${body}.${signState(opts.oauthStateSecret, body)}`;
+  return `${githubWebOrigin(opts.apiUrl)}/apps/${encodeURIComponent(slug)}/installations/new?${new URLSearchParams({ state }).toString()}`;
 }
 
 /** Validate signature, expiry, and single-use consume; returns the bound tenant. Throws uniform. */
