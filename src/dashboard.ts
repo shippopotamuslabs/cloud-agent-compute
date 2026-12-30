@@ -90,6 +90,8 @@ import type { GoogleOidcFlowLike } from "./google-oidc.js";
 import { handleDashboardGoogleOidc } from "./dashboard-google-oidc.js";
 import {
   createTenantAssertionVerifier,
+  presentedAssertion,
+  resolveAssertionAuth,
   type AssertionKeyring,
   type TenantAssertionVerifier,
 } from "./tenant-assertion.js";
@@ -220,6 +222,20 @@ function tokenMatches(provided: string | null, expected: string): boolean {
 
 function isDashboardHtmlPath(path: string): boolean {
   return resolveDashboardRoute(path) !== null;
+}
+
+// This names every pre-gate credential domain explicitly so gateway capture
+// never depends on handler block ordering. Tenant vault management routes
+// (/api/vault/secrets etc.) deliberately stay inside the gateway surface.
+function isGatewayManagementRoute(path: string, isWakeRoute: boolean): boolean {
+  return (
+    path.startsWith("/api/") &&
+    !isWakeRoute &&
+    !path.startsWith("/api/auth/") &&
+    path !== "/api/vault/exchange" &&
+    path !== "/api/vault/pull" &&
+    !isArtifactRoute(path)
+  );
 }
 
 function enrichEnvironment(
@@ -441,6 +457,35 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
     const body = JSON.stringify(value);
     res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(body);
+  };
+
+  // Resolve-or-answer for gateway management routes (ENC-1336). The
+  // resolver opts out of its throttle-success record here; the gate
+  // below records success for this path, so one layer owns the record.
+  const resolveGatewayManagementPrincipal = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    isWakeRoute: boolean,
+  ): Promise<{ answered: boolean; principal: Principal | null }> => {
+    if (!isGatewayManagementRoute(path, isWakeRoute) || presentedAssertion(req) === null) {
+      return { answered: false, principal: null };
+    }
+    const resolved = await resolveAssertionAuth({
+      req,
+      throttle,
+      throttleScope: "dashboard",
+      logPrefix: "[cac] dashboard",
+      serviceToken: opts.mcp?.token ?? null,
+      verifyTenantAssertion: assertionVerifier,
+      assertionRequired: true,
+      recordThrottleSuccess: false,
+    });
+    if (!resolved.ok) {
+      sendJson(res, 401, { error: resolved.error });
+      return { answered: true, principal: null };
+    }
+    return { answered: false, principal: resolved.principal };
   };
 
   const readRequestBody = async (
@@ -729,14 +774,22 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         return;
       }
 
+      // Gateway management (ENC-1336): only a presented assertion on a
+      // gateway management route triggers assertion resolution here.
+      const gateway = await resolveGatewayManagementPrincipal(req, res, path, isWakeRoute);
+      if (gateway.answered) return;
+      const gatewayPrincipal = gateway.principal;
+
       // ---- auth: every other route, no exceptions ----
+      // A resolved gateway principal (above) feeds this same gate.
       // The wake routes keep their own credential domain, gated as an
       // allowlist: the wake token itself, or a legacy dashboard
       // credential (owner break-glass principal), passes. Every other
       // principal kind is refused here, tenant and dashboard operator
       // alike, so a Firebase sign-in (Bearer or cookie session, admin
       // claim or not) never unlocks the wake feed.
-      const requestPrincipal = wakeAuthed ? null : await resolvePrincipal(req, url);
+      const requestPrincipal =
+        gatewayPrincipal ?? (wakeAuthed ? null : await resolvePrincipal(req, url));
       const nonBreakglassOnWakeRoute =
         isWakeRoute && requestPrincipal !== null && !isOwnerBreakglass(requestPrincipal);
       if (!wakeAuthed && (nonBreakglassOnWakeRoute || requestPrincipal === null)) {
