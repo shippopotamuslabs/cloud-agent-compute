@@ -4355,21 +4355,20 @@ export class Daemon {
    * build from the verified assertion only, so a cross-tenant or
    * unknown session never sweeps: this.live holds no entry under
    * the caller's tenant and the method returns promptly. Non-live
-   * sessions serve custody exactly as before. A failed sweep never
-   * fails the list: capture already swallows per-file errors and
-   * reports a false verdict, which callers ignore here so the
-   * caller serves whatever custody already holds. Only the error
-   * shape is logged, never a secret value.
+   * sessions serve custody exactly as before. Provisioning sessions
+   * also serve existing custody without sweeping: finishSuccessful-
+   * Provisioning clears inherited outbox contents before it clears
+   * the provisioning flag, so a mid-provisioning sweep would put
+   * inherited checkpoint, clone, and bootstrap files into
+   * append-only custody. A failed sweep never fails the list:
+   * capture already swallows per-file errors and resolves false,
+   * which callers ignore here so the caller serves whatever
+   * custody already holds.
    */
   async sweepLiveSessionArtifacts(sessionId: string, principal: Principal): Promise<void> {
     const live = this.live.get(principal.tenantId, sessionId);
-    if (!live) return;
-    try {
-      await this.captureSessionArtifactsNow(principal.tenantId, sessionId, live.providerSession.channel);
-    } catch (err) {
-      const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300);
-      process.stderr.write(`[cac] artifact-fetch sweep failed (session ${sessionId}): ${detail}\n`);
-    }
+    if (!live || live.provisioning) return;
+    await this.captureSessionArtifactsNow(principal.tenantId, sessionId, live.providerSession.channel);
   }
 
   /**

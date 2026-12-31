@@ -853,3 +853,53 @@ void test("artifact fetch CAC-103: cross-tenant list answers the constant not-fo
     await rig.cleanup();
   }
 });
+
+void test("artifact fetch CAC-103: list on a provisioning session sweeps nothing (h)", { timeout: 120_000 }, async () => {
+  const rig = await startRig();
+  try {
+    const { sessionId, listPath } = await makeLiveSession(rig);
+    // Pre-existing outbox file written through the agent channel
+    // before the provisioning flip (agentFor refuses while
+    // provisioning, so the write rides the same channel path the
+    // other CAC-103 tests use).
+    await rig.daemon.agentFor(sessionId, tenantPrincipal(TENANT_A)).write("outbox/inherited.txt", "inherited checkpoint file\n");
+    await rig.daemon.flushEvents();
+    assert.deepEqual(capturedIds(rig, sessionId), [], "nothing in custody before the list call");
+
+    // Deterministic provisioning seam: flip the live entry's flag
+    // directly (tests already poke daemon internals, e.g.
+    // metering.test.ts). An async-replay session would race the
+    // list call against provisioning completion.
+    const liveMap = (
+      rig.daemon as unknown as {
+        live: { get(tenantId: string, id: string): { provisioning?: boolean } | undefined };
+      }
+    ).live;
+    const live = liveMap.get(TENANT_A, sessionId);
+    assert.ok(live, "live entry exists");
+    live.provisioning = true;
+
+    const list = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    assert.equal(list.status, 200);
+    assert.deepEqual((list.body as ArtifactListBody).artifacts, [], "provisioning list serves existing custody only");
+    assert.deepEqual(capturedIds(rig, sessionId), [], "zero custody events land while provisioning");
+    const custodyEvents = rig.daemon.store
+      .getEvents(TENANT_A, sessionId)
+      .filter((e) => e.type === "session.artifact_captured");
+    assert.equal(custodyEvents.length, 0, "no session.artifact_captured event landed");
+
+    // The file was sweepable all along: clearing the flag lets
+    // the next list capture it, proving the skip above is the
+    // provisioning guard and not an empty outbox.
+    live.provisioning = false;
+    const after = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    assert.equal(after.status, 200);
+    assert.deepEqual(
+      (after.body as ArtifactListBody).artifacts.map((a) => a.filename),
+      ["inherited.txt"],
+      "post-provisioning list sweeps the same file",
+    );
+  } finally {
+    await rig.cleanup();
+  }
+});
