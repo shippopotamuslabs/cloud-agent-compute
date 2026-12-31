@@ -683,3 +683,223 @@ void test("artifact fetch units: ack payload extractor and acked-id reader", () 
   ]);
   assert.deepEqual([...acked].sort(), ["a-1", "a-2"]);
 });
+
+// ---- CAC-103: live outbox sweep on artifact list ----
+
+/** A live (never stopped) session under TENANT_A plus its list path. */
+async function makeLiveSession(rig: ArtifactRig): Promise<{
+  sessionId: string;
+  principal: ReturnType<typeof tenantPrincipal>;
+  listPath: string;
+}> {
+  const principal = tenantPrincipal(TENANT_A);
+  const created = await rig.daemon.createSession({ environment: "default", principal });
+  const sessionId = created.session_id;
+  return { sessionId, principal, listPath: `/api/sessions/${sessionId}/artifacts` };
+}
+
+/** Distinct artifact_ids captured into custody for one session. */
+function capturedIds(rig: ArtifactRig, sessionId: string): string[] {
+  const ids = rig.daemon.store
+    .getEvents(TENANT_A, sessionId)
+    .filter((e) => e.type === "session.artifact_captured")
+    .map((e) => e.payload.artifact_id as string);
+  return [...new Set(ids)];
+}
+
+void test("artifact fetch CAC-103: live outbox file lists with no settle, second list is idempotent (a,b)", { timeout: 120_000 }, async () => {
+  const rig = await startRig();
+  try {
+    const { sessionId, principal, listPath } = await makeLiveSession(rig);
+    const bytes = Buffer.from("finished turn deliverable\n", "utf8");
+    await rig.daemon.agentFor(sessionId, principal).write("outbox/live-note.txt", bytes.toString("utf8"));
+    await rig.daemon.flushEvents();
+    assert.equal(rig.daemon.isSessionLive(sessionId, principal), true, "session still live before the list");
+    assert.deepEqual(capturedIds(rig, sessionId), [], "nothing in custody before the list call");
+
+    const first = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    assert.equal(first.status, 200);
+    const firstList = (first.body as ArtifactListBody).artifacts;
+    assert.equal(firstList.length, 1);
+    assert.equal(firstList[0].filename, "live-note.txt");
+    assert.equal(firstList[0].sha256, sha256Hex(bytes));
+    assert.equal(rig.daemon.isSessionLive(sessionId, principal), true, "list sweep does not settle the session");
+    const settleEvents = rig.daemon.store
+      .getEvents(TENANT_A, sessionId)
+      .filter((e) => e.type === "session.completed" || e.type === "session.failed");
+    assert.deepEqual(settleEvents, [], "no settle event landed");
+
+    const second = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    assert.equal(second.status, 200);
+    const secondList = (second.body as ArtifactListBody).artifacts;
+    assert.deepEqual(secondList, firstList, "second list returns the same artifact_id, no duplicate");
+    assert.deepEqual(capturedIds(rig, sessionId), [firstList[0].artifact_id], "custody holds one capture");
+
+    const download = await callArtifact(rig, "GET", `${listPath}/${firstList[0].artifact_id}`, gateway(TENANT_A));
+    assert.equal(download.status, 200);
+    assert.deepEqual(Buffer.from(download.text, "utf8"), bytes);
+  } finally {
+    await rig.cleanup();
+  }
+});
+
+void test("artifact fetch CAC-103: file edited between list calls resolves to one path at the newer hash (c)", { timeout: 120_000 }, async () => {
+  const rig = await startRig();
+  try {
+    const { sessionId, principal, listPath } = await makeLiveSession(rig);
+    const agent = rig.daemon.agentFor(sessionId, principal);
+    const v1 = Buffer.from("version one\n", "utf8");
+    await agent.write("outbox/doc.txt", v1.toString("utf8"));
+    await rig.daemon.flushEvents();
+    const first = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    assert.equal(first.status, 200);
+    const firstList = (first.body as ArtifactListBody).artifacts;
+    assert.equal(firstList.length, 1);
+    assert.equal(firstList[0].sha256, sha256Hex(v1));
+
+    const v2 = Buffer.from("version two, edited\n", "utf8");
+    await agent.write("outbox/doc.txt", v2.toString("utf8"));
+    await rig.daemon.flushEvents();
+    const second = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    assert.equal(second.status, 200);
+    const secondList = (second.body as ArtifactListBody).artifacts;
+    assert.equal(secondList.length, 1, "one entry per path identity");
+    assert.equal(secondList[0].filename, "doc.txt");
+    assert.equal(secondList[0].sha256, sha256Hex(v2), "the newer hash wins");
+
+    const download = await callArtifact(rig, "GET", `${listPath}/${secondList[0].artifact_id}`, gateway(TENANT_A));
+    assert.equal(download.status, 200);
+    assert.deepEqual(Buffer.from(download.text, "utf8"), v2, "download serves the new bytes");
+  } finally {
+    await rig.cleanup();
+  }
+});
+
+void test("artifact fetch CAC-103: outbox manifest appears in the live list as an ordinary artifact (d)", { timeout: 120_000 }, async () => {
+  const rig = await startRig();
+  try {
+    const { sessionId, principal, listPath } = await makeLiveSession(rig);
+    const agent = rig.daemon.agentFor(sessionId, principal);
+    const manifest = Buffer.from(
+      JSON.stringify({ version: 1, items: [{ filename: "doc.html", replaces_item_id: "item-1" }] }) + "\n",
+      "utf8",
+    );
+    await agent.write("outbox/doc.html", "<p>doc</p>\n");
+    await agent.write("outbox/outbox-manifest.json", manifest.toString("utf8"));
+    await rig.daemon.flushEvents();
+
+    const list = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    assert.equal(list.status, 200);
+    const listed = (list.body as ArtifactListBody).artifacts;
+    assert.deepEqual(
+      listed.map((a) => a.filename).sort(),
+      ["doc.html", "outbox-manifest.json"],
+      "manifest surfaces alongside the files",
+    );
+    const entry = listed.find((a) => a.filename === "outbox-manifest.json")!;
+    assert.equal(entry.mime, "application/json");
+    assert.equal(entry.sha256, sha256Hex(manifest));
+    const download = await callArtifact(rig, "GET", `${listPath}/${entry.artifact_id}`, gateway(TENANT_A));
+    assert.equal(download.status, 200);
+    assert.deepEqual(Buffer.from(download.text, "utf8"), manifest, "manifest transfers byte-identical, unparsed");
+  } finally {
+    await rig.cleanup();
+  }
+});
+
+void test("artifact fetch CAC-103: acked artifact does not reappear after a live re-sweep at the same hash (f)", { timeout: 120_000 }, async () => {
+  const rig = await startRig();
+  try {
+    const { sessionId, principal, listPath } = await makeLiveSession(rig);
+    await rig.daemon.agentFor(sessionId, principal).write("outbox/ack-me.txt", "ack me\n");
+    await rig.daemon.flushEvents();
+    const first = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    const listed = (first.body as ArtifactListBody).artifacts;
+    assert.equal(listed.length, 1);
+    const ack = await callArtifact(rig, "POST", `${listPath}/${listed[0].artifact_id}/ack`, gateway(TENANT_A));
+    assert.equal(ack.status, 201);
+
+    const second = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    assert.equal(second.status, 200);
+    assert.deepEqual((second.body as ArtifactListBody).artifacts, [], "acked artifact stays purged after re-sweep");
+    assert.deepEqual(capturedIds(rig, sessionId), [listed[0].artifact_id], "re-sweep captures nothing new at the same hash");
+  } finally {
+    await rig.cleanup();
+  }
+});
+
+void test("artifact fetch CAC-103: cross-tenant list answers the constant not-found and sweeps nothing (g)", { timeout: 120_000 }, async () => {
+  const rig = await startRig();
+  try {
+    const { sessionId, principal, listPath } = await makeLiveSession(rig);
+    await rig.daemon.agentFor(sessionId, principal).write("outbox/secret-note.txt", "tenant a only\n");
+    await rig.daemon.flushEvents();
+    assert.deepEqual(capturedIds(rig, sessionId), [], "nothing swept yet");
+
+    const cross = await callArtifact(rig, "GET", listPath, gateway(TENANT_B));
+    assert.equal(cross.status, 404);
+    assert.equal(cross.text, NOT_FOUND_TEXT, "constant not-found body, no existence leak");
+    assert.deepEqual(capturedIds(rig, sessionId), [], "cross-tenant list triggers no sweep for the other tenant");
+
+    // The owner-tenant list still sweeps the same live session.
+    const own = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    assert.equal(own.status, 200);
+    assert.deepEqual(
+      (own.body as ArtifactListBody).artifacts.map((a) => a.filename),
+      ["secret-note.txt"],
+      "owner list sweeps and serves the file",
+    );
+  } finally {
+    await rig.cleanup();
+  }
+});
+
+void test("artifact fetch CAC-103: list on a provisioning session sweeps nothing (h)", { timeout: 120_000 }, async () => {
+  const rig = await startRig();
+  try {
+    const { sessionId, listPath } = await makeLiveSession(rig);
+    // Pre-existing outbox file written through the agent channel
+    // before the provisioning flip (agentFor refuses while
+    // provisioning, so the write rides the same channel path the
+    // other CAC-103 tests use).
+    await rig.daemon.agentFor(sessionId, tenantPrincipal(TENANT_A)).write("outbox/inherited.txt", "inherited checkpoint file\n");
+    await rig.daemon.flushEvents();
+    assert.deepEqual(capturedIds(rig, sessionId), [], "nothing in custody before the list call");
+
+    // Deterministic provisioning seam: flip the live entry's flag
+    // directly (tests already poke daemon internals, e.g.
+    // metering.test.ts). An async-replay session would race the
+    // list call against provisioning completion.
+    const liveMap = (
+      rig.daemon as unknown as {
+        live: { get(tenantId: string, id: string): { provisioning?: boolean } | undefined };
+      }
+    ).live;
+    const live = liveMap.get(TENANT_A, sessionId);
+    assert.ok(live, "live entry exists");
+    live.provisioning = true;
+
+    const list = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    assert.equal(list.status, 200);
+    assert.deepEqual((list.body as ArtifactListBody).artifacts, [], "provisioning list serves existing custody only");
+    assert.deepEqual(capturedIds(rig, sessionId), [], "zero custody events land while provisioning");
+    const custodyEvents = rig.daemon.store
+      .getEvents(TENANT_A, sessionId)
+      .filter((e) => e.type === "session.artifact_captured");
+    assert.equal(custodyEvents.length, 0, "no session.artifact_captured event landed");
+
+    // The file was sweepable all along: clearing the flag lets
+    // the next list capture it, proving the skip above is the
+    // provisioning guard and not an empty outbox.
+    live.provisioning = false;
+    const after = await callArtifact(rig, "GET", listPath, gateway(TENANT_A));
+    assert.equal(after.status, 200);
+    assert.deepEqual(
+      (after.body as ArtifactListBody).artifacts.map((a) => a.filename),
+      ["inherited.txt"],
+      "post-provisioning list sweeps the same file",
+    );
+  } finally {
+    await rig.cleanup();
+  }
+});
