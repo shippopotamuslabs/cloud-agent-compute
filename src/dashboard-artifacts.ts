@@ -164,6 +164,13 @@ export async function handleDashboardArtifacts(request: DashboardArtifactsReques
     if (list) {
       const sessionId = decodeSegment(list[1]);
       if (sessionId === null) return notFound();
+      // Live sweep (CAC-103): on a live session under the verified
+      // assertion's tenant, capture the outbox as of this call
+      // before serving custody. The daemon scopes the sweep to
+      // principal.tenantId and no-ops for non-live, unknown, and
+      // cross-tenant sessions, and a sweep failure serves the
+      // custody list already held instead of failing the list.
+      await daemon.sweepLiveSessionArtifacts(sessionId, principal);
       const artifacts = daemon.listSessionArtifacts(sessionId, principal);
       if (!artifacts) return notFound();
       sendJson(res, 200, { session_id: sessionId, artifacts });

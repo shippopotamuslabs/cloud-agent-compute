@@ -4346,6 +4346,33 @@ export class Daemon {
   }
 
   /**
+   * Sweep a live session's outbox into custody before an artifact
+   * list (CAC-103): files the model wrote after the last settle
+   * transfer on the list call itself, through the same
+   * captureSessionArtifactsNow path the settle sites use (inflight
+   * dedupe and the filename+sha256 already-captured skip included).
+   * The tenant comes from the principal, which the artifact routes
+   * build from the verified assertion only, so a cross-tenant or
+   * unknown session never sweeps: this.live holds no entry under
+   * the caller's tenant and the method returns promptly. Non-live
+   * sessions serve custody exactly as before. A failed sweep never
+   * fails the list: capture already swallows per-file errors and
+   * reports a false verdict, which callers ignore here so the
+   * caller serves whatever custody already holds. Only the error
+   * shape is logged, never a secret value.
+   */
+  async sweepLiveSessionArtifacts(sessionId: string, principal: Principal): Promise<void> {
+    const live = this.live.get(principal.tenantId, sessionId);
+    if (!live) return;
+    try {
+      await this.captureSessionArtifactsNow(principal.tenantId, sessionId, live.providerSession.channel);
+    } catch (err) {
+      const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300);
+      process.stderr.write(`[cac] artifact-fetch sweep failed (session ${sessionId}): ${detail}\n`);
+    }
+  }
+
+  /**
    * Assembler-complete, not-yet-acked artifacts for one session
    * (CAC-96), or null when the session does not exist under the
    * principal's tenant. The assembler is the byte-verification
