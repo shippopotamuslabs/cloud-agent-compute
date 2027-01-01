@@ -57,6 +57,45 @@ export async function deliverFileViaExec(
   return chmodRes.exit_code === 0 ? null : chmodRes;
 }
 
+/**
+ * Chars of base64 stdin per exec call when a remote provider shims stdin
+ * through the `/tmp/.cac-stdin` temp file (CAC-113). The exec APIs take the
+ * whole shell string as one argv element, so inlining a document-sized
+ * payload into a single command gets the exec rejected (`invalid_argv`).
+ * Chunking keeps every argv bounded, like [deliverFileViaExec].
+ */
+export const STDIN_CHUNK_CHARS = 4096;
+
+/** One provider exec call: run a shell command, optionally with stdin/timeout. */
+export type ExecFn = (
+  command: string,
+  opts?: { timeout_ms?: number; signal?: AbortSignal },
+) => Promise<ExecResult>;
+
+/**
+ * Deliver stdin to a guest temp file in bounded chunks through `exec`:
+ * the first chunk truncates, later chunks append, each decoding
+ * independently on 4-char base64 boundaries. Returns null on success, or
+ * the first failing exec result. The caller then runs its command with
+ * `< /tmp/.cac-stdin` appended.
+ */
+export async function deliverStdinViaExec(
+  exec: ExecFn,
+  input: string,
+  opts?: { timeout_ms?: number; signal?: AbortSignal },
+): Promise<ExecResult | null> {
+  const b64 = Buffer.from(input, "utf8").toString("base64");
+  const chunks: string[] = [];
+  for (let i = 0; i < b64.length; i += STDIN_CHUNK_CHARS) chunks.push(b64.slice(i, i + STDIN_CHUNK_CHARS));
+  if (chunks.length === 0) chunks.push("");
+  for (const [idx, chunk] of chunks.entries()) {
+    const redirect = idx === 0 ? ">" : ">>";
+    const res = await exec(`printf '%s' ${shq(chunk)} | base64 -d ${redirect} /tmp/.cac-stdin`, opts);
+    if (res.exit_code !== 0) return res;
+  }
+  return null;
+}
+
 export const CHANNEL_MAX_OUTPUT_CHARS = 1_000_000; // cap captured output at ~1 MB per stream
 
 /** ExecChannel backed by child processes on this machine (local provider). */

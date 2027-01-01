@@ -21,7 +21,7 @@
 // network calls unless both a token and CAC_FLY_MACHINES_APP are configured.
 
 import { readFileSync } from "node:fs";
-import { deliverFileViaExec, type ExecChannel } from "../channel.js";
+import { deliverFileViaExec, deliverStdinViaExec, STDIN_CHUNK_CHARS, type ExecChannel } from "../channel.js";
 import { sessionOutboxPath } from "../artifact-outbox.js";
 import type { ExecResult } from "../types.js";
 import type { BootstrapFile, ComputeProvider, OrphanVerifyVm, ProviderSession, SessionSpec } from "./index.js";
@@ -233,8 +233,22 @@ export class FlyMachinesExecChannel implements ExecChannel {
   async run(command: string, opts: { input?: string; timeout_ms?: number; signal?: AbortSignal } = {}): Promise<ExecResult> {
     let full = `mkdir -p "${this.workdir}" && cd "${this.workdir}" && ${command}`;
     if (opts.input !== undefined) {
+      // No stdin field on this exec shape either: deliver via temp file,
+      // chunked past the threshold so no single argv grows with the
+      // payload (CAC-113).
       const b64 = Buffer.from(opts.input, "utf8").toString("base64");
-      full = `printf '%s' '${b64}' | base64 -d > /tmp/.cac-stdin && ${full} < /tmp/.cac-stdin`;
+      if (b64.length > STDIN_CHUNK_CHARS) {
+        const failed = await deliverStdinViaExec(
+          (chunkCommand, chunkOpts) =>
+            this.api.exec(this.machineId, chunkCommand, chunkOpts?.timeout_ms, chunkOpts?.signal),
+          opts.input,
+          opts,
+        );
+        if (failed) return failed;
+        full = `${full} < /tmp/.cac-stdin`;
+      } else {
+        full = `printf '%s' '${b64}' | base64 -d > /tmp/.cac-stdin && ${full} < /tmp/.cac-stdin`;
+      }
     }
     return this.api.exec(this.machineId, full, opts.timeout_ms, opts.signal);
   }
