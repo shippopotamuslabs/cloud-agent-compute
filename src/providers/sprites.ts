@@ -67,7 +67,7 @@
 // CAC_SPRITES_API_URL overrides the base URL (used by the mock-server test).
 
 import { readFileSync } from "node:fs";
-import { deliverFileViaExec, deliverStdinViaExec, STDIN_CHUNK_CHARS, type ExecChannel } from "../channel.js";
+import { deliverFileViaExec, runWithStdinViaTempFile, type ExecChannel } from "../channel.js";
 import { sessionOutboxPath } from "../artifact-outbox.js";
 import type { ExecResult } from "../types.js";
 import type {
@@ -265,27 +265,13 @@ export class SpritesExecChannel implements ExecChannel {
     // live 2026-12-05 — createSession's own mkdir call cd'd into the
     // directory it was about to create). The mkdir is idempotent, so
     // paying it on every exec is the simple correct shape.
-    let full = `mkdir -p "${this.workdir}" && cd "${this.workdir}" && ${command}`;
-    if (opts.input !== undefined) {
-      // The exec shape has no stdin field, so deliver stdin as a base64
-      // temp file redirected into the command. Large payloads travel in
-      // bounded chunks (CAC-113): the whole command is one argv element,
-      // so a document-sized inline payload is rejected (`invalid_argv`).
-      const b64 = Buffer.from(opts.input, "utf8").toString("base64");
-      if (b64.length > STDIN_CHUNK_CHARS) {
-        const failed = await deliverStdinViaExec(
-          (chunkCommand, chunkOpts) =>
-            this.api.exec(this.spriteName, chunkCommand, chunkOpts?.timeout_ms, chunkOpts?.signal),
-          opts.input,
-          opts,
-        );
-        if (failed) return failed;
-        full = `${full} < /tmp/.cac-stdin`;
-      } else {
-        full = `printf '%s' '${b64}' | base64 -d > /tmp/.cac-stdin && ${full} < /tmp/.cac-stdin`;
-      }
-    }
-    return this.api.exec(this.spriteName, full, opts.timeout_ms, opts.signal);
+    const full = `mkdir -p "${this.workdir}" && cd "${this.workdir}" && ${command}`;
+    // No stdin field on this exec shape: stdin rides a temp file instead.
+    return runWithStdinViaTempFile(
+      (cmd, chunkOpts) => this.api.exec(this.spriteName, cmd, chunkOpts?.timeout_ms, chunkOpts?.signal),
+      full,
+      opts,
+    );
   }
 }
 
