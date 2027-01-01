@@ -12,10 +12,11 @@ import { mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon } from "../src/daemon.js";
-import { ownerBreakglassPrincipal } from "../src/principal.js";
+import { ownerBreakglassPrincipal, tenantPrincipal, type Principal } from "../src/principal.js";
 import { McpServer } from "../src/mcp.js";
 import { startDashboard, type RunningDashboard } from "../src/dashboard.js";
-import { waitFor } from "./helpers/dashboard-harness.js";
+import { makeEntitledGate, waitFor } from "./helpers/dashboard-harness.js";
+import { alwaysOpenLedgerGate } from "./helpers/usage-ledger.js";
 import { applyExecFileDelivery, execShellFromBody, ndjsonExec, startMockSpritesServer } from "./helpers/mock-sprites.js";
 import { sha256Hex } from "../src/store.js";
 
@@ -31,10 +32,10 @@ function parseTool(result: any): any {
   }
 }
 
-async function waitForSessionTerminalOrRunning(mcp: McpServer, sessionId: string, timeoutMs = 15_000): Promise<any> {
+async function waitForSessionTerminalOrRunning(mcp: McpServer, sessionId: string, timeoutMs = 15_000, principal?: Principal): Promise<any> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const st = parseTool(await mcp.callTool("session.get_state", { session_id: sessionId }));
+    const st = parseTool(await mcp.callTool("session.get_state", { session_id: sessionId }, principal));
     if (st.status !== "provisioning") return st;
     await new Promise((r) => setTimeout(r, 25));
   }
@@ -507,7 +508,7 @@ test("provider mismatch refuses before VM creation; mock Sprites (exec delivery)
   }
 });
 
-void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish negatives, fork-failure fallback (ENC-1080)", { timeout: 120_000 }, async () => {
+void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish negatives, fork-failure fallback, curated tenant restore (ENC-1080, CAC-111)", { timeout: 120_000 }, async () => {
   const mockSprites = await startMockSprites();
   const { liveSprites, forkCalls, checkpointCalls, execLog, deletedNames } = mockSprites;
 
@@ -520,6 +521,8 @@ void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish ne
     daemon = new Daemon({
       dataDir,
       tenantId: "test-tenant",
+      entitlementGate: makeEntitledGate(),
+      usageLedgerGate: alwaysOpenLedgerGate(),
       localProviderEnabled: true,
       spriteCheckpointEnabled,
       sprites: { token: "sp-tok", baseUrl: `http://127.0.0.1:${spritePort}` },
@@ -618,6 +621,16 @@ void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish ne
       assert.equal(optStr(envState, "published_checkpoint_source_ref"), null);
       assert.equal(optStr(envState, "published_checkpoint_sha256"), null);
       assert.equal(optNum(envState, "published_checkpoint_revision"), null);
+      // CAC-111: the checkpoint-less publish names its state in env.get
+      // and env.list through last_checkpoint_error; the publish itself
+      // still succeeded above.
+      const ckptErr = asRec(envState.last_checkpoint_error);
+      assert.match(optStr(ckptErr, "message") ?? "", /checkpoint capture skipped: checkpoint capture is turned off/, "env.get names the checkpoint-less publish");
+      assert.equal(optNum(ckptErr, "script_revision"), 2);
+      assert.equal(optStr(ckptErr, "script_sha256"), sha256Hex(script2));
+      const listed = (parseTool(await mcp.callTool("env.list", {})) as Rec[]).find((e) => e.name === "restore-env");
+      assert.ok(listed, "env.list carries restore-env");
+      assert.match(optStr(asRec(listed.last_checkpoint_error), "message") ?? "", /checkpoint capture skipped/, "env.list names the checkpoint-less publish");
 
       const forkMark2 = forkCalls.length;
       const execMark2 = execLog.length;
@@ -686,6 +699,40 @@ void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish ne
       assert.equal(forkCalls.length, forkMark, "no fork attempted against a Sprites 1 source");
       assert.equal(bootstrapExecsSince(execMark).length, 0, "no replay fallback on a generation failure");
       mockSprites.state.sourceBackend = "sprites_2";
+      await stopPhase();
+    }
+
+    // (f) CAC-111: a tenant-principal session on a curated environment
+    // restores from the operator-published checkpoint through the
+    // curated projection — one restore stage, no script stage.
+    {
+      const { mcp, dash: phaseDash } = await startPhase(true);
+      const curatedScript = "#!/bin/bash\necho curated-restore\n";
+      const setupId = await publishEnv(mcp, phaseDash.port, "python-documents-data", curatedScript);
+      const envState = await callJson(mcp, "env.get", { environment: "python-documents-data" });
+      const ckptRef = reqStr(envState, "published_checkpoint_ref");
+
+      const tenant = tenantPrincipal("tenant-cac111");
+      const tenantView = parseTool(await mcp.callTool("env.get", { environment: "python-documents-data" }, tenant)) as Rec;
+      assert.equal(tenantView.curated, true, "tenant reads the curated projection");
+      assert.equal(optStr(tenantView, "published_checkpoint_ref"), ckptRef, "curated projection carries the checkpoint ref");
+      assert.equal(optStr(tenantView, "published_checkpoint_sha256"), sha256Hex(curatedScript));
+      assert.equal(optNum(tenantView, "published_checkpoint_revision"), 1);
+
+      const forkMark = forkCalls.length;
+      const execMark = execLog.length;
+      const created = parseTool(await mcp.callTool("session.create", { environment: "python-documents-data" }, tenant)) as Rec;
+      assert.equal(created.status, "provisioning");
+      const ready: Rec = asRec(await waitForSessionTerminalOrRunning(mcp, reqStr(created, "session_id"), 15_000, tenant));
+      assert.equal(ready.status, "running", "tenant curated session reaches running");
+      assert.equal(forkCalls.length - forkMark, 1, "tenant session forks the curated checkpoint once");
+      assert.equal(forkCalls[forkMark].id, ckptRef, "fork uses the published checkpoint id");
+      assert.equal(bootstrapExecsSince(execMark).length, 0, "no bootstrap script exec on curated restore");
+      const stages = stageList(ready);
+      assert.equal(stages.length, 1, "single bootstrap stage on curated restore");
+      assert.equal(stages[0].stage, "restore", "the one stage is restore; no script stage ran");
+      await mcp.callTool("session.stop", { session_id: reqStr(created, "session_id") }, tenant);
+      await callJson(mcp, "session.stop", { session_id: setupId });
       await stopPhase();
     }
   } finally {

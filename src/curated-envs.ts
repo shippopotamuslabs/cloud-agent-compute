@@ -90,13 +90,12 @@ export function projectCuratedEnvironment(operatorState: PublishedEnvironmentSna
     published_strategy: operatorState.published_strategy,
     published_verification_duration_ms: operatorState.published_verification_duration_ms,
     published_verification_stages: operatorState.published_verification_stages,
-    // Checkpoint restore stays blocked for curated environments in v1 (ENC-1080).
-    published_checkpoint_ref: null,
-    published_checkpoint_source_ref: null,
-    published_checkpoint_sha256: null,
-    published_checkpoint_revision: null,
+    published_checkpoint_ref: operatorState.published_checkpoint_ref,
+    published_checkpoint_source_ref: operatorState.published_checkpoint_source_ref,
+    published_checkpoint_sha256: operatorState.published_checkpoint_sha256,
+    published_checkpoint_revision: operatorState.published_checkpoint_revision,
     last_publish_error: null,
-    last_checkpoint_error: null,
+    last_checkpoint_error: operatorState.last_checkpoint_error ? { ...operatorState.last_checkpoint_error } : null,
     publishing: null,
     script_history: operatorState.script_history
       .filter((entry) => entry.script_revision === operatorState.published_script_revision)

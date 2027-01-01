@@ -491,7 +491,7 @@ interface PublishedReplay {
  * any field is missing or disagrees with the published script/revision
  * (invalid combinations are unrepresentable past this point).
  */
-function publishedCheckpointFor(envState: Pick<
+export function publishedCheckpointFor(envState: Pick<
   EnvironmentState,
   | "published_script"
   | "published_script_sha256"
@@ -1751,7 +1751,7 @@ export class Daemon {
     // ENC-1080 restore candidate: kill-switch + provider capability +
     // a published checkpoint (already validated against the script by
     // publishedCheckpointFor), or creation takes today's replay path
-    // untouched. Curated/legacy snapshots carry no checkpoint.
+    // untouched. Legacy snapshots carry no checkpoint.
     const restoreSource = this.restoreSourceFor(publishedCheckpoint, provider);
     let restored: { startMs: number; endMs: number } | null = null;
     let restoreFallback: Omit<RestoreFallbackInfo, "at"> | null = null;
@@ -2783,7 +2783,10 @@ export class Daemon {
    * failure (provider error, or an empty/missing returned id) yields
    * a checkpoint-less result with the failure shaped below; the
    * publish proceeds and the verify sprite is destroyed by the
-   * caller. When capture is inactive, the result is all null/false.
+   * caller. When capture is not attempted (kill-switch off, or a
+   * provider without checkpoint support), the result likewise names
+   * the skip in checkpointError so the checkpoint-less publish reads
+   * as a named state instead of a clean one (CAC-111).
    */
   private async capturePublishCheckpoint(args: {
     tenantId: string;
@@ -2807,7 +2810,25 @@ export class Daemon {
       retainVerifySprite: false,
     };
     const { tenantId, name, provider, verifySession, checkpointActive, scriptRevision, expectedSha256, targetVersion } = args;
-    if (!checkpointActive || !verifySession || !provider.createCheckpoint) {
+    if (!verifySession) {
+      return inactive;
+    }
+    if (!checkpointActive) {
+      const message = this.spriteCheckpointEnabled
+        ? `checkpoint capture skipped: provider ${provider.name} cannot capture checkpoints`
+        : "checkpoint capture skipped: checkpoint capture is turned off";
+      return {
+        checkpointId: null,
+        checkpointError: {
+          message,
+          script_revision: scriptRevision,
+          script_sha256: expectedSha256,
+        },
+        priorCheckpoint: null,
+        retainVerifySprite: false,
+      };
+    }
+    if (!provider.createCheckpoint) {
       return inactive;
     }
     let priorCheckpoint: { ref: string; sourceRef: string } | null = null;

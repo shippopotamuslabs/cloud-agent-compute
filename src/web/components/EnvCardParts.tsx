@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { envPublishStep, formatDuration, publishErrorMessage } from "../../dashboard-format.js";
+import { envPublishStep, environmentCheckpointMissing, formatDuration, publishErrorMessage } from "../../dashboard-format.js";
 import { api, ApiError } from "../api.js";
 import { useDashboardActions } from "../context.js";
 import type { EnvironmentView } from "../types.js";
@@ -50,8 +50,10 @@ export function EnvPublishStepper({
 }
 
 export function EnvStatusBanners({ env }: { env: EnvironmentView }) {
-  // Publishing progress now lives in EnvPublishStepper; this banner only
-  // carries the publish failure itself, in plain language.
+  // Publishing progress now lives in EnvPublishStepper; these banners
+  // carry the publish failure and the checkpoint-less state (CAC-111),
+  // in plain language.
+  const checkpointMissing = environmentCheckpointMissing(env);
   return (
     <>
       {env.last_publish_error && (
@@ -81,6 +83,28 @@ export function EnvStatusBanners({ env }: { env: EnvironmentView }) {
           {env.last_publish_error.message && (
             <div>{publishErrorMessage(env.last_publish_error.message)}</div>
           )}
+        </div>
+      )}
+      {checkpointMissing && (
+        <div className="env-error">
+          <div>
+            {[
+              "Checkpoint missing",
+              checkpointMissing.script_revision != null ? `rev ${checkpointMissing.script_revision}` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+            {checkpointMissing.at && (
+              <>
+                {" · "}
+                <TimeDisplay iso={checkpointMissing.at} includeRelative />
+              </>
+            )}
+          </div>
+          <div>
+            {checkpointMissing.message ??
+              "This publish recorded no checkpoint. Sessions start with full setup replay."}
+          </div>
         </div>
       )}
     </>

@@ -10,7 +10,7 @@ import type { EventType } from "../src/types.js";
 import { McpServer } from "../src/mcp.js";
 import { dashboardOperatorPrincipal, tenantPrincipal, ownerBreakglassPrincipal } from "../src/principal.js";
 import { hashVaultToken, newVaultToken } from "../src/vault.js";
-import type { SpendObserverEvent } from "../src/daemon.js";
+import { publishedCheckpointFor, type SpendObserverEvent } from "../src/daemon.js";
 import { curatedDescription, projectCuratedEnvironment, type PublishedEnvironmentSnapshot } from "../src/curated-envs.js";
 import { TEST_OWNER_TENANT as OWNER } from "./helpers/firebase-auth.js";
 import {
@@ -198,12 +198,14 @@ test("curated806: projection allowlists the published snapshot and scrubs every 
     published_strategy: "clean-room-replay",
     published_verification_duration_ms: 5,
     published_verification_stages: null,
-    published_checkpoint_ref: null,
-    published_checkpoint_source_ref: null,
-    published_checkpoint_sha256: null,
-    published_checkpoint_revision: null,
+    // CAC-111: the published checkpoint fields and the checkpoint-error
+    // record cross to tenants with the published snapshot.
+    published_checkpoint_ref: "operator-published-checkpoint",
+    published_checkpoint_source_ref: "operator-source-checkpoint",
+    published_checkpoint_sha256: "operator-checkpoint-sha",
+    published_checkpoint_revision: 7,
     last_publish_error: null,
-    last_checkpoint_error: null,
+    last_checkpoint_error: { message: "ckpt boom", script_revision: 1, script_sha256: "published-sha", at: ts(9) },
     publishing: null,
     script_history: [
       { script_revision: 1, script: PY_SCRIPT, script_sha256: sha256Hex(PY_SCRIPT), ts: ts(1), published_as_version: 1 },
@@ -224,6 +226,36 @@ test("curated806: projection allowlists the published snapshot and scrubs every 
   // The projection neither mutates nor aliases the operator fold.
   assert.equal(operatorState.checkpoint_ref, "operator-checkpoint");
   assert.notEqual(view.script_history[0], operatorState.script_history[0]);
+  assert.notEqual(view.last_checkpoint_error, operatorState.last_checkpoint_error);
+
+  // CAC-111: the projection copies the checkpoint fields verbatim; the
+  // single validator (publishedCheckpointFor) decides usability. The
+  // synthetic operator checkpoint above disagrees on sha and revision,
+  // so it drops. A checkpoint that agrees with the published script
+  // passes; a sha-only or revision-only mismatch drops again.
+  assert.equal(publishedCheckpointFor(view), null, "synthetic mismatched checkpoint drops");
+  const validView = {
+    ...view,
+    published_checkpoint_sha256: sha256Hex(PY_SCRIPT),
+    published_checkpoint_revision: 1,
+  };
+  assert.deepEqual(publishedCheckpointFor(validView), {
+    ref: "operator-published-checkpoint",
+    source_ref: "operator-source-checkpoint",
+    sha256: sha256Hex(PY_SCRIPT),
+    revision: 1,
+  });
+  assert.equal(
+    publishedCheckpointFor({ ...validView, published_checkpoint_sha256: "0".repeat(64) }),
+    null,
+    "sha mismatch drops",
+  );
+  assert.equal(
+    publishedCheckpointFor({ ...validView, published_checkpoint_revision: 9 }),
+    null,
+    "revision mismatch drops",
+  );
+  assert.equal(publishedCheckpointFor({ ...validView, published_checkpoint_ref: null }), null, "missing ref drops");
 });
 
 test("curated806: tenant reads own plus published curated envs; operator non-curated and other tenants stay hidden", { timeout: 120_000 }, async () => {
