@@ -1418,12 +1418,20 @@ export class EventStore {
   foldSessionState(tenantId: string, sessionId: string): SessionState | null {
     const hit = this.foldCache.sessionHit(tenantId, sessionId);
     if (hit) {
+      // Branch is registry metadata (CAC-107), not folded: sync from
+      // the sessions row so setSessionHeadBranch updates never serve
+      // a stale cached branch. Title never changes after creation,
+      // so it needs no such sync.
+      const row = this.db
+        .prepare(`SELECT head_branch FROM sessions WHERE tenant_id = ? AND session_id = ?`)
+        .get(tenantId, sessionId) as { head_branch: string | null } | undefined;
+      if (row) hit.acc.state.branch = row.head_branch ?? null;
       return structuredClone(materializeSession(hit.acc));
     }
     if (!this.sessionExists(tenantId, sessionId)) return null;
     const reg = this.db
-      .prepare(`SELECT environment, project, provider, title, created_at, kind FROM sessions WHERE tenant_id = ? AND session_id = ?`)
-      .get(tenantId, sessionId) as { environment: string | null; project: string | null; provider: string; title: string | null; created_at: string; kind: string };
+      .prepare(`SELECT environment, project, provider, title, head_branch, created_at, kind FROM sessions WHERE tenant_id = ? AND session_id = ?`)
+      .get(tenantId, sessionId) as { environment: string | null; project: string | null; provider: string; title: string | null; head_branch: string | null; created_at: string; kind: string };
 
     const state: SessionState = {
       tenant_id: tenantId,
@@ -1433,11 +1441,14 @@ export class EventStore {
       environment: reg.environment,
       project: reg.project,
       provider: reg.provider,
-      // environment, project, provider, and title are registry-seeded
-      // from the sessions row, never folded from events.
-      // The fold cache stores this accumulator, so cached folds carry
-      // the title too; it never changes after creation.
+      // environment, project, provider, title, and branch are
+      // registry-seeded from the sessions row, never folded from
+      // events. The fold cache stores this accumulator, so cached
+      // folds carry the title too; it never changes after creation.
+      // Branch can change after creation (CAC-107), so the cache-hit
+      // path above re-syncs it from the sessions row on every read.
       title: reg.title ?? null,
+      branch: reg.head_branch ?? null,
       created_at: reg.created_at,
       last_activity_at: null,
       todos: [],

@@ -162,7 +162,8 @@
       },
       "last_error": null,
       "completion_summary": null,
-      "title": null
+      "title": null,
+      "branch": null
     }
   ],
   "GET /api/sessions (paged)": {
@@ -187,7 +188,8 @@
         },
         "last_error": null,
         "completion_summary": null,
-        "title": null
+        "title": null,
+        "branch": null
       }
     ],
     "total": 3,
@@ -286,7 +288,8 @@
     "last_seq": 9,
     "event_count": 9,
     "live": false,
-    "title": null
+    "title": null,
+    "branch": null
   },
   "GET /api/sessions/:id/working-diff": {
     "session_id": "example-session-id",

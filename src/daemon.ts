@@ -587,6 +587,9 @@ export class Daemon {
   private readonly diffCaptureInflight = new Map<string, Promise<void>>();
   /** In-flight settle artifact sweeps by tenant+session key (same join rule). */
   private readonly artifactCaptureInflight = new Map<string, Promise<boolean>>();
+  /** Serialized observed-branch refreshes by tenant+session key (CAC-107):
+   * each exec appends to the chain so probes never race out of order. */
+  private readonly branchRefreshInflight = new Map<string, Promise<void>>();
   private readonly spriteReconciler: SpriteReconciler;
   /** Delivered bootstrap-file path per session (shred target at exchange). */
   private vaultDeliveredPaths = new TenantScopedMap<string>();
@@ -1820,7 +1823,7 @@ export class Daemon {
         onBackgroundProcessesUpdated: () => {
           void this.pump.drain().catch(() => undefined);
         },
-        onToolFinished: this.toolFinishedHook(),
+        onToolFinished: this.toolFinishedHook({ tenantId, sessionId: session_id, channel: providerSession.channel }),
       });
       const abortController = isAsyncBootstrap ? new AbortController() : undefined;
       const liveEntry: LiveSession = {
@@ -2173,12 +2176,50 @@ export class Daemon {
   }
 
 
-  private toolFinishedHook() {
+  private toolFinishedHook(branchCtx?: { tenantId: string; sessionId: string; channel: ExecChannel }) {
     return (info: { tool: string; durationMs: number; ok: boolean }) => {
       const outcome = info.ok ? "success" : "error";
       this.telemetry.counter("cac_tool_calls_total", {tool: info.tool, outcome});
       if (info.tool === "session.exec") this.telemetry.histogram("cac_exec_duration_ms", info.durationMs, {outcome});
+      // CAC-107: after a successful exec on a run session, refresh the
+      // observed branch fire-and-forget so folded state stays current
+      // when the session creates or switches branches. Never delays
+      // or breaks the tool result; non-exec tools never probe.
+      if (branchCtx && info.ok && info.tool === "session.exec") {
+        this.refreshObservedBranch(branchCtx.tenantId, branchCtx.sessionId, branchCtx.channel);
+      }
     };
+  }
+
+  /**
+   * Best-effort observed-branch refresh for one run session (CAC-107).
+   * Skips the probe entirely for non-repo sessions (no diff_base and
+   * no head_branch on the registry row) and never throws: a failed
+   * probe leaves the last observed branch in place, and settle-time
+   * and pull-request probes backstop it. Serialized per session so
+   * overlapping execs cannot write probe results out of order.
+   */
+  private refreshObservedBranch(tenantId: string, sessionId: string, channel: ExecChannel): void {
+    const key = `${tenantId}\n${sessionId}`;
+    const prev = this.branchRefreshInflight.get(key) ?? Promise.resolve();
+    const next = prev
+      .then(async () => {
+        try {
+          const reg = this.store.getSessionRecord(tenantId, sessionId);
+          if (!reg || (!reg.diff_base && !reg.head_branch)) return;
+          const branch = await captureHeadBranch(channel).catch(() => null);
+          if (!branch) return;
+          const current = this.store.getSessionRecord(tenantId, sessionId)?.head_branch ?? null;
+          if (branch !== current) this.store.setSessionHeadBranch(tenantId, sessionId, branch);
+        } catch {
+          // Best-effort: the tool result already returned.
+        }
+      })
+      .finally(() => {
+        if (this.branchRefreshInflight.get(key) === next) this.branchRefreshInflight.delete(key);
+      });
+    this.branchRefreshInflight.set(key, next);
+    void next.catch(() => undefined);
   }
 
   /** Synchronous live-session lookup. Spend authorization lives in
@@ -4012,11 +4053,13 @@ export class Daemon {
     await cloneBoundRepository(channel, repository, token);
   }
 
-  /** Best-effort baseline HEAD capture for settle diffing (ENC-1013); never throws. */
+  /** Best-effort baseline HEAD capture for settle diffing (ENC-1013); never throws. Also records the observed branch at session start (CAC-107) so folded state carries it from the first read. */
   private async captureRepoBaseline(tenantId: string, sessionId: string, channel: ExecChannel): Promise<void> {
     try {
       const base = await captureBaselineHead(channel);
       if (base) this.store.setSessionDiffBase(tenantId, sessionId, base);
+      const branch = await captureHeadBranch(channel).catch(() => null);
+      if (branch) this.store.setSessionHeadBranch(tenantId, sessionId, branch);
     } catch (err) {
       const msg = redactSecrets(err instanceof Error ? err.message : String(err));
       process.stderr.write(`[cac] diff baseline capture failed (session ${sessionId}): ${msg}\n`);

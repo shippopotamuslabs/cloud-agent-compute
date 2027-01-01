@@ -26,6 +26,8 @@ export interface SessionSummary {
   provider?: string | null;
   /** Agent-supplied plain-language name from creation (ENC-1011); null or absent when unnamed. */
   title?: string | null;
+  /** Observed workspace branch (CAC-107); null or absent when unknown. */
+  branch?: string | null;
   created_at?: string | null;
   last_activity_at?: string | null;
   event_count: number;

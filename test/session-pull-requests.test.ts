@@ -190,7 +190,10 @@ void test("GET session pull-requests: happy path, isolation, missing installatio
     const createdA = await h.daemon.createSession({ environment: "pr-env-a", project: "alpha", principal: principalA });
     const sidA = createdA.session_id;
     await waitFor("session A running", () => h.daemon.getState(sidA, principalA)?.status === "running");
-    assert.equal(h.daemon.store.getSessionRecord(TENANT_A, sidA)?.head_branch ?? null, null);
+    // CAC-107: the branch is captured at session start (the async
+    // bootstrap baseline refresh), so it is already recorded before
+    // any pull-request request probes it live.
+    assert.equal(h.daemon.store.getSessionRecord(TENANT_A, sidA)?.head_branch, HEAD);
 
     const listed = await requestJson(h, "GET", `/api/sessions/${sidA}/pull-requests`, h.asA);
     assert.equal(h.daemon.store.getSessionRecord(TENANT_A, sidA)?.head_branch, HEAD);
