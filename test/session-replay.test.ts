@@ -103,7 +103,7 @@ interface MockSprites {
   checkpointCalls: { id: string; comment: string }[];
   execLog: { name: string; shell: string }[];
   deletedNames: string[];
-  state: { creates: number; failRunReplay: boolean; forkFail: boolean; createBackend: string; sourceBackend: string };
+  state: { creates: number; failRunReplay: boolean; forkFail: boolean; checkpointFail: boolean; createBackend: string; sourceBackend: string };
 }
 
 /**
@@ -122,7 +122,7 @@ async function startMockSprites(): Promise<MockSprites> {
   let checkpointSeq = 0;
   const execLog: MockSprites["execLog"] = [];
   const deletedNames: string[] = [];
-  const state = { creates: 0, failRunReplay: false, forkFail: false, createBackend: "sprites_2", sourceBackend: "sprites_2" };
+  const state = { creates: 0, failRunReplay: false, forkFail: false, checkpointFail: false, createBackend: "sprites_2", sourceBackend: "sprites_2" };
   const mock = await startMockSpritesServer({
     createBackend: () => state.createBackend,
     spriteBackend: (name) => (liveSprites.has(name) ? state.sourceBackend : null),
@@ -139,6 +139,11 @@ async function startMockSprites(): Promise<MockSprites> {
       if (req.method === "POST" && url.pathname.endsWith("/checkpoint")) {
         const parsed = JSON.parse(body) as { id: string; comment: string };
         checkpointCalls.push({ id: parsed.id, comment: parsed.comment });
+        if (state.checkpointFail) {
+          res.statusCode = 500;
+          res.end("checkpoint boom");
+          return true;
+        }
         // The live provider issues its own checkpoint id, distinct from
         // the requested label (ENC-1080 follow-up).
         const providerId = `provider-issued-ckpt-${++checkpointSeq}`;
@@ -508,7 +513,7 @@ test("provider mismatch refuses before VM creation; mock Sprites (exec delivery)
   }
 });
 
-void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish negatives, fork-failure fallback, curated tenant restore (ENC-1080, CAC-111)", { timeout: 120_000 }, async () => {
+void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish negatives, fork-failure fallback, curated tenant restore, checkpoint recapture (ENC-1080, CAC-111, CAC-112)", { timeout: 120_000 }, async () => {
   const mockSprites = await startMockSprites();
   const { liveSprites, forkCalls, checkpointCalls, execLog, deletedNames } = mockSprites;
 
@@ -736,6 +741,81 @@ void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish ne
       assert.equal(stages[0].stage, "restore", "the one stage is restore; no script stage ran");
       await mcp.callTool("session.stop", { session_id: reqStr(created, "session_id") }, tenant);
       await callJson(mcp, "session.stop", { session_id: setupId });
+      await stopPhase();
+    }
+
+    // (g) CAC-112: recapture replays the published snapshot only and
+    // lands a new checkpoint at the same version — no script,
+    // revision, or version change.
+    {
+      const { mcp, dash: phaseDash } = await startPhase(true);
+      void phaseDash;
+      const before = await callJson(mcp, "env.get", { environment: "restore-env" });
+      assert.equal(optNum(before, "version"), 3);
+      const beforeRef = reqStr(before, "published_checkpoint_ref");
+      const ckptMark = checkpointCalls.length;
+      const started = parseTool(await mcp.callTool("env.recapture_checkpoint", { environment: "restore-env" })) as Rec;
+      assert.equal(started.status, "publishing");
+      assert.equal(optNum(started, "target_version"), 3, "recapture bumps no version");
+      assert.equal(optNum(started, "script_revision"), 3);
+      assert.equal(optStr(started, "script_sha256"), sha256Hex(script3));
+      let settled: Rec = {};
+      await waitFor("recapture settled with new checkpoint", async () => {
+        settled = await callJson(mcp, "env.get", { environment: "restore-env" });
+        return optStr(settled, "published_checkpoint_ref") !== null && optStr(settled, "published_checkpoint_ref") !== beforeRef;
+      });
+      assert.equal(optNum(settled, "version"), 3, "version unchanged by recapture");
+      assert.equal(optNum(settled, "published_script_revision"), 3, "published revision unchanged");
+      assert.equal(optStr(settled, "published_script_sha256"), sha256Hex(script3), "published sha unchanged");
+      assert.equal(optNum(settled, "published_checkpoint_revision"), 3);
+      assert.equal(settled.published_script, before.published_script, "published script unchanged");
+      assert.equal(settled.current_script, before.current_script, "current script unchanged");
+      assert.equal(optNum(settled, "script_revision"), optNum(before, "script_revision"), "draft revision unchanged");
+      assert.equal(settled.last_checkpoint_error, null, "clean recapture carries no checkpoint error");
+      assert.equal(checkpointCalls.length - ckptMark, 1, "exactly one capture call");
+      assert.equal(checkpointCalls[ckptMark].id, `cac-r3-${sha256Hex(script3)}`, "capture labels the published revision");
+      // Guards: unknown env, unpublished default, and a curated slug
+      // under a tenant principal (no cross-tenant recapture).
+      const tenant = tenantPrincipal("tenant-cac112");
+      await assert.rejects(
+        async () => { parseTool(await mcp.callTool("env.recapture_checkpoint", { environment: "python-documents-data" }, tenant)); },
+        /unknown environment python-documents-data/,
+        "tenant cannot recapture a curated slug",
+      );
+      await assert.rejects(
+        async () => { parseTool(await mcp.callTool("env.recapture_checkpoint", { environment: "nope-env-112" })); },
+        /unknown environment nope-env-112/,
+      );
+      await assert.rejects(
+        async () => { parseTool(await mcp.callTool("env.recapture_checkpoint", { environment: "default" })); },
+        /unknown environment default|is not published/,
+        "scriptless default cannot recapture",
+      );
+      await stopPhase();
+    }
+
+    // (h) CAC-112: a failed recapture records last_checkpoint_error
+    // and changes nothing else — version and published snapshot stay.
+    {
+      mockSprites.state.checkpointFail = true;
+      const { mcp, dash: phaseDash } = await startPhase(true);
+      const failSetupId = await publishEnv(mcp, phaseDash.port, "recap-fail-env", "#!/bin/bash\necho recap-fail\n");
+      const pubState = await callJson(mcp, "env.get", { environment: "recap-fail-env" });
+      assert.equal(optStr(pubState, "published_checkpoint_ref"), null, "publish itself landed checkpoint-less");
+      assert.equal(optNum(pubState, "version"), 1);
+      const firstErrAt = optStr(asRec(pubState.last_checkpoint_error), "at");
+      parseTool(await mcp.callTool("env.recapture_checkpoint", { environment: "recap-fail-env" }));
+      let settled: Rec = {};
+      await waitFor("failed recapture recorded a fresh checkpoint error", async () => {
+        settled = await callJson(mcp, "env.get", { environment: "recap-fail-env" });
+        const errAt = optStr(asRec(settled.last_checkpoint_error), "at");
+        return errAt !== null && errAt !== firstErrAt;
+      });
+      assert.equal(optNum(settled, "version"), 1, "failed recapture bumps no version");
+      assert.equal(optStr(settled, "published_checkpoint_ref"), null, "failed recapture stores no checkpoint");
+      assert.equal(optNum(asRec(settled.last_checkpoint_error), "script_revision"), 1);
+      mockSprites.state.checkpointFail = false;
+      await callJson(mcp, "session.stop", { session_id: failSetupId });
       await stopPhase();
     }
   } finally {
