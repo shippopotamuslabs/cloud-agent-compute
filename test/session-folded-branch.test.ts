@@ -5,7 +5,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { tenantPrincipal, type Principal } from "../src/principal.js";
+import { tenantPrincipal } from "../src/principal.js";
 import { GITHUB_APP_KEY_SECRET } from "../src/vault.js";
 import { makeKeypair } from "./helpers/tenant-vault.js";
 import { fakeGitHubPrApi, samplePull, type FakeGitHubPrState } from "./helpers/github-pr-fake.js";
@@ -15,52 +15,22 @@ import {
   waitFor,
   type TestDashboardHarness as Harness,
 } from "./helpers/dashboard-harness.js";
+import { publishRepoEnv, requestJson } from "./helpers/repo-env.js";
 
-const SLUG = "shippopotamuslabs/stratum";
 const TENANT_A = "tenant-cac107-a";
 const HEAD = "cursor/session-work";
 const STACKED = "stacked/topic";
+const LATE = "late/branch";
 
-const GIT_SCRIPT = [
+// Empty-repo setup script: git init with no commit, so the start
+// capture finds no HEAD and no branch (the F1 self-heal case).
+const EMPTY_REPO_SCRIPT = [
   "#!/bin/bash",
   "set -e",
-  "printf 'line1\\n' > app.txt",
   "git init -q",
-  "git add -A",
-  "git -c user.email=test@example.com -c user.name=test commit -qm init",
-  "git checkout -q -b cursor/session-work",
+  "printf 'line1\\n' > app.txt",
   "",
 ].join("\n");
-
-async function requestJson(
-  h: Harness,
-  method: string,
-  path: string,
-  headers: Record<string, string>,
-): Promise<{ status: number; body: unknown }> {
-  const res = await fetch(h.base + path, { method, headers });
-  const text = await res.text();
-  return { status: res.status, body: JSON.parse(text) as unknown };
-}
-
-async function publishRepoEnv(h: Harness, principal: Principal, name: string): Promise<void> {
-  const daemon = h.daemon;
-  const setup = await daemon.startSetupSession({ environment: name, repo: SLUG, principal });
-  const scripted = await daemon.setEnvScript(setup.session_id, GIT_SCRIPT, principal);
-  await daemon.requestEnvApproval(setup.session_id, principal);
-  await daemon.appendEnvDecision(
-    name,
-    "approved",
-    { script_revision: scripted.script_revision, script_sha256: scripted.script_sha256 },
-    principal,
-  );
-  await daemon.publishEnvironment(setup.session_id, principal);
-  await waitFor(`publish of ${name}`, () => {
-    const s = daemon.store.foldEnvironmentState(principal.tenantId, name);
-    return s?.status === "published";
-  });
-  await daemon.stopSession(setup.session_id, principal).catch(() => undefined);
-}
 
 async function makeHarness(): Promise<Harness> {
   const { privatePem } = makeKeypair();
@@ -121,6 +91,13 @@ void test("folded branch: captured at session start, refreshed on branch switch,
     await waitFor("folded branch after switch", () => h.daemon.store.foldSessionState(TENANT_A, sid)?.branch === STACKED);
     assert.equal(h.daemon.getState(sid, principalA)?.branch, STACKED);
 
+    // (d) Detached HEAD through the live agent exec: the confirmed
+    // detach clears the folded branch back to null (CAC-107 F3).
+    const detached = await agent.exec("git checkout -q $(git rev-parse HEAD)");
+    assert.equal(detached.exit_code, 0);
+    await waitFor("folded branch after detach", () => h.daemon.store.foldSessionState(TENANT_A, sid)?.branch === null);
+    assert.equal(h.daemon.getState(sid, principalA)?.branch, null);
+
     await h.daemon.stopSession(sid, principalA);
   } finally {
     await cleanupTestHarness(h);
@@ -138,6 +115,42 @@ void test("folded branch: non-repo session folds branch null", { timeout: 180_00
     // An exec on a non-repo session never invents a branch.
     await h.daemon.agentFor(created.session_id, principalA).exec("true");
     assert.equal(h.daemon.store.foldSessionState(TENANT_A, created.session_id)?.branch, null);
+  } finally {
+    await cleanupTestHarness(h);
+  }
+});
+
+void test("folded branch: repo session with no branch at start picks the branch up after the agent creates one", { timeout: 180_000 }, async () => {
+  const h = await makeHarness();
+  const principalA = tenantPrincipal(TENANT_A);
+  try {
+    const stored = h.daemon.store.registerGitHubInstallation(TENANT_A, {
+      installationId: "555",
+      accountLogin: "tenant-cac107-a-org",
+      accountId: "777",
+      createdAt: new Date().toISOString(),
+    });
+    assert.equal(stored, true, "installation registration stored");
+    await publishRepoEnv(h, principalA, "branch-env-empty", EMPTY_REPO_SCRIPT);
+    const created = await h.daemon.createSession({ environment: "branch-env-empty", project: "alpha", principal: principalA });
+    const sid = created.session_id;
+    await waitFor("empty-repo session running", () => h.daemon.getState(sid, principalA)?.status === "running");
+    // The start capture found no commit and no branch.
+    assert.equal(h.daemon.store.foldSessionState(TENANT_A, sid)?.branch, null);
+    assert.equal(h.daemon.store.getSessionRecord(TENANT_A, sid)?.diff_base, null);
+    assert.equal(h.daemon.store.getSessionRecord(TENANT_A, sid)?.head_branch, null);
+
+    // The agent creates the first commit and a branch; the exec
+    // refresh gate self-heals for the repo-bound environment.
+    const agent = h.daemon.agentFor(sid, principalA);
+    const made = await agent.exec(
+      "git add -A && git -c user.email=test@example.com -c user.name=test commit -qm init && git checkout -q -b late/branch",
+    );
+    assert.equal(made.exit_code, 0);
+    await waitFor("folded branch after late create", () => h.daemon.store.foldSessionState(TENANT_A, sid)?.branch === LATE);
+    assert.equal(h.daemon.getState(sid, principalA)?.branch, LATE);
+
+    await h.daemon.stopSession(sid, principalA);
   } finally {
     await cleanupTestHarness(h);
   }

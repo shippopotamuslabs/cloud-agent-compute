@@ -559,12 +559,19 @@ export class EventStore {
    * Record the workspace branch used to list pull requests for one
    * session (ENC-1069). Registry metadata like diff_base: written when
    * a live workspace reports a named branch, read on later list calls
-   * after the workspace is gone.
+   * after the workspace is gone. Null clears the column (a confirmed
+   * detached HEAD on the exec-refresh path, CAC-107).
    */
-  setSessionHeadBranch(tenantId: string, sessionId: string, headBranch: string): void {
+  setSessionHeadBranch(tenantId: string, sessionId: string, headBranch: string | null): void {
     this.db
       .prepare(`UPDATE sessions SET head_branch = ? WHERE tenant_id = ? AND session_id = ?`)
       .run(headBranch, tenantId, sessionId);
+    // Setter-owned cache coherence (CAC-107): the cached fold
+    // accumulator carries the branch, so keep it current here and
+    // fold reads never re-sync from the sessions row. A null clears
+    // both the column and the cached branch (confirmed detach).
+    const hit = this.foldCache.sessionHit(tenantId, sessionId);
+    if (hit) hit.acc.state.branch = headBranch;
   }
 
   // ---- metering records (ENC-810) ----
@@ -1418,20 +1425,14 @@ export class EventStore {
   foldSessionState(tenantId: string, sessionId: string): SessionState | null {
     const hit = this.foldCache.sessionHit(tenantId, sessionId);
     if (hit) {
-      // Branch is registry metadata (CAC-107), not folded: sync from
-      // the sessions row so setSessionHeadBranch updates never serve
-      // a stale cached branch. Title never changes after creation,
-      // so it needs no such sync.
-      const row = this.db
-        .prepare(`SELECT head_branch FROM sessions WHERE tenant_id = ? AND session_id = ?`)
-        .get(tenantId, sessionId) as { head_branch: string | null } | undefined;
-      if (row) hit.acc.state.branch = row.head_branch ?? null;
+      // Branch is registry metadata (CAC-107), not folded: the
+      // setter keeps the cached accumulator current (see
+      // setSessionHeadBranch), so a hit needs no sessions-row sync.
       return structuredClone(materializeSession(hit.acc));
     }
     if (!this.sessionExists(tenantId, sessionId)) return null;
-    const reg = this.db
-      .prepare(`SELECT environment, project, provider, title, head_branch, created_at, kind FROM sessions WHERE tenant_id = ? AND session_id = ?`)
-      .get(tenantId, sessionId) as { environment: string | null; project: string | null; provider: string; title: string | null; head_branch: string | null; created_at: string; kind: string };
+    const reg = this.getSessionRecord(tenantId, sessionId);
+    if (!reg) return null;
 
     const state: SessionState = {
       tenant_id: tenantId,
@@ -1445,8 +1446,8 @@ export class EventStore {
       // registry-seeded from the sessions row, never folded from
       // events. The fold cache stores this accumulator, so cached
       // folds carry the title too; it never changes after creation.
-      // Branch can change after creation (CAC-107), so the cache-hit
-      // path above re-syncs it from the sessions row on every read.
+      // Branch can change after creation (CAC-107), so the setter
+      // keeps the cached accumulator current (setSessionHeadBranch).
       title: reg.title ?? null,
       branch: reg.head_branch ?? null,
       created_at: reg.created_at,

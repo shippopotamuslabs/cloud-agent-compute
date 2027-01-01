@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { tenantPrincipal, type Principal } from "../src/principal.js";
+import { tenantPrincipal } from "../src/principal.js";
 import { GITHUB_APP_KEY_SECRET } from "../src/vault.js";
 import {
   PULL_REQUEST_FILE_MAX_BYTES,
@@ -28,6 +28,7 @@ import {
   waitFor,
   type TestDashboardHarness as Harness,
 } from "./helpers/dashboard-harness.js";
+import { publishRepoEnv, requestJson } from "./helpers/repo-env.js";
 
 const SLUG = "shippopotamuslabs/stratum";
 const TENANT_A = "tenant-a";
@@ -35,59 +36,8 @@ const TENANT_B = "tenant-b";
 const HEAD = "cursor/session-work";
 const MCP_LEGACY = "legacy-mcp-credential";
 
-const GIT_SCRIPT = [
-  "#!/bin/bash",
-  "set -e",
-  "printf 'line1\\n' > app.txt",
-  "git init -q",
-  "git add -A",
-  "git -c user.email=test@example.com -c user.name=test commit -qm init",
-  "git checkout -q -b cursor/session-work",
-  "",
-].join("\n");
-
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" });
-}
-
-async function requestJson(
-  h: Harness,
-  method: string,
-  path: string,
-  headers: Record<string, string>,
-  body?: unknown,
-): Promise<{ status: number; body: unknown; text: string; cacheControl: string | null }> {
-  const res = await fetch(h.base + path, {
-    method,
-    headers: body === undefined ? headers : { ...headers, "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const text = await res.text();
-  return {
-    status: res.status,
-    text,
-    body: JSON.parse(text) as unknown,
-    cacheControl: res.headers.get("cache-control"),
-  };
-}
-
-async function publishRepoEnv(h: Harness, principal: Principal, name: string): Promise<void> {
-  const daemon = h.daemon;
-  const setup = await daemon.startSetupSession({ environment: name, repo: SLUG, principal });
-  const scripted = await daemon.setEnvScript(setup.session_id, GIT_SCRIPT, principal);
-  await daemon.requestEnvApproval(setup.session_id, principal);
-  await daemon.appendEnvDecision(
-    name,
-    "approved",
-    { script_revision: scripted.script_revision, script_sha256: scripted.script_sha256 },
-    principal,
-  );
-  await daemon.publishEnvironment(setup.session_id, principal);
-  await waitFor(`publish of ${name}`, () => {
-    const s = daemon.store.foldEnvironmentState(principal.tenantId, name);
-    return s?.status === "published";
-  });
-  await daemon.stopSession(setup.session_id, principal).catch(() => undefined);
 }
 
 async function makeHarness(state: FakeGitHubPrState, calls: RecordedGitHubCall[] = []): Promise<Harness> {
