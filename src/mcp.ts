@@ -215,6 +215,16 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"] },
   },
   {
+    name: "env.recapture_checkpoint",
+    description:
+      "Phase 3: start asynchronous checkpoint recapture for a published environment (CAC-112): clean-room replay of the already-published script, then checkpoint capture through the publish path. No script change, no new approval, no version bump. Returns promptly in 'publishing' status; completion lands as env.published with the same version — poll env.get for published_checkpoint_ref or last_checkpoint_error.",
+    inputSchema: {
+      type: "object",
+      properties: { environment: { type: "string" } },
+      required: ["environment"],
+    },
+  },
+  {
     name: "env.list",
     description: "Phase 3: list all environments with folded status (draft / pending_approval / approved / publishing / published), published version, and current script revision.",
     inputSchema: { type: "object", properties: {} },
@@ -407,6 +417,11 @@ export class McpServer {
         }
         case "env.publish": {
           const r = await d.publishEnvironment(sid(), acting);
+          return textResult(r);
+        }
+        case "env.recapture_checkpoint": {
+          const envName = typeof args.environment === "string" ? args.environment : "";
+          const r = await d.recaptureEnvironmentCheckpoint(envName, acting);
           return textResult(r);
         }
         case "env.list": {

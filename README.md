@@ -925,7 +925,9 @@ detached processes), `session.read`, `session.write`, `session.edit`,
 
 Environments (setup sessions only, enforced by session kind):
 `env.setup_start`, `env.set_script`, `env.request_approval`,
-`env.publish`, `env.list`, `env.get`.
+`env.publish`, `env.list`, `env.get`. `env.recapture_checkpoint`
+(CAC-112) replays an already-published script to capture a fresh
+checkpoint for it: no script change, no new approval, no version bump.
 
 File operations are scoped to the session workspace; absolute paths and
 `..` escapes are rejected. There is deliberately no install tool — a run

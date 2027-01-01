@@ -2780,6 +2780,115 @@ export class Daemon {
   }
 
   /**
+   * Recapture a checkpoint for an already-published environment
+   * (CAC-112): clean-room replay of the published script snapshot
+   * only, then the same capturePublishCheckpoint path a publish
+   * uses. No script change, no new approval (approval already binds
+   * to this exact published revision), and no version bump: the
+   * closing env.published carries the current version, so the fold
+   * keeps version, script, revision, and sha while applying the new
+   * checkpoint fields (or recording last_checkpoint_error when
+   * capture fails, exactly like a checkpoint-less publish). The
+   * fold's publish_started case only acts from approved, so the
+   * environment reads published throughout; pollers watch
+   * published_checkpoint_ref / last_checkpoint_error for completion.
+   */
+  async recaptureEnvironmentCheckpoint(environment: string, principal: Principal): Promise<{
+    environment: string;
+    target_version: number;
+    status: "publishing";
+    provider: string;
+    strategy: string;
+    script_revision: number;
+    script_sha256: string;
+  }> {
+    await this.entitlementGate.assertEntitled(principal);
+    const tenantId = principal.tenantId;
+    const envState = this.store.foldEnvironmentState(tenantId, environment);
+    if (!envState) throw new Error(`unknown environment ${environment}`);
+    if (this.publishingEnvs.has(tenantId, environment) || envState.status === "publishing") {
+      throw new Error(`environment ${environment} is already publishing; wait for verification to finish`);
+    }
+    if (!hasPublishedSnapshot(envState)) {
+      throw new Error(
+        `environment ${environment} is not published (status: ${envState.status}); checkpoint recapture replays the published script only`,
+      );
+    }
+    if (envState.archived) {
+      throw new Error(`environment ${environment} is archived; unarchive it before recapturing its checkpoint`);
+    }
+    if (!envState.setup_session_id) {
+      throw new Error(`environment ${environment} has no setup session`);
+    }
+    const name = envState.name;
+    const setupSessionId = envState.setup_session_id;
+    const script = envState.published_script;
+    const scriptRevision = envState.published_script_revision;
+    const expectedSha256 = envState.published_script_sha256;
+    if (sha256Hex(script) !== expectedSha256) {
+      throw new Error(`environment ${name} published script sha256 mismatch`);
+    }
+    const providerName = envState.published_provider ?? envState.provider;
+    const provider = this.providers.get(providerName);
+    if (!provider) throw new Error(`unknown provider: ${providerName}`);
+    if (!provider.available()) throw new Error(provider.unavailableReason() ?? `provider ${providerName} unavailable`);
+
+    const targetVersion = envState.version;
+    const verifySessionId = randomUUID();
+    const verifyNonce = randomUUID().replace(/-/g, "").slice(0, 12);
+    const bootstrapFile = makeBootstrapFile(script, verifyNonce);
+    const abortController = new AbortController();
+    const activePublish: ActivePublish = {
+      tenantId,
+      environment: name,
+      setupSessionId,
+      verifySessionId,
+      abortController,
+    };
+    this.publishingEnvs.set(tenantId, name, activePublish);
+    try {
+      await this.emitSerializedSessionEvent(tenantId, setupSessionId, "env.publish_started", {
+        environment: name,
+        provider: providerName,
+        target_version: targetVersion,
+        script_revision: scriptRevision,
+        script_sha256: expectedSha256,
+        strategy: PUBLISH_STRATEGY,
+        verify_session_id: verifySessionId,
+      });
+    } catch (err) {
+      if (this.publishingEnvs.get(tenantId, name) === activePublish) this.publishingEnvs.delete(tenantId, name);
+      throw err;
+    }
+    activePublish.promise = this.runPublishVerification({
+      principal,
+      tenantId,
+      activePublish,
+      name,
+      setupSessionId,
+      provider,
+      providerName,
+      script,
+      expectedSha256,
+      scriptRevision,
+      targetVersion,
+      verifySessionId,
+      bootstrapFile,
+      nonce: verifyNonce,
+      signal: abortController.signal,
+    });
+    return {
+      environment: name,
+      target_version: targetVersion,
+      status: "publishing",
+      provider: providerName,
+      strategy: PUBLISH_STRATEGY,
+      script_revision: scriptRevision,
+      script_sha256: expectedSha256,
+    };
+  }
+
+  /**
    * Capture a checkpoint of the verified sprite for a publish
    * (ENC-1080/ENC-1093). The provider issues its own checkpoint id;
    * the requested id sent with the capture is a label. A capture
