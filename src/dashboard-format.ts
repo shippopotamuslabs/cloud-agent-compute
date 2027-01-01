@@ -1430,6 +1430,59 @@ export function environmentPublishLabel(env: {
   return "unpublished";
 }
 
+export interface EnvironmentCheckpointMissing {
+  message: string | null;
+  script_revision: number | null;
+  script_sha256: string | null;
+  at: string | null;
+}
+
+/**
+ * CAC-111: the named checkpoint-missing state for a published
+ * environment (version >= 1) with no usable published checkpoint.
+ * Message, revision, sha, and time come from the last_checkpoint_error
+ * record when the publish recorded one; legacy publishes carry no
+ * record and read with null fields. Null when the checkpoint quartet
+ * fully agrees with the published script fields, the environment is
+ * unpublished, or it is the scriptless default (v0). Presentation
+ * only: publishedCheckpointFor in the daemon stays the restore
+ * validator.
+ */
+export function environmentCheckpointMissing(env: {
+  status?: string | null;
+  version?: number | null;
+  published_checkpoint_ref?: string | null;
+  published_checkpoint_source_ref?: string | null;
+  published_checkpoint_sha256?: string | null;
+  published_checkpoint_revision?: number | null;
+  published_script_sha256?: string | null;
+  published_script_revision?: number | null;
+  last_checkpoint_error?: {
+    message?: string | null;
+    script_revision?: number | null;
+    script_sha256?: string | null;
+    at?: string | null;
+  } | null;
+} | null | undefined): EnvironmentCheckpointMissing | null {
+  const e = env || {};
+  if (environmentPublishInfo(e).version === null) return null;
+  const hasCheckpoint =
+    typeof e.published_checkpoint_ref === "string" && e.published_checkpoint_ref.length > 0 &&
+    typeof e.published_checkpoint_source_ref === "string" && e.published_checkpoint_source_ref.length > 0 &&
+    typeof e.published_checkpoint_sha256 === "string" && e.published_checkpoint_sha256.length > 0 &&
+    e.published_checkpoint_sha256 === e.published_script_sha256 &&
+    typeof e.published_checkpoint_revision === "number" &&
+    e.published_checkpoint_revision === e.published_script_revision;
+  if (hasCheckpoint) return null;
+  const err = e.last_checkpoint_error || null;
+  return {
+    message: err?.message ?? null,
+    script_revision: err?.script_revision ?? null,
+    script_sha256: err?.script_sha256 ?? null,
+    at: err?.at ?? null,
+  };
+}
+
 export type EnvPublishStepState = "done" | "current" | "todo";
 
 export interface EnvPublishStep {

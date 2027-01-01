@@ -647,9 +647,16 @@ after a failed publish the failed replay's stages ride on
 `published_checkpoint_sha256`, and `published_checkpoint_revision`
 (ENC-1080) describe the checkpoint recorded by the latest publish; each
 is null for a publish that recorded no checkpoint.
-`last_checkpoint_error` (ENC-1093) records a checkpoint-capture failure
-of the latest publish, which still published checkpoint-less; it is
-null after a clean checkpointed publish.
+`last_checkpoint_error` (ENC-1093, CAC-111) records why the latest
+publish has no checkpoint: capture failed, capture is turned off, or
+the provider cannot capture checkpoints. The publish still succeeds
+checkpoint-less. It is null after a clean checkpointed publish and
+for legacy publishes that predate the record. Curated tenant views
+carry the four `published_checkpoint_*` fields and this record from
+the operator fold, except when the operator environment binds a
+repository: a repo-bound publish checkpoint carries the cloned repo
+checkout, so the quartet stays operator-only and tenant views replay
+instead of forking operator files.
 Errors: 401.
 
 #### POST /api/environments

@@ -35,6 +35,7 @@ import {
   parseBudgetHuman,
   formatMinutes,
   formatCostMicros,
+  environmentCheckpointMissing,
   environmentPublishInfo,
   environmentPublishLabel,
   environmentRefLabel,
@@ -866,6 +867,70 @@ void test("environmentPublishInfo is the shared published/version core (ENC-1136
   assert.deepEqual(environmentPublishInfo({ status: "draft", version: 3 }), { published: true, version: 3 });
   assert.deepEqual(environmentPublishInfo({ status: "draft", version: 0 }), { published: false, version: null });
   assert.deepEqual(environmentPublishInfo(null), { published: false, version: null });
+});
+
+void test("environmentCheckpointMissing names the checkpoint-less published state (CAC-111)", () => {
+  const err = {
+    message: "checkpoint capture skipped: checkpoint capture is turned off",
+    script_revision: 2,
+    script_sha256: "a".repeat(64),
+    at: "2027-01-01T00:00:00.000Z",
+  };
+  // Recorded failure on a published version: fields come from the record.
+  assert.deepEqual(
+    environmentCheckpointMissing({ status: "published", version: 2, published_checkpoint_ref: null, last_checkpoint_error: err }),
+    err,
+  );
+  // Legacy publish with no record: still named, null fields.
+  assert.deepEqual(
+    environmentCheckpointMissing({ status: "published", version: 1, published_checkpoint_ref: null, last_checkpoint_error: null }),
+    { message: null, script_revision: null, script_sha256: null, at: null },
+  );
+  // Full agreeing quartet present: no state.
+  const goodQuartet = {
+    published_checkpoint_ref: "ck-1",
+    published_checkpoint_source_ref: "src-1",
+    published_checkpoint_sha256: "a".repeat(64),
+    published_checkpoint_revision: 2,
+    published_script_sha256: "a".repeat(64),
+    published_script_revision: 2,
+  };
+  assert.equal(
+    environmentCheckpointMissing({ status: "published", version: 1, ...goodQuartet, last_checkpoint_error: null }),
+    null,
+  );
+  // Ref-only and mismatched quartets are unusable, so the state names them.
+  assert.notEqual(
+    environmentCheckpointMissing({ status: "published", version: 1, published_checkpoint_ref: "ck-1", last_checkpoint_error: null }),
+    null,
+    "ref-only quartet names the missing state",
+  );
+  assert.notEqual(
+    environmentCheckpointMissing({ status: "published", version: 1, ...goodQuartet, published_checkpoint_sha256: "b".repeat(64), last_checkpoint_error: null }),
+    null,
+    "sha mismatch names the missing state",
+  );
+  assert.notEqual(
+    environmentCheckpointMissing({ status: "published", version: 1, ...goodQuartet, published_checkpoint_revision: 9, last_checkpoint_error: null }),
+    null,
+    "revision mismatch names the missing state",
+  );
+  assert.notEqual(
+    environmentCheckpointMissing({ status: "published", version: 1, ...goodQuartet, published_checkpoint_source_ref: null, last_checkpoint_error: null }),
+    null,
+    "missing source ref names the missing state",
+  );
+  assert.equal(
+    environmentCheckpointMissing({ status: "published", version: 0, published_checkpoint_ref: null, last_checkpoint_error: null }),
+    null,
+    "default v0 has no script and no checkpoint state",
+  );
+  assert.equal(
+    environmentCheckpointMissing({ status: "draft", version: 0, published_checkpoint_ref: null, last_checkpoint_error: null }),
+    null,
+  );
+  assert.equal(environmentCheckpointMissing(null), null);
+  assert.equal(environmentCheckpointMissing(undefined), null);
 });
 
 void test("environmentPublishLabel capitalized for standalone value cells (ENC-1137)", () => {

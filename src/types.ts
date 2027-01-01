@@ -428,7 +428,7 @@ export interface EnvironmentState {
   published_checkpoint_revision: number | null;
   /** Last publish verification failure (cleared when a subsequent publish or script update occurs). */
   last_publish_error: EnvironmentPublishError | null;
-  /** Checkpoint-capture failure of the latest publish (ENC-1093); null when that publish captured a checkpoint or none was attempted. */
+  /** Why the latest publish has no checkpoint (ENC-1093, CAC-111): capture failed, capture is turned off, or the provider cannot capture checkpoints. Null when that publish captured a checkpoint; legacy publishes predate the record and also read null. */
   last_checkpoint_error: EnvironmentCheckpointError | null;
   /** In-flight publish verification metadata (non-null while status is "publishing"). */
   publishing: EnvironmentPublishingInfo | null;
