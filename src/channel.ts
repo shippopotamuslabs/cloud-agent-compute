@@ -5,6 +5,7 @@
 // identically on a local directory and inside a Sprite.
 
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { posix as pathPosix } from "node:path";
 import type { ExecResult } from "./types.js";
 
@@ -17,6 +18,17 @@ export interface ExecChannel {
 /** Single-quote a string for safe embedding in a bash command. */
 export function shq(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/** Base64 chars per exec argv chunk; each command travels as one argv element (CAC-113). */
+export const STDIN_CHUNK_CHARS = 4096;
+
+/** Slice base64 into independently decodable chunks on 4-char boundaries. */
+function chunkEncodedBase64(b64: string): string[] {
+  const chunks: string[] = [];
+  for (let i = 0; i < b64.length; i += STDIN_CHUNK_CHARS) chunks.push(b64.slice(i, i + STDIN_CHUNK_CHARS));
+  if (chunks.length === 0) chunks.push("");
+  return chunks;
 }
 
 /**
@@ -39,11 +51,7 @@ export async function deliverFileViaExec(
   file: { path: string; content: string; mode: string },
 ): Promise<ExecResult | null> {
   const dir = pathPosix.dirname(file.path);
-  const b64 = Buffer.from(file.content, "utf8").toString("base64");
-  const CHUNK_CHARS = 4096;
-  const chunks: string[] = [];
-  for (let i = 0; i < b64.length; i += CHUNK_CHARS) chunks.push(b64.slice(i, i + CHUNK_CHARS));
-  if (chunks.length === 0) chunks.push("");
+  const chunks = chunkEncodedBase64(Buffer.from(file.content, "utf8").toString("base64"));
   for (const [idx, chunk] of chunks.entries()) {
     const create = idx === 0 ? `mkdir -p ${shq(dir)} && umask 077 && ` : "";
     const redirect = idx === 0 ? ">" : ">>";
@@ -55,6 +63,101 @@ export async function deliverFileViaExec(
   }
   const chmodRes = await channel.run(`chmod ${file.mode} ${shq(file.path)}`, { timeout_ms: 30_000 });
   return chmodRes.exit_code === 0 ? null : chmodRes;
+}
+
+/** One provider exec call: run a shell command, optionally with stdin/timeout. */
+export type ExecFn = (
+  command: string,
+  opts?: { timeout_ms?: number; signal?: AbortSignal },
+) => Promise<ExecResult>;
+
+/** Timeout-shaped result for an exhausted stdin-delivery budget. */
+function stdinTimeoutResult(): ExecResult {
+  return { stdout: "", stderr: "[ cac: command timed out ]", exit_code: 124 };
+}
+
+/**
+ * Write base64 chunks to the stdin temp file: first truncates, later
+ * chunks append. Returns null on success, or the first failure (a chunk
+ * exec failure, or the timeout result once the budget is exhausted).
+ */
+async function deliverEncodedStdinViaExec(
+  exec: ExecFn,
+  b64: string,
+  stdinPath: string,
+  remainingMs: () => number | undefined,
+  signal?: AbortSignal,
+): Promise<ExecResult | null> {
+  for (const [idx, chunk] of chunkEncodedBase64(b64).entries()) {
+    const remaining = remainingMs();
+    if (remaining !== undefined && remaining <= 0) return stdinTimeoutResult();
+    const redirect = idx === 0 ? ">" : ">>";
+    const res = await exec(`printf '%s' ${shq(chunk)} | base64 -d ${redirect} ${stdinPath}`, {
+      timeout_ms: remaining,
+      signal,
+    });
+    if (res.exit_code !== 0) return res;
+  }
+  return null;
+}
+
+/**
+ * Run `fullCommand` with stdin delivered through a unique temp file.
+ * Remote exec shapes have no stdin field and take the whole shell string
+ * as one argv element, so the payload travels base64-encoded: inline for
+ * one chunk, appended chunks past [STDIN_CHUNK_CHARS]. The temp path is
+ * unique per call (concurrent runs on one guest cannot interleave), the
+ * file is removed afterward, and `timeout_ms` bounds the whole sequence
+ * (each exec receives only the remaining budget; an AbortSignal bounds
+ * it the same way when supplied).
+ */
+export async function runWithStdinViaTempFile(
+  exec: ExecFn,
+  fullCommand: string,
+  opts: { input?: string; timeout_ms?: number; signal?: AbortSignal } = {},
+): Promise<ExecResult> {
+  if (opts.input === undefined) return exec(fullCommand, opts);
+  const stdinPath = `/tmp/.cac-stdin-${randomUUID()}`;
+  const deadlineMs = opts.timeout_ms !== undefined ? Date.now() + opts.timeout_ms : null;
+  const remainingMs = (): number | undefined =>
+    deadlineMs === null ? opts.timeout_ms : Math.max(0, deadlineMs - Date.now());
+  const cleanup = async (): Promise<void> => {
+    const remaining = remainingMs();
+    if (remaining !== undefined && remaining <= 0) return;
+    await exec(`rm -f ${stdinPath}`, { timeout_ms: remaining, signal: opts.signal }).catch(() => undefined);
+  };
+
+  const b64 = Buffer.from(opts.input, "utf8").toString("base64");
+  if (b64.length > STDIN_CHUNK_CHARS) {
+    const failed = await deliverEncodedStdinViaExec(exec, b64, stdinPath, remainingMs, opts.signal);
+    if (failed) {
+      await cleanup();
+      return failed;
+    }
+  } else {
+    const remaining = remainingMs();
+    if (remaining !== undefined && remaining <= 0) return stdinTimeoutResult();
+    const written = await exec(`printf '%s' '${b64}' | base64 -d > ${stdinPath}`, {
+      timeout_ms: remaining,
+      signal: opts.signal,
+    });
+    if (written.exit_code !== 0) {
+      await cleanup();
+      return written;
+    }
+  }
+
+  const remaining = remainingMs();
+  if (remaining !== undefined && remaining <= 0) {
+    await cleanup();
+    return stdinTimeoutResult();
+  }
+  const result = await exec(`${fullCommand} < ${stdinPath}`, {
+    timeout_ms: remaining,
+    signal: opts.signal,
+  });
+  await cleanup();
+  return result;
 }
 
 export const CHANNEL_MAX_OUTPUT_CHARS = 1_000_000; // cap captured output at ~1 MB per stream
