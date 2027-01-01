@@ -358,6 +358,7 @@ export class McpServer {
             project: s.project,
             provider: s.provider,
             title: s.title ?? null,
+            branch: s.branch ?? null,
             created_at: s.created_at,
             last_activity_at: s.last_activity_at,
             event_count: s.event_count,

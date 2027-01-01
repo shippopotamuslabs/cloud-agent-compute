@@ -136,11 +136,26 @@ export function isValidHeadBranch(value: string): boolean {
   return value !== "HEAD" && HEAD_BRANCH_RE.test(value);
 }
 
-export async function captureHeadBranch(channel: ExecChannel): Promise<string | null> {
+/**
+ * Probe the workdir HEAD shape (CAC-107): a named branch, a confirmed
+ * detached HEAD, or null when the probe is unavailable (non-zero
+ * exit, timeout, invalid output other than the detached marker).
+ * Callers that clear stored state on detach opt in explicitly; the
+ * null case never clears anything.
+ */
+export async function captureHeadBranchState(
+  channel: ExecChannel,
+): Promise<{ branch: string } | { detached: true } | null> {
   const res = await channel.run("git rev-parse --abbrev-ref HEAD", { timeout_ms: SESSION_BASELINE_TIMEOUT_MS });
   if (res.exit_code !== 0) return null;
   const branch = res.stdout.trim();
-  return isValidHeadBranch(branch) ? branch : null;
+  if (branch === "HEAD") return { detached: true };
+  return isValidHeadBranch(branch) ? { branch } : null;
+}
+
+export async function captureHeadBranch(channel: ExecChannel): Promise<string | null> {
+  const state = await captureHeadBranchState(channel);
+  return state && "branch" in state ? state.branch : null;
 }
 
 export interface SessionDiffCapture {

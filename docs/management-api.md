@@ -273,8 +273,10 @@ order. Each element is a session summary: `session_id`, `kind`,
 `status`, `live`, `archived`, `archived_at`, `environment`,
 `project`, `provider`, `created_at`, `last_activity_at`,
 `event_count`, `waiting_question`, `todo_progress` (`{done, total}`),
-`last_error`, `completion_summary`, and `title` (the agent-supplied
-plain-language session name, or null when the session is unnamed).
+`last_error`, `completion_summary`, `title` (the agent-supplied
+plain-language session name, or null when the session is unnamed),
+and `branch` (the workspace branch last observed by the daemon, or
+null when unknown).
 Errors: 401.
 
 Paged form (ENC-1010, additive): passing any of `limit`, `offset`,

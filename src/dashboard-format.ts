@@ -453,6 +453,8 @@ export interface SessionSummaryPayload extends FilterableSession {
   project: string | null;
   provider: string | null;
   title: string | null;
+  /** Observed workspace branch (CAC-107); null when unknown. */
+  branch: string | null;
   created_at: string | null;
   last_activity_at: string | null;
   event_count: number;

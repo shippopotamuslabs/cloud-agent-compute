@@ -254,8 +254,9 @@ export interface WakeRecord {
 
 /**
  * Session state derived by folding the append-only event log, except
- * for the registry-seeded fields (environment, project, provider, and
- * title), which are read from the sessions row and never folded.
+ * for the registry-seeded fields (environment, project, provider,
+ * title, and branch), which are read from the sessions row and never
+ * folded.
  */
 export interface SessionState {
   tenant_id: string;
@@ -268,6 +269,8 @@ export interface SessionState {
   provider: string | null;
   /** Agent-supplied plain-language name from creation (ENC-1011); null when unnamed. Registry metadata from the sessions row, never folded from events. */
   title: string | null;
+  /** Workspace branch last observed by the daemon (sessions.head_branch, ENC-1069); null when unknown (non-repo session, detached HEAD, or never observed). Registry metadata like title: read from the sessions row, never folded from events. */
+  branch: string | null;
   created_at: string | null;
   /** Timestamp of the most recent event in the log (null if no events yet). */
   last_activity_at: string | null;

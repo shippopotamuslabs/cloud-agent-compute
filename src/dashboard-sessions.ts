@@ -57,6 +57,8 @@ function sessionSummary(s: SessionState, daemon: Daemon, principal: Principal): 
     // Title convention (ENC-1011): always present, null when unnamed,
     // matching the other nullable fields in this summary.
     title: s.title ?? null,
+    // Observed workspace branch (CAC-107); null when unknown.
+    branch: s.branch ?? null,
     created_at: s.created_at,
     last_activity_at: s.last_activity_at,
     event_count: s.event_count,

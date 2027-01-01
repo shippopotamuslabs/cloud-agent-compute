@@ -47,6 +47,8 @@ export interface SessionAgentOptions {
   /** Optional callback invoked after background keepalive flushes newly exited processes. */
   onBackgroundProcessesUpdated?: () => void;
   onToolFinished?: (info: { tool: string; durationMs: number; ok: boolean }) => void;
+  /** Optional callback invoked after a session.exec tool call finishes (CAC-107). */
+  onExecFinished?: (info: { ok: boolean }) => void;
 }
 
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -72,6 +74,7 @@ export class SessionAgent {
   private keepalivePollSeconds: number;
   private onBackgroundProcessesUpdated?: () => void;
   private onToolFinished?: SessionAgentOptions["onToolFinished"];
+  private onExecFinished?: SessionAgentOptions["onExecFinished"];
   private keepaliveCtrl: AbortController | null = null;
   private keepalivePromise: Promise<void> | null = null;
   private closed = false;
@@ -87,9 +90,13 @@ export class SessionAgent {
     this.keepalivePollSeconds = Math.max(1, Math.floor(opts.keepalivePollSeconds ?? DEFAULT_KEEPALIVE_POLL_SECONDS));
     this.onBackgroundProcessesUpdated = opts.onBackgroundProcessesUpdated;
     this.onToolFinished = opts.onToolFinished;
+    this.onExecFinished = opts.onExecFinished;
   }
   private notifyToolFinished(tool: string, started: number, ok: boolean): void {
     try { this.onToolFinished?.({ tool, durationMs: Date.now() - started, ok }); } catch { /* callback must not break tool calls */ }
+    if (tool === "session.exec") {
+      try { this.onExecFinished?.({ ok }); } catch { /* callback must not break tool calls */ }
+    }
   }
 
   /** Stop any active background keepalive loop (called on session.stop or daemon shutdown). */
