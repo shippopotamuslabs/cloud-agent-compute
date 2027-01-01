@@ -615,6 +615,7 @@ void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish ne
       assert.equal(stageList(ready).some((s) => s.stage === "restore"), false);
       await callJson(mcp, "session.stop", { session_id: createdId });
 
+      const priorSource = reqStr(await callJson(mcp, "env.get", { environment: "restore-env" }), "published_checkpoint_source_ref");
       const setupId = await publishEnv(mcp, phaseDash.port, "restore-env", script2);
       const envState = await callJson(mcp, "env.get", { environment: "restore-env" });
       assert.equal(optStr(envState, "published_checkpoint_ref"), null, "kill-switch-off republish clears checkpoint ref");
@@ -631,6 +632,8 @@ void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish ne
       const listed = (parseTool(await mcp.callTool("env.list", {})) as Rec[]).find((e) => e.name === "restore-env");
       assert.ok(listed, "env.list carries restore-env");
       assert.match(optStr(asRec(listed.last_checkpoint_error), "message") ?? "", /checkpoint capture skipped/, "env.list names the checkpoint-less publish");
+      // The skip publish still reaps the superseded checkpoint source.
+      await waitFor("superseded checkpoint source reaped on skip publish", () => deletedNames.includes(priorSource));
 
       const forkMark2 = forkCalls.length;
       const execMark2 = execLog.length;

@@ -468,6 +468,9 @@ class TenantScopedMap<V> {
 /** A folded environment carrying a published snapshot (published fields narrowed non-null). */
 type PublishedEnvironmentState = PublishedEnvironmentSnapshot;
 
+/** Publish-time checkpoint capture state (CAC-111): capture, kill-switch off, or provider without support. */
+type PublishCheckpointCapture = "active" | "disabled" | "unsupported";
+
 /** A published checkpoint (ENC-1080) whose fields agree with the published script. */
 interface PublishedCheckpoint {
   ref: string;
@@ -482,7 +485,7 @@ interface PublishedReplay {
   sha256: string;
   revision: number;
   provider: string;
-  /** Published checkpoint (ENC-1080); null for legacy/curated snapshots. */
+  /** Published checkpoint (ENC-1080); null for legacy snapshots and repo-bound curated snapshots. */
   checkpoint: PublishedCheckpoint | null;
 }
 
@@ -2793,7 +2796,7 @@ export class Daemon {
     name: string;
     provider: ComputeProvider;
     verifySession: ProviderSession | null;
-    checkpointActive: boolean;
+    checkpointCapture: PublishCheckpointCapture;
     scriptRevision: number;
     expectedSha256: string;
     targetVersion: number;
@@ -2809,26 +2812,8 @@ export class Daemon {
       priorCheckpoint: null,
       retainVerifySprite: false,
     };
-    const { tenantId, name, provider, verifySession, checkpointActive, scriptRevision, expectedSha256, targetVersion } = args;
+    const { tenantId, name, provider, verifySession, checkpointCapture, scriptRevision, expectedSha256, targetVersion } = args;
     if (!verifySession) {
-      return inactive;
-    }
-    if (!checkpointActive) {
-      const message = this.spriteCheckpointEnabled
-        ? `checkpoint capture skipped: provider ${provider.name} cannot capture checkpoints`
-        : "checkpoint capture skipped: checkpoint capture is turned off";
-      return {
-        checkpointId: null,
-        checkpointError: {
-          message,
-          script_revision: scriptRevision,
-          script_sha256: expectedSha256,
-        },
-        priorCheckpoint: null,
-        retainVerifySprite: false,
-      };
-    }
-    if (!provider.createCheckpoint) {
       return inactive;
     }
     let priorCheckpoint: { ref: string; sourceRef: string } | null = null;
@@ -2838,6 +2823,25 @@ export class Daemon {
         ref: prior.published_checkpoint_ref,
         sourceRef: prior.published_checkpoint_source_ref,
       };
+    }
+    if (checkpointCapture !== "active") {
+      const message =
+        checkpointCapture === "disabled"
+          ? "checkpoint capture skipped: checkpoint capture is turned off"
+          : `checkpoint capture skipped: provider ${provider.name} cannot capture checkpoints`;
+      return {
+        checkpointId: null,
+        checkpointError: {
+          message,
+          script_revision: scriptRevision,
+          script_sha256: expectedSha256,
+        },
+        priorCheckpoint,
+        retainVerifySprite: false,
+      };
+    }
+    if (!provider.createCheckpoint) {
+      return inactive;
     }
     const requestedId = `cac-r${scriptRevision}-${expectedSha256}`;
     const comment = `env=${name} rev=${scriptRevision} sha256=${expectedSha256} version=${targetVersion}`;
@@ -2908,8 +2912,11 @@ export class Daemon {
     // Set only after a successful checkpoint capture: the source sprite is
     // retained as the checkpoint's backing VM instead of destroyed.
     let retainVerifySprite = false;
-    const checkpointActive =
-      this.spriteCheckpointEnabled && typeof provider.createCheckpoint === "function";
+    const checkpointCapture: PublishCheckpointCapture = !this.spriteCheckpointEnabled
+      ? "disabled"
+      : typeof provider.createCheckpoint === "function"
+        ? "active"
+        : "unsupported";
 
     const destroyVerifySessionOnce = async (): Promise<void> => {
       if (verifySession && !verifyDestroyed && !retainVerifySprite) {
@@ -2982,7 +2989,7 @@ export class Daemon {
         session_id: verifySessionId,
         environment: name,
         project: `${name}-verify`,
-        purpose: checkpointActive ? "checkpoint" : "verify",
+        purpose: checkpointCapture === "active" ? "checkpoint" : "verify",
         bootstrapFiles: [bootstrapFile],
         }),
       });
@@ -3047,7 +3054,7 @@ export class Daemon {
       // the ckpt-named source; the later orphan sweep is its backstop.
       const { checkpointId, checkpointError, priorCheckpoint, retainVerifySprite: capturedRetain } =
         await this.capturePublishCheckpoint({
-          tenantId, name, provider, verifySession, checkpointActive,
+          tenantId, name, provider, verifySession, checkpointCapture,
           scriptRevision, expectedSha256, targetVersion,
         });
       retainVerifySprite = capturedRetain;

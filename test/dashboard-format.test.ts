@@ -886,10 +886,39 @@ void test("environmentCheckpointMissing names the checkpoint-less published stat
     environmentCheckpointMissing({ status: "published", version: 1, published_checkpoint_ref: null, last_checkpoint_error: null }),
     { message: null, script_revision: null, script_sha256: null, at: null },
   );
-  // Checkpoint present, scriptless default, unpublished, and missing env: no state.
+  // Full agreeing quartet present: no state.
+  const goodQuartet = {
+    published_checkpoint_ref: "ck-1",
+    published_checkpoint_source_ref: "src-1",
+    published_checkpoint_sha256: "a".repeat(64),
+    published_checkpoint_revision: 2,
+    published_script_sha256: "a".repeat(64),
+    published_script_revision: 2,
+  };
   assert.equal(
+    environmentCheckpointMissing({ status: "published", version: 1, ...goodQuartet, last_checkpoint_error: null }),
+    null,
+  );
+  // Ref-only and mismatched quartets are unusable, so the state names them.
+  assert.notEqual(
     environmentCheckpointMissing({ status: "published", version: 1, published_checkpoint_ref: "ck-1", last_checkpoint_error: null }),
     null,
+    "ref-only quartet names the missing state",
+  );
+  assert.notEqual(
+    environmentCheckpointMissing({ status: "published", version: 1, ...goodQuartet, published_checkpoint_sha256: "b".repeat(64), last_checkpoint_error: null }),
+    null,
+    "sha mismatch names the missing state",
+  );
+  assert.notEqual(
+    environmentCheckpointMissing({ status: "published", version: 1, ...goodQuartet, published_checkpoint_revision: 9, last_checkpoint_error: null }),
+    null,
+    "revision mismatch names the missing state",
+  );
+  assert.notEqual(
+    environmentCheckpointMissing({ status: "published", version: 1, ...goodQuartet, published_checkpoint_source_ref: null, last_checkpoint_error: null }),
+    null,
+    "missing source ref names the missing state",
   );
   assert.equal(
     environmentCheckpointMissing({ status: "published", version: 0, published_checkpoint_ref: null, last_checkpoint_error: null }),

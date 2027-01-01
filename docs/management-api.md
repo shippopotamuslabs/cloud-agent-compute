@@ -653,7 +653,10 @@ the provider cannot capture checkpoints. The publish still succeeds
 checkpoint-less. It is null after a clean checkpointed publish and
 for legacy publishes that predate the record. Curated tenant views
 carry the four `published_checkpoint_*` fields and this record from
-the operator fold.
+the operator fold, except when the operator environment binds a
+repository: a repo-bound publish checkpoint carries the cloned repo
+checkout, so the quartet stays operator-only and tenant views replay
+instead of forking operator files.
 Errors: 401.
 
 #### POST /api/environments

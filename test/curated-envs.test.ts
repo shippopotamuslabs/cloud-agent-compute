@@ -198,12 +198,14 @@ test("curated806: projection allowlists the published snapshot and scrubs every 
     published_strategy: "clean-room-replay",
     published_verification_duration_ms: 5,
     published_verification_stages: null,
-    // CAC-111: the published checkpoint fields and the checkpoint-error
-    // record cross to tenants with the published snapshot.
-    published_checkpoint_ref: "operator-published-checkpoint",
-    published_checkpoint_source_ref: "operator-source-checkpoint",
-    published_checkpoint_sha256: "operator-checkpoint-sha",
-    published_checkpoint_revision: 7,
+    // CAC-111: this operator fold binds a repo (below), so its
+    // checkpoint quartet stays operator-only — a repo-bound publish
+    // checkpoint carries the cloned repo checkout. The checkpoint-error
+    // record still crosses with the published snapshot.
+    published_checkpoint_ref: null,
+    published_checkpoint_source_ref: null,
+    published_checkpoint_sha256: null,
+    published_checkpoint_revision: null,
     last_publish_error: null,
     last_checkpoint_error: { message: "ckpt boom", script_revision: 1, script_sha256: "published-sha", at: ts(9) },
     publishing: null,
@@ -228,14 +230,18 @@ test("curated806: projection allowlists the published snapshot and scrubs every 
   assert.notEqual(view.script_history[0], operatorState.script_history[0]);
   assert.notEqual(view.last_checkpoint_error, operatorState.last_checkpoint_error);
 
-  // CAC-111: the projection copies the checkpoint fields verbatim; the
-  // single validator (publishedCheckpointFor) decides usability. The
-  // synthetic operator checkpoint above disagrees on sha and revision,
-  // so it drops. A checkpoint that agrees with the published script
+  // CAC-111: with no repo bound, the projection copies the checkpoint
+  // fields verbatim; the single validator (publishedCheckpointFor)
+  // decides usability. The repo-bound view above drops the quartet at
+  // the projection. A checkpoint that agrees with the published script
   // passes; a sha-only or revision-only mismatch drops again.
-  assert.equal(publishedCheckpointFor(view), null, "synthetic mismatched checkpoint drops");
+  assert.equal(publishedCheckpointFor(view), null, "repo-bound quartet stays operator-only");
+  const unboundView = projectCuratedEnvironment({ ...operatorState, repo: null });
+  assert.equal(unboundView.published_checkpoint_ref, "operator-published-checkpoint", "unbound projection carries the quartet");
+  assert.equal(unboundView.published_checkpoint_source_ref, "operator-source-checkpoint");
+  assert.equal(publishedCheckpointFor(unboundView), null, "synthetic mismatched checkpoint drops at the validator");
   const validView = {
-    ...view,
+    ...unboundView,
     published_checkpoint_sha256: sha256Hex(PY_SCRIPT),
     published_checkpoint_revision: 1,
   };
