@@ -64,6 +64,7 @@ import {
   EnvDecisionValidationError,
   EnvManagementConflictError,
   EnvManagementValidationError,
+  SessionCheckpointStopError,
   SessionManagementConflictError,
   type Daemon,
 } from "./daemon.js";
@@ -1235,6 +1236,11 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
             const result = await daemon.stopSessionFromDashboard(sessionId, principal);
             sendJson(res, 200, { ok: true, session_id: sessionId, ...result });
           } catch (err) {
+            if (err instanceof SessionCheckpointStopError) {
+              const status = err.code === "session_busy" ? 409 : 502;
+              sendJson(res, status, { error: err.message, code: err.code, session_id: sessionId });
+              return;
+            }
             const msg = err instanceof Error ? err.message : String(err);
             const status =
               err instanceof SessionManagementConflictError ? 409

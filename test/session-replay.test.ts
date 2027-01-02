@@ -117,6 +117,7 @@ interface MockSprites {
  */
 async function startMockSprites(): Promise<MockSprites> {
   const liveSprites = new Map<string, { files: Map<string, string>; cleaned: boolean }>();
+  const checkpointsBySprite = new Map<string, string[]>();
   const forkCalls: MockSprites["forkCalls"] = [];
   const checkpointCalls: MockSprites["checkpointCalls"] = [];
   let checkpointSeq = 0;
@@ -137,7 +138,16 @@ async function startMockSprites(): Promise<MockSprites> {
     listNames: () => [...liveSprites.keys()],
     extra: ({ req, res, body, url }) => {
       if (req.method === "POST" && url.pathname.endsWith("/checkpoint")) {
+        const name = decodeURIComponent(url.pathname.split("/")[3]);
         const parsed = JSON.parse(body) as { id: string; comment: string };
+        if (typeof parsed.id === "string" && parsed.id.startsWith("cac-s-")) {
+          const list = checkpointsBySprite.get(name) ?? [];
+          list.push(parsed.id);
+          checkpointsBySprite.set(name, list);
+          res.setHeader("Content-Type", "application/x-ndjson");
+          res.end(`${JSON.stringify({ data: `ID: ${parsed.id}` })}\n`);
+          return true;
+        }
         checkpointCalls.push({ id: parsed.id, comment: parsed.comment });
         if (state.checkpointFail) {
           res.statusCode = 500;
@@ -147,8 +157,17 @@ async function startMockSprites(): Promise<MockSprites> {
         // The live provider issues its own checkpoint id, distinct from
         // the requested label (ENC-1080 follow-up).
         const providerId = `provider-issued-ckpt-${++checkpointSeq}`;
+        const list = checkpointsBySprite.get(name) ?? [];
+        list.push(providerId);
+        checkpointsBySprite.set(name, list);
         res.setHeader("Content-Type", "application/x-ndjson");
         res.end(`${JSON.stringify({ data: `ID: ${providerId}` })}\n`);
+        return true;
+      }
+      if (req.method === "GET" && url.pathname.endsWith("/checkpoints")) {
+        const name = decodeURIComponent(url.pathname.split("/")[3]);
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ checkpoints: checkpointsBySprite.get(name) ?? [] }));
         return true;
       }
       if (req.method === "POST" && url.pathname.endsWith("/fork")) {

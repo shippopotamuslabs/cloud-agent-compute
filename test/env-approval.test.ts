@@ -287,6 +287,7 @@ test("startSetupSession validates provider before writing any environment row an
 
   // 2. Local disabled + ONLY sprites available -> defaults to sprites; if createSession fails, still no row
   let failCreate = true;
+  let lastCkptId = "";
   const server: Server = createServer((req, res) => {
     const u = new URL(req.url!, "http://127.0.0.1");
     if (req.method === "POST" && u.pathname === "/v1/sprites") {
@@ -297,6 +298,19 @@ test("startSetupSession validates provider before writing any environment row an
       }
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ name: "mock-sprite", backend: "sprites_2" }));
+    } else if (req.method === "POST" && u.pathname.endsWith("/checkpoint")) {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c as Buffer));
+      req.on("end", () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { id?: string };
+        const id = parsed.id ?? "mock-ckpt-1";
+        lastCkptId = id;
+        res.setHeader("Content-Type", "application/x-ndjson");
+        res.end(ndjson([{ type: "info", data: `ID: ${id}` }]));
+      });
+    } else if (req.method === "GET" && u.pathname.endsWith("/checkpoints")) {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ checkpoints: lastCkptId ? [lastCkptId] : [] }));
     } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
       res.setHeader("Content-Type", "application/x-ndjson");
       res.end(ndjson([{ type: "exec", exit_status: 0 }]));

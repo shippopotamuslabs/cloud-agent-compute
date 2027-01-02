@@ -79,6 +79,7 @@ test("provider strategies and CAC_ENV_BOOTSTRAP_TIMEOUT_MS configuration", () =>
 
 test("sprites bootstrap runs through single attached exec (no setsid, no exit polling) for both publish and session replay, and enforces timeout/abort", { timeout: 60_000 }, async () => {
   const liveSprites = new Set<string>();
+  const checkpointsBySprite = new Map<string, string[]>();
   const execCalls: { sprite: string; shell: string; timeoutMs: number | null; aborted: boolean; finished: boolean }[] = [];
   let mode: "hold-release" | "stall-timeout" | "stall-abort" = "hold-release";
   let releaseAttached: (() => void) | null = null;
@@ -98,6 +99,19 @@ test("sprites bootstrap runs through single attached exec (no setsid, no exit po
       } else if (req.method === "GET" && u.pathname === "/v1/sprites") {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ sprites: [...liveSprites].map((name) => ({ name })), org: null }));
+      } else if (req.method === "POST" && u.pathname.endsWith("/checkpoint")) {
+        const name = decodeURIComponent(u.pathname.split("/")[3]);
+        const parsed = JSON.parse(body || "{}") as { id?: string };
+        const id = parsed.id ?? `mock-ckpt-${Date.now()}`;
+        const list = checkpointsBySprite.get(name) ?? [];
+        list.push(id);
+        checkpointsBySprite.set(name, list);
+        res.setHeader("Content-Type", "application/x-ndjson");
+        res.end(`${JSON.stringify({ data: `ID: ${id}` })}\n`);
+      } else if (req.method === "GET" && u.pathname.endsWith("/checkpoints")) {
+        const name = decodeURIComponent(u.pathname.split("/")[3]);
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ checkpoints: checkpointsBySprite.get(name) ?? [] }));
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
         const sprite = decodeURIComponent(u.pathname.split("/")[3]);
         const shell = execShellFromBody(body);
