@@ -168,6 +168,9 @@ import {
   type RecentReap,
   type RecentZombieReap,
   type DeadSessionSettledObserver,
+  type ExpiredCheckpointEntry,
+  type IdleSweepCandidate,
+  type ReconcileResult,
   type SpriteReconcilerProvider,
 } from "./sprite-reconciler.js";
 
@@ -306,6 +309,8 @@ export interface DaemonOptions {
     now?: () => number;
     /** Zombie staleness threshold (ENC-999); defaults to 24h. */
     zombieStaleMs?: number;
+    /** Idle threshold before live sessions are checkpoint-stopped (CAC-119); defaults to 7d. */
+    idleStopMs?: number;
   };
   /** Sprite checkpoint creation on publish (ENC-1080); defaults to true. */
   spriteCheckpointEnabled?: boolean;
@@ -402,6 +407,8 @@ class SessionEmitGuardRefusedError extends Error {
  * constant in dashboard-format.ts backs the UI predicate unchanged.
  */
 const ZOMBIE_STALE_MS = 24 * 60 * 60 * 1000;
+/** Idle threshold before the reconciler checkpoint-stops a live session (CAC-119): 7 days. */
+export const SESSION_IDLE_SWEEP_MS = 7 * 86_400_000;
 export class EnvManagementConflictError extends Error {}
 export class EnvManagementValidationError extends Error {}
 
@@ -618,6 +625,8 @@ export class Daemon {
   private readonly onDeadSessionSettled?: DeadSessionSettledObserver;
   private readonly spriteReaperIntervalMs: number;
   private readonly zombieStaleMs: number;
+  private readonly idleStopMs: number;
+  private readonly clockNow: () => number;
   private readonly spriteCheckpointEnabled: boolean;
   private spriteReaperTimer: NodeJS.Timeout | null = null;
   private usageLedgerSweepTimer: NodeJS.Timeout | null = null;
@@ -671,6 +680,13 @@ export class Daemon {
       opts.spriteReaper.zombieStaleMs > 0
         ? opts.spriteReaper.zombieStaleMs
         : ZOMBIE_STALE_MS;
+    this.idleStopMs =
+      typeof opts.spriteReaper?.idleStopMs === "number" &&
+      Number.isFinite(opts.spriteReaper.idleStopMs) &&
+      opts.spriteReaper.idleStopMs > 0
+        ? opts.spriteReaper.idleStopMs
+        : SESSION_IDLE_SWEEP_MS;
+    this.clockNow = opts.spriteReaper?.now ?? (() => Date.now());
     this.spriteCheckpointEnabled = opts.spriteCheckpointEnabled ?? true;
     this.secretManager = opts.secretManager;
     this.secretManagerProjectId = opts.secretManagerProjectId ?? null;
@@ -715,12 +731,22 @@ export class Daemon {
         for (const live of this.live.values()) tenantIds.push(live.tenantId);
         return tenantIds;
       },
-      now: opts.spriteReaper?.now ?? (() => Date.now()),
+      now: this.clockNow,
       graceMs: opts.spriteReaper?.graceMs ?? 600_000,
       enabled: opts.spriteReaper?.enabled ?? true,
       onSettled: this.onDeadSessionSettled,
       listZombieCandidates: (nowMs) => this.listZombieCandidates(nowMs),
       reapZombie: (tenantId, sessionId, nowMs) => this.reapZombieSessionCore(tenantId, sessionId, nowMs),
+      listIdleCandidates: (nowMs) => this.listIdleSweepCandidates(nowMs),
+      checkpointStopIdle: (tenantId, sessionId) =>
+        this.checkpointStopSession(sessionId, "idle_sweep", tenantPrincipal(tenantId)),
+      listExpiredCheckpoints: (nowMs) =>
+        this.store.sessionCheckpoints.listExpired(nowMs).map((rec) => ({
+          tenantId: rec.tenant_id,
+          checkpointId: rec.checkpoint_id,
+          sourceRef: rec.source_ref,
+        })),
+      expireCheckpoint: (entry, nowMs) => this.expireSessionCheckpoint(entry, nowMs),
       // CAC-95: sweep a registered session's outbox through a
       // rebuilt channel before the reconciler destroys its VM.
       // Artifacts-only here: no settle diff is taken at this site.
@@ -3451,11 +3477,16 @@ export class Daemon {
     for (const pub of this.publishingEnvs.values()) {
       if (pub.verifyProviderRef) refs.add(pub.verifyProviderRef);
     }
+    // Option A (CAC-118/CAC-119): protect parked source sprites holding
+    // unexpired session checkpoints from ENC-809 orphan reaping.
+    for (const ref of this.store.sessionCheckpoints.listActiveSourceRefs(this.clockNow())) {
+      refs.add(ref);
+    }
     return refs;
   }
 
-  /** One sprite-orphan reconciliation tick (ENC-809; zombie sweep ENC-999); thin delegate to SpriteReconciler. */
-  async reconcileSpritesOnce(): Promise<{ reaped: number; candidates: number; zombieReaped: number }> {
+  /** One sprite-orphan reconciliation tick (ENC-809; zombie sweep ENC-999; idle/expiry CAC-119). */
+  async reconcileSpritesOnce(): Promise<ReconcileResult> {
     return this.spriteReconciler.reconcileOnce();
   }
 
@@ -5211,7 +5242,11 @@ export class Daemon {
     }
 
     let checkpoint: { checkpoint_id: string; expires_at: string } | null = null;
-    if (providerClaimsCheckpointSupport(live.provider)) {
+    if (
+      live.kind === "run" &&
+      this.spriteCheckpointEnabled &&
+      providerClaimsCheckpointSupport(live.provider)
+    ) {
       const reg = this.store.getSessionRecord(tenantId, sessionId);
       const state = this.store.foldSessionState(tenantId, sessionId);
       const envName = live.environment ?? reg?.environment ?? null;
@@ -5230,6 +5265,7 @@ export class Daemon {
           env_revision: envState?.published_script_revision ?? null,
           repo: envRow?.repo ?? null,
           last_activity_at: state?.last_activity_at ?? state?.created_at ?? null,
+          now: () => this.clockNow(),
         });
         checkpoint = { checkpoint_id: record.checkpoint_id, expires_at: record.expires_at };
       } catch (err) {
@@ -5253,7 +5289,14 @@ export class Daemon {
     // ENC-1013/CAC-95: capture the settle diff and sweep the outbox
     // after checkpoint capture succeeds, while the VM is still up.
     await this.captureSettleNow(tenantId, sessionId, live.providerSession.channel);
-    await live.provider.destroySession(live.providerSession);
+    // Option A (CAC-118/CAC-119): when a session checkpoint was captured,
+    // park (cold-stop) the source sprite until 30-day expiry instead of
+    // deleting it — DELETE /v1/sprites/{name} makes fork fail with
+    // 409 sprite_deleted. Replay-only, setup, and kill-switch-off stops
+    // still destroy immediately.
+    if (checkpoint === null) {
+      await live.provider.destroySession(live.providerSession);
+    }
     this.live.delete(live.tenantId, sessionId);
     // A stopped session's vault credential dies with it.
     this.store.revokeVaultCredentials(tenantId, sessionId);
@@ -5265,7 +5308,7 @@ export class Daemon {
       session_id: sessionId,
       seq: this.store.lastSeq(tenantId, sessionId) + 1,
       type: "session.state_changed",
-      ts: new Date().toISOString(),
+      ts: new Date(this.clockNow()).toISOString(),
       payload: {
         status: "stopped",
         trigger,
@@ -5285,6 +5328,81 @@ export class Daemon {
       checkpoint_id: checkpoint?.checkpoint_id ?? null,
       expires_at: checkpoint?.expires_at ?? null,
     };
+  }
+
+  /**
+   * CAC-119 Pass 1 candidates: live run sessions idle >= idleStopMs.
+   * No waiting-state gate and no git-clean gate; only deferral is an
+   * in-flight turn (handled inside checkpointStopSession).
+   */
+  private listIdleSweepCandidates(nowMs: number): IdleSweepCandidate[] {
+    const out: IdleSweepCandidate[] = [];
+    for (const live of this.live.values()) {
+      if (live.provisioning || live.kind !== "run") continue;
+      const sessionId = live.agent.sessionId;
+      const state = this.store.foldSessionState(live.tenantId, sessionId);
+      const lastMs = Date.parse(state?.last_activity_at || state?.created_at || "");
+      if (Number.isNaN(lastMs)) continue;
+      const idleMs = nowMs - lastMs;
+      if (idleMs < this.idleStopMs) continue;
+      out.push({ tenantId: live.tenantId, sessionId, idleMs });
+    }
+    return out;
+  }
+
+  /**
+   * CAC-119 Pass 2 expiry (Option A): delete the parked source sprite
+   * when no live session or unexpired checkpoint still references it;
+   * otherwise delete only the expired checkpoint (waking on 409
+   * sprite_not_running / vm_not_running). Non-404 provider errors keep
+   * the store row so the next tick retries.
+   */
+  private async expireSessionCheckpoint(
+    entry: ExpiredCheckpointEntry,
+    nowMs: number,
+  ): Promise<boolean> {
+    if (!this.store.sessionCheckpoints.get(entry.tenantId, entry.checkpointId)) return false;
+    let sourceInUse = this.store.sessionCheckpoints.hasActiveCheckpointsForSource(entry.sourceRef, nowMs);
+    if (!sourceInUse) {
+      for (const live of this.live.values()) {
+        if (live.providerSession.provider_ref === entry.sourceRef) {
+          sourceInUse = true;
+          break;
+        }
+      }
+    }
+    const provider = this.providers.get(SPRITES_PROVIDER_NAME);
+    if (!sourceInUse) {
+      if (provider?.destroyByRef) {
+        try {
+          await provider.destroyByRef(entry.sourceRef);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes("HTTP 404")) throw err;
+        }
+      }
+    } else if (provider?.deleteCheckpoint) {
+      try {
+        await provider.deleteCheckpoint(entry.sourceRef, entry.checkpointId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("HTTP 404")) {
+          // Already deleted provider-side.
+        } else if (msg.includes("sprite_not_running") || msg.includes("vm_not_running")) {
+          const ch = provider.channelForRef?.(entry.sourceRef, null);
+          if (ch) await ch.run("true", { timeout_ms: 30_000 });
+          try {
+            await provider.deleteCheckpoint(entry.sourceRef, entry.checkpointId);
+          } catch (retryErr) {
+            const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+            if (!retryMsg.includes("HTTP 404")) throw retryErr;
+          }
+        } else {
+          throw err;
+        }
+      }
+    }
+    return this.store.sessionCheckpoints.delete(entry.tenantId, entry.checkpointId);
   }
 
   async stopSession(sessionId: string, principal: Principal): Promise<CheckpointStopResult> {

@@ -269,13 +269,13 @@ void test("MCP session.stop routes through checkpointStopSession: capture -> ver
     assert.match(ckptId, /^cac-s-/);
     assert.equal(typeof body.expires_at, "string");
 
-    // Exact order: capture -> read-back verify -> delete sprite.
+    // Exact order (Option A, CAC-118/CAC-119): capture -> read-back verify;
+    // source sprite is parked (NOT deleted) so fork-restore stays valid.
     assert.deepEqual(rig.sprites.state.ops, [
       `CHECKPOINT:${spriteRef}`,
       `LIST_CHECKPOINTS:${spriteRef}`,
-      `DELETE:${spriteRef}`,
     ]);
-    assert.equal(rig.sprites.state.sprites.has(spriteRef), false);
+    assert.equal(rig.sprites.state.sprites.has(spriteRef), true, "checkpointed source sprite stays parked");
     assert.equal(rig.daemon.isSessionLive(sid, principal), false);
 
     // Persisted checkpoint metadata with 30-day expiry and git probe output.
@@ -331,7 +331,7 @@ void test("Dashboard POST /api/sessions/:id/stop routes live sessions through ch
     assert.equal(body.status, "stopped");
     assert.equal(typeof body.checkpoint_id, "string");
     assert.equal(typeof body.expires_at, "string");
-    assert.equal(rig.sprites.state.sprites.has(spriteRef), false);
+    assert.equal(rig.sprites.state.sprites.has(spriteRef), true, "checkpointed source sprite stays parked");
 
     const stoppedEvents = rig.daemon.store
       .getEvents(TENANT, sid)
@@ -520,7 +520,7 @@ void test("In-flight turn: idle_sweep defers, manual/dashboard report session_bu
     const stored = rig.daemon.store.sessionCheckpoints.get(TENANT, swept.checkpoint_id);
     assert.ok(stored);
     assert.equal(Date.parse(stored.expires_at) - Date.parse(stored.taken_at), SESSION_CHECKPOINT_TTL_MS);
-    assert.equal(rig.sprites.state.sprites.has(spriteRef), false);
+    assert.equal(rig.sprites.state.sprites.has(spriteRef), true, "checkpointed source sprite stays parked");
   } finally {
     await rig.close();
   }

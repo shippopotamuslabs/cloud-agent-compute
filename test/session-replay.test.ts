@@ -705,7 +705,10 @@ void test("mock Sprites checkpoint restore: happy fork, kill-switch/republish ne
       assert.ok(typeof fallback.at === "string" && fallback.at.length > 0, "fallback records a timestamp");
       mockSprites.state.forkFail = false;
       await callJson(mcp, "session.stop", { session_id: createdId });
-      assert.equal(liveSprites.has(forkName), false, "no orphan fork sprite after stop");
+      // Option A (CAC-118/CAC-119): the replayed run session's sprite is parked
+      // with its own session checkpoint until 30d expiry (partial fork was already
+      // deleted before replay started).
+      assert.equal(liveSprites.has(forkName), true, "parked run session sprite retained under Option A");
       await callJson(mcp, "session.stop", { session_id: setupId });
       await stopPhase();
     }

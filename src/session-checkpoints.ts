@@ -316,6 +316,29 @@ export class SessionCheckpointStore {
     return rows.map(rowToRecord);
   }
 
+  /** Distinct `source_ref`s holding at least one unexpired session checkpoint (Option A). */
+  listActiveSourceRefs(now: string | number | Date = Date.now()): Set<string> {
+    const cutoff = toCanonicalIso(now, "now");
+    const rows = this.db
+      .prepare(`SELECT DISTINCT source_ref FROM session_checkpoints WHERE expires_at > ?`)
+      .all(cutoff) as unknown as { source_ref: string }[];
+    return new Set(rows.map((r) => r.source_ref));
+  }
+
+  /** True when `sourceRef` still holds at least one unexpired session checkpoint. */
+  hasActiveCheckpointsForSource(
+    sourceRef: string,
+    now: string | number | Date = Date.now(),
+  ): boolean {
+    const cutoff = toCanonicalIso(now, "now");
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS ok FROM session_checkpoints WHERE source_ref = ? AND expires_at > ? LIMIT 1`,
+      )
+      .get(sourceRef, cutoff) as { ok: number } | undefined;
+    return row !== undefined;
+  }
+
   delete(tenantId: string, checkpointId: string): boolean {
     const res = this.db
       .prepare(`DELETE FROM session_checkpoints WHERE tenant_id = ? AND checkpoint_id = ?`)

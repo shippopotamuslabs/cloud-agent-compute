@@ -44,6 +44,27 @@ export interface ZombieReapResult {
   ageMs: number;
 }
 
+/** One live session idle past the 7-day checkpoint-stop threshold (CAC-119). */
+export interface IdleSweepCandidate {
+  tenantId: string;
+  sessionId: string;
+  idleMs: number;
+}
+
+/** Outcome of one idle checkpoint-stop attempt (CAC-119). */
+export interface IdleStopOutcome {
+  stopped: boolean;
+  deferred?: boolean;
+  checkpoint_id: string | null;
+}
+
+/** One expired session checkpoint eligible for the 30-day expiry pass (CAC-119). */
+export interface ExpiredCheckpointEntry {
+  tenantId: string;
+  checkpointId: string;
+  sourceRef: string;
+}
+
 export interface SpriteReconcilerDeps {
   store: SpriteReconcilerStore;
   /** Sprites-scoped provider accessor; null when unavailable or uncapable. */
@@ -64,6 +85,14 @@ export interface SpriteReconcilerDeps {
   listZombieCandidates?: (nowMs: number) => ZombieCandidate[] | Promise<ZombieCandidate[]>;
   /** ENC-999 zombie reap core; null means the core re-check skipped the session. */
   reapZombie?: (tenantId: string, sessionId: string, nowMs: number) => Promise<ZombieReapResult | null>;
+  /** CAC-119: enumerate live sessions idle past the 7-day threshold. */
+  listIdleCandidates?: (nowMs: number) => IdleSweepCandidate[] | Promise<IdleSweepCandidate[]>;
+  /** CAC-119: checkpoint-stop one idle live session via Daemon.checkpointStopSession. */
+  checkpointStopIdle?: (tenantId: string, sessionId: string) => Promise<IdleStopOutcome>;
+  /** CAC-119: enumerate expired session checkpoints (`now >= expires_at`). */
+  listExpiredCheckpoints?: (nowMs: number) => ExpiredCheckpointEntry[] | Promise<ExpiredCheckpointEntry[]>;
+  /** CAC-119: delete one expired session checkpoint (and its parked source sprite if unused). */
+  expireCheckpoint?: (entry: ExpiredCheckpointEntry, nowMs: number) => Promise<boolean>;
   /**
    * CAC-95: sweep one registered session's outbox into custody,
    * called immediately before its orphan VM is destroyed. Absent
@@ -225,11 +254,14 @@ export interface RecentZombieReap {
   reaped_at: string;
 }
 
-/** One reconciliation tick result: sprite reaps, zombie reaps, sprite candidates. */
+/** One reconciliation tick result: sprite reaps, zombie reaps, idle stops, checkpoint expiries. */
 export interface ReconcileResult {
   reaped: number;
   candidates: number;
   zombieReaped: number;
+  idleStopped: number;
+  idleDeferred: number;
+  checkpointsExpired: number;
 }
 
 const RECENT_REAPS_CAP = 50;
@@ -380,15 +412,101 @@ export class SpriteReconciler {
       }
     }
 
+    // CAC-119 Pass 1: 7-day idle checkpoint-stop sweep (live sessions only;
+    // only deferral is an in-flight turn). Failed captures leave the sprite
+    // alive and retry on the next tick.
+    let idleStopped = 0;
+    let idleDeferred = 0;
+    if (this.deps.enabled && this.deps.listIdleCandidates && this.deps.checkpointStopIdle) {
+      const idleNow = this.deps.now();
+      let idleCandidates: IdleSweepCandidate[] = [];
+      try {
+        idleCandidates = await this.deps.listIdleCandidates(idleNow);
+      } catch (err) {
+        const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300);
+        process.stderr.write(`[cac] sprite reconciler: idle candidate listing failed: ${msg}\n`);
+      }
+      for (const candidate of idleCandidates) {
+        try {
+          const outcome = await this.deps.checkpointStopIdle(candidate.tenantId, candidate.sessionId);
+          if (outcome.deferred) {
+            idleDeferred += 1;
+            process.stderr.write(
+              `[cac] sprite reconciler: deferred idle checkpoint-stop for session ${candidate.sessionId} (in-flight turn)\n`,
+            );
+            continue;
+          }
+          if (outcome.stopped) {
+            idleStopped += 1;
+            process.stderr.write(
+              `[cac] sprite reconciler: checkpoint-stopped idle session ${candidate.sessionId} (tenant ${candidate.tenantId}, checkpoint ${outcome.checkpoint_id ?? "none"})\n`,
+            );
+          }
+        } catch (err) {
+          const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300);
+          process.stderr.write(
+            `[cac] sprite reconciler: idle checkpoint-stop failed for session ${candidate.sessionId} (tenant ${candidate.tenantId}): ${msg}\n`,
+          );
+        }
+      }
+    }
+
+    // CAC-119 Pass 2: 30-day checkpoint expiry pass (deletes parked source
+    // sprite when no active checkpoints remain, or wakes + deletes the single
+    // expired checkpoint when shared).
+    let checkpointsExpired = 0;
+    if (this.deps.enabled && this.deps.listExpiredCheckpoints && this.deps.expireCheckpoint) {
+      const expiryNow = this.deps.now();
+      let expired: ExpiredCheckpointEntry[] = [];
+      try {
+        expired = await this.deps.listExpiredCheckpoints(expiryNow);
+      } catch (err) {
+        const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300);
+        process.stderr.write(`[cac] sprite reconciler: expired checkpoint listing failed: ${msg}\n`);
+      }
+      for (const entry of expired) {
+        try {
+          const removed = await this.deps.expireCheckpoint(entry, expiryNow);
+          if (removed) {
+            checkpointsExpired += 1;
+            process.stderr.write(
+              `[cac] sprite reconciler: expired checkpoint ${entry.checkpointId} (tenant ${entry.tenantId}, source ${entry.sourceRef})\n`,
+            );
+          }
+        } catch (err) {
+          const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300);
+          process.stderr.write(
+            `[cac] sprite reconciler: failed to expire checkpoint ${entry.checkpointId} (tenant ${entry.tenantId}): ${msg}\n`,
+          );
+        }
+      }
+    }
+
     const provider = this.armedProvider();
-    if (!provider) return { reaped: 0, candidates: this.firstSeen.size, zombieReaped };
+    if (!provider) {
+      return {
+        reaped: 0,
+        candidates: this.firstSeen.size,
+        zombieReaped,
+        idleStopped,
+        idleDeferred,
+        checkpointsExpired,
+      };
+    }
     let sprites;
     try {
       sprites = await provider.listSessionVms();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`[cac] sprite reconciler: failed to list sprites: ${msg}\n`);
-      return { reaped: 0, candidates: this.firstSeen.size, zombieReaped };
+      return {
+        reaped: 0,
+        candidates: this.firstSeen.size,
+        zombieReaped,
+        idleStopped,
+        idleDeferred,
+        checkpointsExpired,
+      };
     }
 
     const now = this.deps.now();
@@ -496,6 +614,13 @@ export class SpriteReconciler {
     for (const name of [...this.firstSeen.keys()]) {
       if (!listed.has(name)) this.firstSeen.delete(name);
     }
-    return { reaped, candidates: this.firstSeen.size, zombieReaped };
+    return {
+      reaped,
+      candidates: this.firstSeen.size,
+      zombieReaped,
+      idleStopped,
+      idleDeferred,
+      checkpointsExpired,
+    };
   }
 }
