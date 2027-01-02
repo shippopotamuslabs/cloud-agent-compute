@@ -405,6 +405,10 @@ void test("cloneBoundRepository and checkoutBoundRepositoryBranch check out requ
       () => cloneBoundRepository(ch, SLUG, "fake-tok", { branch: "bad..branch" }),
       RepoBindingValidationError,
     );
+    await assert.rejects(
+      () => cloneBoundRepository(ch, SLUG, "fake-tok", { branch: "-bad-flag" }),
+      RepoBindingValidationError,
+    );
 
     await cloneBoundRepository(ch, SLUG, "fake-tok", { branch: "feat/target" });
     assert.equal(

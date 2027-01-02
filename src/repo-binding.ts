@@ -181,7 +181,7 @@ const HEAD_BRANCH_RE = /^(?!\/)(?!.*\.\.)[^\s~^:?*[\\]{1,255}$/;
  * would reject as a pull-request head.
  */
 export function isValidHeadBranch(value: string): boolean {
-  return value !== "HEAD" && HEAD_BRANCH_RE.test(value);
+  return value !== "HEAD" && !value.startsWith("-") && HEAD_BRANCH_RE.test(value);
 }
 
 /**
