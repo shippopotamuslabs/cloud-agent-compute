@@ -553,14 +553,15 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
       "bootstrap script delivered via replay",
     );
     await mcp.callTool("session.stop", { session_id: emRun.session_id });
-    assert.equal(liveSprites.size, emBefore);
+    // Option A (CAC-118/CAC-119): stopping a checkpointed run session parks its source sprite until 30d expiry.
+    assert.equal(liveSprites.size, emBefore + 1);
     await mcp.callTool("session.stop", { session_id: emSetup.session_id });
 
     // ENC-1093 review: a checkpoint-less republish (capture failure)
     // publishes checkpoint-less AND reaps the superseded prior source.
     const priorCkptName = [...liveSprites.keys()].find((n) => parseCheckpointSpriteName(n) !== null);
     assert.ok(priorCkptName, "prior checkpoint source present before capture-failure republish");
-    assert.equal(liveSprites.size, 1, "only the prior checkpoint source remains");
+    assert.equal(liveSprites.size, 2, "prior env checkpoint source + parked run session sprite remain");
     checkpointFailMode = "http500";
     const rpSetup = parseTool(await mcp.callTool("env.setup_start", { environment: "sp-env", provider: "sprites" })) as {
       session_id: string;
@@ -607,10 +608,10 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
       checkpointRef: "provider-issued-ckpt-2",
     });
     assert.equal([...liveSprites.keys()].filter((n) => parseCheckpointSpriteName(n) !== null).length, 0, "no checkpoint source retained after capture-failure republish");
-    assert.equal(liveSprites.size, 1, "only the republish setup sprite remains");
+    assert.equal(liveSprites.size, 2, "republish setup sprite + parked run session sprite remain");
     checkpointFailMode = "off";
     await mcp.callTool("session.stop", { session_id: rpSetup.session_id });
-    assert.equal(liveSprites.size, 0);
+    assert.equal(liveSprites.size, 1, "only parked run session sprite remains");
 
     // Fly Machines success (script delivered via config.files)
     const flSetup = parseTool(await mcp.callTool("env.setup_start", { environment: "fl-env", provider: "fly-machines" }));
