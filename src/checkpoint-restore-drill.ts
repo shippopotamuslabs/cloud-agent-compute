@@ -88,7 +88,7 @@ export interface RestoreDrillOptions {
 
 const SETUP_REPO_SCRIPT = [
   "set -euo pipefail",
-  "rm -rf /workspace/drill-repo && mkdir -p /workspace/drill-repo && cd /workspace/drill-repo",
+  "rm -rf \"$HOME/cac-workspace/drill-repo\" && mkdir -p \"$HOME/cac-workspace/drill-repo\" && cd \"$HOME/cac-workspace/drill-repo\"",
   "git init -q -b main",
   'git config user.email "drill@example.com"',
   'git config user.name "CAC Drill"',
@@ -103,7 +103,7 @@ const SETUP_REPO_SCRIPT = [
 
 const VERIFY_REPO_SCRIPT = [
   "set -uo pipefail",
-  "cd /workspace/drill-repo || { echo 'MISSING_DIR'; exit 0; }",
+  "cd \"$HOME/cac-workspace/drill-repo\" || { echo 'MISSING_DIR'; exit 0; }",
   "if git diff -- tracked.txt | grep -q 'dirty-edit-payload' && grep -q 'dirty-edit-payload' tracked.txt; then echo 'DIRTY=PASS'; else echo 'DIRTY=FAIL'; fi",
   "COUNT=$(git rev-list --count HEAD 2>/dev/null || echo 0)",
   "if [ \"$COUNT\" = '2' ] && git show HEAD:unpushed.txt 2>/dev/null | grep -q 'local-commit-payload'; then echo 'UNPUSHED=PASS'; else echo \"UNPUSHED=FAIL(count=$COUNT)\"; fi",
@@ -153,7 +153,7 @@ export async function runRestoreDrill(opts: RestoreDrillOptions): Promise<Restor
     const res = await call(step, "POST", `/v1/sprites/${encodeURIComponent(sprite)}/exec`, {
       argv: ["bash", "-c", script],
       timeout_ms: 60_000,
-      encoding: "base64",
+      output_encoding: "base64",
     });
     if (!res.ok) return { ok: false, stdout: "", stderr: res.text };
     const folded = foldSpritesExecEvents(res.text).result;
@@ -377,13 +377,14 @@ export function formatRestoreDrillMarkdown(report: RestoreDrillReport): string {
     "",
     "## Filesystem Survival Assertions",
     "",
-    "| Run | Dirty edit | Unpushed commit | Untracked file | All survived |",
-    "| --- | --- | --- | --- | --- |",
+    "| Run | Dirty edit | Unpushed commit | Untracked file | All survived | Detail |",
+    "| --- | --- | --- | --- | --- | --- |",
   ];
   const pushFs = (label: string, fs: FilesystemSurvivalResult | null) => {
     if (!fs) return;
+    const detail = fs.detail.replaceAll("\n", " ").replaceAll("|", "\\|").slice(0, 160);
     lines.push(
-      `| ${label} | ${fs.dirty_tracked_edit} | ${fs.unpushed_local_commit} | ${fs.untracked_file} | ${fs.all_survived} |`,
+      `| ${label} | ${fs.dirty_tracked_edit} | ${fs.unpushed_local_commit} | ${fs.untracked_file} | ${fs.all_survived} | \`${detail}\` |`,
     );
   };
   pushFs("Post-delete fork", report.post_delete_filesystem);

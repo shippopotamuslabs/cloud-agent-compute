@@ -993,7 +993,12 @@ async function startCheckpointMock(opts: { execExit?: number; createBackend?: st
       if (req.method === "GET" && parts[3] === "checkpoints") {
         const name = parts[2];
         if (name === "bad-shape") sendJson(200, { unexpected: [] });
-        else if (name === "items-shape") sendJson(200, { items: [{ id: "v9" }] });
+        else if (name === "bare-array-shape") {
+          sendJson(200, [
+            { id: "v1", comment: "snap", create_time: "2027-01-02T13:57:24.103Z", is_auto: false },
+            { id: "v2" },
+          ]);
+        } else if (name === "items-shape") sendJson(200, { items: [{ id: "v9" }] });
         else sendJson(200, { checkpoints: [{ id: "v1" }, { id: "v2", comment: "second" }] });
         return true;
       }
@@ -1032,6 +1037,7 @@ void test("checkpoint create/list/delete and fork happy path (mock server)", { t
     assert.deepEqual(JSON.parse(cpReq.body), { id: "v1", comment: "snap" });
 
     assert.deepEqual(await p.listCheckpoints(source.provider_ref), ["v1", "v2"]);
+    assert.deepEqual(await p.listCheckpoints("bare-array-shape"), ["v1", "v2"]);
     assert.deepEqual(await p.listCheckpoints("items-shape"), ["v9"]);
     await assert.rejects(() => p.listCheckpoints("bad-shape"), /unrecognized response shape/);
     const listReq = seen.find((r) => r.method === "GET" && new URL(r.url, "http://x").pathname.endsWith("/checkpoints"));

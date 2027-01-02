@@ -113,7 +113,16 @@ async function startDrillMock(opts: {
           sendJson(res, 404, { error: "sprite_not_found" });
           return;
         }
-        sendJson(res, 200, { checkpoints: [...set] });
+        sendJson(
+          res,
+          200,
+          [...set].map((id) => ({
+            id,
+            comment: "mock",
+            create_time: "2027-01-02T00:00:00.000Z",
+            is_auto: false,
+          })),
+        );
         return;
       }
 
@@ -150,8 +159,15 @@ async function startDrillMock(opts: {
       if (req.method === "POST" && execMatch) {
         const name = decodeURIComponent(execMatch[1]);
         awake.add(name);
+        assert.equal(body.output_encoding, "base64", "exec must use output_encoding: base64");
         const argv = Array.isArray(body.argv) ? body.argv.map(String) : [];
         const cmd = argv[argv.length - 1] ?? "";
+        if (cmd.includes("SETUP_OK") || cmd.includes("DIRTY=PASS")) {
+          assert.ok(
+            cmd.includes("$HOME/cac-workspace/drill-repo"),
+            "drill must target $HOME/cac-workspace/drill-repo",
+          );
+        }
         if (cmd.includes("DIRTY=PASS")) {
           sendNdjson(res, execEvents("DIRTY=PASS\nUNPUSHED=PASS\nUNTRACKED=PASS\n", 0));
           return;
