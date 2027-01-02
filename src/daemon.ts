@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { SessionAgent } from "./agent.js";
 import { Telemetry } from "./telemetry.js";
 import { LocalBroker, type Broker, type DlqEntry } from "./broker.js";
+import { captureSessionCheckpoint, SessionCheckpointError } from "./session-checkpoints.js";
 import { Outbox } from "./outbox.js";
 import { SESSION_OUTBOX_DIR, buildSessionOutboxGuidance } from "./artifact-outbox.js";
 import {
@@ -468,6 +469,49 @@ class TenantScopedMap<V> {
 /** A folded environment carrying a published snapshot (published fields narrowed non-null). */
 type PublishedEnvironmentState = PublishedEnvironmentSnapshot;
 
+/** Trigger recorded on every session checkpoint-stop call (CAC-117). */
+export type SessionStopTrigger = "manual" | "dashboard" | "idle_sweep" | "ledger";
+
+export type SessionCheckpointStopErrorCode =
+  | "session_busy"
+  | "checkpoint_capture_failed"
+  | "checkpoint_verification_failed"
+  | "provider_unsupported";
+
+/** Structured error thrown by `Daemon.checkpointStopSession` without tearing down the VM. */
+export class SessionCheckpointStopError extends Error {
+  readonly code: SessionCheckpointStopErrorCode;
+  readonly sessionId: string;
+
+  constructor(
+    code: SessionCheckpointStopErrorCode,
+    sessionId: string,
+    message: string,
+    opts?: ErrorOptions,
+  ) {
+    super(message, opts);
+    this.name = "SessionCheckpointStopError";
+    this.code = code;
+    this.sessionId = sessionId;
+  }
+}
+
+export interface CheckpointStopResult {
+  stopped: boolean;
+  deferred?: boolean;
+  was_live: boolean;
+  status: SessionStatus;
+  checkpoint_id: string | null;
+  expires_at: string | null;
+}
+
+function providerClaimsCheckpointSupport(provider: ComputeProvider): boolean {
+  return (
+    typeof provider.createCheckpoint === "function" ||
+    typeof provider.listCheckpoints === "function"
+  );
+}
+
 /** Publish-time checkpoint capture state (CAC-111): capture, kill-switch off, or provider without support. */
 type PublishCheckpointCapture = "active" | "disabled" | "unsupported";
 
@@ -586,6 +630,7 @@ export class Daemon {
    * dashboard reaps join the same promise (one capture, one destroy, one
    * terminal event). Entries clear on settle. */
   private readonly zombieReapInflight = new Map<string, Promise<{ destroyedRef: string | null; ageMs: number } | null>>();
+  private readonly checkpointStopInflight = new Map<string, Promise<CheckpointStopResult>>();
   /** In-flight settle diff captures by tenant+session key (same join rule). */
   private readonly diffCaptureInflight = new Map<string, Promise<void>>();
   /** In-flight settle artifact sweeps by tenant+session key (same join rule). */
@@ -1378,7 +1423,7 @@ export class Daemon {
     }
     for (const [key, tenantId] of [...this.pendingLedgerStops.entries()]) {
       if (this.live.has(tenantId, key)) {
-        await this.stopSession(key, tenantPrincipal(tenantId)).catch(() => undefined);
+        await this.checkpointStopSession(key, "ledger", tenantPrincipal(tenantId)).catch(() => undefined);
       }
       for (const pub of this.publishingEnvs.values()) {
         if (pub.verifySessionId === key) pub.abortController.abort();
@@ -2313,7 +2358,7 @@ export class Daemon {
         await this.spendLedger.assertLive(principal, sessionId, this.rateCard);
       } catch (err) {
         if (err instanceof UsageLedgerError) {
-          await this.stopSession(sessionId, principal).catch(() => undefined);
+          await this.checkpointStopSession(sessionId, "ledger", principal).catch(() => undefined);
         }
         throw err;
       }
@@ -2353,7 +2398,7 @@ export class Daemon {
     if (!held) {
       this.clearHoldHeartbeat(live);
       live.abortProvisioning?.abort();
-      await this.stopSession(sessionId, tenantPrincipal(live.tenantId)).catch(() => undefined);
+      await this.checkpointStopSession(sessionId, "ledger", tenantPrincipal(live.tenantId)).catch(() => undefined);
     }
   }
 
@@ -4735,19 +4780,30 @@ export class Daemon {
     );
   }
 
-  /** Stop a live session (tearing down its VM) or reconcile a non-live active session to stopped. */
+  /** Stop a live session via checkpointStopSession, or reconcile a non-live active session to stopped. */
   async stopSessionFromDashboard(
     sessionId: string,
     principal: Principal,
-  ): Promise<{ stopped: true; was_live: boolean; status: SessionStatus }> {
+  ): Promise<{
+    stopped: true;
+    was_live: boolean;
+    status: SessionStatus;
+    checkpoint_id: string | null;
+    expires_at: string | null;
+  }> {
     const tenantId = principal.tenantId;
     if (!this.store.sessionExists(tenantId, sessionId)) {
       throw new Error(`unknown session ${sessionId}`);
     }
     if (this.live.has(tenantId, sessionId)) {
-      await this.stopSession(sessionId, principal);
-      const after = this.getState(sessionId, principal);
-      return { stopped: true, was_live: true, status: after?.status ?? "stopped" };
+      const res = await this.checkpointStopSession(sessionId, "dashboard", principal);
+      return {
+        stopped: true,
+        was_live: true,
+        status: res.status,
+        checkpoint_id: res.checkpoint_id,
+        expires_at: res.expires_at,
+      };
     }
     const state = this.getState(sessionId, principal)!;
     if (isFinishedStatus(state.status)) {
@@ -4789,7 +4845,13 @@ export class Daemon {
     // CAC-97: the folded status may stay "completing" (or keep a
     // sticky done/failed outcome) while artifacts remain unacked;
     // report the folded status, not the reconcile event's payload.
-    return { stopped: true, was_live: false, status: this.getState(sessionId, principal)?.status ?? "stopped" };
+    return {
+      stopped: true,
+      was_live: false,
+      status: this.getState(sessionId, principal)?.status ?? "stopped",
+      checkpoint_id: null,
+      expires_at: null,
+    };
   }
 
   /** Resolved zombie stale threshold in ms (ENC-999), for the dashboard. */
@@ -5078,36 +5140,155 @@ export class Daemon {
     return archived;
   }
 
-  async stopSession(sessionId: string, principal: Principal): Promise<void> {
+  /**
+   * Single live session-end operation (CAC-117):
+   *   1. check in-flight turn (idle_sweep defers; manual/dashboard throws session_busy)
+   *   2. capture checkpoint (when provider claims checkpoint support)
+   *   3. verify checkpoint via provider read-back
+   *   4. settle-capture and destroy sprite
+   *   5. append terminal stopped event with checkpoint ref
+   *   6. settle metering
+   * Any failure in steps 1–3 leaves the sprite alive and emits zero stopped events.
+   */
+  async checkpointStopSession(
+    sessionId: string,
+    trigger: SessionStopTrigger,
+    principal: Principal,
+  ): Promise<CheckpointStopResult> {
+    const key = `${principal.tenantId}\n${sessionId}`;
+    const existing = this.checkpointStopInflight.get(key);
+    if (existing) return existing;
+    const promise = this.checkpointStopSessionInner(sessionId, trigger, principal).finally(() => {
+      if (this.checkpointStopInflight.get(key) === promise) {
+        this.checkpointStopInflight.delete(key);
+      }
+    });
+    this.checkpointStopInflight.set(key, promise);
+    return promise;
+  }
+
+  private async checkpointStopSessionInner(
+    sessionId: string,
+    trigger: SessionStopTrigger,
+    principal: Principal,
+  ): Promise<CheckpointStopResult> {
     const tenantId = principal.tenantId;
     const live = this.live.get(tenantId, sessionId);
     if (!live) throw new Error(`no live session ${sessionId}`);
-    this.clearHoldHeartbeat(live);
+
+    if (trigger !== "ledger" && live.agent.hasInFlightTurn()) {
+      if (trigger === "idle_sweep") {
+        return {
+          stopped: false,
+          deferred: true,
+          was_live: true,
+          status: this.getState(sessionId, principal)?.status ?? "running",
+          checkpoint_id: null,
+          expires_at: null,
+        };
+      }
+      throw new SessionCheckpointStopError(
+        "session_busy",
+        sessionId,
+        `session ${sessionId} has an in-flight turn; retry stop after it finishes`,
+      );
+    }
+
     if (live.provisioning && live.abortProvisioning) {
       live.abortProvisioning.abort();
       if (live.provisioningPromise) {
         await live.provisioningPromise.catch(() => undefined);
       }
-      if (!this.live.has(live.tenantId, sessionId)) return;
+      if (!this.live.has(live.tenantId, sessionId)) {
+        return {
+          stopped: true,
+          was_live: true,
+          status: this.getState(sessionId, principal)?.status ?? "stopped",
+          checkpoint_id: null,
+          expires_at: null,
+        };
+      }
     }
-    this.telemetry.counter("cac_sessions_stopped_total", {environment: live.environment});
+
+    let checkpoint: { checkpoint_id: string; expires_at: string } | null = null;
+    if (providerClaimsCheckpointSupport(live.provider)) {
+      const reg = this.store.getSessionRecord(tenantId, sessionId);
+      const state = this.store.foldSessionState(tenantId, sessionId);
+      const envName = live.environment ?? reg?.environment ?? null;
+      const envState = envName ? this.store.foldEnvironmentState(tenantId, envName) : null;
+      const envRow = envName ? this.store.getEnvironment(tenantId, envName) : null;
+      try {
+        const record = await captureSessionCheckpoint({
+          store: this.store.sessionCheckpoints,
+          provider: live.provider,
+          channel: live.providerSession.channel,
+          tenant_id: tenantId,
+          session_id: sessionId,
+          source_ref: live.providerSession.provider_ref,
+          title: reg?.title ?? state?.title ?? null,
+          environment: envName,
+          env_revision: envState?.published_script_revision ?? null,
+          repo: envRow?.repo ?? null,
+          last_activity_at: state?.last_activity_at ?? state?.created_at ?? null,
+        });
+        checkpoint = { checkpoint_id: record.checkpoint_id, expires_at: record.expires_at };
+      } catch (err) {
+        if (err instanceof SessionCheckpointError) {
+          const code: SessionCheckpointStopErrorCode =
+            err.code === "capture_failed"
+              ? "checkpoint_capture_failed"
+              : err.code === "verification_failed"
+                ? "checkpoint_verification_failed"
+                : "provider_unsupported";
+          throw new SessionCheckpointStopError(code, sessionId, err.message, { cause: err });
+        }
+        throw err;
+      }
+    }
+
+    this.clearHoldHeartbeat(live);
     await live.agent.close();
-    live.agent.emitState("stopped");
     await live.agent.flushEvents();
     await this.pump.drain();
-    // ENC-810: settle after the stopped event persisted, before VM
-    // destroy, so a destroy failure cannot lose the record. Never
-    // throws (settleSession logs and continues).
-    this.settleSession(tenantId, sessionId, new Date().toISOString(), "stop");
-    // ENC-1013/CAC-95: capture the settle diff and sweep the
-    // outbox while the VM is still up; best-effort and never
-    // blocks or fails the teardown.
+    // ENC-1013/CAC-95: capture the settle diff and sweep the outbox
+    // after checkpoint capture succeeds, while the VM is still up.
     await this.captureSettleNow(tenantId, sessionId, live.providerSession.channel);
     await live.provider.destroySession(live.providerSession);
     this.live.delete(live.tenantId, sessionId);
     // A stopped session's vault credential dies with it.
     this.store.revokeVaultCredentials(tenantId, sessionId);
     this.vaultDeliveredPaths.delete(tenantId, sessionId);
+    this.telemetry.counter("cac_sessions_stopped_total", { environment: live.environment });
+
+    const stoppedEv: SessionEvent = {
+      tenant_id: tenantId,
+      session_id: sessionId,
+      seq: this.store.lastSeq(tenantId, sessionId) + 1,
+      type: "session.state_changed",
+      ts: new Date().toISOString(),
+      payload: {
+        status: "stopped",
+        trigger,
+        ...(checkpoint
+          ? { checkpoint_id: checkpoint.checkpoint_id, checkpoint_expires_at: checkpoint.expires_at }
+          : {}),
+      },
+    };
+    await this.broker.publish(stoppedEv);
+    await this.pump.drain();
+    this.settleSession(tenantId, sessionId, stoppedEv.ts, "stop");
+
+    return {
+      stopped: true,
+      was_live: true,
+      status: this.getState(sessionId, principal)?.status ?? "stopped",
+      checkpoint_id: checkpoint?.checkpoint_id ?? null,
+      expires_at: checkpoint?.expires_at ?? null,
+    };
+  }
+
+  async stopSession(sessionId: string, principal: Principal): Promise<CheckpointStopResult> {
+    return this.checkpointStopSession(sessionId, "manual", principal);
   }
 
   getState(sessionId: string, principal: Principal): SessionState | null {

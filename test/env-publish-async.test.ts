@@ -172,6 +172,7 @@ test("async env.publish returns promptly, tracks publishing state, wakes once on
 
 test("aborted MCP HTTP request mid-publish still finishes once with zero leaked Sprites VMs", { timeout: 60_000 }, async () => {
   const liveSprites = new Set<string>();
+  const checkpointsBySprite = new Map<string, string[]>();
   let verifyCreateCount = 0;
   let verifyGateReleased = false;
   let setupDoneGate = false;
@@ -191,6 +192,19 @@ test("aborted MCP HTTP request mid-publish still finishes once with zero leaked 
       } else if (req.method === "GET" && u.pathname === "/v1/sprites") {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ sprites: [...liveSprites].map((name) => ({ name })), org: null }));
+      } else if (req.method === "POST" && u.pathname.endsWith("/checkpoint")) {
+        const name = decodeURIComponent(u.pathname.split("/")[3]);
+        const parsed = JSON.parse(body || "{}") as { id?: string };
+        const id = parsed.id ?? `mock-ckpt-${Date.now()}`;
+        const list = checkpointsBySprite.get(name) ?? [];
+        list.push(id);
+        checkpointsBySprite.set(name, list);
+        res.setHeader("Content-Type", "application/x-ndjson");
+        res.end(`${JSON.stringify({ data: `ID: ${id}` })}\n`);
+      } else if (req.method === "GET" && u.pathname.endsWith("/checkpoints")) {
+        const name = decodeURIComponent(u.pathname.split("/")[3]);
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ checkpoints: checkpointsBySprite.get(name) ?? [] }));
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
         const shell = execShellFromBody(body);
         res.setHeader("Content-Type", "application/x-ndjson");

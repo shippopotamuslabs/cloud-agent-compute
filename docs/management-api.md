@@ -588,10 +588,17 @@ as above.
 
 #### POST /api/sessions/:id/stop
 
-Stops the session. No request body is required. 200 with
-`{"ok": true, "session_id": "...", "stopped": true, "was_live": <bool>, "status": "<status>"}`.
+Stops the session through the daemon's single `checkpointStopSession` path
+when live (capture checkpoint, verify via provider read-back, destroy
+workspace, record stopped event, settle metering), or reconciles a non-live
+session record after a restart. No request body is required. 200 with
+`{"ok": true, "session_id": "...", "stopped": true, "was_live": <bool>, "status": "<status>", "checkpoint_id": "<id>|null", "expires_at": "<iso>|null"}`.
 Errors: 401; 404 unknown or another tenant's session; 409 when the
-session is already done, failed, or stopped.
+session is already done, failed, or stopped, or when an in-flight turn
+is running (`code: "session_busy"`); 502 when checkpoint capture or
+read-back verification fails (`code: "checkpoint_capture_failed"`,
+`"checkpoint_verification_failed"`, or `"provider_unsupported"`) — in
+all 409/502 cases the live workspace stays running.
 
 #### POST /api/sessions/:id/archive
 

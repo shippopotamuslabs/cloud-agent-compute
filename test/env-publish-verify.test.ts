@@ -188,6 +188,7 @@ test("local clean-room publish verifies in scrubbed fresh session, cleans up VM,
 
 test("mock sprites and fly-machines clean-room publish verification delivers script and destroys verification VM", { timeout: 60_000 }, async () => {
   const liveSprites = new Map<string, { files: Map<string, string>; cleaned: boolean }>();
+  const checkpointsBySprite = new Map<string, string[]>();
   const liveMachines = new Map<string, { files: Map<string, string>; cleaned: boolean }>();
   let failSpriteVerify = false;
   const checkpointCalls: { name: string; id: string; comment: string; version: string | undefined }[] = [];
@@ -211,6 +212,15 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
       } else if (req.method === "POST" && u.pathname.endsWith("/checkpoint")) {
         const name = decodeURIComponent(u.pathname.split("/")[3]);
         const parsed = JSON.parse(body) as { id: string; comment: string };
+        const isSessionCheckpoint = typeof parsed.id === "string" && parsed.id.startsWith("cac-s-");
+        if (isSessionCheckpoint) {
+          const list = checkpointsBySprite.get(name) ?? [];
+          list.push(parsed.id);
+          checkpointsBySprite.set(name, list);
+          res.setHeader("Content-Type", "application/x-ndjson");
+          res.end(`${JSON.stringify({ data: `ID: ${parsed.id}` })}\n`);
+          return;
+        }
         const versionHeader = req.headers["sprites-api-version"];
         checkpointCalls.push({
           name,
@@ -229,9 +239,16 @@ test("mock sprites and fly-machines clean-room publish verification delivers scr
           // The live provider issues its own checkpoint id, distinct
           // from the requested label (ENC-1080 follow-up).
           const providerId = `provider-issued-ckpt-${++checkpointSeq}`;
+          const list = checkpointsBySprite.get(name) ?? [];
+          list.push(providerId);
+          checkpointsBySprite.set(name, list);
           res.setHeader("Content-Type", "application/x-ndjson");
           res.end(`${JSON.stringify({ data: `ID: ${providerId}` })}\n`);
         }
+      } else if (req.method === "GET" && u.pathname.endsWith("/checkpoints")) {
+        const name = decodeURIComponent(u.pathname.split("/")[3]);
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ checkpoints: checkpointsBySprite.get(name) ?? [] }));
       } else if (req.method === "POST" && u.pathname.endsWith("/exec")) {
         const name = decodeURIComponent(u.pathname.split("/")[3]);
         const shell = execShellFromBody(body);

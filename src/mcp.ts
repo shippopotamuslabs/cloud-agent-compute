@@ -9,7 +9,7 @@
 
 import { createInterface } from "node:readline";
 import { SESSION_OUTBOX_DIR, buildSessionOutboxGuidance } from "./artifact-outbox.js";
-import type { Daemon } from "./daemon.js";
+import { SessionCheckpointStopError, type Daemon } from "./daemon.js";
 import { ownerBreakglassPrincipal, type Principal } from "./principal.js";
 import { VaultValidationError } from "./vault.js";
 
@@ -187,7 +187,8 @@ const TOOLS = [
   },
   {
     name: "session.stop",
-    description: "End the session: final state event, then the provider destroys the session environment.",
+    description:
+      "End a live session: captures and verifies a session checkpoint when supported, destroys the workspace, records stopped state, and settles metering.",
     inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"] },
   },
   {
@@ -396,8 +397,24 @@ export class McpServer {
           return textResult(sessions);
         }
         case "session.stop": {
-          await d.stopSession(sid(), acting);
-          return textResult({ ok: true, stopped: args.session_id });
+          try {
+            const result = await d.checkpointStopSession(sid(), "manual", acting);
+            return textResult({
+              ok: true,
+              stopped: args.session_id,
+              status: result.status,
+              checkpoint_id: result.checkpoint_id,
+              expires_at: result.expires_at,
+            });
+          } catch (err) {
+            if (err instanceof SessionCheckpointStopError) {
+              return textResult(
+                { ok: false, error: err.message, code: err.code, session_id: err.sessionId },
+                true,
+              );
+            }
+            throw err;
+          }
         }
         case "env.setup_start": {
           // ENC-1023: a GitHub-bound create by a tenant that is not

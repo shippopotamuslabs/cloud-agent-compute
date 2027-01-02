@@ -557,7 +557,9 @@
     "session_id": "example-session-id",
     "stopped": true,
     "was_live": false,
-    "status": "stopped"
+    "status": "stopped",
+    "checkpoint_id": null,
+    "expires_at": null
   },
   "POST /api/sessions/:id/archive": {
     "ok": true,

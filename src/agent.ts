@@ -109,6 +109,7 @@ export class SessionAgent {
   private onExecFinished?: SessionAgentOptions["onExecFinished"];
   private keepaliveCtrl: AbortController | null = null;
   private keepalivePromise: Promise<void> | null = null;
+  private activeInvocations = 0;
   private closed = false;
 
   constructor(
@@ -129,6 +130,11 @@ export class SessionAgent {
     if (tool === "session.exec") {
       try { this.onExecFinished?.({ ok }); } catch { /* callback must not break tool calls */ }
     }
+  }
+
+  /** True while at least one tool invocation is physically executing. */
+  hasInFlightTurn(): boolean {
+    return this.activeInvocations > 0;
   }
 
   /** Stop any active background keepalive loop (called on session.stop or daemon shutdown). */
@@ -197,6 +203,7 @@ export class SessionAgent {
     // copy. The command itself executes exactly as given.
     const storedTarget = target !== undefined ? redactSecrets(target) : undefined;
     this.outbox.emit("tool_call.started", { call_id, tool, ...(storedTarget !== undefined ? { target: storedTarget } : {}) });
+    this.activeInvocations += 1;
     try {
       const { result, exit_status, process_id } = await fn();
       this.outbox.emit("tool_call.finished", {
@@ -217,6 +224,8 @@ export class SessionAgent {
       });
       this.notifyToolFinished(tool, started, false);
       throw err;
+    } finally {
+      this.activeInvocations = Math.max(0, this.activeInvocations - 1);
     }
   }
 
