@@ -165,6 +165,36 @@ async function seed(opts: { targetSession?: boolean } = {}): Promise<SeedResult>
     source: "stop",
     attribution: null,
   });
+  store.sessionCheckpoints.insert({
+    checkpoint_id: "ckpt-from-1",
+    tenant_id: FROM,
+    session_id: RUN_SID,
+    source_ref: "sprite-ref-1",
+    title: "rekey checkpoint",
+    environment: "default",
+    env_revision: null,
+    repo: null,
+    branch: "main",
+    head_commit: "0123456789abcdef0123456789abcdef01234567",
+    dirty_at_capture: false,
+    taken_at: TS,
+    last_activity_at: TS,
+  });
+  store.sessionCheckpoints.insert({
+    checkpoint_id: "ckpt-other-1",
+    tenant_id: OTHER,
+    session_id: OTHER_SID,
+    source_ref: "/tmp/other",
+    title: "other checkpoint",
+    environment: "default",
+    env_revision: null,
+    repo: null,
+    branch: null,
+    head_commit: null,
+    dirty_at_capture: false,
+    taken_at: TS,
+    last_activity_at: TS,
+  });
 
   const pre = {
     sessions: store.listSessions(FROM),
@@ -201,6 +231,7 @@ async function seed(opts: { targetSession?: boolean } = {}): Promise<SeedResult>
       github_installations: 1, github_oauth_states: 0, github_oauth_connections: 0, github_installation_repositories: 0,
       metering_records: 1,
       wake_records: 1,
+      session_checkpoints: 1,
     },
     expectedBroker: { queue: 1, dlq: 1 },
   };
@@ -228,7 +259,7 @@ test("dry run reports counts and moves no rows", async () => {
     assert.equal(report.dryRun, true);
     assert.deepEqual(report.events, seeded.expectedEvents);
     assert.deepEqual(report.broker, seeded.expectedBroker);
-    assert.equal(report.totalRows, 15);
+    assert.equal(report.totalRows, 16);
     assert.equal(report.resumed, false);
     assert.equal(report.postChecks.zeroRowsRemainUnderFrom, null);
     assert.equal(report.postChecks.noStaleTenantPaths, null);
@@ -259,7 +290,7 @@ test("real run moves every table; folds under the new tenant match the old tenan
     const report = rekeyTenant(rekeyArgs(seeded, false));
     assert.deepEqual(report.events, seeded.expectedEvents);
     assert.deepEqual(report.broker, seeded.expectedBroker);
-    assert.equal(report.totalRows, 15);
+    assert.equal(report.totalRows, 16);
     assert.equal(report.resumed, false);
     assert.deepEqual(report.postChecks, {
       zeroRowsRemainUnderFrom: true,
@@ -323,6 +354,11 @@ test("real run moves every table; folds under the new tenant match the old tenan
       accountId: "777",
       createdAt: TS,
     });
+
+    // Session checkpoints moved with the tenant (CAC-116).
+    assert.equal(store.sessionCheckpoints.get(FROM, "ckpt-from-1"), null);
+    assert.equal(store.sessionCheckpoints.get(TO, "ckpt-from-1")?.session_id, RUN_SID);
+    assert.equal(store.sessionCheckpoints.get(OTHER, "ckpt-other-1")?.session_id, OTHER_SID);
 
     // Bystander tenant untouched.
     assert.deepEqual(store.listSessions(OTHER), seeded.pre.otherSessions);
@@ -400,7 +436,7 @@ test("missing events DB refuses; missing broker DB is skipped", async () => {
     const report = rekeyTenant(rekeyArgs(seeded, false));
     assert.equal(report.broker, null, "absent broker DB reported as null");
     assert.deepEqual(report.events, seeded.expectedEvents);
-    assert.equal(report.totalRows, 13);
+    assert.equal(report.totalRows, 14);
   } finally {
     cleanup(seeded);
   }
@@ -512,7 +548,7 @@ test("broker update failure rolls back the events database too", async () => {
     rawCleanup.exec(`DROP TRIGGER fail_rekey_queue;`);
     rawCleanup.close();
     const report = rekeyTenant(rekeyArgs(seeded, false));
-    assert.equal(report.totalRows, 15, "re-run succeeds after the failure is cleared");
+    assert.equal(report.totalRows, 16, "re-run succeeds after the failure is cleared");
   } finally {
     cleanup(seeded);
   }
@@ -534,7 +570,7 @@ test("rename failure after commit attaches the report; a re-run resumes the rena
     assert.ok(caught instanceof RekeyError, "rename failure throws RekeyError");
     assert.match(caught.message, /renaming the workspace directory failed/);
     assert.match(caught.message, /resume the rename/);
-    assert.equal(caught.report?.totalRows, 15, "partial report attached to the error");
+    assert.equal(caught.report?.totalRows, 16, "partial report attached to the error");
     assert.equal(caught.report?.workspaces?.moved, false);
 
     const store = new EventStore(seeded.eventsDbPath);
@@ -546,7 +582,7 @@ test("rename failure after commit attaches the report; a re-run resumes the rena
 
     const resumed = rekeyTenant(rekeyArgs(seeded, false));
     assert.equal(resumed.resumed, true, "second run is the resume path, not an empty-source refusal");
-    assert.equal(resumed.totalRows, 15);
+    assert.equal(resumed.totalRows, 16);
     assert.equal(resumed.workspaces?.moved, true);
     assert.equal(resumed.workspaces?.resumed, true);
     assert.deepEqual(resumed.postChecks, {
@@ -610,7 +646,7 @@ test("a stored path ending exactly in the tenant segment is rewritten", async ()
     store.close();
 
     const report = rekeyTenant(rekeyArgs(seeded, false));
-    assert.equal(report.totalRows, 16);
+    assert.equal(report.totalRows, 17);
     assert.equal(report.workspaces?.pathsUpdated, 2, "middle-segment and trailing-segment rows both rewritten");
     assert.equal(report.postChecks.noStaleTenantPaths, true);
 
