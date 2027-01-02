@@ -199,7 +199,7 @@ const TOOLS = [
       type: "object",
       properties: {
         environment: { type: "string", description: "Optional environment name filter" },
-        branch: { type: "string", description: "Optional git branch filter" },
+        branch: { type: ["string", "null"], description: "Optional git branch filter; null selects checkpoints with no branch" },
         include_expired: { type: "boolean", description: "Include expired checkpoints when true (default: false)" },
       },
     },

@@ -88,7 +88,7 @@ export interface SessionCheckpointBranchGroup {
 
 export type CheckpointCapableProvider = Pick<
   ComputeProvider,
-  "name" | "createCheckpoint" | "listCheckpoints"
+  "name" | "createCheckpoint" | "listCheckpoints" | "deleteCheckpoint"
 >;
 
 export interface CaptureSessionCheckpointArgs {
@@ -250,6 +250,23 @@ export class SessionCheckpointStore {
       last_activity_at,
       expires_at,
     };
+  }
+
+  /** Newest unexpired checkpoint for one session, for idempotent stop retries. */
+  forSession(
+    tenantId: string,
+    sessionId: string,
+    now: string | number | Date = Date.now(),
+  ): SessionCheckpointRecord | null {
+    const cutoff = toCanonicalIso(now, "now");
+    const row = this.db
+      .prepare(
+        `SELECT ${SELECT_COLUMNS} FROM session_checkpoints
+         WHERE tenant_id = ? AND session_id = ? AND expires_at > ?
+         ORDER BY taken_at DESC, checkpoint_id DESC LIMIT 1`,
+      )
+      .get(tenantId, sessionId, cutoff) as SessionCheckpointRow | undefined;
+    return row ? rowToRecord(row) : null;
   }
 
   get(tenantId: string, checkpointId: string): SessionCheckpointRecord | null {
@@ -446,10 +463,23 @@ export async function captureSessionCheckpoint(
     );
   }
 
+  // The provider checkpoint now exists but has no store row yet. Best-effort
+  // delete it on any later failure so it cannot orphan outside the expiry
+  // pass; cleanup errors never mask the original failure.
+  const deleteOrphan = async (): Promise<void> => {
+    if (typeof provider.deleteCheckpoint !== "function") return;
+    try {
+      await provider.deleteCheckpoint(args.source_ref, checkpointId);
+    } catch {
+      // Swallow: the original error below is the one the caller acts on.
+    }
+  };
+
   let listed: string[];
   try {
     listed = await provider.listCheckpoints(args.source_ref);
   } catch (err) {
+    await deleteOrphan();
     throw new SessionCheckpointError(
       "verification_failed",
       `checkpoint read-back failed for ${args.source_ref}: ${redactedErrorDetail(err)}`,
@@ -458,25 +488,35 @@ export async function captureSessionCheckpoint(
   }
 
   if (!listed.includes(checkpointId)) {
+    await deleteOrphan();
     throw new SessionCheckpointError(
       "verification_failed",
       `checkpoint ${checkpointId} missing from provider list for ${args.source_ref}`,
     );
   }
 
-  return store.insert({
-    checkpoint_id: checkpointId,
-    tenant_id: args.tenant_id,
-    session_id: args.session_id,
-    source_ref: args.source_ref,
-    title: args.title,
-    environment: args.environment,
-    env_revision: args.env_revision,
-    repo: args.repo,
-    branch: git.branch,
-    head_commit: git.head_commit,
-    dirty_at_capture: git.dirty_at_capture,
-    taken_at: (args.now ?? (() => new Date()))(),
-    last_activity_at: args.last_activity_at,
-  });
+  try {
+    return store.insert({
+      checkpoint_id: checkpointId,
+      tenant_id: args.tenant_id,
+      session_id: args.session_id,
+      source_ref: args.source_ref,
+      title: args.title,
+      environment: args.environment,
+      env_revision: args.env_revision,
+      repo: args.repo,
+      branch: git.branch,
+      head_commit: git.head_commit,
+      dirty_at_capture: git.dirty_at_capture,
+      taken_at: (args.now ?? (() => new Date()))(),
+      last_activity_at: args.last_activity_at,
+    });
+  } catch (err) {
+    await deleteOrphan();
+    throw new SessionCheckpointError(
+      "verification_failed",
+      `checkpoint metadata insert failed for ${args.source_ref}: ${redactedErrorDetail(err)}`,
+      { cause: err },
+    );
+  }
 }

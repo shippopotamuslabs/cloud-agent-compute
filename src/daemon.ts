@@ -368,6 +368,8 @@ interface LiveSession {
   /** For setup sessions: the environment being built. For run sessions: the environment in use. */
   environment: string;
   provisioning?: boolean;
+  /** Set while checkpointStopSession owns teardown; new invocations refuse to start. */
+  stopping?: boolean;
   abortProvisioning?: AbortController;
   provisioningPromise?: Promise<void>;
   /** Tenant and operator sessions must keep a live ledger hold. */
@@ -563,7 +565,7 @@ export interface CheckpointStopResult {
 
 function providerClaimsCheckpointSupport(provider: ComputeProvider): boolean {
   return (
-    typeof provider.createCheckpoint === "function" ||
+    typeof provider.createCheckpoint === "function" &&
     typeof provider.listCheckpoints === "function"
   );
 }
@@ -1862,7 +1864,7 @@ export class Daemon {
     }
 
     let requestedBranch: string | undefined;
-    if (explicitCheckpointId === undefined && args.branch !== undefined && args.branch !== null) {
+    if (args.branch !== undefined && args.branch !== null) {
       if (typeof args.branch !== "string") {
         throw new SessionCheckpointCreateError("invalid_branch", "branch must be a string");
       }
@@ -1873,6 +1875,12 @@ export class Daemon {
         }
         requestedBranch = trimmed;
       }
+    }
+    if (explicitCheckpointId !== undefined && requestedBranch !== undefined) {
+      throw new SessionCheckpointCreateError(
+        "invalid_branch",
+        `branch ${requestedBranch} cannot be combined with checkpoint_id ${explicitCheckpointId}; a checkpoint restore starts on its recorded branch`,
+      );
     }
 
     let checkpointRec: SessionCheckpointRecord | null = null;
@@ -2555,6 +2563,9 @@ export class Daemon {
   agentFor(sessionId: string, principal: Principal): SessionAgent {
     const live = this.live.get(principal.tenantId, sessionId);
     if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
+    if (live.stopping) {
+      throw new Error(`session ${sessionId} is stopping; wait until the stop finishes`);
+    }
     if (live.provisioning) {
       throw new Error(
         `session ${sessionId} is still provisioning environment ${live.environment}; wait until status is running`,
@@ -2567,6 +2578,9 @@ export class Daemon {
    * then the session agent. A lost hold stops the session first. */
   async withLiveAgent(sessionId: string, principal: Principal): Promise<SessionAgent> {
     const live = await this.assertLiveSpend(sessionId, principal);
+    if (live.stopping) {
+      throw new Error(`session ${sessionId} is stopping; wait until the stop finishes`);
+    }
     if (live.provisioning) {
       throw new Error(
         `session ${sessionId} is still provisioning environment ${live.environment}; wait until status is running`,
@@ -2580,6 +2594,9 @@ export class Daemon {
   private async assertLiveSpend(sessionId: string, principal: Principal): Promise<LiveSession> {
     const live = this.live.get(principal.tenantId, sessionId);
     if (!live) throw new Error(`no live session ${sessionId} (unknown, or stopped)`);
+    if (live.stopping) {
+      throw new Error(`session ${sessionId} is stopping; wait until the stop finishes`);
+    }
     if (!this.spendLedger.skipsLedger(principal)) {
       await this.entitlementGate.assertEntitled(principal);
       try {
@@ -5408,12 +5425,14 @@ export class Daemon {
   /**
    * Single live session-end operation (CAC-117):
    *   1. check in-flight turn (idle_sweep defers; manual/dashboard throws session_busy)
-   *   2. capture checkpoint (when provider claims checkpoint support)
-   *   3. verify checkpoint via provider read-back
-   *   4. settle-capture and destroy sprite
-   *   5. append terminal stopped event with checkpoint ref
-   *   6. settle metering
-   * Any failure in steps 1–3 leaves the sprite alive and emits zero stopped events.
+   *   2. close the stopping gate so no new invocation starts
+   *   3. capture checkpoint, or reuse the verified record from a failed retry
+   *   4. re-check the in-flight turn after capture
+   *   5. settle-capture, persist the stopped event, settle metering
+   *   6. park or destroy the sprite, drop the live entry
+   * Capture failures keep the sprite alive for manual, dashboard, and
+   * idle_sweep stops. Ledger stops fail open: teardown runs without a
+   * checkpoint so spend cannot outlive the cap (ENC-811).
    */
   async checkpointStopSession(
     sessionId: string,
@@ -5459,109 +5478,184 @@ export class Daemon {
       );
     }
 
-    if (live.provisioning && live.abortProvisioning) {
-      live.abortProvisioning.abort();
-      if (live.provisioningPromise) {
-        await live.provisioningPromise.catch(() => undefined);
-      }
-      if (!this.live.has(live.tenantId, sessionId)) {
-        return {
-          stopped: true,
-          was_live: true,
-          status: this.getState(sessionId, principal)?.status ?? "stopped",
-          checkpoint_id: null,
-          expires_at: null,
-        };
-      }
-    }
-
-    let checkpoint: { checkpoint_id: string; expires_at: string } | null = null;
-    if (
-      live.kind === "run" &&
-      this.spriteCheckpointEnabled &&
-      providerClaimsCheckpointSupport(live.provider)
-    ) {
-      const reg = this.store.getSessionRecord(tenantId, sessionId);
-      const state = this.store.foldSessionState(tenantId, sessionId);
-      const envName = live.environment ?? reg?.environment ?? null;
-      const envState = envName ? this.store.foldEnvironmentState(tenantId, envName) : null;
-      const envRow = envName ? this.store.getEnvironment(tenantId, envName) : null;
-      try {
-        const record = await captureSessionCheckpoint({
-          store: this.store.sessionCheckpoints,
-          provider: live.provider,
-          channel: live.providerSession.channel,
-          tenant_id: tenantId,
-          session_id: sessionId,
-          source_ref: live.providerSession.provider_ref,
-          title: reg?.title ?? state?.title ?? null,
-          environment: envName,
-          env_revision: envState?.published_script_revision ?? null,
-          repo: envRow?.repo ?? null,
-          last_activity_at: state?.last_activity_at ?? state?.created_at ?? null,
-          now: () => this.clockNow(),
-        });
-        checkpoint = { checkpoint_id: record.checkpoint_id, expires_at: record.expires_at };
-      } catch (err) {
-        if (err instanceof SessionCheckpointError) {
-          const code: SessionCheckpointStopErrorCode =
-            err.code === "capture_failed"
-              ? "checkpoint_capture_failed"
-              : err.code === "verification_failed"
-                ? "checkpoint_verification_failed"
-                : "provider_unsupported";
-          throw new SessionCheckpointStopError(code, sessionId, err.message, { cause: err });
+    // From here the stop owns teardown: new invocations refuse to start
+    // (agentFor/withLiveAgent) while capture and teardown run. The gate
+    // clears on every exit path so a failed stop stays retryable.
+    live.stopping = true;
+    try {
+      if (live.provisioning && live.abortProvisioning) {
+        live.abortProvisioning.abort();
+        if (live.provisioningPromise) {
+          await live.provisioningPromise.catch(() => undefined);
         }
-        throw err;
+        if (!this.live.has(live.tenantId, sessionId)) {
+          return {
+            stopped: true,
+            was_live: true,
+            status: this.getState(sessionId, principal)?.status ?? "stopped",
+            checkpoint_id: null,
+            expires_at: null,
+          };
+        }
       }
+
+      let checkpoint: SessionCheckpointRecord | null = null;
+      if (
+        live.kind === "run" &&
+        this.spriteCheckpointEnabled &&
+        providerClaimsCheckpointSupport(live.provider)
+      ) {
+        // Idempotent capture: a retry after a post-capture failure reuses
+        // the verified record instead of creating a second checkpoint.
+        checkpoint = this.store.sessionCheckpoints.forSession(tenantId, sessionId, this.clockNow());
+        if (checkpoint === null) {
+          const reg = this.store.getSessionRecord(tenantId, sessionId);
+          const state = this.store.foldSessionState(tenantId, sessionId);
+          const envName = live.environment ?? reg?.environment ?? null;
+          const envState = envName ? this.store.foldEnvironmentState(tenantId, envName) : null;
+          const envRow = envName ? this.store.getEnvironment(tenantId, envName) : null;
+          try {
+            checkpoint = await captureSessionCheckpoint({
+              store: this.store.sessionCheckpoints,
+              provider: live.provider,
+              channel: live.providerSession.channel,
+              tenant_id: tenantId,
+              session_id: sessionId,
+              source_ref: live.providerSession.provider_ref,
+              title: reg?.title ?? state?.title ?? null,
+              environment: envName,
+              env_revision: envState?.published_script_revision ?? null,
+              repo: envRow?.repo ?? null,
+              last_activity_at: state?.last_activity_at ?? state?.created_at ?? null,
+              now: () => this.clockNow(),
+            });
+          } catch (err) {
+            if (err instanceof SessionCheckpointError) {
+              if (trigger === "ledger") {
+                // ENC-811: VM teardown runs even when capture fails, so
+                // spend cannot outlive the cap. Destroy instead of park.
+                const detail = err.message.replace(/[\r\n]/g, " ");
+                this.telemetry.log(
+                  "ERROR",
+                  `ledger checkpoint capture failed session=${sessionId} error=${detail}; tearing down without checkpoint`,
+                  { environment: live.environment },
+                );
+                process.stderr.write(
+                  `[cac] ledger checkpoint capture failed (session ${sessionId}): ${detail}; tearing down without checkpoint\n`,
+                );
+                checkpoint = null;
+              } else {
+                const code: SessionCheckpointStopErrorCode =
+                  err.code === "capture_failed"
+                    ? "checkpoint_capture_failed"
+                    : err.code === "verification_failed"
+                      ? "checkpoint_verification_failed"
+                      : "provider_unsupported";
+                throw new SessionCheckpointStopError(code, sessionId, err.message, { cause: err });
+              }
+            } else {
+              throw err;
+            }
+          }
+        }
+      }
+
+      // Re-check after the long capture: a turn may have started before
+      // the gate closed. Ledger stops proceed forced (ENC-811).
+      if (trigger !== "ledger" && live.agent.hasInFlightTurn()) {
+        if (trigger === "idle_sweep") {
+          return {
+            stopped: false,
+            deferred: true,
+            was_live: true,
+            status: this.getState(sessionId, principal)?.status ?? "running",
+            checkpoint_id: null,
+            expires_at: null,
+          };
+        }
+        throw new SessionCheckpointStopError(
+          "session_busy",
+          sessionId,
+          `session ${sessionId} has an in-flight turn; retry stop after it finishes`,
+        );
+      }
+
+      this.clearHoldHeartbeat(live);
+      await live.agent.close();
+      await live.agent.flushEvents();
+      await this.pump.drain();
+      // ENC-1013/CAC-95: capture the settle diff and sweep the outbox
+      // after checkpoint capture succeeds, while the VM is still up.
+      await this.captureSettleNow(tenantId, sessionId, live.providerSession.channel);
+
+      // Persist the terminal stopped event (with the full checkpoint
+      // record) and settle metering BEFORE park/destroy and BEFORE the
+      // live entry goes away, so a flush or publish failure throws with
+      // the session intact and a retry can reuse the same checkpoint.
+      const stoppedEv: SessionEvent = {
+        tenant_id: tenantId,
+        session_id: sessionId,
+        seq: this.store.lastSeq(tenantId, sessionId) + 1,
+        type: "session.state_changed",
+        ts: new Date(this.clockNow()).toISOString(),
+        payload: {
+          status: "stopped",
+          trigger,
+          ...(checkpoint
+            ? {
+                checkpoint_id: checkpoint.checkpoint_id,
+                checkpoint_expires_at: checkpoint.expires_at,
+                source_ref: checkpoint.source_ref,
+                branch: checkpoint.branch,
+                head_commit: checkpoint.head_commit,
+                repo: checkpoint.repo,
+                title: checkpoint.title,
+                environment: checkpoint.environment,
+                env_revision: checkpoint.env_revision,
+                dirty_at_capture: checkpoint.dirty_at_capture,
+                taken_at: checkpoint.taken_at,
+                last_activity_at: checkpoint.last_activity_at,
+              }
+            : {}),
+        },
+      };
+      await this.broker.publish(stoppedEv);
+      await this.pump.drain();
+      this.settleSession(tenantId, sessionId, stoppedEv.ts, "stop");
+
+      // Option A (CAC-118/CAC-119): when a session checkpoint was captured,
+      // park (cold-stop) the source sprite until 30-day expiry instead of
+      // deleting it — DELETE /v1/sprites/{name} makes fork fail with
+      // 409 sprite_deleted. Replay-only, setup, and kill-switch-off stops
+      // still destroy immediately. The stopped event and settlement have
+      // landed, so a teardown failure logs loudly and continues.
+      try {
+        if (checkpoint === null) {
+          await live.provider.destroySession(live.providerSession);
+        }
+      } catch (err) {
+        const detail = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]/g, " ");
+        this.telemetry.log("ERROR", `session teardown failed session=${sessionId} error=${detail}`, {
+          environment: live.environment,
+        });
+        process.stderr.write(`[cac] session teardown failed (session ${sessionId}): ${detail}\n`);
+      }
+      this.live.delete(live.tenantId, sessionId);
+      // A stopped session's vault credential dies with it.
+      this.store.revokeVaultCredentials(tenantId, sessionId);
+      this.vaultDeliveredPaths.delete(tenantId, sessionId);
+      this.telemetry.counter("cac_sessions_stopped_total", { environment: live.environment });
+
+      return {
+        stopped: true,
+        was_live: true,
+        status: this.getState(sessionId, principal)?.status ?? "stopped",
+        checkpoint_id: checkpoint?.checkpoint_id ?? null,
+        expires_at: checkpoint?.expires_at ?? null,
+      };
+    } finally {
+      live.stopping = false;
     }
-
-    this.clearHoldHeartbeat(live);
-    await live.agent.close();
-    await live.agent.flushEvents();
-    await this.pump.drain();
-    // ENC-1013/CAC-95: capture the settle diff and sweep the outbox
-    // after checkpoint capture succeeds, while the VM is still up.
-    await this.captureSettleNow(tenantId, sessionId, live.providerSession.channel);
-    // Option A (CAC-118/CAC-119): when a session checkpoint was captured,
-    // park (cold-stop) the source sprite until 30-day expiry instead of
-    // deleting it — DELETE /v1/sprites/{name} makes fork fail with
-    // 409 sprite_deleted. Replay-only, setup, and kill-switch-off stops
-    // still destroy immediately.
-    if (checkpoint === null) {
-      await live.provider.destroySession(live.providerSession);
-    }
-    this.live.delete(live.tenantId, sessionId);
-    // A stopped session's vault credential dies with it.
-    this.store.revokeVaultCredentials(tenantId, sessionId);
-    this.vaultDeliveredPaths.delete(tenantId, sessionId);
-    this.telemetry.counter("cac_sessions_stopped_total", { environment: live.environment });
-
-    const stoppedEv: SessionEvent = {
-      tenant_id: tenantId,
-      session_id: sessionId,
-      seq: this.store.lastSeq(tenantId, sessionId) + 1,
-      type: "session.state_changed",
-      ts: new Date(this.clockNow()).toISOString(),
-      payload: {
-        status: "stopped",
-        trigger,
-        ...(checkpoint
-          ? { checkpoint_id: checkpoint.checkpoint_id, checkpoint_expires_at: checkpoint.expires_at }
-          : {}),
-      },
-    };
-    await this.broker.publish(stoppedEv);
-    await this.pump.drain();
-    this.settleSession(tenantId, sessionId, stoppedEv.ts, "stop");
-
-    return {
-      stopped: true,
-      was_live: true,
-      status: this.getState(sessionId, principal)?.status ?? "stopped",
-      checkpoint_id: checkpoint?.checkpoint_id ?? null,
-      expires_at: checkpoint?.expires_at ?? null,
-    };
   }
 
   /**
@@ -5607,15 +5701,20 @@ export class Daemon {
     }
     const provider = this.providers.get(SPRITES_PROVIDER_NAME);
     if (!sourceInUse) {
-      if (provider?.destroyByRef) {
-        try {
-          await provider.destroyByRef(entry.sourceRef);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (!msg.includes("HTTP 404")) throw err;
-        }
+      // No delete path for the parked source: keep the row so a later
+      // pass retries instead of orphaning the provider sprite.
+      if (!provider?.destroyByRef) return false;
+      try {
+        await provider.destroyByRef(entry.sourceRef);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes("HTTP 404")) throw err;
       }
-    } else if (provider?.deleteCheckpoint) {
+    } else if (!provider?.deleteCheckpoint) {
+      // Source still in use but the provider cannot delete one
+      // checkpoint: keep the row for a later retry.
+      return false;
+    } else {
       try {
         await provider.deleteCheckpoint(entry.sourceRef, entry.checkpointId);
       } catch (err) {

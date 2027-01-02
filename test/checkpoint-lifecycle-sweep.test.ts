@@ -445,3 +445,101 @@ void test("ENC-999 separation: live 24h session untouched, handle-less 24h orpha
     await rig.close();
   }
 });
+
+void test("30-day expiry keeps the row when the source is in use and deleteCheckpoint is unavailable", { timeout: 60_000 }, async () => {
+  const rig = await makeRig();
+  try {
+    const sharedSource = "cac-shared-no-delete-sprite";
+    rig.sprites.state.sprites.add(sharedSource);
+    rig.sprites.state.checkpoints.set(sharedSource, new Set(["ckpt-old", "ckpt-fresh"]));
+
+    rig.daemon.store.sessionCheckpoints.insert({
+      checkpoint_id: "ckpt-old",
+      tenant_id: TENANT,
+      session_id: "sess-old",
+      source_ref: sharedSource,
+      title: null,
+      environment: "default",
+      env_revision: null,
+      repo: null,
+      branch: null,
+      head_commit: null,
+      dirty_at_capture: false,
+      taken_at: BASE_NOW - 31 * DAY_MS,
+      last_activity_at: null,
+    });
+    rig.daemon.store.sessionCheckpoints.insert({
+      checkpoint_id: "ckpt-fresh",
+      tenant_id: TENANT,
+      session_id: "sess-fresh",
+      source_ref: sharedSource,
+      title: null,
+      environment: "default",
+      env_revision: null,
+      repo: null,
+      branch: null,
+      head_commit: null,
+      dirty_at_capture: false,
+      taken_at: BASE_NOW - 2 * DAY_MS,
+      last_activity_at: null,
+    });
+
+    const provider = (
+      rig.daemon as unknown as { providers: Map<string, { deleteCheckpoint?: unknown }> }
+    ).providers.get("sprites");
+    assert.ok(provider);
+    const originalDelete = provider.deleteCheckpoint;
+    provider.deleteCheckpoint = undefined;
+    try {
+      const res = await rig.daemon.reconcileSpritesOnce();
+      assert.equal(res.checkpointsExpired, 0);
+      assert.ok(rig.daemon.store.sessionCheckpoints.get(TENANT, "ckpt-old"), "expired row kept for retry");
+      assert.equal(rig.sprites.state.sprites.has(sharedSource), true);
+    } finally {
+      provider.deleteCheckpoint = originalDelete;
+    }
+  } finally {
+    await rig.close();
+  }
+});
+
+void test("30-day expiry keeps the row when the source is unused and destroyByRef is unavailable", { timeout: 60_000 }, async () => {
+  const rig = await makeRig();
+  try {
+    const lonelySource = "cac-lonely-no-destroy-sprite";
+    rig.sprites.state.sprites.add(lonelySource);
+    rig.sprites.state.checkpoints.set(lonelySource, new Set(["ckpt-lonely"]));
+
+    rig.daemon.store.sessionCheckpoints.insert({
+      checkpoint_id: "ckpt-lonely",
+      tenant_id: TENANT,
+      session_id: "sess-lonely",
+      source_ref: lonelySource,
+      title: null,
+      environment: "default",
+      env_revision: null,
+      repo: null,
+      branch: null,
+      head_commit: null,
+      dirty_at_capture: false,
+      taken_at: BASE_NOW - 31 * DAY_MS,
+      last_activity_at: null,
+    });
+
+    const provider = (
+      rig.daemon as unknown as { providers: Map<string, { destroyByRef?: unknown }> }
+    ).providers.get("sprites");
+    assert.ok(provider);
+    const originalDestroy = provider.destroyByRef;
+    provider.destroyByRef = undefined;
+    try {
+      const res = await rig.daemon.reconcileSpritesOnce();
+      assert.equal(res.checkpointsExpired, 0);
+      assert.ok(rig.daemon.store.sessionCheckpoints.get(TENANT, "ckpt-lonely"), "expired row kept for retry");
+    } finally {
+      provider.destroyByRef = originalDestroy;
+    }
+  } finally {
+    await rig.close();
+  }
+});

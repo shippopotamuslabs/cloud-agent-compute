@@ -71,16 +71,19 @@ function makeExecChannel(cwd: string): ExecChannel {
 interface FakeCheckpointProviderOpts {
   createResult?: (sourceRef: string, comment?: string) => Promise<{ checkpoint_id: string }>;
   listResult?: (sourceRef: string) => Promise<string[]>;
+  deleteThrows?: boolean;
 }
 
 function makeFakeProvider(opts: FakeCheckpointProviderOpts = {}): {
   provider: CheckpointCapableProvider;
   created: { sourceRef: string; comment?: string; id: string }[];
+  deleted: { sourceRef: string; checkpointId: string }[];
   listCalls: string[];
   checkpoints: Map<string, string[]>;
 } {
   const checkpoints = new Map<string, string[]>();
   const created: { sourceRef: string; comment?: string; id: string }[] = [];
+  const deleted: { sourceRef: string; checkpointId: string }[] = [];
   const listCalls: string[] = [];
   let seq = 0;
 
@@ -105,9 +108,16 @@ function makeFakeProvider(opts: FakeCheckpointProviderOpts = {}): {
       }
       return [...(checkpoints.get(sourceRef) ?? [])];
     },
+    deleteCheckpoint(sourceRef, checkpointId) {
+      deleted.push({ sourceRef, checkpointId });
+      if (opts.deleteThrows) return Promise.reject(new Error("delete unavailable"));
+      const existing = checkpoints.get(sourceRef) ?? [];
+      checkpoints.set(sourceRef, existing.filter((id) => id !== checkpointId));
+      return Promise.resolve();
+    },
   };
 
-  return { provider, created, listCalls, checkpoints };
+  return { provider, created, deleted, listCalls, checkpoints };
 }
 
 void test("30-day expiry calculation and boundary checks", () => {
@@ -361,6 +371,97 @@ void test("captureSessionCheckpoint: refuses to persist when verification fails 
         err instanceof SessionCheckpointError && err.code === "provider_unsupported",
     );
     assert.deepEqual(store.list({ tenantId: TENANT_A, includeExpired: true }), []);
+  } finally {
+    db.close();
+  }
+});
+
+void test("captureSessionCheckpoint: verification failure deletes the orphaned provider checkpoint", async () => {
+  const db = new DatabaseSync(":memory:");
+  const store = new SessionCheckpointStore(db);
+  const captureArgs = {
+    store,
+    tenant_id: TENANT_A,
+    session_id: "sess-1",
+    source_ref: "sprite-1",
+    title: null,
+    environment: "env-a",
+    env_revision: 1,
+    repo: null,
+    last_activity_at: null,
+    now: () => BASE_TIME,
+  };
+  try {
+    // Read-back missing the created id: the provider checkpoint is deleted.
+    const missing = makeFakeProvider({ listResult: () => Promise.resolve(["ckpt-other"]) });
+    await assert.rejects(
+      () => captureSessionCheckpoint({ ...captureArgs, provider: missing.provider }),
+      (err: unknown) =>
+        err instanceof SessionCheckpointError && err.code === "verification_failed",
+    );
+    assert.equal(missing.created.length, 1);
+    assert.deepEqual(missing.deleted, [
+      { sourceRef: "sprite-1", checkpointId: missing.created[0].id },
+    ]);
+    assert.deepEqual(store.list({ tenantId: TENANT_A, includeExpired: true }), []);
+
+    // Read-back throws: same cleanup, original error kept.
+    const listThrows = makeFakeProvider({
+      listResult: () => Promise.reject(new Error("provider list timeout")),
+    });
+    await assert.rejects(
+      () => captureSessionCheckpoint({ ...captureArgs, provider: listThrows.provider }),
+      (err: unknown) =>
+        err instanceof SessionCheckpointError &&
+        err.code === "verification_failed" &&
+        err.message.includes("provider list timeout"),
+    );
+    assert.deepEqual(listThrows.deleted, [
+      { sourceRef: "sprite-1", checkpointId: listThrows.created[0].id },
+    ]);
+
+    // Cleanup failure is swallowed; the original wrapped error still surfaces.
+    const deleteFails = makeFakeProvider({
+      listResult: () => Promise.resolve(["ckpt-other"]),
+      deleteThrows: true,
+    });
+    await assert.rejects(
+      () => captureSessionCheckpoint({ ...captureArgs, provider: deleteFails.provider }),
+      (err: unknown) =>
+        err instanceof SessionCheckpointError && err.code === "verification_failed",
+    );
+    assert.equal(deleteFails.deleted.length, 1);
+    assert.deepEqual(store.list({ tenantId: TENANT_A, includeExpired: true }), []);
+  } finally {
+    db.close();
+  }
+});
+
+void test("SessionCheckpointStore.forSession returns the newest unexpired record only", () => {
+  const db = new DatabaseSync(":memory:");
+  const store = new SessionCheckpointStore(db);
+  try {
+    const base = {
+      tenant_id: TENANT_A,
+      session_id: "sess-1",
+      source_ref: "sprite-1",
+      title: null,
+      environment: "env-a",
+      env_revision: 1,
+      repo: null,
+      branch: "main",
+      head_commit: null,
+      dirty_at_capture: false,
+      last_activity_at: null,
+    };
+    store.insert({ ...base, checkpoint_id: "ckpt-expired", taken_at: BASE_MS - 31 * 86_400_000 });
+    const fresh = store.insert({ ...base, checkpoint_id: "ckpt-fresh", taken_at: BASE_MS - 60_000 });
+    store.insert({ ...base, session_id: "sess-2", checkpoint_id: "ckpt-other", taken_at: BASE_MS });
+
+    assert.equal(store.forSession(TENANT_A, "sess-1", BASE_MS)?.checkpoint_id, "ckpt-fresh");
+    assert.equal(store.forSession(TENANT_A, "sess-1", BASE_MS)?.expires_at, fresh.expires_at);
+    assert.equal(store.forSession(TENANT_A, "sess-1", Date.parse(fresh.expires_at)), null);
+    assert.equal(store.forSession(TENANT_B, "sess-1", BASE_MS), null);
   } finally {
     db.close();
   }
