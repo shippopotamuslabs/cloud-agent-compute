@@ -662,3 +662,100 @@ export async function mergeSessionPullRequest(
     pull_request,
   };
 }
+
+/** Read-only grant for listing repository branches (CAC-120). */
+export const GITHUB_BRANCH_READ_PERMISSIONS: Record<string, string> = {
+  contents: "read",
+};
+
+export type EnvironmentBranchErrorCode =
+  | "unknown_environment"
+  | "no_repository"
+  | "no_installation"
+  | "minting_unconfigured"
+  | "github_failed";
+
+export class EnvironmentBranchError extends Error {
+  readonly code: EnvironmentBranchErrorCode;
+  constructor(code: EnvironmentBranchErrorCode, message: string) {
+    super(message);
+    this.name = "EnvironmentBranchError";
+    this.code = code;
+  }
+}
+
+export interface RepositoryBranchSummary {
+  name: string;
+  sha: string;
+  protected: boolean;
+}
+
+export interface EnvironmentBranchList {
+  environment: string;
+  repo: string;
+  default_branch: string | null;
+  branches: RepositoryBranchSummary[];
+}
+
+export async function listRepositoryBranches(
+  opts: GitHubPrClientOptions,
+  token: string,
+  repo: string,
+): Promise<{ default_branch: string | null; branches: RepositoryBranchSummary[] }> {
+  if (!isRepositorySlug(repo)) {
+    throw new EnvironmentBranchError("no_repository", "environment has no bound repository");
+  }
+  let defaultBranch: string | null = null;
+  try {
+    const meta = await githubJson(opts, token, `/repos/${repo}`);
+    const metaRec = asRecord(meta.body);
+    if (meta.status === 200 && metaRec) {
+      const candidate = asString(metaRec.default_branch);
+      if (candidate && candidate.trim() !== "") defaultBranch = candidate;
+    }
+  } catch (err) {
+    if (err instanceof SessionPullRequestError) {
+      throw new EnvironmentBranchError("github_failed", "github request failed");
+    }
+    throw err;
+  }
+
+  const branches: RepositoryBranchSummary[] = [];
+  for (let page = 1; page <= LIST_PAGE_CAP; page++) {
+    let res: { status: number; body: unknown };
+    try {
+      res = await githubJson(opts, token, `/repos/${repo}/branches?per_page=100&page=${page}`);
+    } catch (err) {
+      if (err instanceof SessionPullRequestError) {
+        throw new EnvironmentBranchError("github_failed", "github request failed");
+      }
+      throw err;
+    }
+    if (res.status !== 200 || !Array.isArray(res.body)) {
+      throw new EnvironmentBranchError("github_failed", "github request failed");
+    }
+    for (const item of res.body) {
+      const rec = asRecord(item);
+      const name = asString(rec?.name);
+      const commit = asRecord(rec?.commit);
+      const sha = asString(commit?.sha);
+      if (!name || !sha) continue;
+      branches.push({
+        name,
+        sha,
+        protected: rec?.protected === true,
+      });
+    }
+    if (res.body.length < 100) break;
+  }
+
+  branches.sort((a, b) => {
+    if (defaultBranch !== null) {
+      if (a.name === defaultBranch && b.name !== defaultBranch) return -1;
+      if (b.name === defaultBranch && a.name !== defaultBranch) return 1;
+    }
+    return a.name.localeCompare(b.name);
+  });
+
+  return { default_branch: defaultBranch, branches };
+}

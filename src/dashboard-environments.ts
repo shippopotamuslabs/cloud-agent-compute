@@ -7,12 +7,30 @@
 // dashboard handler dispatches here with one call and falls through
 // when this handler returns false.
 
+import { EnvironmentBranchError, type EnvironmentBranchErrorCode } from "./github-prs.js";
 import { RepoBindingValidationError } from "./repo-binding.js";
 import { VaultValidationError } from "./vault.js";
 import type { DashboardHandlerRequest } from "./dashboard-handler-types.js";
 
 export type { DashboardParseJsonObject, DashboardReadRequestBody, DashboardSendJson } from "./dashboard-handler-types.js";
 export type DashboardEnvironmentsRequest = DashboardHandlerRequest;
+
+function environmentBranchHttpStatus(code: EnvironmentBranchErrorCode): number {
+  switch (code) {
+    case "unknown_environment":
+      return 404;
+    case "no_repository":
+    case "no_installation":
+    case "minting_unconfigured":
+      return 409;
+    case "github_failed":
+      return 500;
+    default: {
+      const exhaustive: never = code;
+      return exhaustive;
+    }
+  }
+}
 
 /**
  * Explicit status mapping for a failed environment creation: repo and
@@ -25,9 +43,32 @@ function statusForEnvironmentCreateError(err: unknown, msg: string): number {
   return 400;
 }
 
-/** Returns true when the request was the environment creation route and was handled. */
+/** Returns true when the request was an environment route and was handled. */
 export async function handleDashboardEnvironments(request: DashboardEnvironmentsRequest): Promise<boolean> {
   const { daemon, principal, req, res, path, sendJson, readRequestBody, parseJsonObject } = request;
+
+  const branchesMatch = path.match(/^\/api\/environments\/([^/]+)\/branches$/);
+  if (req.method === "GET" && branchesMatch) {
+    let envName: string;
+    try {
+      envName = decodeURIComponent(branchesMatch[1]);
+    } catch {
+      sendJson(res, 404, { error: "unknown environment" });
+      return true;
+    }
+    try {
+      sendJson(res, 200, await daemon.listEnvironmentBranches(envName, principal));
+    } catch (err) {
+      if (err instanceof EnvironmentBranchError) {
+        sendJson(res, environmentBranchHttpStatus(err.code), { error: err.message });
+        return true;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[cac] environment branch list failed (env ${envName}): ${msg}\n`);
+      sendJson(res, 500, { error: "github request failed" });
+    }
+    return true;
+  }
 
   if (req.method === "POST" && path === "/api/environments") {
     const body = await readRequestBody(req, res, "environment create body too large");

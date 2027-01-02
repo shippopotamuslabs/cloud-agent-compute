@@ -1021,6 +1021,30 @@ export async function startDashboard(daemon: Daemon, opts: DashboardOptions): Pr
         ) {
           return;
         }
+        if (req.method === "GET" && path === "/api/checkpoints") {
+          const rawIncludeExpired = url.searchParams.get("include_expired");
+          let includeExpired = false;
+          if (rawIncludeExpired !== null && rawIncludeExpired !== "") {
+            if (rawIncludeExpired === "true" || rawIncludeExpired === "1") {
+              includeExpired = true;
+            } else if (rawIncludeExpired === "false" || rawIncludeExpired === "0") {
+              includeExpired = false;
+            } else {
+              sendJson(res, 400, { error: "include_expired must be true or false" });
+              return;
+            }
+          }
+          const environmentParam = url.searchParams.get("environment");
+          const branchParam = url.searchParams.get("branch");
+          const environment = environmentParam !== null && environmentParam !== "" ? environmentParam : undefined;
+          const branch = branchParam !== null && branchParam !== "" ? branchParam : undefined;
+          sendJson(
+            res,
+            200,
+            daemon.listSessionCheckpoints(principal, { environment, branch, includeExpired }),
+          );
+          return;
+        }
         if (req.method === "GET" && path === "/api/environments") {
           const sessions = daemon.listSessionStates(principal);
           sendJson(

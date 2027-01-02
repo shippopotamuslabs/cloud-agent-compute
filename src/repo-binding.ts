@@ -83,22 +83,35 @@ function errorText(result: { stderr: string; stdout: string }, token?: string): 
  * Clone the bound repository into the channel workdir root, then scrub
  * the remote URL back to the tokenless form so no credential persists
  * into snapshots. Skips silently when `.git` already exists in the
- * workdir (a legacy manual clone). A clone failure throws a plain
- * error carrying the redacted git output; callers fail the setup or
- * bootstrap build with it rather than swallowing it.
+ * workdir (a legacy manual clone) unless `opts.branch` is specified,
+ * in which case it fetches and checks out that branch. A clone or
+ * checkout failure throws a plain error carrying the redacted git
+ * output; callers fail the setup or bootstrap build with it rather
+ * than swallowing it.
  */
 export async function cloneBoundRepository(
   channel: ExecChannel,
   repository: string,
   token: string,
+  opts?: { branch?: string },
 ): Promise<void> {
+  const branch = opts?.branch;
+  if (branch !== undefined && !isValidHeadBranch(branch)) {
+    throw new RepoBindingValidationError(`invalid branch name: ${branch}`);
+  }
   const existing = await channel.run("test -e .git && echo present || echo absent", {
     timeout_ms: SESSION_BASELINE_TIMEOUT_MS,
   });
-  if (existing.stdout.trim() === "present") return;
+  if (existing.stdout.trim() === "present") {
+    if (branch !== undefined) {
+      await checkoutBoundRepositoryBranch(channel, repository, token, branch);
+    }
+    return;
+  }
   const clean = repoCloneUrl(repository);
   const tokenUrl = `https://x-access-token:${token}@github.com/${repository}.git`;
-  const cloned = await channel.run(`git clone --quiet ${shq(tokenUrl)} .`, {
+  const branchArg = branch !== undefined ? ` --branch ${shq(branch)}` : "";
+  const cloned = await channel.run(`git clone --quiet${branchArg} ${shq(tokenUrl)} .`, {
     timeout_ms: REPO_CLONE_TIMEOUT_MS,
   });
   if (cloned.exit_code !== 0) {
@@ -109,6 +122,41 @@ export async function cloneBoundRepository(
   });
   if (scrubbed.exit_code !== 0) {
     throw new Error(`could not clean the cloned repository remote: ${errorText(scrubbed, token) || `git exited ${scrubbed.exit_code}`}`);
+  }
+}
+
+/**
+ * Fetch and check out a requested branch in an already-cloned bound
+ * repository workdir. The authenticated URL is passed directly to
+ * `git fetch` and never written to `.git/config`.
+ */
+export async function checkoutBoundRepositoryBranch(
+  channel: ExecChannel,
+  repository: string,
+  token: string,
+  branch: string,
+): Promise<void> {
+  if (!isValidHeadBranch(branch)) {
+    throw new RepoBindingValidationError(`invalid branch name: ${branch}`);
+  }
+  const tokenUrl = `https://x-access-token:${token}@github.com/${repository}.git`;
+  const fetched = await channel.run(
+    `git fetch --quiet ${shq(tokenUrl)} ${shq(`refs/heads/${branch}:refs/remotes/origin/${branch}`)}`,
+    { timeout_ms: REPO_CLONE_TIMEOUT_MS },
+  );
+  if (fetched.exit_code !== 0) {
+    throw new Error(
+      `could not fetch branch ${branch} from ${repository}: ${errorText(fetched, token) || `git exited ${fetched.exit_code}`}`,
+    );
+  }
+  const checkedOut = await channel.run(
+    `git checkout --quiet -B ${shq(branch)} ${shq(`refs/remotes/origin/${branch}`)}`,
+    { timeout_ms: SESSION_BASELINE_TIMEOUT_MS },
+  );
+  if (checkedOut.exit_code !== 0) {
+    throw new Error(
+      `could not check out branch ${branch}: ${errorText(checkedOut, token) || `git exited ${checkedOut.exit_code}`}`,
+    );
   }
 }
 
@@ -133,7 +181,7 @@ const HEAD_BRANCH_RE = /^(?!\/)(?!.*\.\.)[^\s~^:?*[\\]{1,255}$/;
  * would reject as a pull-request head.
  */
 export function isValidHeadBranch(value: string): boolean {
-  return value !== "HEAD" && HEAD_BRANCH_RE.test(value);
+  return value !== "HEAD" && !value.startsWith("-") && HEAD_BRANCH_RE.test(value);
 }
 
 /**
