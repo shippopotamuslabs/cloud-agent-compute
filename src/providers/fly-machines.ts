@@ -230,7 +230,10 @@ export class FlyMachinesExecChannel implements ExecChannel {
     private api: FlyMachinesApi,
   ) {}
 
-  async run(command: string, opts: { input?: string; timeout_ms?: number; signal?: AbortSignal } = {}): Promise<ExecResult> {
+  async run(
+    command: string,
+    opts: { input?: string | Uint8Array; timeout_ms?: number; signal?: AbortSignal } = {},
+  ): Promise<ExecResult> {
     const full = `mkdir -p "${this.workdir}" && cd "${this.workdir}" && ${command}`;
     // No stdin field on this exec shape either: stdin rides a temp file.
     return runWithStdinViaTempFile(

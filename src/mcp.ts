@@ -51,19 +51,35 @@ const TOOLS = [
   },
   {
     name: "session.read",
-    description: "Read a file from the session workspace (path relative to the workspace).",
+    description:
+      "Read a file from the session workspace (path relative to the workspace). Pass content_encoding='base64' for binary files: the result is the exact file bytes as base64 text.",
     inputSchema: {
       type: "object",
-      properties: { session_id: { type: "string" }, path: { type: "string" } },
+      properties: {
+        session_id: { type: "string" },
+        path: { type: "string" },
+        content_encoding: {
+          type: "string",
+          description: "Return encoding: 'base64' returns the exact file bytes as base64 text (binary route). Absent returns the file as text.",
+        },
+      },
       required: ["session_id", "path"],
     },
   },
   {
     name: "session.write",
-    description: `Write a file in the session workspace (path relative to the workspace). ${buildSessionOutboxGuidance()}`,
+    description: `Write a file in the session workspace (path relative to the workspace). For binary deliverables (.docx, .xlsx, images), pass the bytes as base64 with content_encoding='base64' and the exact bytes land in the file. ${buildSessionOutboxGuidance()}`,
     inputSchema: {
       type: "object",
-      properties: { session_id: { type: "string" }, path: { type: "string" }, content: { type: "string" } },
+      properties: {
+        session_id: { type: "string" },
+        path: { type: "string" },
+        content: { type: "string" },
+        content_encoding: {
+          type: "string",
+          description: "Content encoding: 'base64' decodes content and writes the exact bytes (binary route). Absent writes content as UTF-8 text.",
+        },
+      },
       required: ["session_id", "path", "content"],
     },
   },
@@ -298,12 +314,16 @@ export class McpServer {
           return textResult(r);
         }
         case "session.read": {
-          const r = await (await d.withLiveAgent(sid(), acting)).read(String(args.path ?? ""));
+          const r = await (await d.withLiveAgent(sid(), acting)).read(String(args.path ?? ""), {
+            content_encoding: args.content_encoding as string | undefined,
+          });
           await d.flushEvents();
           return textResult(r);
         }
         case "session.write": {
-          await (await d.withLiveAgent(sid(), acting)).write(String(args.path ?? ""), String(args.content ?? ""));
+          await (await d.withLiveAgent(sid(), acting)).write(String(args.path ?? ""), String(args.content ?? ""), {
+            content_encoding: args.content_encoding as string | undefined,
+          });
           await d.flushEvents();
           return textResult({ ok: true, path: args.path });
         }

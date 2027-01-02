@@ -12,7 +12,10 @@ import type { ExecResult } from "./types.js";
 export interface ExecChannel {
   /** Absolute path of the session workspace inside the environment. */
   readonly workdir: string;
-  run(command: string, opts?: { input?: string; timeout_ms?: number; signal?: AbortSignal }): Promise<ExecResult>;
+  run(
+    command: string,
+    opts?: { input?: string | Uint8Array; timeout_ms?: number; signal?: AbortSignal },
+  ): Promise<ExecResult>;
 }
 
 /** Single-quote a string for safe embedding in a bash command. */
@@ -114,7 +117,7 @@ async function deliverEncodedStdinViaExec(
 export async function runWithStdinViaTempFile(
   exec: ExecFn,
   fullCommand: string,
-  opts: { input?: string; timeout_ms?: number; signal?: AbortSignal } = {},
+  opts: { input?: string | Uint8Array; timeout_ms?: number; signal?: AbortSignal } = {},
 ): Promise<ExecResult> {
   if (opts.input === undefined) return exec(fullCommand, opts);
   const stdinPath = `/tmp/.cac-stdin-${randomUUID()}`;
@@ -127,7 +130,11 @@ export async function runWithStdinViaTempFile(
     await exec(`rm -f ${stdinPath}`, { timeout_ms: remaining, signal: opts.signal }).catch(() => undefined);
   };
 
-  const b64 = Buffer.from(opts.input, "utf8").toString("base64");
+  // Bytes travel whole: a Uint8Array input encodes its exact bytes,
+  // a string input encodes its UTF-8 bytes (the pre-CAC-114 behavior).
+  const b64 = (typeof opts.input === "string" ? Buffer.from(opts.input, "utf8") : Buffer.from(opts.input)).toString(
+    "base64",
+  );
   if (b64.length > STDIN_CHUNK_CHARS) {
     const failed = await deliverEncodedStdinViaExec(exec, b64, stdinPath, remainingMs, opts.signal);
     if (failed) {
@@ -166,7 +173,10 @@ export const CHANNEL_MAX_OUTPUT_CHARS = 1_000_000; // cap captured output at ~1 
 export class LocalExecChannel implements ExecChannel {
   constructor(readonly workdir: string) {}
 
-  run(command: string, opts: { input?: string; timeout_ms?: number; signal?: AbortSignal } = {}): Promise<ExecResult> {
+  run(
+    command: string,
+    opts: { input?: string | Uint8Array; timeout_ms?: number; signal?: AbortSignal } = {},
+  ): Promise<ExecResult> {
     if (opts.signal?.aborted) {
       return Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
     }

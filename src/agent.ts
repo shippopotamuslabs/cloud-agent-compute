@@ -17,7 +17,7 @@
 
 import { randomUUID } from "node:crypto";
 import { posix as pathPosix } from "node:path";
-import { shq, type ExecChannel } from "./channel.js";
+import { CHANNEL_MAX_OUTPUT_CHARS, shq, type ExecChannel } from "./channel.js";
 
 export { shq };
 import type { Outbox } from "./outbox.js";
@@ -34,6 +34,52 @@ interface TrackedProcess {
 }
 
 const RUNTIME_DIR = ".cac-runtime/proc";
+
+/** The one typed failure for a session payload a route cannot carry whole (CAC-114). */
+export class SessionPayloadError extends Error {}
+
+/**
+ * Largest binary payload session.write and session.read carry whole
+ * (CAC-114). The base64 read-back travels as one channel stdout
+ * stream, so its length must fit CHANNEL_MAX_OUTPUT_CHARS with room
+ * for the trailing newline from `base64 -w0`: four base64 chars per
+ * three bytes, floored to a whole group (749,997 bytes).
+ */
+export const SESSION_BINARY_MAX_BYTES = Math.floor((CHANNEL_MAX_OUTPUT_CHARS - 4) / 4) * 3;
+
+function uncarryablePayload(reason: string): SessionPayloadError {
+  return new SessionPayloadError(
+    `session payload cannot be carried whole: ${reason}. ` +
+      `Limit: binary payloads carry at most ${SESSION_BINARY_MAX_BYTES} bytes, so the base64 read-back fits the ${CHANNEL_MAX_OUTPUT_CHARS}-character channel output cap. ` +
+      `Working alternative: produce the file inside the session with session.exec and a script, so the bytes stay in the workspace.`,
+  );
+}
+
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function decodeSessionBase64(content: string): Buffer {
+  const strictlyEncoded =
+    typeof content === "string" &&
+    STRICT_BASE64_RE.test(content) &&
+    Buffer.from(content, "base64").toString("base64") === content;
+  if (!strictlyEncoded) {
+    throw uncarryablePayload("content_encoding is base64 and content failed strict base64 decoding");
+  }
+  const bytes = Buffer.from(content, "base64");
+  if (bytes.length > SESSION_BINARY_MAX_BYTES) {
+    throw uncarryablePayload(`decoded payload is ${bytes.length} bytes`);
+  }
+  return bytes;
+}
+
+function isBinaryEncoding(encoding: string | undefined): boolean {
+  if (encoding === undefined) return false;
+  if (encoding !== "base64") {
+    throw uncarryablePayload("unsupported content_encoding value; send text with the encoding absent, or bytes with content_encoding base64");
+  }
+  return true;
+}
+
 const DEFAULT_KEEPALIVE_SLICE_MS = 240_000;
 const DEFAULT_KEEPALIVE_POLL_SECONDS = 2;
 
@@ -235,19 +281,39 @@ export class SessionAgent {
     });
   }
 
-  async read(relPath: string): Promise<string> {
+  async read(relPath: string, opts: { content_encoding?: string } = {}): Promise<string> {
     const p = this.resolvePath(relPath);
     return this.invoke("session.read", p, async () => {
+      const binary = isBinaryEncoding(opts.content_encoding);
       const res = await this.channel.run(`base64 -w0 -- ${shq(p)}`);
       if (res.exit_code !== 0) throw new Error(`read failed (${res.exit_code}): ${res.stderr.trim()}`);
-      return { result: Buffer.from(res.stdout.trim(), "base64").toString("utf8"), exit_status: 0 };
+      const encoded = res.stdout.trim();
+      if (binary) {
+        // The guest output is already the exact bytes in base64. A
+        // truncated or over-limit stream fails typed here, so a
+        // caller never receives a partial base64 body as a whole file.
+        if (res.truncated === true || encoded.length > Math.floor(SESSION_BINARY_MAX_BYTES / 3) * 4) {
+          throw uncarryablePayload("file bytes exceed the base64 read-back limit");
+        }
+        return { result: encoded, exit_status: 0 };
+      }
+      return { result: Buffer.from(encoded, "base64").toString("utf8"), exit_status: 0 };
     });
   }
 
-  async write(relPath: string, content: string): Promise<void> {
+  async write(relPath: string, content: string, opts: { content_encoding?: string } = {}): Promise<void> {
     const p = this.resolvePath(relPath);
     await this.invoke("session.write", p, async () => {
       const dir = pathPosix.dirname(p);
+      if (isBinaryEncoding(opts.content_encoding)) {
+        // Binary route (CAC-114): the decoded bytes ride channel stdin
+        // whole through the same chunked temp-file transport as text,
+        // and `cat` writes them exactly as supplied.
+        const cmd = (dir === "." ? "" : `mkdir -p ${shq(dir)} && `) + `cat > ${shq(p)}`;
+        const res = await this.channel.run(cmd, { input: decodeSessionBase64(content) });
+        if (res.exit_code !== 0) throw new Error(`write failed (${res.exit_code}): ${res.stderr.trim()}`);
+        return { result: undefined, exit_status: 0 };
+      }
       const b64 = Buffer.from(content, "utf8").toString("base64");
       const cmd = (dir === "." ? "" : `mkdir -p ${shq(dir)} && `) + `base64 -d > ${shq(p)}`;
       const res = await this.channel.run(cmd, { input: b64 });

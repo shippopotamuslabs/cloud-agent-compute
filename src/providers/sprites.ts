@@ -259,7 +259,10 @@ export class SpritesExecChannel implements ExecChannel {
     private api: SpritesApi,
   ) {}
 
-  async run(command: string, opts: { input?: string; timeout_ms?: number; signal?: AbortSignal } = {}): Promise<ExecResult> {
+  async run(
+    command: string,
+    opts: { input?: string | Uint8Array; timeout_ms?: number; signal?: AbortSignal } = {},
+  ): Promise<ExecResult> {
     // mkdir -p first, always: on a fresh sprite the workspace does not
     // exist yet, so a bare `cd` prefix deadlocks the bootstrap (learned
     // live 2026-12-05 — createSession's own mkdir call cd'd into the
