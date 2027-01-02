@@ -202,8 +202,13 @@ export class SessionAgent {
     // event log, so redact credential-shaped substrings from the STORED
     // copy. The command itself executes exactly as given.
     const storedTarget = target !== undefined ? redactSecrets(target) : undefined;
-    this.outbox.emit("tool_call.started", { call_id, tool, ...(storedTarget !== undefined ? { target: storedTarget } : {}) });
     this.activeInvocations += 1;
+    try {
+      this.outbox.emit("tool_call.started", { call_id, tool, ...(storedTarget !== undefined ? { target: storedTarget } : {}) });
+    } catch (err) {
+      this.activeInvocations = Math.max(0, this.activeInvocations - 1);
+      throw err;
+    }
     try {
       const { result, exit_status, process_id } = await fn();
       this.outbox.emit("tool_call.finished", {

@@ -597,7 +597,7 @@ Errors: 401; 404 unknown or another tenant's session; 409 when the
 session is already done, failed, or stopped, or when an in-flight turn
 is running (`code: "session_busy"`); 502 when checkpoint capture or
 read-back verification fails (`code: "checkpoint_capture_failed"`,
-`"checkpoint_verification_failed"`, or `"provider_unsupported"`) — in
+`"checkpoint_verification_failed"`, or `"provider_unsupported"`). In
 all 409/502 cases the live workspace stays running.
 
 #### POST /api/sessions/:id/archive

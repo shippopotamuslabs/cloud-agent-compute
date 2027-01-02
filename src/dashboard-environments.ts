@@ -63,8 +63,8 @@ export async function handleDashboardEnvironments(request: DashboardEnvironments
         sendJson(res, environmentBranchHttpStatus(err.code), { error: err.message });
         return true;
       }
-      const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`[cac] environment branch list failed (env ${envName}): ${msg}\n`);
+      const msg = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]/g, " ");
+      process.stderr.write(`[cac] environment branch list failed (env ${envName.replace(/[\r\n]/g, " ")}): ${msg}\n`);
       sendJson(res, 500, { error: "github request failed" });
     }
     return true;

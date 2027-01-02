@@ -309,6 +309,24 @@ void test("checkpoint.list MCP + GET /api/checkpoints filter, sort newest first,
       ["cac-s-newer"],
     );
 
+    // branch null is accepted and selects checkpoints with no branch (none seeded here).
+    const mcpNullBranch = parseToolJson<SessionCheckpointSummary[]>(
+      await mcp.callTool("checkpoint.list", { environment: "app-env", branch: null }, principalA),
+    );
+    assert.deepEqual(mcpNullBranch.map((c) => c.checkpoint_id), []);
+
+    // The advertised schema allows branch null, so conforming clients can send it.
+    const toolsRes = (await mcp.handleJsonRpc(
+      { jsonrpc: "2.0", id: 99, method: "tools/list" },
+      principalA,
+    )) as {
+      result: {
+        tools: Array<{ name: string; inputSchema: { properties: { branch?: { type: unknown } } } }>;
+      };
+    };
+    const ckptTool = toolsRes.result.tools.find((t) => t.name === "checkpoint.list");
+    assert.deepEqual(ckptTool?.inputSchema.properties.branch?.type, ["string", "null"]);
+
     const mcpWithExpired = parseToolJson<SessionCheckpointSummary[]>(
       await mcp.callTool(
         "checkpoint.list",
@@ -592,6 +610,19 @@ void test("session.create handles branch checkout and explicit checkpoint_id wit
     assert.equal(daemon.getState(resumed.session_id, principal)?.branch, "feat/resumed");
     assert.equal(fake.createCalls.length, createsBeforeResume);
     assert.equal(cloneCalls.length, clonesBeforeResume);
+
+    // 8. checkpoint_id with a branch fails invalid_branch before any fork or create.
+    const forksBeforeBoth = fake.forkCalls.length;
+    const createsBeforeBoth = fake.createCalls.length;
+    const bothCall = await mcp.callTool(
+      "session.create",
+      { checkpoint_id: "cac-s-live", branch: "feat/x" },
+      principal,
+    );
+    assert.equal(bothCall.isError, true);
+    assert.equal(parseToolJson<{ code: string }>(bothCall).code, "invalid_branch");
+    assert.equal(fake.forkCalls.length, forksBeforeBoth);
+    assert.equal(fake.createCalls.length, createsBeforeBoth);
   } finally {
     await daemon.shutdown().catch(() => undefined);
     rmSync(dataDir, { recursive: true, force: true });

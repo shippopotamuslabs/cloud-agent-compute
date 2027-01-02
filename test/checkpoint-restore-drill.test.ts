@@ -41,10 +41,16 @@ function execEvents(stdout: string, exitStatus = 0): Record<string, unknown>[] {
 async function startDrillMock(opts: {
   deleteRemovesCheckpoints: boolean;
   coldDeleteNeedsWake: boolean;
+  malformedCheckpointCreate?: boolean;
+  failSourceDelete?: boolean;
+  transientForkFailure?: boolean;
+  controlForkFails?: boolean;
+  failRestoredDelete?: boolean;
 }): Promise<{ server: Server; baseUrl: string; liveSprites: Set<string> }> {
   const liveSprites = new Set<string>();
   const checkpoints = new Map<string, Set<string>>();
   const awake = new Set<string>();
+  const deletedSprites = new Set<string>();
 
   const server = createServer((req, res) => {
     void (async () => {
@@ -82,6 +88,15 @@ async function startDrillMock(opts: {
           return;
         }
         if (req.method === "DELETE") {
+          if (opts.failSourceDelete && name.startsWith("cac-drill-src-")) {
+            sendJson(res, 500, { error: "delete_failed" });
+            return;
+          }
+          if (opts.failRestoredDelete && name.startsWith("cac-drill-restored")) {
+            sendJson(res, 500, { error: "delete_failed" });
+            return;
+          }
+          deletedSprites.add(name);
           liveSprites.delete(name);
           awake.delete(name);
           if (opts.deleteRemovesCheckpoints) checkpoints.delete(name);
@@ -94,6 +109,11 @@ async function startDrillMock(opts: {
       const cpCreate = path.match(/^\/v1\/sprites\/([^/]+)\/checkpoint$/);
       if (req.method === "POST" && cpCreate) {
         const name = decodeURIComponent(cpCreate[1]);
+        if (opts.malformedCheckpointCreate) {
+          res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+          res.end("this is not ndjson {{{\n");
+          return;
+        }
         const id = typeof body.id === "string" ? body.id : "ckpt-1";
         const set = checkpoints.get(name) ?? new Set();
         set.add(id);
@@ -145,7 +165,19 @@ async function startDrillMock(opts: {
         const name = decodeURIComponent(forkMatch[1]);
         const id = String(body.id);
         const target = String(body.new_sprite_name);
+        if (opts.transientForkFailure && deletedSprites.has(name)) {
+          sendJson(res, 500, { error: "internal_error", message: "transient fork failure" });
+          return;
+        }
+        if (opts.controlForkFails && target.startsWith("cac-drill-ctrl-fork")) {
+          sendJson(res, 500, { error: "internal_error", message: "control fork failure" });
+          return;
+        }
         if (!checkpoints.get(name)?.has(id)) {
+          if (opts.deleteRemovesCheckpoints && deletedSprites.has(name)) {
+            sendJson(res, 409, { code: "sprite_deleted", error: "sprite_deleted: source sprite was deleted" });
+            return;
+          }
           sendJson(res, 404, { error: "checkpoint_not_found" });
           return;
         }
@@ -202,8 +234,14 @@ void test("runRestoreDrill: GO when checkpoints survive source sprite delete", a
     assert.equal(report.cold_delete_probe.tested, true);
     assert.equal(report.cold_delete_probe.initial_status, 204);
     assert.equal(report.cold_delete_probe.required_wake, false);
+    assert.equal(report.cold_delete_probe.source_status, 200);
     assert.equal(report.preflight.existing_sprite_count, 0);
     assert.equal(mock.liveSprites.size, 0, "all throwaway sprites cleaned up");
+
+    const md = formatRestoreDrillMarkdown(report);
+    assert.match(md, /Verdict: GO/);
+    assert.match(md, /source_status=200/);
+    assert.equal(md.includes("- **"), false, "report header uses plain lines");
   } finally {
     await new Promise<void>((resolve) => mock.server.close(() => resolve()));
   }
@@ -230,8 +268,132 @@ void test("runRestoreDrill: NO_GO when source delete removes checkpoints and col
     const md = formatRestoreDrillMarkdown(report);
     assert.match(md, /NO_GO_SOURCE_DELETE_REMOVES_CHECKPOINTS/);
     assert.match(md, /fork\.after_delete/);
+    assert.match(md, /sprite_deleted/);
     assert.match(md, /404/);
+    assert.equal(md.includes("- **"), false, "report header uses plain lines");
   } finally {
     await new Promise<void>((resolve) => mock.server.close(() => resolve()));
   }
+});
+
+void test("runRestoreDrill: malformed checkpoint response yields an ERROR report instead of throwing", async () => {
+  const mock = await startDrillMock({
+    deleteRemovesCheckpoints: false,
+    coldDeleteNeedsWake: false,
+    malformedCheckpointCreate: true,
+  });
+  try {
+    const report = await runRestoreDrill({
+      token: "fake-sprites-token",
+      baseUrl: mock.baseUrl,
+      skipColdWait: true,
+    });
+    assert.equal(report.verdict, "ERROR");
+    assert.equal(typeof report.error, "string");
+    assert.ok((report.error ?? "").length > 0);
+    assert.equal(mock.liveSprites.size, 0, "finally cleanup still runs after the parse failure");
+    const md = formatRestoreDrillMarkdown(report);
+    assert.match(md, /Verdict: ERROR/);
+    assert.match(md, /Error:/);
+  } finally {
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()));
+  }
+});
+
+void test("runRestoreDrill: transient post-delete fork failure is ERROR, not NO_GO", async () => {
+  const mock = await startDrillMock({
+    deleteRemovesCheckpoints: true,
+    coldDeleteNeedsWake: false,
+    transientForkFailure: true,
+  });
+  try {
+    const report = await runRestoreDrill({
+      token: "fake-sprites-token",
+      baseUrl: mock.baseUrl,
+      skipColdWait: true,
+    });
+    assert.equal(report.verdict, "ERROR");
+    assert.equal(report.checkpoint_survived_source_delete, false);
+    assert.equal(report.live_source_control_filesystem?.all_survived, true);
+    assert.equal(mock.liveSprites.size, 0, "all throwaway sprites cleaned up");
+  } finally {
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()));
+  }
+});
+
+void test("runRestoreDrill: NO_GO downgrades to ERROR when the live-source control fails", async () => {
+  const mock = await startDrillMock({
+    deleteRemovesCheckpoints: true,
+    coldDeleteNeedsWake: false,
+    controlForkFails: true,
+  });
+  try {
+    const report = await runRestoreDrill({
+      token: "fake-sprites-token",
+      baseUrl: mock.baseUrl,
+      skipColdWait: true,
+    });
+    assert.equal(report.verdict, "ERROR");
+    assert.match(report.error ?? "", /control/);
+    assert.equal(mock.liveSprites.size, 0, "all throwaway sprites cleaned up");
+  } finally {
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()));
+  }
+});
+
+void test("runRestoreDrill: cleanup claims a sprite only when its delete succeeds", async () => {
+  const mock = await startDrillMock({
+    deleteRemovesCheckpoints: false,
+    coldDeleteNeedsWake: false,
+    failRestoredDelete: true,
+  });
+  try {
+    const report = await runRestoreDrill({
+      token: "fake-sprites-token",
+      baseUrl: mock.baseUrl,
+      skipColdWait: true,
+    });
+    assert.equal(report.verdict, "GO");
+    assert.deepEqual(report.cleaned_up_sprites, []);
+    assert.equal(mock.liveSprites.size, 1, "the undeleted restored sprite stays live");
+  } finally {
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()));
+  }
+});
+
+void test("runRestoreDrill: failed source delete stays in the cleanup set for the finally retry", async () => {
+  const mock = await startDrillMock({
+    deleteRemovesCheckpoints: false,
+    coldDeleteNeedsWake: false,
+    failSourceDelete: true,
+  });
+  try {
+    const report = await runRestoreDrill({
+      token: "fake-sprites-token",
+      baseUrl: mock.baseUrl,
+      skipColdWait: true,
+    });
+    assert.equal(report.verdict, "GO");
+    assert.equal(report.cleaned_up_sprites.includes(report.source_sprite), false);
+    assert.equal(mock.liveSprites.has(report.source_sprite), true, "source sprite kept for cleanup retry");
+    assert.equal(mock.liveSprites.size, 1);
+  } finally {
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()));
+  }
+});
+
+void test("runRestoreDrill: transport failure yields an ERROR report with a status-0 log entry", async () => {
+  const mock = await startDrillMock({ deleteRemovesCheckpoints: false, coldDeleteNeedsWake: false });
+  const baseUrl = mock.baseUrl;
+  await new Promise<void>((resolve) => mock.server.close(() => resolve()));
+  const report = await runRestoreDrill({
+    token: "fake-sprites-token",
+    baseUrl,
+    skipColdWait: true,
+  });
+  assert.equal(report.verdict, "ERROR");
+  assert.equal(typeof report.error, "string");
+  assert.equal(report.http_log.length > 0, true);
+  assert.equal(report.http_log[0].status, 0);
+  assert.equal(report.http_log[0].ok, false);
 });

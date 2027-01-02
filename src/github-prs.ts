@@ -360,10 +360,11 @@ async function githubPagedArray(
   opts: GitHubPrClientOptions,
   token: string,
   path: string,
+  pageCap: number = DETAIL_PAGE_CAP,
 ): Promise<{ items: unknown[]; truncated: boolean }> {
   const items: unknown[] = [];
   const join = path.includes("?") ? "&" : "?";
-  for (let page = 1; page <= DETAIL_PAGE_CAP; page++) {
+  for (let page = 1; page <= pageCap; page++) {
     const { status, items: pageItems } = await githubArray(opts, token, `${path}${join}per_page=100&page=${page}`);
     if (status !== 200) throw new SessionPullRequestError("github_failed", "github request failed");
     items.push(...pageItems);
@@ -697,6 +698,18 @@ export interface EnvironmentBranchList {
   branches: RepositoryBranchSummary[];
 }
 
+/** Runs a GitHub call for the branch list, mapping transport failures once. */
+async function withBranchError<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (err) {
+    if (err instanceof SessionPullRequestError) {
+      throw new EnvironmentBranchError("github_failed", "github request failed");
+    }
+    throw err;
+  }
+}
+
 export async function listRepositoryBranches(
   opts: GitHubPrClientOptions,
   token: string,
@@ -706,47 +719,28 @@ export async function listRepositoryBranches(
     throw new EnvironmentBranchError("no_repository", "environment has no bound repository");
   }
   let defaultBranch: string | null = null;
-  try {
-    const meta = await githubJson(opts, token, `/repos/${repo}`);
-    const metaRec = asRecord(meta.body);
-    if (meta.status === 200 && metaRec) {
-      const candidate = asString(metaRec.default_branch);
-      if (candidate && candidate.trim() !== "") defaultBranch = candidate;
-    }
-  } catch (err) {
-    if (err instanceof SessionPullRequestError) {
-      throw new EnvironmentBranchError("github_failed", "github request failed");
-    }
-    throw err;
+  const meta = await withBranchError(() => githubJson(opts, token, `/repos/${repo}`));
+  const metaRec = asRecord(meta.body);
+  if (meta.status === 200 && metaRec) {
+    const candidate = asString(metaRec.default_branch);
+    if (candidate && candidate.trim() !== "") defaultBranch = candidate;
   }
 
+  const { items } = await withBranchError(() =>
+    githubPagedArray(opts, token, `/repos/${repo}/branches`, LIST_PAGE_CAP),
+  );
   const branches: RepositoryBranchSummary[] = [];
-  for (let page = 1; page <= LIST_PAGE_CAP; page++) {
-    let res: { status: number; body: unknown };
-    try {
-      res = await githubJson(opts, token, `/repos/${repo}/branches?per_page=100&page=${page}`);
-    } catch (err) {
-      if (err instanceof SessionPullRequestError) {
-        throw new EnvironmentBranchError("github_failed", "github request failed");
-      }
-      throw err;
-    }
-    if (res.status !== 200 || !Array.isArray(res.body)) {
-      throw new EnvironmentBranchError("github_failed", "github request failed");
-    }
-    for (const item of res.body) {
-      const rec = asRecord(item);
-      const name = asString(rec?.name);
-      const commit = asRecord(rec?.commit);
-      const sha = asString(commit?.sha);
-      if (!name || !sha) continue;
-      branches.push({
-        name,
-        sha,
-        protected: rec?.protected === true,
-      });
-    }
-    if (res.body.length < 100) break;
+  for (const item of items) {
+    const rec = asRecord(item);
+    const name = asString(rec?.name);
+    const commit = asRecord(rec?.commit);
+    const sha = asString(commit?.sha);
+    if (!name || !sha) continue;
+    branches.push({
+      name,
+      sha,
+      protected: rec?.protected === true,
+    });
   }
 
   branches.sort((a, b) => {

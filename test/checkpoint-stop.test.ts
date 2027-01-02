@@ -28,6 +28,7 @@ interface MockSpritesState {
   checkpointMode: "ok" | "http_503";
   listMode: "ok" | "empty";
   execGate: Promise<void> | null;
+  checkpointGate: Promise<void> | null;
 }
 
 function ndjson(events: Record<string, unknown>[]): string {
@@ -73,6 +74,7 @@ async function startMockSpritesServer(): Promise<{
     checkpointMode: "ok",
     listMode: "ok",
     execGate: null,
+    checkpointGate: null,
   };
 
   const server = createServer((req, res) => {
@@ -126,6 +128,7 @@ async function startMockSpritesServer(): Promise<{
       if (req.method === "POST" && cpMatch) {
         const name = decodeURIComponent(cpMatch[1]);
         state.ops.push(`CHECKPOINT:${name}`);
+        if (state.checkpointGate) await state.checkpointGate;
         if (state.checkpointMode === "http_503") {
           sendJson(res, 503, { code: "storage_busy", error: "checkpoint storage unavailable" });
           return;
@@ -296,6 +299,17 @@ void test("MCP session.stop routes through checkpointStopSession: capture -> ver
     assert.equal(stoppedEvents[0].payload.trigger, "manual");
     assert.equal(stoppedEvents[0].payload.checkpoint_id, ckptId);
     assert.equal(stoppedEvents[0].payload.checkpoint_expires_at, stored.expires_at);
+    // The stopped event carries the full checkpoint record (event-log contract).
+    assert.equal(stoppedEvents[0].payload.source_ref, spriteRef);
+    assert.equal(stoppedEvents[0].payload.branch, "feat/stop-test");
+    assert.equal(stoppedEvents[0].payload.head_commit, HEAD_SHA);
+    assert.equal(stoppedEvents[0].payload.repo, stored.repo);
+    assert.equal(stoppedEvents[0].payload.title, "Manual stop test");
+    assert.equal(stoppedEvents[0].payload.environment, stored.environment);
+    assert.equal(stoppedEvents[0].payload.env_revision, stored.env_revision);
+    assert.equal(stoppedEvents[0].payload.dirty_at_capture, true);
+    assert.equal(stoppedEvents[0].payload.taken_at, stored.taken_at);
+    assert.equal(stoppedEvents[0].payload.last_activity_at, stored.last_activity_at);
 
     // Metering settled.
     const metering = rig.daemon.store.listMeteringRecords(TENANT);
@@ -479,36 +493,38 @@ void test("In-flight turn: idle_sweep defers, manual/dashboard report session_bu
 
     const agent = rig.daemon.agentFor(sid, principal);
     const execPromise = agent.exec("echo HOLD_TURN");
-    await new Promise((r) => setTimeout(r, 50));
-    assert.equal(agent.hasInFlightTurn(), true);
+    try {
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(agent.hasInFlightTurn(), true);
 
-    // idle_sweep defers cleanly without touching the sprite.
-    const deferred = await rig.daemon.checkpointStopSession(sid, "idle_sweep", principal);
-    assert.equal(deferred.stopped, false);
-    assert.equal(deferred.deferred, true);
-    assert.equal(deferred.was_live, true);
-    assert.equal(deferred.checkpoint_id, null);
-    assert.equal(deferred.expires_at, null);
-    assert.equal(rig.sprites.state.ops.length, 0);
+      // idle_sweep defers cleanly without touching the sprite.
+      const deferred = await rig.daemon.checkpointStopSession(sid, "idle_sweep", principal);
+      assert.equal(deferred.stopped, false);
+      assert.equal(deferred.deferred, true);
+      assert.equal(deferred.was_live, true);
+      assert.equal(deferred.checkpoint_id, null);
+      assert.equal(deferred.expires_at, null);
+      assert.equal(rig.sprites.state.ops.length, 0);
 
-    // manual and dashboard stops fail closed with session_busy.
-    await assert.rejects(
-      () => rig.daemon.checkpointStopSession(sid, "manual", principal),
-      (err: unknown) => err instanceof SessionCheckpointStopError && err.code === "session_busy",
-    );
-    const dashBusy = await fetch(`${rig.dash.url}/api/sessions/${sid}/stop`, {
-      method: "POST",
-      headers: rig.dashAuth,
-    });
-    assert.equal(dashBusy.status, 409);
-    assert.equal(((await dashBusy.json()) as Record<string, unknown>).code, "session_busy");
+      // manual and dashboard stops fail closed with session_busy.
+      await assert.rejects(
+        () => rig.daemon.checkpointStopSession(sid, "manual", principal),
+        (err: unknown) => err instanceof SessionCheckpointStopError && err.code === "session_busy",
+      );
+      const dashBusy = await fetch(`${rig.dash.url}/api/sessions/${sid}/stop`, {
+        method: "POST",
+        headers: rig.dashAuth,
+      });
+      assert.equal(dashBusy.status, 409);
+      assert.equal(((await dashBusy.json()) as Record<string, unknown>).code, "session_busy");
 
-    assert.equal(rig.sprites.state.sprites.has(spriteRef), true);
-    assert.equal(rig.daemon.isSessionLive(sid, principal), true);
-
-    // Finish the in-flight turn; idle_sweep now captures + stops with identical 30d TTL.
-    releaseTurn();
-    await execPromise;
+      assert.equal(rig.sprites.state.sprites.has(spriteRef), true);
+      assert.equal(rig.daemon.isSessionLive(sid, principal), true);
+    } finally {
+      // Release the gate even on assertion failure so cleanup cannot hang.
+      releaseTurn();
+      await execPromise.catch(() => undefined);
+    }
     assert.equal(agent.hasInFlightTurn(), false);
 
     const swept = await rig.daemon.checkpointStopSession(sid, "idle_sweep", principal);
@@ -521,6 +537,153 @@ void test("In-flight turn: idle_sweep defers, manual/dashboard report session_bu
     assert.ok(stored);
     assert.equal(Date.parse(stored.expires_at) - Date.parse(stored.taken_at), SESSION_CHECKPOINT_TTL_MS);
     assert.equal(rig.sprites.state.sprites.has(spriteRef), true, "checkpointed source sprite stays parked");
+  } finally {
+    await rig.close();
+  }
+});
+
+void test("Ledger stop fails open on capture 503: VM destroyed, stopped without checkpoint; manual still throws", { timeout: 60_000 }, async () => {
+  const rig = await makeRig();
+  const principal = ownerBreakglassPrincipal(TENANT);
+  try {
+    const created = await rig.daemon.createSession({
+      environment: "default",
+      project: "ledger-proj",
+      provider: "sprites",
+      principal,
+    });
+    const sid = created.session_id;
+    const spriteRef = rig.daemon.store.getSessionRecord(TENANT, sid)!.provider_ref!;
+    rig.sprites.state.checkpointMode = "http_503";
+    rig.sprites.state.ops.length = 0;
+
+    const res = await rig.daemon.checkpointStopSession(sid, "ledger", principal);
+    assert.equal(res.stopped, true);
+    assert.equal(res.checkpoint_id, null);
+    assert.equal(res.expires_at, null);
+    assert.ok(rig.sprites.state.ops.includes(`DELETE:${spriteRef}`), "VM destroyed on ledger fail-open");
+    assert.equal(rig.sprites.state.sprites.has(spriteRef), false);
+    assert.equal(rig.daemon.isSessionLive(sid, principal), false);
+    assert.deepEqual(rig.daemon.store.sessionCheckpoints.list({ tenantId: TENANT, includeExpired: true }), []);
+
+    const stoppedEvents = rig.daemon.store
+      .getEvents(TENANT, sid)
+      .filter((e) => e.type === "session.state_changed" && e.payload.status === "stopped");
+    assert.equal(stoppedEvents.length, 1);
+    assert.equal(stoppedEvents[0].payload.trigger, "ledger");
+    assert.equal("checkpoint_id" in stoppedEvents[0].payload, false);
+    assert.equal(rig.daemon.store.listMeteringRecords(TENANT).length, 1);
+
+    // Manual stops stay fail-closed on the same capture failure.
+    const second = await rig.daemon.createSession({
+      environment: "default",
+      project: "ledger-proj-2",
+      provider: "sprites",
+      principal,
+    });
+    await assert.rejects(
+      () => rig.daemon.checkpointStopSession(second.session_id, "manual", principal),
+      (err: unknown) => err instanceof SessionCheckpointStopError && err.code === "checkpoint_capture_failed",
+    );
+    assert.equal(rig.daemon.isSessionLive(second.session_id, principal), true);
+  } finally {
+    await rig.close();
+  }
+});
+
+void test("Stopping gate: new invocations refuse while a stop captures, then the stop completes", { timeout: 60_000 }, async () => {
+  const rig = await makeRig();
+  const principal = ownerBreakglassPrincipal(TENANT);
+  try {
+    const created = await rig.daemon.createSession({
+      environment: "default",
+      project: "gate-proj",
+      provider: "sprites",
+      principal,
+    });
+    const sid = created.session_id;
+    const spriteRef = rig.daemon.store.getSessionRecord(TENANT, sid)!.provider_ref!;
+
+    let releaseCapture!: () => void;
+    rig.sprites.state.checkpointGate = new Promise<void>((resolve) => {
+      releaseCapture = resolve;
+    });
+    rig.sprites.state.ops.length = 0;
+
+    const stopPromise = rig.daemon.checkpointStopSession(sid, "manual", principal);
+    try {
+      for (let i = 0; i < 200 && !rig.sprites.state.ops.includes(`CHECKPOINT:${spriteRef}`); i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.ok(rig.sprites.state.ops.includes(`CHECKPOINT:${spriteRef}`), "capture in flight");
+      assert.throws(() => rig.daemon.agentFor(sid, principal), /stopping/);
+      await assert.rejects(() => rig.daemon.withLiveAgent(sid, principal), /stopping/);
+    } finally {
+      releaseCapture();
+    }
+    const res = await stopPromise;
+    assert.equal(res.stopped, true);
+    assert.equal(typeof res.checkpoint_id, "string");
+    assert.equal(rig.daemon.isSessionLive(sid, principal), false);
+  } finally {
+    await rig.close();
+  }
+});
+
+void test("Publish failure after capture: retry reuses the same checkpoint and provider creates once", { timeout: 60_000 }, async () => {
+  const rig = await makeRig();
+  const principal = ownerBreakglassPrincipal(TENANT);
+  try {
+    const created = await rig.daemon.createSession({
+      environment: "default",
+      project: "retry-proj",
+      provider: "sprites",
+      principal,
+    });
+    const sid = created.session_id;
+    const spriteRef = rig.daemon.store.getSessionRecord(TENANT, sid)!.provider_ref!;
+
+    const broker = rig.daemon.broker as unknown as {
+      publish: (ev: { type: string; payload: { status?: unknown } }) => Promise<void>;
+    };
+    const originalPublish = broker.publish.bind(rig.daemon.broker);
+    let failStoppedPublish = true;
+    broker.publish = async (ev) => {
+      if (failStoppedPublish && ev.type === "session.state_changed" && ev.payload.status === "stopped") {
+        failStoppedPublish = false;
+        throw new Error("injected publish failure");
+      }
+      return originalPublish(ev);
+    };
+
+    rig.sprites.state.ops.length = 0;
+    await assert.rejects(
+      () => rig.daemon.checkpointStopSession(sid, "manual", principal),
+      /injected publish failure/,
+    );
+    assert.equal(rig.daemon.isSessionLive(sid, principal), true, "live entry intact after publish failure");
+    assert.equal(rig.sprites.state.ops.filter((op) => op.startsWith("CHECKPOINT:")).length, 1);
+    const rows = rig.daemon.store.sessionCheckpoints.list({ tenantId: TENANT, includeExpired: true });
+    assert.equal(rows.length, 1);
+    assert.equal(
+      rig.daemon.store.getEvents(TENANT, sid).some((e) => e.type === "session.state_changed" && e.payload.status === "stopped"),
+      false,
+    );
+
+    const res = await rig.daemon.checkpointStopSession(sid, "manual", principal);
+    broker.publish = originalPublish;
+    assert.equal(res.checkpoint_id, rows[0].checkpoint_id);
+    assert.equal(
+      rig.sprites.state.ops.filter((op) => op.startsWith("CHECKPOINT:")).length,
+      1,
+      "provider checkpoint created exactly once across the retry",
+    );
+    assert.equal(rig.sprites.state.sprites.has(spriteRef), true, "checkpointed source sprite stays parked");
+    const stoppedEvents = rig.daemon.store
+      .getEvents(TENANT, sid)
+      .filter((e) => e.type === "session.state_changed" && e.payload.status === "stopped");
+    assert.equal(stoppedEvents.length, 1);
+    assert.equal(stoppedEvents[0].payload.checkpoint_id, rows[0].checkpoint_id);
   } finally {
     await rig.close();
   }

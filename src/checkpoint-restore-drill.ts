@@ -30,6 +30,8 @@ const DEFAULT_BASE_URL = "https://api.sprites.dev";
 const SPRITES_API_VERSION = "2026-12-01";
 const MAX_BODY_CHARS = 2000;
 const DEFAULT_COLD_WAIT_MS = 65_000;
+/** Bounds the socket and response read; stays above the 60 s server-side exec timeout. */
+const FETCH_TIMEOUT_MS = 120_000;
 
 export interface DrillHttpRecord {
   step: string;
@@ -50,6 +52,8 @@ export interface FilesystemSurvivalResult {
 
 export interface ColdDeleteProbeResult {
   tested: boolean;
+  /** Status of the get-source read taken right before the cold delete attempt. */
+  source_status?: number | null;
   initial_status: number | null;
   initial_body: string;
   required_wake: boolean;
@@ -66,6 +70,8 @@ export interface RestoreDrillReport {
   ran_at: string;
   base_url: string;
   verdict: RestoreDrillVerdict;
+  /** Sanitized failure detail, present when verdict is ERROR from a thrown step. */
+  error?: string;
   preflight: { existing_sprite_count: number; org: Record<string, unknown> | null };
   source_sprite: string;
   checkpoint_id: string | null;
@@ -135,16 +141,31 @@ export async function runRestoreDrill(opts: RestoreDrillOptions): Promise<Restor
     path: string,
     body?: Record<string, unknown>,
   ): Promise<{ status: number; ok: boolean; text: string }> => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method,
-      headers: {
-        Authorization: `Bearer ${opts.token}`,
-        "Sprites-Api-Version": SPRITES_API_VERSION,
-        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    const text = await res.text();
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch(`${baseUrl}${path}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${opts.token}`,
+          "Sprites-Api-Version": SPRITES_API_VERSION,
+          ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      text = await res.text();
+    } catch (err) {
+      http_log.push({
+        step,
+        method,
+        path,
+        status: 0,
+        ok: false,
+        body: sanitizeBody(err instanceof Error ? err.message : String(err)),
+      });
+      throw err;
+    }
     http_log.push({ step, method, path, status: res.status, ok: res.ok, body: sanitizeBody(text) });
     return { status: res.status, ok: res.ok, text };
   };
@@ -258,11 +279,16 @@ export async function runRestoreDrill(opts: RestoreDrillOptions): Promise<Restor
         "drill cold checkpoint",
       );
       await sleep(coldWaitMs);
-      await call("cold_probe.get_source", "GET", `/v1/sprites/${encodeURIComponent(source_sprite)}`);
+      const srcRes = await call(
+        "cold_probe.get_source",
+        "GET",
+        `/v1/sprites/${encodeURIComponent(source_sprite)}`,
+      );
       const delPath = `/v1/sprites/${encodeURIComponent(source_sprite)}/checkpoints/${encodeURIComponent(coldId)}`;
       const firstDel = await call("cold_probe.delete_checkpoint", "DELETE", delPath);
       report.cold_delete_probe = {
         tested: true,
+        source_status: srcRes.status,
         initial_status: firstDel.status,
         initial_body: sanitizeBody(firstDel.text),
         required_wake: false,
@@ -270,17 +296,21 @@ export async function runRestoreDrill(opts: RestoreDrillOptions): Promise<Restor
         after_wake_body: "",
       };
       if (!firstDel.ok) {
+        const wakeRelated = /not_running|cold|wake/i.test(firstDel.text);
         await execOn("cold_probe.wake_source", source_sprite, "true");
         const retryDel = await call("cold_probe.delete_after_wake", "DELETE", delPath);
-        report.cold_delete_probe.required_wake = true;
+        report.cold_delete_probe.required_wake = wakeRelated || retryDel.ok;
         report.cold_delete_probe.after_wake_status = retryDel.status;
         report.cold_delete_probe.after_wake_body = sanitizeBody(retryDel.text);
       }
     }
 
-    // Step 3: Delete source sprite.
-    await call("source.delete", "DELETE", `/v1/sprites/${encodeURIComponent(source_sprite)}`);
-    createdSprites.delete(source_sprite);
+    // Step 3: Delete source sprite. Only an ok or 404 delete leaves the
+    // cleanup set; any other failure retries in the finally cleanup.
+    const srcDel = await call("source.delete", "DELETE", `/v1/sprites/${encodeURIComponent(source_sprite)}`);
+    if (srcDel.ok || srcDel.status === 404) {
+      createdSprites.delete(source_sprite);
+    }
 
     // Step 4: Check checkpoints and attempt fork after source delete.
     await call(
@@ -309,9 +339,16 @@ export async function runRestoreDrill(opts: RestoreDrillOptions): Promise<Restor
       return report;
     }
 
-    // Post-delete fork failed: source delete removes checkpoints.
+    // Post-delete fork failed. Only a sprite_deleted failure proves
+    // source delete removed the checkpoints; any other failure (a
+    // transient 500, a bad id) leaves the drill inconclusive.
     report.checkpoint_survived_source_delete = false;
-    report.verdict = "NO_GO_SOURCE_DELETE_REMOVES_CHECKPOINTS";
+    report.verdict = forkRes.text.includes("sprite_deleted")
+      ? "NO_GO_SOURCE_DELETE_REMOVES_CHECKPOINTS"
+      : "ERROR";
+    if (report.verdict === "ERROR") {
+      report.error = sanitizeBody(`post-delete fork failed (${forkRes.status}): ${forkRes.text}`);
+    }
 
     // Run live-source control fork so all 3 filesystem items are still verified.
     const ctrlSrc = `cac-drill-ctrl-src-${shortHex()}`;
@@ -352,13 +389,29 @@ export async function runRestoreDrill(opts: RestoreDrillOptions): Promise<Restor
         }
       }
     }
+    // A NO_GO verdict needs a working live-source control: if the
+    // control also fails, the drill itself is broken, so report ERROR.
+    if (
+      report.verdict === "NO_GO_SOURCE_DELETE_REMOVES_CHECKPOINTS" &&
+      (report.live_source_control_filesystem === null ||
+        !report.live_source_control_filesystem.all_survived)
+    ) {
+      report.verdict = "ERROR";
+      report.error = sanitizeBody(
+        "live-source control verification failed; drill result is inconclusive",
+      );
+    }
+    return report;
+  } catch (err) {
+    report.verdict = "ERROR";
+    report.error = sanitizeBody(err instanceof Error ? err.message : String(err));
     return report;
   } finally {
     for (const sprite of [...createdSprites]) {
       const del = await call(`cleanup.${sprite}`, "DELETE", `/v1/sprites/${encodeURIComponent(sprite)}`).catch(
         () => null,
       );
-      if (del) cleaned_up_sprites.push(sprite);
+      if (del && (del.ok || del.status === 404)) cleaned_up_sprites.push(sprite);
     }
   }
 }
@@ -367,13 +420,14 @@ export function formatRestoreDrillMarkdown(report: RestoreDrillReport): string {
   const lines: string[] = [
     "# CAC-118 Sprites 2 Checkpoint Restore Drill",
     "",
-    `- **Ran at:** ${report.ran_at}`,
-    `- **Base URL:** ${report.base_url}`,
-    `- **Verdict:** **${report.verdict}**`,
-    `- **Existing sprites (preflight):** ${report.preflight.existing_sprite_count}`,
-    `- **Org metadata:** \`${JSON.stringify(report.preflight.org)}\``,
-    `- **Checkpoint survived source delete:** ${report.checkpoint_survived_source_delete}`,
-    `- **Cold-delete probe:** tested=${report.cold_delete_probe.tested}, initial=${report.cold_delete_probe.initial_status}, required_wake=${report.cold_delete_probe.required_wake}, after_wake=${report.cold_delete_probe.after_wake_status}`,
+    `Ran at: ${report.ran_at}`,
+    `Base URL: ${report.base_url}`,
+    `Verdict: ${report.verdict}`,
+    ...(report.error ? [`Error: ${report.error}`] : []),
+    `Existing sprites (preflight): ${report.preflight.existing_sprite_count}`,
+    `Org metadata: \`${JSON.stringify(report.preflight.org)}\``,
+    `Checkpoint survived source delete: ${report.checkpoint_survived_source_delete}`,
+    `Cold-delete probe: tested=${report.cold_delete_probe.tested}, initial=${report.cold_delete_probe.initial_status}, required_wake=${report.cold_delete_probe.required_wake}, after_wake=${report.cold_delete_probe.after_wake_status}${report.cold_delete_probe.source_status != null ? `, source_status=${report.cold_delete_probe.source_status}` : ""}`,
     "",
     "## Filesystem Survival Assertions",
     "",
