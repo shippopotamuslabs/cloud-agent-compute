@@ -1,10 +1,3 @@
-// CAC-114: binary session.write payloads ride whole through the
-// chunked stdin transport as base64 content, and session.read
-// returns them base64 on request. The agent runs over a real local
-// shell channel wrapped in the remote chunked-stdin shape
-// (runWithStdinViaTempFile), so the byte path the remote providers
-// use is the path under test.
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -23,8 +16,6 @@ function sha256Hex(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-/** Docx-shaped bytes: ZIP local-file magic plus a deterministic body
- * hitting every byte value, including NUL and invalid UTF-8. */
 function docxShapedBytes(length: number): Buffer {
   const bytes = Buffer.alloc(length);
   for (let i = 0; i < length; i++) bytes[i] = (i * 31 + 7) % 256;
@@ -177,13 +168,28 @@ void test("oversize binary write and read-back fail with the same typed payload 
   }
 });
 
-void test("MCP session.write and session.read carry binary whole with content_encoding base64", { timeout: 120_000 }, async () => {
+void test("binary read rejects truncated-mid-group base64 stdout with the typed payload error", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cac-binary-read-"));
+  const broker = new LocalBroker(join(dir, "broker.db"));
+  const outbox = new Outbox(broker, "t1", "s-binary-read-strict");
+  const channel: ExecChannel = {
+    workdir: dir,
+    run: () => Promise.resolve({ stdout: "QUJDRA\n", stderr: "", exit_code: 0 }),
+  };
+  const agent = new SessionAgent(channel, outbox, "s-binary-read-strict");
+  try {
+    await assert.rejects(agent.read("report.docx", { content_encoding: "base64" }), assertPayloadError);
+  } finally {
+    await agent.close();
+    broker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+void test("tools/list exposes content_encoding on session.write and session.read schemas", async () => {
   const rig = await startRig();
   try {
-    const principal = tenantPrincipal(TENANT_A);
-    const created = await rig.daemon.createSession({ environment: "default", principal });
     const mcp = new McpServer(rig.daemon);
-
     const listed = (await mcp.handleJsonRpc({
       jsonrpc: "2.0",
       id: 1,
@@ -194,7 +200,18 @@ void test("MCP session.write and session.read carry binary whole with content_en
       assert.ok(tool, `tools/list carries ${toolName}`);
       assert.ok(tool.inputSchema.properties.content_encoding, `${toolName} schema carries content_encoding`);
     }
+  } finally {
+    await rig.close();
+    rmSync(rig.dataDir, { recursive: true, force: true });
+  }
+});
 
+void test("MCP binary write and read round-trip whole bytes with content_encoding base64", { timeout: 120_000 }, async () => {
+  const rig = await startRig();
+  try {
+    const principal = tenantPrincipal(TENANT_A);
+    const created = await rig.daemon.createSession({ environment: "default", principal });
+    const mcp = new McpServer(rig.daemon);
     const original = docxShapedBytes(8_192);
     const written = await mcp.callTool(
       "session.write",
@@ -211,7 +228,18 @@ void test("MCP session.write and session.read carry binary whole with content_en
     assert.notEqual(read.isError, true, JSON.stringify(read));
     const encoded = (read.content as Array<{ text: string }>)[0].text;
     assert.equal(sha256Hex(Buffer.from(encoded, "base64")), sha256Hex(original));
+  } finally {
+    await rig.close();
+    rmSync(rig.dataDir, { recursive: true, force: true });
+  }
+});
 
+void test("MCP binary write rejects invalid base64 with the typed payload error", async () => {
+  const rig = await startRig();
+  try {
+    const principal = tenantPrincipal(TENANT_A);
+    const created = await rig.daemon.createSession({ environment: "default", principal });
+    const mcp = new McpServer(rig.daemon);
     const rejected = await mcp.callTool(
       "session.write",
       { session_id: created.session_id, path: "deliverable.docx", content: "%%%", content_encoding: "base64" },

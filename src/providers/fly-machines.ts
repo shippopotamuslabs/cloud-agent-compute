@@ -21,7 +21,7 @@
 // network calls unless both a token and CAC_FLY_MACHINES_APP are configured.
 
 import { readFileSync } from "node:fs";
-import { deliverFileViaExec, runWithStdinViaTempFile, type ExecChannel } from "../channel.js";
+import { deliverFileViaExec, runWithStdinViaTempFile, type ExecChannel, type ExecRunOptions } from "../channel.js";
 import { sessionOutboxPath } from "../artifact-outbox.js";
 import type { ExecResult } from "../types.js";
 import type { BootstrapFile, ComputeProvider, OrphanVerifyVm, ProviderSession, SessionSpec } from "./index.js";
@@ -230,10 +230,7 @@ export class FlyMachinesExecChannel implements ExecChannel {
     private api: FlyMachinesApi,
   ) {}
 
-  async run(
-    command: string,
-    opts: { input?: string | Uint8Array; timeout_ms?: number; signal?: AbortSignal } = {},
-  ): Promise<ExecResult> {
+  async run(command: string, opts: ExecRunOptions = {}): Promise<ExecResult> {
     const full = `mkdir -p "${this.workdir}" && cd "${this.workdir}" && ${command}`;
     // No stdin field on this exec shape either: stdin rides a temp file.
     return runWithStdinViaTempFile(

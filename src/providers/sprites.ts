@@ -67,7 +67,7 @@
 // CAC_SPRITES_API_URL overrides the base URL (used by the mock-server test).
 
 import { readFileSync } from "node:fs";
-import { deliverFileViaExec, runWithStdinViaTempFile, type ExecChannel } from "../channel.js";
+import { deliverFileViaExec, runWithStdinViaTempFile, type ExecChannel, type ExecRunOptions } from "../channel.js";
 import { sessionOutboxPath } from "../artifact-outbox.js";
 import type { ExecResult } from "../types.js";
 import type {
@@ -259,10 +259,7 @@ export class SpritesExecChannel implements ExecChannel {
     private api: SpritesApi,
   ) {}
 
-  async run(
-    command: string,
-    opts: { input?: string | Uint8Array; timeout_ms?: number; signal?: AbortSignal } = {},
-  ): Promise<ExecResult> {
+  async run(command: string, opts: ExecRunOptions = {}): Promise<ExecResult> {
     // mkdir -p first, always: on a fresh sprite the workspace does not
     // exist yet, so a bare `cd` prefix deadlocks the bootstrap (learned
     // live 2026-12-05 — createSession's own mkdir call cd'd into the

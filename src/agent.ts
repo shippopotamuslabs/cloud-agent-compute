@@ -38,14 +38,9 @@ const RUNTIME_DIR = ".cac-runtime/proc";
 /** The one typed failure for a session payload a route cannot carry whole (CAC-114). */
 export class SessionPayloadError extends Error {}
 
-/**
- * Largest binary payload session.write and session.read carry whole
- * (CAC-114). The base64 read-back travels as one channel stdout
- * stream, so its length must fit CHANNEL_MAX_OUTPUT_CHARS with room
- * for the trailing newline from `base64 -w0`: four base64 chars per
- * three bytes, floored to a whole group (749,997 bytes).
- */
-export const SESSION_BINARY_MAX_BYTES = Math.floor((CHANNEL_MAX_OUTPUT_CHARS - 4) / 4) * 3;
+/** Largest binary payload session.write and session.read carry whole: its base64 form fits the channel output cap. */
+export const SESSION_BINARY_MAX_BASE64_CHARS = CHANNEL_MAX_OUTPUT_CHARS - 4;
+export const SESSION_BINARY_MAX_BYTES = Math.floor(SESSION_BINARY_MAX_BASE64_CHARS / 4) * 3;
 
 function uncarryablePayload(reason: string): SessionPayloadError {
   return new SessionPayloadError(
@@ -57,19 +52,10 @@ function uncarryablePayload(reason: string): SessionPayloadError {
 
 const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
-function decodeSessionBase64(content: string): Buffer {
-  const strictlyEncoded =
-    typeof content === "string" &&
-    STRICT_BASE64_RE.test(content) &&
-    Buffer.from(content, "base64").toString("base64") === content;
-  if (!strictlyEncoded) {
-    throw uncarryablePayload("content_encoding is base64 and content failed strict base64 decoding");
-  }
+function strictDecodeBase64(content: string): Buffer | null {
+  if (typeof content !== "string" || !STRICT_BASE64_RE.test(content)) return null;
   const bytes = Buffer.from(content, "base64");
-  if (bytes.length > SESSION_BINARY_MAX_BYTES) {
-    throw uncarryablePayload(`decoded payload is ${bytes.length} bytes`);
-  }
-  return bytes;
+  return bytes.toString("base64") === content ? bytes : null;
 }
 
 function isBinaryEncoding(encoding: string | undefined): boolean {
@@ -289,11 +275,14 @@ export class SessionAgent {
       if (res.exit_code !== 0) throw new Error(`read failed (${res.exit_code}): ${res.stderr.trim()}`);
       const encoded = res.stdout.trim();
       if (binary) {
-        // The guest output is already the exact bytes in base64. A
-        // truncated or over-limit stream fails typed here, so a
-        // caller never receives a partial base64 body as a whole file.
-        if (res.truncated === true || encoded.length > Math.floor(SESSION_BINARY_MAX_BYTES / 3) * 4) {
+        // Strict canonical validation rejects non-canonical output;
+        // truncation at a canonical boundary stays indistinguishable.
+        if (res.truncated === true || encoded.length > SESSION_BINARY_MAX_BASE64_CHARS) {
           throw uncarryablePayload("file bytes exceed the base64 read-back limit");
+        }
+        const bytes = strictDecodeBase64(encoded);
+        if (bytes === null || bytes.length > SESSION_BINARY_MAX_BYTES) {
+          throw uncarryablePayload("read-back failed strict base64 decoding");
         }
         return { result: encoded, exit_status: 0 };
       }
@@ -301,23 +290,37 @@ export class SessionAgent {
     });
   }
 
+  private async writeBase64File(
+    p: string,
+    b64: string,
+    failure: (res: ExecResult) => Error,
+  ): Promise<void> {
+    const dir = pathPosix.dirname(p);
+    const cmd = (dir === "." ? "" : `mkdir -p ${shq(dir)} && `) + `base64 -d > ${shq(p)}`;
+    const res = await this.channel.run(cmd, { input: b64 });
+    if (res.exit_code !== 0) throw failure(res);
+  }
+
   async write(relPath: string, content: string, opts: { content_encoding?: string } = {}): Promise<void> {
     const p = this.resolvePath(relPath);
     await this.invoke("session.write", p, async () => {
-      const dir = pathPosix.dirname(p);
       if (isBinaryEncoding(opts.content_encoding)) {
-        // Binary route (CAC-114): the decoded bytes ride channel stdin
-        // whole through the same chunked temp-file transport as text,
-        // and `cat` writes them exactly as supplied.
-        const cmd = (dir === "." ? "" : `mkdir -p ${shq(dir)} && `) + `cat > ${shq(p)}`;
-        const res = await this.channel.run(cmd, { input: decodeSessionBase64(content) });
-        if (res.exit_code !== 0) throw new Error(`write failed (${res.exit_code}): ${res.stderr.trim()}`);
+        const bytes = strictDecodeBase64(content);
+        if (bytes === null) {
+          throw uncarryablePayload("content_encoding is base64 and content failed strict base64 decoding");
+        }
+        if (bytes.length > SESSION_BINARY_MAX_BYTES) {
+          throw uncarryablePayload(`decoded payload is ${bytes.length} bytes`);
+        }
+        await this.writeBase64File(p, content, (res) =>
+          new Error(`write failed (${res.exit_code}): ${res.stderr.trim()}`),
+        );
         return { result: undefined, exit_status: 0 };
       }
       const b64 = Buffer.from(content, "utf8").toString("base64");
-      const cmd = (dir === "." ? "" : `mkdir -p ${shq(dir)} && `) + `base64 -d > ${shq(p)}`;
-      const res = await this.channel.run(cmd, { input: b64 });
-      if (res.exit_code !== 0) throw new Error(`write failed (${res.exit_code}): ${res.stderr.trim()}`);
+      await this.writeBase64File(p, b64, (res) =>
+        new Error(`write failed (${res.exit_code}): ${res.stderr.trim()}`),
+      );
       return { result: undefined, exit_status: 0 };
     });
   }
@@ -337,11 +340,8 @@ export class SessionAgent {
       const idx = current.indexOf(oldText);
       if (idx === -1) throw new Error(`edit: old_text not found in ${p}`);
       const next = current.slice(0, idx) + newText + current.slice(idx + oldText.length);
-      const dir = pathPosix.dirname(p);
       const b64 = Buffer.from(next, "utf8").toString("base64");
-      const cmd = (dir === "." ? "" : `mkdir -p ${shq(dir)} && `) + `base64 -d > ${shq(p)}`;
-      const res = await this.channel.run(cmd, { input: b64 });
-      if (res.exit_code !== 0) throw new Error(`edit: write failed: ${res.stderr.trim()}`);
+      await this.writeBase64File(p, b64, (res) => new Error(`edit: write failed: ${res.stderr.trim()}`));
       return { result: undefined, exit_status: 0 };
     });
   }
