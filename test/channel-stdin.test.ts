@@ -7,6 +7,7 @@ import {
   LocalExecChannel,
   runWithStdinViaTempFile,
   STDIN_CHUNK_CHARS,
+  STDIN_CLEANUP_GRACE_MS,
   type ExecChannel,
   type ExecFn,
 } from "../src/channel.js";
@@ -210,7 +211,7 @@ void test("runWithStdinViaTempFile still issues a grace rm -f when the timeout b
   assert.equal(res.exit_code, 124);
   assert.equal(commands.length, 1);
   assert.match(commands[0], /^rm -f \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
-  assert.equal(seenOpts[0]?.timeout_ms, 2000);
+  assert.equal(seenOpts[0]?.timeout_ms, STDIN_CLEANUP_GRACE_MS);
   assert.ok(seenOpts[0] && !("signal" in seenOpts[0]), "grace cleanup must not pass the signal");
 });
 
@@ -232,8 +233,84 @@ void test("runWithStdinViaTempFile still issues rm -f when the signal is aborted
   );
   assert.match(commands[commands.length - 1], /^rm -f \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
   const rmOpts = seenOpts[seenOpts.length - 1];
-  assert.equal(rmOpts?.timeout_ms, 2000);
+  assert.equal(rmOpts?.timeout_ms, STDIN_CLEANUP_GRACE_MS);
   assert.ok(rmOpts && !("signal" in rmOpts), "grace cleanup must not pass the aborted signal");
+});
+
+void test("runWithStdinViaTempFile floors a sliver of remaining budget at the cleanup grace", async () => {
+  const rmOpts: Array<{ timeout_ms?: number; signal?: AbortSignal } | undefined> = [];
+  const exec: ExecFn = (command, opts) => {
+    if (command.startsWith("rm -f")) rmOpts.push(opts);
+    return Promise.resolve(okResult);
+  };
+
+  const res = await runWithStdinViaTempFile(exec, "cat", { input: "from-stdin\n", timeout_ms: 50 });
+
+  assert.equal(res.exit_code, 0);
+  assert.equal(rmOpts.length, 1);
+  assert.equal(rmOpts[0]?.timeout_ms, STDIN_CLEANUP_GRACE_MS);
+});
+
+void test("runWithStdinViaTempFile retries rm signal-free when the first attempt aborts", async () => {
+  const finalResult: ExecResult = { stdout: "done", stderr: "", exit_code: 0 };
+  const rmOpts: Array<{ timeout_ms?: number; signal?: AbortSignal } | undefined> = [];
+  const controller = new AbortController();
+  const exec: ExecFn = (command, opts) => {
+    if (command.startsWith("rm -f")) {
+      rmOpts.push(opts);
+      if (rmOpts.length === 1) {
+        return Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
+      }
+      return Promise.resolve(okResult);
+    }
+    if (command.includes("cat <")) return Promise.resolve(finalResult);
+    return Promise.resolve(okResult);
+  };
+
+  const res = await runWithStdinViaTempFile(exec, "cat", {
+    input: "from-stdin\n",
+    signal: controller.signal,
+  });
+
+  assert.equal(res, finalResult);
+  assert.equal(rmOpts.length, 2);
+  assert.equal(rmOpts[1]?.timeout_ms, STDIN_CLEANUP_GRACE_MS);
+  assert.ok(rmOpts[1] && !("signal" in rmOpts[1]), "retry must not pass the signal");
+});
+
+void test("runWithStdinViaTempFile retries rm when the first attempt exits non-zero", async () => {
+  const finalResult: ExecResult = { stdout: "done", stderr: "", exit_code: 0 };
+  const timeoutResult: ExecResult = { stdout: "", stderr: "timed out", exit_code: 124 };
+  let rmCalls = 0;
+  const exec: ExecFn = (command) => {
+    if (command.startsWith("rm -f")) {
+      rmCalls += 1;
+      return Promise.resolve(rmCalls === 1 ? timeoutResult : okResult);
+    }
+    if (command.includes("cat <")) return Promise.resolve(finalResult);
+    return Promise.resolve(okResult);
+  };
+
+  const res = await runWithStdinViaTempFile(exec, "cat", { input: "from-stdin\n" });
+
+  assert.equal(res, finalResult);
+  assert.equal(rmCalls, 2);
+});
+
+void test("runWithStdinViaTempFile delivers empty input through the one writer", async () => {
+  const commands: string[] = [];
+  const exec: ExecFn = (command) => {
+    commands.push(command);
+    return Promise.resolve(okResult);
+  };
+
+  const res = await runWithStdinViaTempFile(exec, "cat", { input: "" });
+
+  assert.equal(res.exit_code, 0);
+  assert.equal(commands.length, 3);
+  assert.match(commands[0], /^umask 077 && printf '%s' '' \| base64 -d > \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
+  assert.match(commands[1], /cat < \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
+  assert.match(commands[2], /^rm -f \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
 });
 
 void test("runWithStdinViaTempFile prefixes umask 077 on the first write in both paths", async () => {

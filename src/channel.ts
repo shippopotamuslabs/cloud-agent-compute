@@ -29,6 +29,9 @@ export function shq(s: string): string {
 /** Base64 chars per exec argv chunk; each command travels as one argv element (CAC-113). */
 export const STDIN_CHUNK_CHARS = 4096;
 
+/** Cleanup may spend up to this long past the caller's budget or abort. */
+export const STDIN_CLEANUP_GRACE_MS = 2000;
+
 /** Slice base64 into independently decodable chunks on 4-char boundaries. */
 function chunkEncodedBase64(b64: string): string[] {
   const chunks: string[] = [];
@@ -111,12 +114,12 @@ async function deliverEncodedStdinViaExec(
 /**
  * Run `fullCommand` with stdin delivered through a unique temp file.
  * Remote exec shapes have no stdin field and take the whole shell string
- * as one argv element, so the payload travels base64-encoded: inline for
- * one chunk, appended chunks past [STDIN_CHUNK_CHARS]. The temp path is
- * unique per call (concurrent runs on one guest cannot interleave), the
- * file is removed afterward, and `timeout_ms` bounds the whole sequence
- * (each exec receives only the remaining budget; an AbortSignal bounds
- * it the same way when supplied).
+ * as one argv element, so the payload travels base64-encoded in chunks
+ * of [STDIN_CHUNK_CHARS]. The temp path is unique per call (concurrent
+ * runs on one guest cannot interleave), and the file is removed
+ * afterward. Each delivery and final exec receives the remaining budget
+ * (`timeout_ms`, or the AbortSignal when supplied); cleanup `rm` may
+ * exceed it up to the [STDIN_CLEANUP_GRACE_MS] floor plus one retry.
  */
 export async function runWithStdinViaTempFile(
   exec: ExecFn,
@@ -130,12 +133,23 @@ export async function runWithStdinViaTempFile(
     deadlineMs === null ? opts.timeout_ms : Math.max(0, deadlineMs - Date.now());
   const cleanup = async (): Promise<void> => {
     const remaining = remainingMs();
+    const command = `rm -f ${stdinPath}`;
+    const graceOnly = Boolean(opts.signal?.aborted) || (remaining !== undefined && remaining <= 0);
+    const firstOpts = graceOnly
+      ? { timeout_ms: STDIN_CLEANUP_GRACE_MS }
+      : {
+          timeout_ms: remaining === undefined ? undefined : Math.max(remaining, STDIN_CLEANUP_GRACE_MS),
+          signal: opts.signal,
+        };
+    let failed: boolean;
     try {
-      if ((remaining === undefined || remaining > 0) && !opts.signal?.aborted) {
-        await exec(`rm -f ${stdinPath}`, { timeout_ms: remaining, signal: opts.signal });
-      } else {
-        await exec(`rm -f ${stdinPath}`, { timeout_ms: 2000 });
-      }
+      failed = (await exec(command, firstOpts)).exit_code !== 0;
+    } catch {
+      failed = true;
+    }
+    if (!failed || graceOnly) return;
+    try {
+      await exec(command, { timeout_ms: STDIN_CLEANUP_GRACE_MS });
     } catch {
       return;
     }
@@ -143,18 +157,8 @@ export async function runWithStdinViaTempFile(
 
   const b64 = Buffer.from(opts.input, "utf8").toString("base64");
   try {
-    if (b64.length > STDIN_CHUNK_CHARS) {
-      const failed = await deliverEncodedStdinViaExec(exec, b64, stdinPath, remainingMs, opts.signal);
-      if (failed) return failed;
-    } else {
-      const remaining = remainingMs();
-      if (remaining !== undefined && remaining <= 0) return stdinTimeoutResult();
-      const written = await exec(`umask 077 && printf '%s' '${b64}' | base64 -d > ${stdinPath}`, {
-        timeout_ms: remaining,
-        signal: opts.signal,
-      });
-      if (written.exit_code !== 0) return written;
-    }
+    const failed = await deliverEncodedStdinViaExec(exec, b64, stdinPath, remainingMs, opts.signal);
+    if (failed) return failed;
 
     const remaining = remainingMs();
     if (remaining !== undefined && remaining <= 0) return stdinTimeoutResult();
