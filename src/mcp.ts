@@ -9,7 +9,11 @@
 
 import { createInterface } from "node:readline";
 import { SESSION_OUTBOX_DIR, buildSessionOutboxGuidance } from "./artifact-outbox.js";
-import { SessionCheckpointStopError, type Daemon } from "./daemon.js";
+import {
+  SessionCheckpointCreateError,
+  SessionCheckpointStopError,
+  type Daemon,
+} from "./daemon.js";
 import { ownerBreakglassPrincipal, type Principal } from "./principal.js";
 import { VaultValidationError } from "./vault.js";
 
@@ -31,6 +35,8 @@ const TOOLS = [
         environment: { type: "string", description: "Environment name (default: 'default')" },
         project: { type: "string", description: "Project name (default: 'default')" },
         provider: { type: "string", description: "Provider override: 'local' or 'sprites'" },
+        branch: { type: "string", description: "Optional branch to check out on a fresh or branch start for a repo-bound environment" },
+        checkpoint_id: { type: "string", description: "Optional session checkpoint id to restore directly; returns checkpoint_expired or checkpoint_restore_failed instead of falling back" },
         title: { type: "string", description: "Short plain-language name for the work (default: unnamed)" },
       },
     },
@@ -186,6 +192,19 @@ const TOOLS = [
     inputSchema: { type: "object", properties: {} },
   },
   {
+    name: "checkpoint.list",
+    description:
+      "List session checkpoints for the acting tenant, newest first. Filters optionally by environment, branch, and include_expired (default false).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        environment: { type: "string", description: "Optional environment name filter" },
+        branch: { type: "string", description: "Optional git branch filter" },
+        include_expired: { type: "boolean", description: "Include expired checkpoints when true (default: false)" },
+      },
+    },
+  },
+  {
     name: "session.stop",
     description:
       "End a live session: captures and verifies a session checkpoint when supported, destroys the workspace, records stopped state, and settles metering.",
@@ -296,14 +315,32 @@ export class McpServer {
     try {
       switch (name) {
         case "session.create": {
-          const r = await d.createSession({
-            environment: args.environment as string | undefined,
-            project: args.project as string | undefined,
-            provider: args.provider as string | undefined,
-            title: args.title as string | undefined,
-            principal: acting,
-          });
-          return textResult(r);
+          try {
+            const r = await d.createSession({
+              environment: args.environment as string | undefined,
+              project: args.project as string | undefined,
+              provider: args.provider as string | undefined,
+              branch: args.branch as string | undefined,
+              checkpoint_id: args.checkpoint_id as string | undefined,
+              title: args.title as string | undefined,
+              principal: acting,
+            });
+            return textResult(r);
+          } catch (err) {
+            if (err instanceof SessionCheckpointCreateError) {
+              return textResult(
+                {
+                  ok: false,
+                  code: err.code,
+                  error: err.message,
+                  ...(err.checkpointId ? { checkpoint_id: err.checkpointId } : {}),
+                  ...(err.expiresAt ? { expires_at: err.expiresAt } : {}),
+                },
+                true,
+              );
+            }
+            throw err;
+          }
         }
         case "session.exec": {
           const agent = await d.withLiveAgent(sid(), acting);
@@ -395,6 +432,37 @@ export class McpServer {
             event_count: s.event_count,
           }));
           return textResult(sessions);
+        }
+        case "checkpoint.list": {
+          const environment =
+            args.environment === undefined
+              ? undefined
+              : typeof args.environment === "string"
+                ? args.environment
+                : (() => {
+                    throw new Error("environment must be a string");
+                  })();
+          const branch =
+            args.branch === undefined
+              ? undefined
+              : args.branch === null
+                ? null
+                : typeof args.branch === "string"
+                  ? args.branch
+                  : (() => {
+                      throw new Error("branch must be a string or null");
+                    })();
+          const includeExpired =
+            args.include_expired === undefined
+              ? false
+              : typeof args.include_expired === "boolean"
+                ? args.include_expired
+                : (() => {
+                    throw new Error("include_expired must be a boolean");
+                  })();
+          return textResult(
+            d.listSessionCheckpoints(acting, { environment, branch, includeExpired }),
+          );
         }
         case "session.stop": {
           try {

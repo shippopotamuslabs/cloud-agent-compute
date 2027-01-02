@@ -761,6 +761,30 @@ with `{"ok": true, "environment": "...", "archived": false, "seq": <n>, "type": 
 Errors: 401; 404 unknown or another tenant's environment; 409 when
 the environment holds the conflicting archived state.
 
+#### GET /api/environments/:name/branches
+
+200 with live branches for a repository-bound environment, sorted with
+the default branch first and remaining branches alphabetically:
+`{"environment": "...", "repo": "owner/name", "default_branch": "main", "branches": [{"name": "main", "sha": "<sha>", "protected": true}]}`.
+Errors: 401; 404 unknown or another tenant's environment; 409 when the
+environment has no bound repository, when GitHub App minting is
+unconfigured, or when the tenant has no registered GitHub App
+installation; 500 when GitHub returns an error.
+
+### Checkpoints
+
+#### GET /api/checkpoints
+
+200 with session checkpoints for the acting tenant, sorted newest
+first (`taken_at DESC`). Query parameters: `environment` (optional
+environment name filter), `branch` (optional git branch filter), and
+`include_expired` (optional `true`/`1` or `false`/`0`; defaults to
+`false`). Each item carries `checkpoint_id`, `session_id`,
+`environment`, `repo`, `branch`, `head_commit`, `title`, `taken_at`,
+`last_activity_at`, `expires_at`, and `dirty_at_capture`. Internal
+provider source references stay private to the daemon. Errors: 400 for
+invalid `include_expired`; 401 unauthenticated.
+
 ### MCP tokens
 
 #### GET /api/mcp-tokens

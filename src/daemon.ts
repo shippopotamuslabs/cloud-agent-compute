@@ -8,7 +8,12 @@ import { join } from "node:path";
 import { SessionAgent } from "./agent.js";
 import { Telemetry } from "./telemetry.js";
 import { LocalBroker, type Broker, type DlqEntry } from "./broker.js";
-import { captureSessionCheckpoint, SessionCheckpointError } from "./session-checkpoints.js";
+import {
+  captureSessionCheckpoint,
+  isCheckpointExpired,
+  SessionCheckpointError,
+  type SessionCheckpointRecord,
+} from "./session-checkpoints.js";
 import { Outbox } from "./outbox.js";
 import { SESSION_OUTBOX_DIR, buildSessionOutboxGuidance } from "./artifact-outbox.js";
 import {
@@ -87,7 +92,9 @@ import {
   captureBaselineHead,
   captureHeadBranchState,
   captureSessionDiff as captureGitDiff,
+  checkoutBoundRepositoryBranch,
   cloneBoundRepository,
+  isValidHeadBranch,
   normalizeRepoSlug,
 } from "./repo-binding.js";
 import {
@@ -97,6 +104,8 @@ import {
   type SessionWorkingDiff,
 } from "./working-diff.js";
 import {
+  EnvironmentBranchError,
+  GITHUB_BRANCH_READ_PERMISSIONS,
   GITHUB_PR_DETAIL_PERMISSIONS,
   GITHUB_PR_MERGE_FALLBACK_PERMISSIONS,
   GITHUB_PR_MERGE_PERMISSIONS,
@@ -104,7 +113,9 @@ import {
   SessionPullRequestError,
   fetchSessionPullRequestDetail,
   listPullRequestsForHead,
+  listRepositoryBranches,
   mergeSessionPullRequest,
+  type EnvironmentBranchList,
   type PullRequestMergeMethod,
   type SessionPullRequestDetail,
   type SessionPullRequestList,
@@ -256,7 +267,7 @@ export interface DaemonOptions {
      * runs git clone + remote scrub through the channel. Production
      * wiring never sets this.
      */
-    cloneFn?: (args: { channel: ExecChannel; repository: string; token: string }) => Promise<void>;
+    cloneFn?: (args: { channel: ExecChannel; repository: string; token: string; branch?: string }) => Promise<void>;
   };
   /**
    * Tenant spend gate checked at session.create. When absent, a default
@@ -501,6 +512,44 @@ export class SessionCheckpointStopError extends Error {
     this.code = code;
     this.sessionId = sessionId;
   }
+}
+
+export type SessionCheckpointCreateErrorCode =
+  | "checkpoint_expired"
+  | "checkpoint_restore_failed"
+  | "invalid_branch";
+
+/** Structured error thrown by `Daemon.createSession` for explicit checkpoint or branch failures. */
+export class SessionCheckpointCreateError extends Error {
+  readonly code: SessionCheckpointCreateErrorCode;
+  readonly checkpointId?: string;
+  readonly expiresAt?: string;
+
+  constructor(
+    code: SessionCheckpointCreateErrorCode,
+    message: string,
+    opts?: { checkpointId?: string; expiresAt?: string; cause?: unknown },
+  ) {
+    super(message, opts?.cause !== undefined ? { cause: opts.cause } : undefined);
+    this.name = "SessionCheckpointCreateError";
+    this.code = code;
+    this.checkpointId = opts?.checkpointId;
+    this.expiresAt = opts?.expiresAt;
+  }
+}
+
+export interface SessionCheckpointSummary {
+  checkpoint_id: string;
+  session_id: string;
+  environment: string | null;
+  repo: string | null;
+  branch: string | null;
+  head_commit: string | null;
+  title: string | null;
+  taken_at: string;
+  last_activity_at: string | null;
+  expires_at: string;
+  dirty_at_capture: boolean;
 }
 
 export interface CheckpointStopResult {
@@ -1763,6 +1812,10 @@ export class Daemon {
     environment?: string;
     project?: string;
     provider?: string;
+    /** Optional branch to check out on a fresh/branch start for a repo-bound environment (CAC-120). */
+    branch?: string;
+    /** Optional explicit session checkpoint id to fork from (CAC-120); never falls back silently. */
+    checkpoint_id?: string;
     /** Agent-supplied plain-language name for the work (ENC-1011); normalized, null when unnamed. */
     title?: string | null;
     /**
@@ -1787,6 +1840,10 @@ export class Daemon {
     outbox_dir: typeof SESSION_OUTBOX_DIR;
     /** Session guidance describing the workspace outbox contract (CAC-94). */
     outbox_guidance: string;
+    /** Present when the session was restored from an explicit session checkpoint (CAC-120). */
+    checkpoint_id?: string;
+    /** Present when a specific branch was requested on a fresh/branch start (CAC-120). */
+    branch?: string;
   }> {
     // Entitlement gate first, before any VM or provider work. Every
     // tenant below comes from the acting principal (ENC-801); no tenant
@@ -1795,7 +1852,60 @@ export class Daemon {
     const tenantId = principal.tenantId;
     await this.entitlementGate.assertEntitled(principal);
 
-    const environment = args.environment ?? "default";
+    let explicitCheckpointId: string | undefined;
+    if (args.checkpoint_id !== undefined && args.checkpoint_id !== null) {
+      if (typeof args.checkpoint_id !== "string") {
+        throw new SessionCheckpointCreateError("checkpoint_restore_failed", "checkpoint_id must be a string");
+      }
+      const trimmed = args.checkpoint_id.trim();
+      if (trimmed !== "") explicitCheckpointId = trimmed;
+    }
+
+    let requestedBranch: string | undefined;
+    if (explicitCheckpointId === undefined && args.branch !== undefined && args.branch !== null) {
+      if (typeof args.branch !== "string") {
+        throw new SessionCheckpointCreateError("invalid_branch", "branch must be a string");
+      }
+      const trimmed = args.branch.trim();
+      if (trimmed !== "") {
+        if (!isValidHeadBranch(trimmed)) {
+          throw new SessionCheckpointCreateError("invalid_branch", `invalid branch name: ${trimmed}`);
+        }
+        requestedBranch = trimmed;
+      }
+    }
+
+    let checkpointRec: SessionCheckpointRecord | null = null;
+    if (explicitCheckpointId !== undefined) {
+      checkpointRec = this.store.sessionCheckpoints.get(tenantId, explicitCheckpointId);
+      if (!checkpointRec) {
+        throw new SessionCheckpointCreateError(
+          "checkpoint_restore_failed",
+          `checkpoint ${explicitCheckpointId} was not found`,
+          { checkpointId: explicitCheckpointId },
+        );
+      }
+      if (isCheckpointExpired(checkpointRec, this.clockNow())) {
+        throw new SessionCheckpointCreateError(
+          "checkpoint_expired",
+          `checkpoint ${checkpointRec.checkpoint_id} expired at ${checkpointRec.expires_at}`,
+          { checkpointId: checkpointRec.checkpoint_id, expiresAt: checkpointRec.expires_at },
+        );
+      }
+      if (
+        args.environment !== undefined &&
+        checkpointRec.environment !== null &&
+        args.environment !== checkpointRec.environment
+      ) {
+        throw new SessionCheckpointCreateError(
+          "checkpoint_restore_failed",
+          `checkpoint ${checkpointRec.checkpoint_id} belongs to environment ${checkpointRec.environment}, not ${args.environment}`,
+          { checkpointId: checkpointRec.checkpoint_id },
+        );
+      }
+    }
+
+    const environment = args.environment ?? checkpointRec?.environment ?? "default";
     const project = args.project ?? "default";
 
     // Named environments use Clean-Room Verified Script Replay: validate the
@@ -1822,11 +1932,20 @@ export class Daemon {
     if (!provider) throw new Error(`unknown provider: ${providerName}`);
     if (!provider.available()) throw new Error(provider.unavailableReason() ?? `provider ${providerName} unavailable`);
 
+    if (checkpointRec !== null && (!this.spriteCheckpointEnabled || typeof provider.createSessionFromCheckpoint !== "function")) {
+      throw new SessionCheckpointCreateError(
+        "checkpoint_restore_failed",
+        `provider ${providerName} does not support checkpoint restore`,
+        { checkpointId: checkpointRec.checkpoint_id },
+      );
+    }
+
     // ENC-1080 restore candidate: kill-switch + provider capability +
     // a published checkpoint (already validated against the script by
     // publishedCheckpointFor), or creation takes today's replay path
     // untouched. Legacy snapshots carry no checkpoint.
-    const restoreSource = this.restoreSourceFor(publishedCheckpoint, provider);
+    const restoreSource =
+      checkpointRec === null ? this.restoreSourceFor(publishedCheckpoint, provider) : null;
     let restored: { startMs: number; endMs: number } | null = null;
     let restoreFallback: Omit<RestoreFallbackInfo, "at"> | null = null;
 
@@ -1835,13 +1954,20 @@ export class Daemon {
       env = this.store.getEnvironment(tenantId, environment);
     }
 
+    const hasBoundRepo = Boolean((env ?? this.store.getEnvironment(tenantId, environment))?.repo);
+    if (requestedBranch !== undefined && !hasBoundRepo) {
+      throw new SessionCheckpointCreateError(
+        "invalid_branch",
+        `environment ${environment} has no bound repository for branch ${requestedBranch}`,
+      );
+    }
+
     const session_id = randomUUID();
     const bootstrapNonce = randomUUID().replace(/-/g, "").slice(0, 12);
     const bootstrapFile =
       publishedScript !== null ? makeBootstrapFile(publishedScript, bootstrapNonce) : null;
     this.notifySpend({ kind: "session", tenantId, environment, provider: providerName });
     const isAsyncBootstrap = publishedScript !== null && publishedSha !== null && bootstrapFile !== null;
-    const hasBoundRepo = Boolean((env ?? this.store.getEnvironment(tenantId, environment))?.repo);
     let title: string | null = null;
     return await this.withLedgerReservation({
       key: session_id, principal, provider: providerName, tenantId, compute: provider,
@@ -1853,6 +1979,29 @@ export class Daemon {
           project,
           prepareOutbox: !hasBoundRepo,
         };
+        if (checkpointRec !== null) {
+          const startMs = Date.now();
+          try {
+            const session = await provider.createSessionFromCheckpoint!(spec, {
+              source_ref: checkpointRec.source_ref,
+              checkpoint_id: checkpointRec.checkpoint_id,
+            });
+            restored = { startMs, endMs: Date.now() };
+            return session;
+          } catch (err) {
+            const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 500);
+            this.telemetry.log(
+              "ERROR",
+              `explicit checkpoint restore failed environment=${environment} checkpoint=${checkpointRec.checkpoint_id} error=${detail}`,
+              { environment, checkpoint_ref: checkpointRec.checkpoint_id },
+            );
+            throw new SessionCheckpointCreateError(
+              "checkpoint_restore_failed",
+              `checkpoint ${checkpointRec.checkpoint_id} restore failed: ${detail}`,
+              { checkpointId: checkpointRec.checkpoint_id, cause: err },
+            );
+          }
+        }
         if (restoreSource) {
           const attempt = await this.tryRestoreCheckpoint({ provider, spec, restoreSource, environment });
           if (!attempt.fallback) {
@@ -1880,6 +2029,11 @@ export class Daemon {
         kind: "run",
         title: args.title,
       });
+      if (checkpointRec?.branch && isValidHeadBranch(checkpointRec.branch)) {
+        this.store.setSessionHeadBranch(tenantId, session_id, checkpointRec.branch);
+      } else if (requestedBranch) {
+        this.store.setSessionHeadBranch(tenantId, session_id, requestedBranch);
+      }
       // Vault bootstrap: issue the session's one-time bootstrap token and
       // deliver it through the provider's file channel (see vault.ts for
       // the mechanism and its limits). Best-effort: a delivery failure
@@ -1924,7 +2078,7 @@ export class Daemon {
       // transition, sync and async alike (CAC-94); providers only
       // pre-create it where the workdir is empty before any clone.
       if (!isAsyncBootstrap) {
-        if (this.store.getEnvironment(tenantId, environment)?.repo) {
+        if (this.store.getEnvironment(tenantId, environment)?.repo || checkpointRec?.head_commit) {
           await this.captureRepoBaseline(tenantId, session_id, providerSession.channel);
         }
         await this.ensureSessionOutbox(session_id, providerSession.channel);
@@ -1954,6 +2108,7 @@ export class Daemon {
           nonce: bootstrapNonce,
           signal: abortController.signal,
           restored,
+          branch: requestedBranch,
         });
         this.armHoldHeartbeat(session_id, liveEntry);
       }
@@ -1973,6 +2128,8 @@ export class Daemon {
         title,
         outbox_dir: SESSION_OUTBOX_DIR,
         outbox_guidance,
+        ...(checkpointRec ? { checkpoint_id: checkpointRec.checkpoint_id } : {}),
+        ...(requestedBranch ? { branch: requestedBranch } : {}),
       };
       },
     });
@@ -2111,6 +2268,8 @@ export class Daemon {
     signal: AbortSignal;
     /** Fork-restore outcome (ENC-1080): wall-clock fork create window, or null on the replay path. */
     restored?: { startMs: number; endMs: number } | null;
+    /** Optional branch to check out on a fresh/branch start (CAC-120). */
+    branch?: string;
   }): Promise<void> {
     const { sessionId, environment, live, script, expectedSha256, scriptRevision, bootstrapFile, nonce, signal } = args;
     try {
@@ -2118,28 +2277,69 @@ export class Daemon {
         // Checkpoint restore (ENC-1080): the forked VM already carries
         // the cloned repo and replayed script state, so provisioning
         // only captures the repo baseline and finishes like a replay.
+        // When a caller requested a specific branch on a fresh/branch
+        // start, fetch and check it out before finishing.
         if (signal.aborted) {
           this.clearHoldHeartbeat(live);
           return;
         }
-        const boundRepo = this.store.getEnvironment(live.tenantId, environment)?.repo ?? null;
-        if (boundRepo) {
-          await this.captureRepoBaseline(live.tenantId, sessionId, live.providerSession.channel);
+        let branchCheckoutError: string | null = null;
+        if (args.branch) {
+          const checkout = await this.checkoutBoundEnvironmentBranch(
+            live.providerSession.channel,
+            live.tenantId,
+            environment,
+            args.branch,
+            signal,
+          );
+          if (signal.aborted) {
+            this.clearHoldHeartbeat(live);
+            return;
+          }
+          branchCheckoutError = checkout.cloneError;
         }
-        if (signal.aborted) {
-          this.clearHoldHeartbeat(live);
+        if (!branchCheckoutError) {
+          const boundRepo = this.store.getEnvironment(live.tenantId, environment)?.repo ?? null;
+          if (boundRepo) {
+            await this.captureRepoBaseline(live.tenantId, sessionId, live.providerSession.channel);
+          }
+          if (signal.aborted) {
+            this.clearHoldHeartbeat(live);
+            return;
+          }
+          const restoreDurationMs = Math.max(0, args.restored.endMs - args.restored.startMs);
+          await this.finishSuccessfulProvisioning({
+            sessionId,
+            environment,
+            live,
+            scriptRevision,
+            expectedSha256,
+            durationMs: restoreDurationMs,
+            stages: [{stage: "restore", start_ms: args.restored.startMs, end_ms: args.restored.endMs, duration_ms: restoreDurationMs, exit_code: 0}],
+          });
           return;
         }
-        const restoreDurationMs = Math.max(0, args.restored.endMs - args.restored.startMs);
-        await this.finishSuccessfulProvisioning({
-          sessionId,
+        this.telemetry.counter("cac_provisioning_failures_total", {environment, script_revision: String(scriptRevision), exit_code: "none", stage: "clone"});
+        this.telemetry.log("ERROR", `provisioning failed environment=${environment} stage=clone exit_code=none reason=${redactSecrets(branchCheckoutError).slice(0,500)}`, {environment, stage: "clone", exit_code: "none", script_revision: String(scriptRevision)});
+        live.provisioning = false;
+        this.clearHoldHeartbeat(live);
+        live.agent.emitEvent("session.failed", {
+          error: branchCheckoutError,
+          phase: "bootstrap",
           environment,
-          live,
-          scriptRevision,
-          expectedSha256,
-          durationMs: restoreDurationMs,
-          stages: [{stage: "restore", start_ms: args.restored.startMs, end_ms: args.restored.endMs, duration_ms: restoreDurationMs, exit_code: 0}],
+          script_revision: scriptRevision,
+          script_sha256: expectedSha256,
+          exit_code: null,
+          duration_ms: null,
+          stages: null,
         });
+        await live.agent.flushEvents().catch(() => undefined);
+        await this.pump.drain().catch(() => undefined);
+        await this.captureSettleNow(live.tenantId, sessionId, live.providerSession.channel, {
+          between: () => this.settleSession(live.tenantId, sessionId, new Date().toISOString(), "bootstrap-failure"),
+        });
+        await live.provider.destroySession(live.providerSession).catch(() => undefined);
+        if (this.live.get(live.tenantId, sessionId) === live) this.live.delete(live.tenantId, sessionId);
         return;
       }
       // Repository-bound environments clone before the setup script
@@ -2149,6 +2349,8 @@ export class Daemon {
         live.providerSession.channel,
         live.tenantId,
         environment,
+        signal,
+        args.branch,
       );
       if (boundRepo && !cloneError) {
         await this.captureRepoBaseline(live.tenantId, sessionId, live.providerSession.channel);
@@ -4293,11 +4495,38 @@ export class Daemon {
     tenantId: string,
     environment: string,
     signal?: AbortSignal,
+    branch?: string,
   ): Promise<{ repository: string | null; cloneError: string | null }> {
     const repository = this.store.getEnvironment(tenantId, environment)?.repo ?? null;
     if (!repository || signal?.aborted) return { repository, cloneError: null };
     try {
-      await this.cloneBoundRepoInto(channel, tenantId, repository);
+      await this.cloneBoundRepoInto(channel, tenantId, repository, branch);
+      return { repository, cloneError: null };
+    } catch (err) {
+      return {
+        repository,
+        cloneError: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 4096),
+      };
+    }
+  }
+
+  private async checkoutBoundEnvironmentBranch(
+    channel: ExecChannel,
+    tenantId: string,
+    environment: string,
+    branch: string,
+    signal?: AbortSignal,
+  ): Promise<{ repository: string | null; cloneError: string | null }> {
+    const repository = this.store.getEnvironment(tenantId, environment)?.repo ?? null;
+    if (!repository || signal?.aborted) return { repository, cloneError: null };
+    try {
+      const token = await this.mintRepoTokenForTenant(tenantId, repository);
+      const cloneFn = this.githubOpts.cloneFn;
+      if (cloneFn) {
+        await cloneFn({ channel, repository, token, branch });
+      } else {
+        await checkoutBoundRepositoryBranch(channel, repository, token, branch);
+      }
       return { repository, cloneError: null };
     } catch (err) {
       return {
@@ -4308,14 +4537,19 @@ export class Daemon {
   }
 
   /** Clone the bound repository into a session workdir (setup, verify, and run bootstraps share this). */
-  private async cloneBoundRepoInto(channel: ExecChannel, tenantId: string, repository: string): Promise<void> {
+  private async cloneBoundRepoInto(
+    channel: ExecChannel,
+    tenantId: string,
+    repository: string,
+    branch?: string,
+  ): Promise<void> {
     const token = await this.mintRepoTokenForTenant(tenantId, repository);
     const cloneFn = this.githubOpts.cloneFn;
     if (cloneFn) {
-      await cloneFn({ channel, repository, token });
+      await cloneFn({ channel, repository, token, ...(branch ? { branch } : {}) });
       return;
     }
-    await cloneBoundRepository(channel, repository, token);
+    await cloneBoundRepository(channel, repository, token, branch ? { branch } : undefined);
   }
 
   /** Best-effort baseline HEAD capture for settle diffing (ENC-1013); never throws. Also records the observed branch at session start (CAC-107) so folded state carries it from the first read. */
@@ -5452,6 +5686,66 @@ export class Daemon {
    * daemon; GitHub is called only after the bound repo is proven
    * reachable with the caller's own installation.
    */
+  /** List session checkpoints for the acting tenant (CAC-120). Internal `source_ref` stays daemon-private. */
+  listSessionCheckpoints(
+    principal: Principal,
+    opts?: { environment?: string; branch?: string | null; includeExpired?: boolean },
+  ): SessionCheckpointSummary[] {
+    return this.store.sessionCheckpoints
+      .list({
+        tenantId: principal.tenantId,
+        environment: opts?.environment,
+        branch: opts?.branch,
+        includeExpired: opts?.includeExpired ?? false,
+        now: this.clockNow(),
+      })
+      .map((rec) => ({
+        checkpoint_id: rec.checkpoint_id,
+        session_id: rec.session_id,
+        environment: rec.environment,
+        repo: rec.repo,
+        branch: rec.branch,
+        head_commit: rec.head_commit,
+        title: rec.title,
+        taken_at: rec.taken_at,
+        last_activity_at: rec.last_activity_at,
+        expires_at: rec.expires_at,
+        dirty_at_capture: rec.dirty_at_capture,
+      }));
+  }
+
+  /** List live branches for a repo-bound environment using the tenant GitHub installation (CAC-120). */
+  async listEnvironmentBranches(environment: string, principal: Principal): Promise<EnvironmentBranchList> {
+    const env = this.getEnvironmentState(environment, principal);
+    if (!env) {
+      throw new EnvironmentBranchError("unknown_environment", "unknown environment");
+    }
+    if (!env.repo) {
+      throw new EnvironmentBranchError("no_repository", "environment has no bound repository");
+    }
+    const token = await this.mintTenantRepoToken(principal.tenantId, env.repo, GITHUB_BRANCH_READ_PERMISSIONS, {
+      onUnavailable: (err) =>
+        new EnvironmentBranchError(
+          err.kind === "unconfigured" ? "minting_unconfigured" : "no_installation",
+          err.kind === "unconfigured"
+            ? "github app minting is not configured on the daemon"
+            : "no github app installation is registered for this tenant",
+        ),
+      onMintFailed: () => new EnvironmentBranchError("github_failed", "github request failed"),
+    });
+    const { default_branch, branches } = await listRepositoryBranches(
+      this.githubPrClientOpts(),
+      token,
+      env.repo,
+    );
+    return {
+      environment: env.name,
+      repo: env.repo,
+      default_branch,
+      branches,
+    };
+  }
+
   async listSessionPullRequests(sessionId: string, principal: Principal): Promise<SessionPullRequestList> {
     const ctx = await this.sessionPullRequestContext(sessionId, principal, GITHUB_PR_READ_PERMISSIONS);
     const pull_requests = await listPullRequestsForHead(this.githubPrClientOpts(), ctx.token, ctx.repo, ctx.headBranch);
