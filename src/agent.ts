@@ -17,7 +17,7 @@
 
 import { randomUUID } from "node:crypto";
 import { posix as pathPosix } from "node:path";
-import { shq, type ExecChannel } from "./channel.js";
+import { CHANNEL_MAX_OUTPUT_CHARS, shq, type ExecChannel } from "./channel.js";
 
 export { shq };
 import type { Outbox } from "./outbox.js";
@@ -34,6 +34,38 @@ interface TrackedProcess {
 }
 
 const RUNTIME_DIR = ".cac-runtime/proc";
+
+/** The one typed failure for a session payload a route cannot carry whole (CAC-114). */
+export class SessionPayloadError extends Error {}
+
+/** Largest binary payload session.write and session.read carry whole: its base64 form fits the channel output cap. */
+export const SESSION_BINARY_MAX_BASE64_CHARS = CHANNEL_MAX_OUTPUT_CHARS - 4;
+export const SESSION_BINARY_MAX_BYTES = Math.floor(SESSION_BINARY_MAX_BASE64_CHARS / 4) * 3;
+
+function uncarryablePayload(reason: string): SessionPayloadError {
+  return new SessionPayloadError(
+    `session payload cannot be carried whole: ${reason}. ` +
+      `Limit: binary payloads carry at most ${SESSION_BINARY_MAX_BYTES} bytes, so the base64 read-back fits the ${CHANNEL_MAX_OUTPUT_CHARS}-character channel output cap. ` +
+      `Working alternative: produce the file inside the session with session.exec and a script, so the bytes stay in the workspace.`,
+  );
+}
+
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function strictDecodeBase64(content: string): Buffer | null {
+  if (typeof content !== "string" || !STRICT_BASE64_RE.test(content)) return null;
+  const bytes = Buffer.from(content, "base64");
+  return bytes.toString("base64") === content ? bytes : null;
+}
+
+function isBinaryEncoding(encoding: string | undefined): boolean {
+  if (encoding === undefined) return false;
+  if (encoding !== "base64") {
+    throw uncarryablePayload("unsupported content_encoding value; send text with the encoding absent, or bytes with content_encoding base64");
+  }
+  return true;
+}
+
 const DEFAULT_KEEPALIVE_SLICE_MS = 240_000;
 const DEFAULT_KEEPALIVE_POLL_SECONDS = 2;
 
@@ -235,23 +267,60 @@ export class SessionAgent {
     });
   }
 
-  async read(relPath: string): Promise<string> {
+  async read(relPath: string, opts: { content_encoding?: string } = {}): Promise<string> {
     const p = this.resolvePath(relPath);
     return this.invoke("session.read", p, async () => {
+      const binary = isBinaryEncoding(opts.content_encoding);
       const res = await this.channel.run(`base64 -w0 -- ${shq(p)}`);
       if (res.exit_code !== 0) throw new Error(`read failed (${res.exit_code}): ${res.stderr.trim()}`);
-      return { result: Buffer.from(res.stdout.trim(), "base64").toString("utf8"), exit_status: 0 };
+      const encoded = res.stdout.trim();
+      if (binary) {
+        // Strict canonical validation rejects non-canonical output;
+        // truncation at a canonical boundary stays indistinguishable.
+        if (res.truncated === true || encoded.length > SESSION_BINARY_MAX_BASE64_CHARS) {
+          throw uncarryablePayload("file bytes exceed the base64 read-back limit");
+        }
+        const bytes = strictDecodeBase64(encoded);
+        if (bytes === null || bytes.length > SESSION_BINARY_MAX_BYTES) {
+          throw uncarryablePayload("read-back failed strict base64 decoding");
+        }
+        return { result: encoded, exit_status: 0 };
+      }
+      return { result: Buffer.from(encoded, "base64").toString("utf8"), exit_status: 0 };
     });
   }
 
-  async write(relPath: string, content: string): Promise<void> {
+  private async writeBase64File(
+    p: string,
+    b64: string,
+    failure: (res: ExecResult) => Error,
+  ): Promise<void> {
+    const dir = pathPosix.dirname(p);
+    const cmd = (dir === "." ? "" : `mkdir -p ${shq(dir)} && `) + `base64 -d > ${shq(p)}`;
+    const res = await this.channel.run(cmd, { input: b64 });
+    if (res.exit_code !== 0) throw failure(res);
+  }
+
+  async write(relPath: string, content: string, opts: { content_encoding?: string } = {}): Promise<void> {
     const p = this.resolvePath(relPath);
     await this.invoke("session.write", p, async () => {
-      const dir = pathPosix.dirname(p);
+      if (isBinaryEncoding(opts.content_encoding)) {
+        const bytes = strictDecodeBase64(content);
+        if (bytes === null) {
+          throw uncarryablePayload("content_encoding is base64 and content failed strict base64 decoding");
+        }
+        if (bytes.length > SESSION_BINARY_MAX_BYTES) {
+          throw uncarryablePayload(`decoded payload is ${bytes.length} bytes`);
+        }
+        await this.writeBase64File(p, content, (res) =>
+          new Error(`write failed (${res.exit_code}): ${res.stderr.trim()}`),
+        );
+        return { result: undefined, exit_status: 0 };
+      }
       const b64 = Buffer.from(content, "utf8").toString("base64");
-      const cmd = (dir === "." ? "" : `mkdir -p ${shq(dir)} && `) + `base64 -d > ${shq(p)}`;
-      const res = await this.channel.run(cmd, { input: b64 });
-      if (res.exit_code !== 0) throw new Error(`write failed (${res.exit_code}): ${res.stderr.trim()}`);
+      await this.writeBase64File(p, b64, (res) =>
+        new Error(`write failed (${res.exit_code}): ${res.stderr.trim()}`),
+      );
       return { result: undefined, exit_status: 0 };
     });
   }
@@ -271,11 +340,8 @@ export class SessionAgent {
       const idx = current.indexOf(oldText);
       if (idx === -1) throw new Error(`edit: old_text not found in ${p}`);
       const next = current.slice(0, idx) + newText + current.slice(idx + oldText.length);
-      const dir = pathPosix.dirname(p);
       const b64 = Buffer.from(next, "utf8").toString("base64");
-      const cmd = (dir === "." ? "" : `mkdir -p ${shq(dir)} && `) + `base64 -d > ${shq(p)}`;
-      const res = await this.channel.run(cmd, { input: b64 });
-      if (res.exit_code !== 0) throw new Error(`edit: write failed: ${res.stderr.trim()}`);
+      await this.writeBase64File(p, b64, (res) => new Error(`edit: write failed: ${res.stderr.trim()}`));
       return { result: undefined, exit_status: 0 };
     });
   }

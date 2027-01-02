@@ -9,10 +9,16 @@ import { randomUUID } from "node:crypto";
 import { posix as pathPosix } from "node:path";
 import type { ExecResult } from "./types.js";
 
+export interface ExecRunOptions {
+  input?: string;
+  timeout_ms?: number;
+  signal?: AbortSignal;
+}
+
 export interface ExecChannel {
   /** Absolute path of the session workspace inside the environment. */
   readonly workdir: string;
-  run(command: string, opts?: { input?: string; timeout_ms?: number; signal?: AbortSignal }): Promise<ExecResult>;
+  run(command: string, opts?: ExecRunOptions): Promise<ExecResult>;
 }
 
 /** Single-quote a string for safe embedding in a bash command. */
@@ -114,7 +120,7 @@ async function deliverEncodedStdinViaExec(
 export async function runWithStdinViaTempFile(
   exec: ExecFn,
   fullCommand: string,
-  opts: { input?: string; timeout_ms?: number; signal?: AbortSignal } = {},
+  opts: ExecRunOptions = {},
 ): Promise<ExecResult> {
   if (opts.input === undefined) return exec(fullCommand, opts);
   const stdinPath = `/tmp/.cac-stdin-${randomUUID()}`;
@@ -166,7 +172,7 @@ export const CHANNEL_MAX_OUTPUT_CHARS = 1_000_000; // cap captured output at ~1 
 export class LocalExecChannel implements ExecChannel {
   constructor(readonly workdir: string) {}
 
-  run(command: string, opts: { input?: string; timeout_ms?: number; signal?: AbortSignal } = {}): Promise<ExecResult> {
+  run(command: string, opts: ExecRunOptions = {}): Promise<ExecResult> {
     if (opts.signal?.aborted) {
       return Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
     }
