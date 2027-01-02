@@ -57,7 +57,7 @@ for (const provider of providers) {
     }
     const stdinPath = commands[0].match(/\/tmp\/\.cac-stdin-[0-9a-f-]+/)?.[0];
     assert.ok(stdinPath, "chunk commands name a unique temp path");
-    const chunkCommands = commands.filter((command) => command.startsWith("printf"));
+    const chunkCommands = commands.filter((command) => command.includes("printf '%s'"));
     const final = commands.find((command) => command.includes("cat <"));
     assert.ok(final, "final command redirects stdin");
     assert.ok(final.endsWith(`cat < ${stdinPath}`), final);
@@ -76,7 +76,7 @@ for (const provider of providers) {
 
     // One stdin write, the command, and cleanup — never appended chunks.
     assert.equal(commands.length, 3);
-    assert.match(commands[0], /^printf '%s' '[A-Za-z0-9+/=]+' \| base64 -d > \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
+    assert.match(commands[0], /^umask 077 && printf '%s' '[A-Za-z0-9+/=]+' \| base64 -d > \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
     assert.match(commands[1], /cat < \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
     assert.match(commands[2], /^rm -f \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
     assert.equal(commands[0].match(/\/tmp\/\.cac-stdin-[0-9a-f-]+/)?.[0], commands[1].match(/\/tmp\/\.cac-stdin-[0-9a-f-]+/)?.[0]);
@@ -139,4 +139,125 @@ void test("runWithStdinViaTempFile enforces timeout_ms as one overall budget", a
 
   assert.equal(res.exit_code, 124);
   assert.ok(commands.length < 10, `budget must stop chunking early, got ${commands.length} calls`);
+});
+
+void test("runWithStdinViaTempFile issues rm -f and propagates when a chunked write rejects", async () => {
+  const commands: string[] = [];
+  const boom = new Error("chunk boom");
+  const exec: ExecFn = (command) => {
+    commands.push(command);
+    if (command.startsWith("rm -f")) return Promise.resolve(okResult);
+    return Promise.reject(boom);
+  };
+
+  await assert.rejects(
+    runWithStdinViaTempFile(exec, "cat", { input: "x".repeat(STDIN_CHUNK_CHARS * 3) }),
+    (err) => err === boom,
+  );
+  assert.match(commands[commands.length - 1], /^rm -f \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
+});
+
+void test("runWithStdinViaTempFile issues rm -f and propagates when the final command rejects", async () => {
+  const commands: string[] = [];
+  const boom = new Error("final boom");
+  const exec: ExecFn = (command) => {
+    commands.push(command);
+    if (command.startsWith("rm -f")) return Promise.resolve(okResult);
+    if (command.includes("cat <")) return Promise.reject(boom);
+    return Promise.resolve(okResult);
+  };
+
+  await assert.rejects(
+    runWithStdinViaTempFile(exec, "cat", { input: "from-stdin\n" }),
+    (err) => err === boom,
+  );
+  assert.equal(commands.length, 3);
+  assert.match(commands[commands.length - 1], /^rm -f \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
+});
+
+void test("runWithStdinViaTempFile issues rm -f and propagates when the single write rejects", async () => {
+  const commands: string[] = [];
+  const boom = new Error("write boom");
+  const exec: ExecFn = (command) => {
+    commands.push(command);
+    if (command.startsWith("rm -f")) return Promise.resolve(okResult);
+    return Promise.reject(boom);
+  };
+
+  await assert.rejects(
+    runWithStdinViaTempFile(exec, "cat", { input: "from-stdin\n" }),
+    (err) => err === boom,
+  );
+  assert.equal(commands.length, 2);
+  assert.match(commands[commands.length - 1], /^rm -f \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
+});
+
+void test("runWithStdinViaTempFile still issues a grace rm -f when the timeout budget is exhausted", async () => {
+  const commands: string[] = [];
+  const seenOpts: Array<{ timeout_ms?: number; signal?: AbortSignal } | undefined> = [];
+  const exec: ExecFn = (command, opts) => {
+    commands.push(command);
+    seenOpts.push(opts);
+    if (command.startsWith("rm -f")) return Promise.reject(new Error("rm boom"));
+    return Promise.resolve(okResult);
+  };
+
+  const res = await runWithStdinViaTempFile(exec, "cat", {
+    input: "x".repeat(STDIN_CHUNK_CHARS * 3),
+    timeout_ms: 0,
+  });
+
+  assert.equal(res.exit_code, 124);
+  assert.equal(commands.length, 1);
+  assert.match(commands[0], /^rm -f \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
+  assert.equal(seenOpts[0]?.timeout_ms, 2000);
+  assert.ok(seenOpts[0] && !("signal" in seenOpts[0]), "grace cleanup must not pass the signal");
+});
+
+void test("runWithStdinViaTempFile still issues rm -f when the signal is aborted", async () => {
+  const commands: string[] = [];
+  const seenOpts: Array<{ timeout_ms?: number; signal?: AbortSignal } | undefined> = [];
+  const controller = new AbortController();
+  controller.abort();
+  const exec: ExecFn = (command, opts) => {
+    commands.push(command);
+    seenOpts.push(opts);
+    if (command.startsWith("rm -f")) return Promise.resolve(okResult);
+    return Promise.reject(new Error("The operation was aborted."));
+  };
+
+  await assert.rejects(
+    runWithStdinViaTempFile(exec, "cat", { input: "from-stdin\n", signal: controller.signal }),
+    /aborted/,
+  );
+  assert.match(commands[commands.length - 1], /^rm -f \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
+  const rmOpts = seenOpts[seenOpts.length - 1];
+  assert.equal(rmOpts?.timeout_ms, 2000);
+  assert.ok(rmOpts && !("signal" in rmOpts), "grace cleanup must not pass the aborted signal");
+});
+
+void test("runWithStdinViaTempFile prefixes umask 077 on the first write in both paths", async () => {
+  const smallCommands: string[] = [];
+  const smallExec: ExecFn = (command) => {
+    smallCommands.push(command);
+    return Promise.resolve(okResult);
+  };
+  await runWithStdinViaTempFile(smallExec, "cat", { input: "from-stdin\n" });
+  assert.ok(smallCommands[0].startsWith("umask 077 && printf '%s' '"), smallCommands[0]);
+  assert.match(smallCommands[0], /\| base64 -d > \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
+
+  const chunkedCommands: string[] = [];
+  const chunkedExec: ExecFn = (command) => {
+    chunkedCommands.push(command);
+    return Promise.resolve(okResult);
+  };
+  await runWithStdinViaTempFile(chunkedExec, "cat", { input: "x".repeat(STDIN_CHUNK_CHARS * 3) });
+  const writes = chunkedCommands.filter((command) => command.includes("| base64 -d"));
+  assert.ok(writes.length > 1, `expected appended chunks, got ${writes.length} write(s)`);
+  assert.ok(writes[0].startsWith("umask 077 && printf '%s' "), writes[0]);
+  assert.match(writes[0], /\| base64 -d > \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
+  for (const later of writes.slice(1)) {
+    assert.ok(later.startsWith("printf '%s' "), later);
+    assert.match(later, /\| base64 -d >> \/tmp\/\.cac-stdin-[0-9a-f-]+$/);
+  }
 });

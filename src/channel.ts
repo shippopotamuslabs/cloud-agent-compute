@@ -98,7 +98,8 @@ async function deliverEncodedStdinViaExec(
     const remaining = remainingMs();
     if (remaining !== undefined && remaining <= 0) return stdinTimeoutResult();
     const redirect = idx === 0 ? ">" : ">>";
-    const res = await exec(`printf '%s' ${shq(chunk)} | base64 -d ${redirect} ${stdinPath}`, {
+    const create = idx === 0 ? "umask 077 && " : "";
+    const res = await exec(`${create}printf '%s' ${shq(chunk)} | base64 -d ${redirect} ${stdinPath}`, {
       timeout_ms: remaining,
       signal,
     });
@@ -129,41 +130,42 @@ export async function runWithStdinViaTempFile(
     deadlineMs === null ? opts.timeout_ms : Math.max(0, deadlineMs - Date.now());
   const cleanup = async (): Promise<void> => {
     const remaining = remainingMs();
-    if (remaining !== undefined && remaining <= 0) return;
-    await exec(`rm -f ${stdinPath}`, { timeout_ms: remaining, signal: opts.signal }).catch(() => undefined);
+    try {
+      if ((remaining === undefined || remaining > 0) && !opts.signal?.aborted) {
+        await exec(`rm -f ${stdinPath}`, { timeout_ms: remaining, signal: opts.signal });
+      } else {
+        await exec(`rm -f ${stdinPath}`, { timeout_ms: 2000 });
+      }
+    } catch {
+      return;
+    }
   };
 
   const b64 = Buffer.from(opts.input, "utf8").toString("base64");
-  if (b64.length > STDIN_CHUNK_CHARS) {
-    const failed = await deliverEncodedStdinViaExec(exec, b64, stdinPath, remainingMs, opts.signal);
-    if (failed) {
-      await cleanup();
-      return failed;
+  try {
+    if (b64.length > STDIN_CHUNK_CHARS) {
+      const failed = await deliverEncodedStdinViaExec(exec, b64, stdinPath, remainingMs, opts.signal);
+      if (failed) return failed;
+    } else {
+      const remaining = remainingMs();
+      if (remaining !== undefined && remaining <= 0) return stdinTimeoutResult();
+      const written = await exec(`umask 077 && printf '%s' '${b64}' | base64 -d > ${stdinPath}`, {
+        timeout_ms: remaining,
+        signal: opts.signal,
+      });
+      if (written.exit_code !== 0) return written;
     }
-  } else {
+
     const remaining = remainingMs();
     if (remaining !== undefined && remaining <= 0) return stdinTimeoutResult();
-    const written = await exec(`printf '%s' '${b64}' | base64 -d > ${stdinPath}`, {
+    const result = await exec(`${fullCommand} < ${stdinPath}`, {
       timeout_ms: remaining,
       signal: opts.signal,
     });
-    if (written.exit_code !== 0) {
-      await cleanup();
-      return written;
-    }
-  }
-
-  const remaining = remainingMs();
-  if (remaining !== undefined && remaining <= 0) {
+    return result;
+  } finally {
     await cleanup();
-    return stdinTimeoutResult();
   }
-  const result = await exec(`${fullCommand} < ${stdinPath}`, {
-    timeout_ms: remaining,
-    signal: opts.signal,
-  });
-  await cleanup();
-  return result;
 }
 
 export const CHANNEL_MAX_OUTPUT_CHARS = 1_000_000; // cap captured output at ~1 MB per stream
