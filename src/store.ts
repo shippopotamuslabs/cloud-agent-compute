@@ -32,6 +32,7 @@ import { summarizeMeteringRecords, type MeteringRecord, type UsageSummary } from
 import { FoldCache, applySessionEvent, materializeSession, type SessionFoldAcc } from "./fold-cache.js";
 import { sanitizeStageTimings } from "./bootstrap-stages.js";
 import { normalizeSessionTitle } from "./session-title.js";
+import { SessionCheckpointStore } from "./session-checkpoints.js";
 
 export { normalizeTodo } from "./fold-cache.js";
 export { normalizeSessionTitle } from "./session-title.js";
@@ -188,6 +189,7 @@ export interface StorageStats {
 
 export class EventStore {
   private db: DatabaseSync;
+  readonly sessionCheckpoints: SessionCheckpointStore;
   private appendListeners = new Set<(ev: SessionEvent) => void>();
   private readonly dbPath: string;
   private tenantEventBudgetBytes: number | null;
@@ -339,6 +341,7 @@ export class EventStore {
       );
     `);
     this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_tokens_digest ON mcp_tokens (digest);`);
+    this.sessionCheckpoints = new SessionCheckpointStore(this.db);
     // Migration for stores created before Phase 3: sessions gain a kind
     // column ('run' | 'setup'). Fresh databases already have it above.
     this.ensureColumn("sessions", "kind", `kind TEXT NOT NULL DEFAULT 'run'`);

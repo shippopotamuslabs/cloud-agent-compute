@@ -53,6 +53,7 @@ const EXPECTED_EVENTS_TABLES = [
   "github_installation_repositories",
   "metering_records",
   "wake_records",
+  "session_checkpoints",
 ] as const;
 
 /** Tables broker.db must carry (each with a tenant_id column) today. */
