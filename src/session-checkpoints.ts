@@ -6,6 +6,7 @@
 // those are golden templates, while session checkpoints are expiring
 // snapshots of live session workspaces.
 
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { shq } from "./agent.js";
 import { outboxExcludePathspec } from "./artifact-outbox.js";
@@ -13,6 +14,7 @@ import type { ExecChannel } from "./channel.js";
 import { createGitCaptureBudget, isValidBaselineSha } from "./git-capture.js";
 import type { ComputeProvider } from "./providers/index.js";
 import { isValidHeadBranch } from "./repo-binding.js";
+import { redactSecrets } from "./script-safety.js";
 
 /** Fixed retention window for every session checkpoint: 30 days. */
 export const SESSION_CHECKPOINT_TTL_MS = 30 * 86_400_000;
@@ -21,6 +23,7 @@ export const SESSION_CHECKPOINT_TTL_MS = 30 * 86_400_000;
 export const SESSION_GIT_PROBE_TIMEOUT_MS = 10_000;
 
 const GIT = "git --no-pager -c core.fsmonitor=false";
+const MAX_ERROR_DETAIL_CHARS = 4096;
 
 export type SessionCheckpointErrorCode =
   | "provider_unsupported"
@@ -29,7 +32,6 @@ export type SessionCheckpointErrorCode =
 
 export class SessionCheckpointError extends Error {
   readonly code: SessionCheckpointErrorCode;
-
   constructor(code: SessionCheckpointErrorCode, message: string, opts?: ErrorOptions) {
     super(message, opts);
     this.name = "SessionCheckpointError";
@@ -58,21 +60,9 @@ export interface SessionCheckpointRecord {
 }
 
 /** Insert input. `expires_at` is intentionally omitted so the store owns it. */
-export interface NewSessionCheckpointInput {
-  checkpoint_id: string;
-  tenant_id: string;
-  session_id: string;
-  source_ref: string;
-  title: string | null;
-  environment: string | null;
-  env_revision: number | null;
-  repo: string | null;
-  branch: string | null;
-  head_commit: string | null;
-  dirty_at_capture: boolean;
+export type NewSessionCheckpointInput = Omit<SessionCheckpointRecord, "taken_at" | "expires_at"> & {
   taken_at: string | number | Date;
-  last_activity_at: string | null;
-}
+};
 
 export interface SessionGitMetadata {
   branch: string | null;
@@ -83,7 +73,7 @@ export interface SessionGitMetadata {
 export interface SessionCheckpointQuery {
   tenantId: string;
   environment?: string;
-  /** Omit to include all branches; pass string for a named branch; pass null for detached/non-git checkpoints. */
+  /** Omit for all branches; string for a named branch; null for detached/non-git checkpoints. */
   branch?: string | null;
   /** Defaults to false (excludes checkpoints where expires_at <= now). */
   includeExpired?: boolean;
@@ -113,57 +103,24 @@ export interface CaptureSessionCheckpointArgs {
   env_revision: number | null;
   repo: string | null;
   last_activity_at: string | null;
+  /** Optional provider checkpoint id override; defaults to a unique `cac-s-<uuid>`. */
+  id?: string;
   comment?: string;
   now?: () => string | number | Date;
   gitProbeTimeoutMs?: number;
 }
 
-interface SessionCheckpointRow {
-  checkpoint_id: string;
-  tenant_id: string;
-  session_id: string;
-  source_ref: string;
-  title: string | null;
-  environment: string | null;
-  env_revision: number | null;
-  repo: string | null;
-  branch: string | null;
-  head_commit: string | null;
+type SessionCheckpointRow = Omit<SessionCheckpointRecord, "dirty_at_capture"> & {
   dirty_at_capture: number;
-  taken_at: string;
-  last_activity_at: string | null;
-  expires_at: string;
-}
+};
 
-const SELECT_COLUMNS = `
-  checkpoint_id,
-  tenant_id,
-  session_id,
-  source_ref,
-  title,
-  environment,
-  env_revision,
-  repo,
-  branch,
-  head_commit,
-  dirty_at_capture,
-  taken_at,
-  last_activity_at,
-  expires_at
-`;
+const SELECT_COLUMNS =
+  "checkpoint_id, tenant_id, session_id, source_ref, title, environment, env_revision, repo, branch, head_commit, dirty_at_capture, taken_at, last_activity_at, expires_at";
 
 function toEpochMs(value: string | number | Date, label: string): number {
-  let ms: number;
-  if (typeof value === "number") {
-    ms = value;
-  } else if (value instanceof Date) {
-    ms = value.getTime();
-  } else {
-    ms = Date.parse(value);
-  }
-  if (!Number.isFinite(ms)) {
-    throw new Error(`${label} must be a valid timestamp`);
-  }
+  const ms =
+    typeof value === "number" ? value : value instanceof Date ? value.getTime() : Date.parse(value);
+  if (!Number.isFinite(ms)) throw new Error(`${label} must be a valid timestamp`);
   return ms;
 }
 
@@ -173,29 +130,17 @@ function toCanonicalIso(value: string | number | Date, label: string): string {
 
 function assertNonEmpty(value: string, label: string): string {
   const trimmed = value.trim();
-  if (trimmed.length === 0) {
-    throw new Error(`${label} must be a non-empty string`);
-  }
+  if (trimmed.length === 0) throw new Error(`${label} must be a non-empty string`);
   return trimmed;
 }
 
 function rowToRecord(row: SessionCheckpointRow): SessionCheckpointRecord {
-  return {
-    checkpoint_id: row.checkpoint_id,
-    tenant_id: row.tenant_id,
-    session_id: row.session_id,
-    source_ref: row.source_ref,
-    title: row.title,
-    environment: row.environment,
-    env_revision: row.env_revision,
-    repo: row.repo,
-    branch: row.branch,
-    head_commit: row.head_commit,
-    dirty_at_capture: row.dirty_at_capture !== 0,
-    taken_at: row.taken_at,
-    last_activity_at: row.last_activity_at,
-    expires_at: row.expires_at,
-  };
+  return { ...row, dirty_at_capture: row.dirty_at_capture !== 0 };
+}
+
+function redactedErrorDetail(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  return redactSecrets(msg).slice(0, MAX_ERROR_DETAIL_CHARS);
 }
 
 /** Single-owner 30-day expiry calculation for session checkpoints. */
@@ -255,40 +200,28 @@ export class SessionCheckpointStore {
   }
 
   insert(input: NewSessionCheckpointInput): SessionCheckpointRecord {
-    const tenantId = assertNonEmpty(input.tenant_id, "tenant_id");
-    const checkpointId = assertNonEmpty(input.checkpoint_id, "checkpoint_id");
-    const sessionId = assertNonEmpty(input.session_id, "session_id");
-    const sourceRef = assertNonEmpty(input.source_ref, "source_ref");
+    const tenant_id = assertNonEmpty(input.tenant_id, "tenant_id");
+    const checkpoint_id = assertNonEmpty(input.checkpoint_id, "checkpoint_id");
+    const session_id = assertNonEmpty(input.session_id, "session_id");
+    const source_ref = assertNonEmpty(input.source_ref, "source_ref");
     const { taken_at, expires_at } = computeCheckpointExpiresAt(input.taken_at);
-    const lastActivityAt =
+    const last_activity_at =
       input.last_activity_at === null
         ? null
         : toCanonicalIso(input.last_activity_at, "last_activity_at");
 
     this.db
       .prepare(
-        `INSERT INTO session_checkpoints (
-          tenant_id,
-          checkpoint_id,
-          session_id,
-          source_ref,
-          title,
-          environment,
-          env_revision,
-          repo,
-          branch,
-          head_commit,
-          dirty_at_capture,
-          taken_at,
-          last_activity_at,
-          expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO session_checkpoints
+         (tenant_id, checkpoint_id, session_id, source_ref, title, environment, env_revision,
+          repo, branch, head_commit, dirty_at_capture, taken_at, last_activity_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
-        tenantId,
-        checkpointId,
-        sessionId,
-        sourceRef,
+        tenant_id,
+        checkpoint_id,
+        session_id,
+        source_ref,
         input.title,
         input.environment,
         input.env_revision,
@@ -297,15 +230,15 @@ export class SessionCheckpointStore {
         input.head_commit,
         input.dirty_at_capture ? 1 : 0,
         taken_at,
-        lastActivityAt,
+        last_activity_at,
         expires_at,
       );
 
     return {
-      checkpoint_id: checkpointId,
-      tenant_id: tenantId,
-      session_id: sessionId,
-      source_ref: sourceRef,
+      checkpoint_id,
+      tenant_id,
+      session_id,
+      source_ref,
       title: input.title,
       environment: input.environment,
       env_revision: input.env_revision,
@@ -314,7 +247,7 @@ export class SessionCheckpointStore {
       head_commit: input.head_commit,
       dirty_at_capture: input.dirty_at_capture,
       taken_at,
-      last_activity_at: lastActivityAt,
+      last_activity_at,
       expires_at,
     };
   }
@@ -322,9 +255,7 @@ export class SessionCheckpointStore {
   get(tenantId: string, checkpointId: string): SessionCheckpointRecord | null {
     const row = this.db
       .prepare(
-        `SELECT ${SELECT_COLUMNS}
-         FROM session_checkpoints
-         WHERE tenant_id = ? AND checkpoint_id = ?`,
+        `SELECT ${SELECT_COLUMNS} FROM session_checkpoints WHERE tenant_id = ? AND checkpoint_id = ?`,
       )
       .get(tenantId, checkpointId) as SessionCheckpointRow | undefined;
     return row ? rowToRecord(row) : null;
@@ -338,7 +269,6 @@ export class SessionCheckpointStore {
       clauses.push("environment = ?");
       params.push(query.environment);
     }
-
     if (query.branch !== undefined) {
       if (query.branch === null) {
         clauses.push("branch IS NULL");
@@ -347,7 +277,6 @@ export class SessionCheckpointStore {
         params.push(query.branch);
       }
     }
-
     if (!query.includeExpired) {
       clauses.push("expires_at > ?");
       params.push(toCanonicalIso(query.now ?? Date.now(), "now"));
@@ -355,28 +284,22 @@ export class SessionCheckpointStore {
 
     const rows = this.db
       .prepare(
-        `SELECT ${SELECT_COLUMNS}
-         FROM session_checkpoints
+        `SELECT ${SELECT_COLUMNS} FROM session_checkpoints
          WHERE ${clauses.join(" AND ")}
          ORDER BY taken_at DESC, checkpoint_id DESC`,
       )
       .all(...params) as unknown as SessionCheckpointRow[];
-
     return rows.map(rowToRecord);
   }
 
   listGroupedByBranch(
     query: Omit<SessionCheckpointQuery, "branch">,
   ): SessionCheckpointBranchGroup[] {
-    const records = this.list(query);
     const groups = new Map<string | null, SessionCheckpointRecord[]>();
-    for (const record of records) {
+    for (const record of this.list(query)) {
       const existing = groups.get(record.branch);
-      if (existing) {
-        existing.push(record);
-      } else {
-        groups.set(record.branch, [record]);
-      }
+      if (existing) existing.push(record);
+      else groups.set(record.branch, [record]);
     }
     return Array.from(groups, ([branch, checkpoints]) => ({ branch, checkpoints }));
   }
@@ -385,8 +308,7 @@ export class SessionCheckpointStore {
     const cutoff = toCanonicalIso(now, "now");
     const rows = this.db
       .prepare(
-        `SELECT ${SELECT_COLUMNS}
-         FROM session_checkpoints
+        `SELECT ${SELECT_COLUMNS} FROM session_checkpoints
          WHERE expires_at <= ?
          ORDER BY expires_at ASC, checkpoint_id ASC`,
       )
@@ -443,17 +365,12 @@ export async function probeSessionGitMetadata(
       `${GIT} status --porcelain --untracked-files=normal -- . ${shq(outboxExcludePathspec())}`,
     );
     const dirty_at_capture = status.exit_code === 0 && status.stdout.trim().length > 0;
-
     return { branch, head_commit, dirty_at_capture };
   } catch {
     return { ...EMPTY_GIT_METADATA };
   } finally {
     budget.close();
   }
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 /**
@@ -478,19 +395,23 @@ export async function captureSessionCheckpoint(
     ? await probeSessionGitMetadata(args.channel, { timeoutMs: args.gitProbeTimeoutMs })
     : { ...EMPTY_GIT_METADATA };
 
+  const requestedId = args.id?.trim() || `cac-s-${randomUUID()}`;
   const comment =
     args.comment ??
     `session=${args.session_id} env=${args.environment ?? "none"}${git.branch ? ` branch=${git.branch}` : ""}`;
 
   let checkpointId: string;
   try {
-    const captured = await provider.createCheckpoint(args.source_ref, { comment });
+    const captured = await provider.createCheckpoint(args.source_ref, {
+      id: requestedId,
+      comment,
+    });
     checkpointId =
       typeof captured.checkpoint_id === "string" ? captured.checkpoint_id.trim() : "";
   } catch (err) {
     throw new SessionCheckpointError(
       "capture_failed",
-      `checkpoint capture failed for ${args.source_ref}: ${errorMessage(err)}`,
+      `checkpoint capture failed for ${args.source_ref}: ${redactedErrorDetail(err)}`,
       { cause: err },
     );
   }
@@ -508,7 +429,7 @@ export async function captureSessionCheckpoint(
   } catch (err) {
     throw new SessionCheckpointError(
       "verification_failed",
-      `checkpoint read-back failed for ${args.source_ref}: ${errorMessage(err)}`,
+      `checkpoint read-back failed for ${args.source_ref}: ${redactedErrorDetail(err)}`,
       { cause: err },
     );
   }

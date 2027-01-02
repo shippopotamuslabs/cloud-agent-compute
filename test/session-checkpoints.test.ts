@@ -91,7 +91,7 @@ function makeFakeProvider(opts: FakeCheckpointProviderOpts = {}): {
         return opts.createResult(sourceRef, cpOpts.comment);
       }
       seq += 1;
-      const id = `ckpt-${seq}`;
+      const id = cpOpts.id ?? `ckpt-${seq}`;
       const existing = checkpoints.get(sourceRef) ?? [];
       existing.push(id);
       checkpoints.set(sourceRef, existing);
@@ -146,7 +146,8 @@ void test("captureSessionCheckpoint: happy path verifies read-back and persists 
 
     assert.equal(fake.created.length, 1);
     assert.deepEqual(fake.listCalls, ["sprite-1"]);
-    assert.equal(record.checkpoint_id, "ckpt-1");
+    assert.match(record.checkpoint_id, /^cac-s-[0-9a-f-]{36}$/);
+    assert.equal(record.checkpoint_id, fake.created[0]?.id);
     assert.equal(record.tenant_id, TENANT_A);
     assert.equal(record.session_id, "sess-1");
     assert.equal(record.source_ref, "sprite-1");
@@ -164,8 +165,26 @@ void test("captureSessionCheckpoint: happy path verifies read-back and persists 
       SESSION_CHECKPOINT_TTL_MS,
     );
 
-    const fetched = eventStore.sessionCheckpoints.get(TENANT_A, "ckpt-1");
+    const fetched = eventStore.sessionCheckpoints.get(TENANT_A, record.checkpoint_id);
     assert.deepEqual(fetched, record);
+
+    // Explicit id override is honored when provided.
+    const explicit = await captureSessionCheckpoint({
+      store: eventStore.sessionCheckpoints,
+      provider: fake.provider,
+      channel: makeExecChannel(dir),
+      tenant_id: TENANT_A,
+      session_id: "sess-1",
+      source_ref: "sprite-1",
+      title: "Explicit id",
+      environment: "env-a",
+      env_revision: 3,
+      repo: null,
+      last_activity_at: BASE_TIME,
+      id: "custom-ckpt-42",
+      now: () => BASE_TIME,
+    });
+    assert.equal(explicit.checkpoint_id, "custom-ckpt-42");
   } finally {
     eventStore.close();
     rmSync(dir, { recursive: true, force: true });
@@ -273,7 +292,54 @@ void test("captureSessionCheckpoint: refuses to persist when verification fails 
     );
     assert.deepEqual(emptyId.listCalls, []);
 
-    // 5. Unsupported provider (missing listCheckpoints or createCheckpoint).
+    // 5. Secret-shaped provider error details are redacted on both paths.
+    const fakeSecret = "ghp_123456789012345678901234567890123456";
+    const leakyCapture = makeFakeProvider({
+      createResult: () => Promise.reject(new Error(`HTTP 500 with ${fakeSecret}`)),
+    });
+    await assert.rejects(
+      () =>
+        captureSessionCheckpoint({
+          store,
+          provider: leakyCapture.provider,
+          tenant_id: TENANT_A,
+          session_id: "sess-1",
+          source_ref: "sprite-1",
+          title: null,
+          environment: "env-a",
+          env_revision: 1,
+          repo: null,
+          last_activity_at: null,
+        }),
+      (err: unknown) =>
+        err instanceof SessionCheckpointError &&
+        err.code === "capture_failed" &&
+        !err.message.includes(fakeSecret),
+    );
+    const leakyList = makeFakeProvider({
+      listResult: () => Promise.reject(new Error("Authorization: Bearer secret-tok-value")),
+    });
+    await assert.rejects(
+      () =>
+        captureSessionCheckpoint({
+          store,
+          provider: leakyList.provider,
+          tenant_id: TENANT_A,
+          session_id: "sess-1",
+          source_ref: "sprite-1",
+          title: null,
+          environment: "env-a",
+          env_revision: 1,
+          repo: null,
+          last_activity_at: null,
+        }),
+      (err: unknown) =>
+        err instanceof SessionCheckpointError &&
+        err.code === "verification_failed" &&
+        !err.message.includes("secret-tok-value"),
+    );
+
+    // 6. Unsupported provider (missing listCheckpoints or createCheckpoint).
     await assert.rejects(
       () =>
         captureSessionCheckpoint({

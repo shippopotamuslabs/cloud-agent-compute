@@ -169,7 +169,7 @@ async function seed(opts: { targetSession?: boolean } = {}): Promise<SeedResult>
     checkpoint_id: "ckpt-from-1",
     tenant_id: FROM,
     session_id: RUN_SID,
-    source_ref: seatWorkdir,
+    source_ref: "sprite-ref-1",
     title: "rekey checkpoint",
     environment: "default",
     env_revision: null,
