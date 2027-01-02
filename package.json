@@ -31,6 +31,7 @@
     "build:web": "esbuild src/web/main.tsx --bundle --format=iife --target=es2022 --minify --jsx=automatic --define:process.env.NODE_ENV='\"production\"' --outfile=dist/dashboard/app.js",
     "config:print": "node dist/src/index.js --print-config",
     "doctor": "node dist/src/doctor-cli.js",
+    "drill:checkpoints": "node dist/src/checkpoint-restore-drill.js",
     "hook": "node dist/src/hook-cli.js",
     "setup": "node dist/src/setup-cli.js",
     "start": "node dist/src/index.js",

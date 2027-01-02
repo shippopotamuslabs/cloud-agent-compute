@@ -126,10 +126,10 @@ export function parseForkResult(events: Record<string, unknown>[], op: string): 
 }
 
 /**
- * Checkpoint-list result: checkpoint ids from a `{checkpoints: [...]}`
- * or `{items: [...]}` body whose entries are id strings or objects
- * carrying `id` or `checkpoint_id`. The live list shape is unverified,
- * so both envelopes stay accepted here, defensively, in this one place.
+ * Checkpoint-list result: checkpoint ids from a bare JSON array
+ * (the live Sprites 2 response shape verified in CAC-118), or a
+ * `{checkpoints: [...]}` / `{items: [...]}` envelope whose entries
+ * are id strings or objects carrying `id` or `checkpoint_id`.
  */
 export function parseCheckpointList(text: string, op: string): string[] {
   let j: unknown;
@@ -138,15 +138,17 @@ export function parseCheckpointList(text: string, op: string): string[] {
   } catch {
     throw new Error(`sprites: ${op} failed: unrecognized response shape`);
   }
-  if (!j || typeof j !== "object" || Array.isArray(j)) {
-    throw new Error(`sprites: ${op} failed: unrecognized response shape`);
+  let entries: unknown[] | null = null;
+  if (Array.isArray(j)) {
+    entries = j;
+  } else if (j && typeof j === "object") {
+    const root = j as Record<string, unknown>;
+    entries = Array.isArray(root.checkpoints)
+      ? root.checkpoints
+      : Array.isArray(root.items)
+        ? root.items
+        : null;
   }
-  const root = j as Record<string, unknown>;
-  const entries = Array.isArray(root.checkpoints)
-    ? root.checkpoints
-    : Array.isArray(root.items)
-      ? root.items
-      : null;
   if (!entries) {
     throw new Error(`sprites: ${op} failed: unrecognized response shape`);
   }
